@@ -12,6 +12,8 @@ import duckdb
 import pandas as pd
 from loguru import logger
 
+from aequitas.core.datastore import data_dir
+
 
 def _clean(obj: Any) -> Any:
     if isinstance(obj, float) and (math.isnan(obj) or math.isinf(obj)):
@@ -33,7 +35,7 @@ __all__ = ["build_netherlands_warehouse", "netherlands_warehouse_path"]
 
 
 def netherlands_warehouse_path(project_root: Path) -> Path:
-    return project_root / "data" / "aequitas_netherlands.duckdb"
+    return data_dir(project_root) / "aequitas_netherlands.duckdb"
 
 
 def build_netherlands_warehouse(

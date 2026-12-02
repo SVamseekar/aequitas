@@ -14,6 +14,7 @@ from pathlib import Path
 from loguru import logger
 
 from aequitas.core.config import PipelineConfig
+from aequitas.core.datastore import data_dir
 
 
 @dataclass
@@ -392,11 +393,11 @@ def run_rag_index(cfg: PipelineConfig | None = None, *, country: str = "england"
     t0 = time.perf_counter()
     kwargs: dict = {"country": country}
     if country == "ireland":
-        kwargs["warehouse_path"] = cfg.project_root / "data" / "aequitas_ireland.duckdb"
+        kwargs["warehouse_path"] = data_dir(cfg.project_root) / "aequitas_ireland.duckdb"
     elif country == "france":
-        kwargs["warehouse_path"] = cfg.project_root / "data" / "aequitas_france.duckdb"
+        kwargs["warehouse_path"] = data_dir(cfg.project_root) / "aequitas_france.duckdb"
     elif country == "netherlands":
-        kwargs["warehouse_path"] = cfg.project_root / "data" / "aequitas_netherlands.duckdb"
+        kwargs["warehouse_path"] = data_dir(cfg.project_root) / "aequitas_netherlands.duckdb"
     result = build_faiss_index(cfg, **kwargs)
     return StageReport(
         stage="rag_index",

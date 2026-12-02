@@ -18,6 +18,7 @@ import duckdb
 from loguru import logger
 
 from aequitas.core.config import PipelineConfig
+from aequitas.core.datastore import data_path
 from aequitas.warehouse.schema import ANALYTICS_PARQUET_SOURCES, CORE_TABLES
 
 
@@ -160,10 +161,10 @@ def build_warehouse(
         for table_name, parquet_rel_path in ANALYTICS_PARQUET_SOURCES.items():
             parquet_path = Path(parquet_rel_path)
             if not parquet_path.is_absolute():
-                # Try relative to project root and to processed_dir
+                # Preserve the flat processed override before trying the canonical path.
                 candidate = cfg.processed_dir / parquet_path.name
                 if not candidate.exists():
-                    candidate = Path(parquet_rel_path)
+                    candidate = data_path(parquet_path, project_root=Path("."))
             else:
                 candidate = parquet_path
 

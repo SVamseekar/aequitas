@@ -22,6 +22,8 @@ from typing import Any
 
 from loguru import logger
 
+from aequitas.core.datastore import data_dir
+
 MANIFEST_NAME = "manifest.json"
 CURRENT_IDS = frozenset({"", "current", "latest"})
 
@@ -30,8 +32,8 @@ def packs_root(project_root: Path | None = None) -> Path:
     env = os.environ.get("AEQUITAS_PACKS_DIR")
     if env:
         return Path(env)
-    root = project_root or Path(os.environ.get("AEQUITAS_PROJECT_ROOT", "."))
-    return root / "data" / "packs"
+    root = os.environ.get("AEQUITAS_PROJECT_ROOT")
+    return data_dir(project_root or Path(root or ".")) / "packs"
 
 
 def manifest_path(root: Path | None = None) -> Path:
