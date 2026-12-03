@@ -23,7 +23,10 @@ import contextvars
 import json
 import os
 import platform
-import resource
+try:
+    import resource
+except ImportError:  # Windows
+    resource = None
 import subprocess
 import sys
 import time
@@ -43,6 +46,11 @@ _current: contextvars.ContextVar["RunRecorder | None"] = contextvars.ContextVar(
 
 
 def _peak_rss_mb() -> float:
+    if resource is None:
+        # Windows: peak working set from psutil (bytes)
+        import psutil
+
+        return round(psutil.Process().memory_info().peak_wset / (1024 * 1024), 1)
     rss = resource.getrusage(resource.RUSAGE_SELF).ru_maxrss
     # darwin reports bytes, linux reports KiB
     return round(rss / (1024 * 1024) if sys.platform == "darwin" else rss / 1024, 1)
