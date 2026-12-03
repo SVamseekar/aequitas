@@ -124,6 +124,59 @@ def test_download_air_quality_tries_eea_then_falls_back_to_epa_stations(tmp_path
     assert got["stations"].name == "airquality_ie_2022_stations.csv"
 
 
+def test_download_eea_rimm_extracts_only_2022_and_deletes_zips(tmp_path, monkeypatch):
+    from zipfile import ZipFile
+
+    import numpy as np
+    import rasterio
+    from rasterio.transform import from_origin
+
+    from aequitas.ireland.air_quality import download_eea_rimm, find_eea_rimm_rasters
+
+    def make_tif(path: Path, val: float) -> None:
+        with rasterio.open(
+            path,
+            "w",
+            driver="GTiff",
+            height=2,
+            width=2,
+            count=1,
+            dtype="float32",
+            crs="EPSG:3035",
+            transform=from_origin(3_200_000.0, 3_400_000.0, 1000, 1000),
+            nodata=-9999.0,
+        ) as dst:
+            dst.write(np.full((2, 2), val, dtype="float32"), 1)
+
+    def fake_stream(url, dest, **kwargs):
+        dest.parent.mkdir(parents=True, exist_ok=True)
+        pol = "pm2.5" if "pm2p5" in url else "no2"
+        stage = tmp_path / f"build_{pol}"
+        stage.mkdir(exist_ok=True)
+        with ZipFile(dest, "w") as zf:
+            uncertainty = stage / f"air_quality.pse_{pol}_1km_s_20220101_20221231_eu_epsg.3035_v20250306.tif"
+            make_tif(uncertainty, 1.0)
+            zf.write(uncertainty, arcname=uncertainty.name)
+            for yr in (2021, 2022, 2023):
+                tif = stage / f"{pol}_mean_annual_1km_s_{yr}0101_{yr}1231_eu_epsg.3035_v20250306.tif"
+                make_tif(tif, 8.0 if pol == "pm2.5" else 14.0)
+                zf.write(tif, arcname=tif.name)
+
+    monkeypatch.setattr("aequitas.ireland.air_quality._stream_to", fake_stream)
+    got = download_eea_rimm(tmp_path)
+    assert set(got) == {"pm25", "no2"}
+    rimm_dir = tmp_path / "eea_rimm"
+    assert sorted(p.name for p in rimm_dir.iterdir()) == [
+        "no2_mean_annual_1km_s_20220101_20221231_eu_epsg.3035_v20250306.tif",
+        "no2_mean_annual_1km_s_20220101_20221231_eu_epsg.3035_v20250306.tif.meta.json",
+        "pm2.5_mean_annual_1km_s_20220101_20221231_eu_epsg.3035_v20250306.tif",
+        "pm2.5_mean_annual_1km_s_20220101_20221231_eu_epsg.3035_v20250306.tif.meta.json",
+    ]
+    assert find_eea_rimm_rasters(tmp_path) == got
+    meta = read_meta(got["pm25"])
+    assert meta and "19566932" in meta["url"] and meta["sha256"] and meta["fetched_at"]
+
+
 def test_parse_airquality_html_filters_2022_and_counts_distinct_hours():
     from aequitas.ireland.air_quality import _parse_airquality_ie_html
 

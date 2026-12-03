@@ -255,7 +255,7 @@ def download_cso_saps(raw_dir: Path) -> Path | None:
 
 def download_ie1_inputs(raw_dir: Path, *, include_saps: bool = True) -> dict[str, Path]:
     """Refresh all IE-1 sources, retaining verified snapshots on a failed refresh."""
-    from aequitas.ireland.air_quality import download_air_quality
+    from aequitas.ireland.air_quality import download_air_quality, find_eea_rimm_rasters
 
     paths = {}
     for name, source in ie1_sources().items():
@@ -275,6 +275,8 @@ def download_ie1_inputs(raw_dir: Path, *, include_saps: bool = True) -> dict[str
         for p in aq_paths.values():
             paths[p.name] = p
     else:
+        for p in find_eea_rimm_rasters(raw_dir).values():
+            paths[p.name] = p
         for candidate in (
             "eea_pm25_2022.tif",
             "eea_no2_2022.tif",

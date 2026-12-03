@@ -410,6 +410,25 @@ _IE1_CORRELATIONS = {
     ),
 }
 _IE1_Y_LABELS = {"stops_per_1k": _STOP_LABEL, "trips_per_capita": _TRIP_LABEL, "sqi": _SQI_LABEL}
+_RIMM_GAP_METHOD = (
+    "Missing zonal means use the nearest valid cell centre within 3 km of the Small Area centroid. "
+    "Wider gaps remain unavailable."
+)
+_RIMM_LOO_TABLE = (
+    "\n\n**2022 EPA leave-one-station-out validation.** Each pollutant uses the same held-out "
+    "stations for all three methods. The station series require at least 4,380 hours. IDW uses "
+    "power 2 and radii of 25 km for PM₂.₅ and 10 km for NO₂. RMSE and bias are in µg/m³. "
+    "Bias is prediction minus observation. The published grid stays fixed in every fold.\n\n"
+    "```\n"
+    "Pollutant  Method                n      r    RMSE    Bias\n"
+    "PM₂.₅      Grid only            24  0.559   1.225  −0.833\n"
+    "PM₂.₅      Station IDW          24  0.544   0.958  +0.188\n"
+    "PM₂.₅      Grid + residual IDW  24  0.722   0.752  +0.075\n"
+    "NO₂        Grid only            12  0.468   9.443  −4.131\n"
+    "NO₂        Station IDW          12 −0.274  12.524  +0.161\n"
+    "NO₂        Grid + residual IDW  12 −0.119  11.928  +0.294\n"
+    "```"
+)
 
 
 def _ie1_values(areas: pd.DataFrame) -> pd.DataFrame:
@@ -442,6 +461,7 @@ def _ie1_correlation(
         "insufficient_data": True,
     }
     chart = {}
+    validation = ""
     message = f"Pearson correlation in {place} is unavailable (n={n:,} paired Small Areas)."
     if n >= 3 and pair[x].nunique() > 1 and pair[y].nunique() > 1:
         result = calculate_correlation(pair[x], pair[y])
@@ -455,15 +475,28 @@ def _ie1_correlation(
             if pobal_at_sa else " Electoral Division values are shared by constituent Small Areas."
         )
     if sid == "d9d_environment_access":
-        if aq_source == "eea_interpolated_grid":
+        if aq_source in {"eea_rimm_1km", "eea_rimm_1km_epa_residual"}:
+            aq_desc = (
+                "EEA-HE RIMM (OEMC / EEA 1 km Europe annual PM₂.₅ and NO₂ grids, "
+                "Zenodo 19566932, EPSG:3035, 2022, µg/m³; area-weighted zonal mean per "
+                "Small Area polygon)"
+            )
+            if aq_source == "eea_rimm_1km_epa_residual":
+                aq_desc += (
+                    ". Lowest matched-station RMSE selected grid plus EPA airquality.ie "
+                    "station residuals for PM₂.₅ and grid only for NO₂. PM₂.₅ uses the grid "
+                    "alone where no station residual falls within 25 km of the centroid"
+                )
+                validation = _RIMM_LOO_TABLE
+        elif aq_source == "eea_interpolated_grid":
             aq_desc = (
                 "EEA 1 km annual PM₂.₅ and NO₂ interpolated grids (2022, µg/m³; "
-                "zonal mean per Small Area, null outside grid coverage)"
+                "zonal mean per Small Area)"
             )
         elif aq_source == "epa_geotiff":
             aq_desc = (
                 "EPA Ireland 2022 annual PM₂.₅ and NO₂ gridded GeoTIFFs (µg/m³; "
-                "zonal mean per Small Area, null outside coverage)"
+                "zonal mean per Small Area)"
             )
         elif aq_source == "airquality_ie_stations":
             aq_desc = (
@@ -476,15 +509,20 @@ def _ie1_correlation(
         else:
             aq_desc = "2022 annual mean PM₂.₅ and NO₂ concentrations (µg/m³)"
         source = (
-            f"{aq_desc} and {_SAPS}, Theme 6 central heating. "
+            f"{aq_desc}. Heating data come from {_SAPS}, Theme 6. "
             "Equal-weight Republic percentile ranks."
         )
+        if aq_source in {
+            "eea_rimm_1km", "eea_rimm_1km_epa_residual", "eea_interpolated_grid", "epa_geotiff",
+        }:
+            source += f" {_RIMM_GAP_METHOD}"
     if sid in {"d5_coverage_income", "d9c_crime_access"} or (
         sid == "d1_coverage_deprivation" and not pobal_at_sa
     ):
         source += " The Pearson p-value is nominal because areas can share the same source value."
     return stats, chart, (
         f"**Key finding.** {message}\n\n**Sources and method.** {source} Service data from {_TFI}."
+        f"{validation}"
     )
 
 

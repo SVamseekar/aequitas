@@ -240,3 +240,15 @@ def test_a2_narrative_states_unweighted_county_mean_and_d9d_cites_source():
         r for r in rows_eea if r["section_id"] == "d9d_environment_access" and r["region"] == r["urban_rural"] == "all"
     )
     assert "EEA 1 km" in d9d_eea["narrative"]
+
+    areas["air_quality_source"] = "eea_rimm_1km_epa_residual"
+    rows_rimm = precompute_ireland(areas)
+    d9d_rimm = next(
+        r for r in rows_rimm if r["section_id"] == "d9d_environment_access" and r["region"] == r["urban_rural"] == "all"
+    )
+    rimm_text = d9d_rimm["narrative"]
+    for expected in ("EEA-HE RIMM", "19566932", "1 km", "2022", "EPSG:3035", "zonal mean"):
+        assert expected in rimm_text
+    assert "grid only for NO₂" in rimm_text
+    assert "Grid + residual IDW  24  0.722   0.752" in rimm_text
+    assert "within 3 km" in rimm_text

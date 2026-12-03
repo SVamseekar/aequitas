@@ -1,15 +1,17 @@
 """2022 PM2.5 and NO2 concentrations in ug/m3 for Ireland Small Areas.
 
 Source priority:
-1. EEA 1 km annual PM2.5 / NO2 interpolated GeoTIFF grids (sdi.eea.europa.eu; may be 503).
-2. EPA Ireland gridded GeoTIFFs if published.
-3. EPA Ireland / airquality.ie 2022 annual mean station measurements (ug/m3).
+1. OEMC / EEA-HE RIMM 1 km Europe annual COGs (Zenodo 19566932, CC-BY-4.0, EPSG:3035).
+2. EEA 1 km annual PM2.5 / NO2 interpolated GeoTIFF grids (sdi.eea.europa.eu; fallback).
+3. EPA Ireland gridded GeoTIFFs if published.
+4. EPA Ireland / airquality.ie 2022 annual mean station measurements (ug/m3; also kept
+   as an independent IDW cross-check column when gridded data is used).
 """
 
 from __future__ import annotations
 
-import io
 import re
+import shutil
 import time
 import zipfile
 from concurrent.futures import ThreadPoolExecutor, as_completed
@@ -28,10 +30,28 @@ from pyproj import Transformer
 from rasterio.enums import ColorInterp
 from rasterio.errors import NotGeoreferencedWarning
 from rasterio.transform import from_bounds
+from rasterio.warp import transform_bounds
 from rasterio.windows import Window
 from rasterio.windows import from_bounds as window_from_bounds
+from scipy.spatial import cKDTree
 
 from aequitas.ingestion.download import _sha256, _stream_to, _write_meta
+from aequitas.intelligence.calculators import calculate_correlation
+
+EEA_RIMM_RECORD_URL = "https://zenodo.org/records/19566932"
+EEA_RIMM_DOI = "10.5281/zenodo.19566932"
+EEA_RIMM_LICENCE = "CC-BY-4.0"
+EEA_RIMM_CRS = "EPSG:3035"
+EEA_RIMM_URLS = {
+    "pm25": (
+        "https://zenodo.org/api/records/19566932/files/"
+        "COGs_pm2p5_1km_annual_eu_v20250306.zip/content",
+    ),
+    "no2": (
+        "https://zenodo.org/api/records/19566932/files/"
+        "COGs_no2_1km_annual_eu_v20250306.zip/content",
+    ),
+}
 
 EEA_SDI_INTERPOLATED_URL = "https://sdi.eea.europa.eu/data/f868acfe-5b65-449e-b7d1-e633d7110e52"
 EEA_INTERPOLATED_URLS = {
@@ -55,6 +75,8 @@ PM25_COVERAGE_RADIUS_M = 25_000.0
 NO2_COVERAGE_RADIUS_M = 10_000.0
 STATION_RADII_M = {"pm25": PM25_COVERAGE_RADIUS_M, "no2": NO2_COVERAGE_RADIUS_M}
 IDW_POWER = 2.0
+AQ_GAP_FILL_M = 3_000.0
+AQ_GAP_FILL_FLAG = "nearest_cell_<=3km"
 _STATION_COLUMNS = (
     "station_code",
     "location",
@@ -158,9 +180,7 @@ def validate_concentration_raster(path: Path) -> None:
         if np.issubdtype(np.dtype(src.dtypes[0]), np.uint8) and src.count >= 3:
             raise ValueError(f"Expected numeric concentration band, not RGB image: {path.name}")
         sample_win = Window(0, 0, min(512, src.width), min(512, src.height))
-        arr = src.read(1, window=sample_win).astype(float)
-        if src.nodata is not None:
-            arr = np.where(arr == float(src.nodata), np.nan, arr)
+        arr = src.read(1, window=sample_win, masked=True).astype(float).filled(np.nan)
         finite = arr[np.isfinite(arr)]
         if finite.size and ((finite < 0).all() or (finite > 500).any()):
             raise ValueError(f"Implausible concentration values in {path.name}")
@@ -182,9 +202,7 @@ def zonal_mean_raster(boundaries: gpd.GeoDataFrame, raster_path: Path) -> pd.Ser
         if col_end <= col_off or row_end <= row_off:
             return pd.Series(np.nan, index=boundaries.index, dtype=float)
         win = Window(col_off, row_off, col_end - col_off, row_end - row_off)
-        arr = src.read(1, window=win).astype(float)
-        if src.nodata is not None:
-            arr = np.where(arr == float(src.nodata), np.nan, arr)
+        arr = src.read(1, window=win, masked=True).astype(float).filled(np.nan)
         arr = np.where(np.isfinite(arr) & (arr >= 0), arr, np.nan)
         win_transform = src.window_transform(win)
 
@@ -217,42 +235,144 @@ def zonal_mean_raster(boundaries: gpd.GeoDataFrame, raster_path: Path) -> pd.Ser
     return pd.Series(out, index=boundaries.index, dtype=float)
 
 
-def _extract_geotiff_from_download(downloaded: Path, target: Path, pollutant: str) -> bool:
+def nearest_cells_for_gaps(boundaries: gpd.GeoDataFrame, raster_path: Path) -> pd.Series:
+    """Find the nearest valid cell centre within 3 km of each supplied Small Area centroid."""
+    out = pd.Series(np.nan, index=boundaries.index, dtype=float)
+    centroids = shapely.centroid(shapely.make_valid(boundaries.to_crs(2157).geometry.to_numpy()))
+    valid = ~shapely.is_empty(centroids) & ~shapely.is_missing(centroids)
+    if not valid.any():
+        return out
+    x, y = shapely.get_x(centroids[valid]), shapely.get_y(centroids[valid])
+    with rasterio.open(raster_path) as src:
+        bounds = transform_bounds(
+            "EPSG:2157", src.crs, x.min() - AQ_GAP_FILL_M, y.min() - AQ_GAP_FILL_M,
+            x.max() + AQ_GAP_FILL_M, y.max() + AQ_GAP_FILL_M,
+        )
+        bounds_window = window_from_bounds(*bounds, transform=src.transform)
+        left = max(0, int(np.floor(bounds_window.col_off)))
+        top = max(0, int(np.floor(bounds_window.row_off)))
+        right = min(src.width, int(np.ceil(bounds_window.col_off + bounds_window.width)))
+        bottom = min(src.height, int(np.ceil(bounds_window.row_off + bounds_window.height)))
+        if right <= left or bottom <= top:
+            return out
+        window = Window(left, top, right - left, bottom - top)
+        cells = src.read(1, window=window, masked=True).astype(float).filled(np.nan)
+        rows, cols = np.nonzero(np.isfinite(cells) & (cells >= 0))
+        if not len(rows):
+            return out
+        cx, cy = rasterio.transform.xy(src.window_transform(window), rows, cols)
+        cx, cy = Transformer.from_crs(src.crs, 2157, always_xy=True).transform(cx, cy)
+
+    distances, nearest = cKDTree(np.column_stack((cx, cy))).query(np.column_stack((x, y)))
+    nearby = distances <= AQ_GAP_FILL_M
+    out.iloc[np.flatnonzero(valid)[nearby]] = cells[rows[nearest[nearby]], cols[nearest[nearby]]]
+    return out
+
+
+_NON_CONCENTRATION_TAGS = ("uncert", "rmse", "error", "variance", "population", "pse_")
+
+
+def _matches_pollutant_and_year(name: str, pollutant: str, year: int = AIR_QUALITY_YEAR) -> bool:
+    lower = name.lower()
+    if not lower.endswith((".tif", ".tiff")):
+        return False
+    stem = Path(name).stem.lower()
+    if any(tag in stem for tag in _NON_CONCENTRATION_TAGS):
+        return False
+    if str(year) not in stem:
+        return False
+    norm = stem.replace(".", "").replace("_", "").replace("-", "")
+    tokens = ("pm25", "pm2p5") if pollutant == "pm25" else ("no2",)
+    return any(tok in norm for tok in tokens)
+
+
+def _select_geotiff_member(
+    names: list[str], pollutant: str, *, year: int = AIR_QUALITY_YEAR
+) -> str | None:
+    tifs = sorted(
+        n
+        for n in names
+        if n.lower().endswith((".tif", ".tiff"))
+        and not any(tag in Path(n).stem.lower() for tag in _NON_CONCENTRATION_TAGS)
+    )
+    if not tifs:
+        return None
+    year_pol = [n for n in tifs if _matches_pollutant_and_year(n, pollutant, year)]
+    if year_pol:
+        return year_pol[0]
+    tokens = ("pm25", "pm2p5") if pollutant == "pm25" else ("no2",)
+    pol_only = [
+        n
+        for n in tifs
+        if any(tok in Path(n).stem.lower().replace(".", "").replace("_", "").replace("-", "") for tok in tokens)
+    ]
+    if len(pol_only) == 1:
+        return pol_only[0]
+    if len(tifs) == 1:
+        return tifs[0]
+    return None
+
+
+def _extract_geotiff_from_download(
+    downloaded: Path, target: Path, pollutant: str, *, rimm: bool = False
+) -> str | None:
+    """Extract the target pollutant/year GeoTIFF into `target`; return source member name or None."""
     if zipfile.is_zipfile(downloaded):
         with zipfile.ZipFile(downloaded) as zf:
-            tifs = [n for n in zf.namelist() if n.lower().endswith((".tif", ".tiff"))]
-            if not tifs:
-                return False
-            token = "pm25" if pollutant == "pm25" else "no2"
-            preferred = [n for n in tifs if token in n.lower().replace(".", "").replace("_", "")]
-            chosen = preferred[0] if preferred else (tifs[0] if len(tifs) == 1 else "")
+            if rimm:
+                matches = [n for n in zf.namelist() if _matches_pollutant_and_year(n, pollutant)]
+                chosen = matches[0] if len(matches) == 1 else None
+            else:
+                chosen = _select_geotiff_member(zf.namelist(), pollutant)
             if not chosen:
-                return False
-            target.write_bytes(zf.read(chosen))
-    else:
-        head = downloaded.read_bytes()[:4]
+                return None
+            with zf.open(chosen) as src_fh, target.open("wb") as dst_fh:
+                shutil.copyfileobj(src_fh, dst_fh)
+        member_name = Path(chosen).name
+    elif not rimm:
+        with downloaded.open("rb") as source:
+            head = source.read(4)
         if head not in (b"II*\x00", b"MM\x00*", b"II+\x00", b"MM\x00+"):
-            return False
+            return None
         downloaded.replace(target)
+        member_name = target.name
+    else:
+        return None
     validate_concentration_raster(target)
-    return True
+    if rimm:
+        _validate_rimm_grid(target)
+    return member_name
+
+
+def _validate_rimm_grid(path: Path) -> None:
+    with rasterio.open(path) as src:
+        if src.crs != EEA_RIMM_CRS or (src.transform.a, src.transform.e) != (1000, -1000) or (
+            src.transform.b != 0 or src.transform.d != 0
+        ):
+            raise ValueError(f"Expected a north-up 1 km {EEA_RIMM_CRS} grid: {path.name}")
 
 
 def _try_download_geotiffs(
-    raw_ie: Path, prefix: str, urls_by_pollutant: dict[str, tuple[str, ...]]
+    raw_dir: Path,
+    prefix: str,
+    urls_by_pollutant: dict[str, tuple[str, ...]],
 ) -> dict[str, Path] | None:
+    raw_dir.mkdir(parents=True, exist_ok=True)
+    rimm = prefix == "eea_rimm"
     resolved: dict[str, Path] = {}
-    with TemporaryDirectory(dir=raw_ie) as stage:
+    with TemporaryDirectory(dir=raw_dir) as stage:
         stage_dir = Path(stage)
         for pollutant, urls in urls_by_pollutant.items():
-            dest = raw_ie / f"{prefix}_{pollutant}_{AIR_QUALITY_YEAR}.tif"
+            default_name = f"{prefix}_{pollutant}_{AIR_QUALITY_YEAR}.tif"
             for url in urls:
                 tmp_dl = stage_dir / f"{prefix}_{pollutant}.download"
-                tmp_tif = stage_dir / dest.name
+                tmp_tif = stage_dir / default_name
                 try:
                     _stream_to(url, tmp_dl, retries=1)
-                    if not _extract_geotiff_from_download(tmp_dl, tmp_tif, pollutant):
+                    member_name = _extract_geotiff_from_download(tmp_dl, tmp_tif, pollutant, rimm=rimm)
+                    if not member_name:
                         raise ValueError(f"Response from {url} is not a valid {pollutant} GeoTIFF")
+                    dest = raw_dir / (member_name if rimm else default_name)
                     digest = _sha256(tmp_tif)
                     tmp_tif.replace(dest)
                     meta = _write_meta(dest, url, {}, None)
@@ -262,9 +382,47 @@ def _try_download_geotiffs(
                     break
                 except Exception as exc:  # noqa: BLE001
                     logger.warning("Grid air quality fetch failed ({} / {}): {}", pollutant, url, exc)
+                finally:
+                    tmp_dl.unlink(missing_ok=True)
+                    tmp_tif.unlink(missing_ok=True)
             if pollutant not in resolved:
                 return None
     return resolved
+
+
+def find_eea_rimm_rasters(
+    raw_dir: Path, *, year: int = AIR_QUALITY_YEAR
+) -> dict[str, Path]:
+    """Return verified 2022 PM2.5 and NO2 EEA-HE RIMM COGs under `raw_dir / 'eea_rimm'`."""
+    from aequitas.ireland.download import verified_ie1_file
+
+    rimm_dir = raw_dir / "eea_rimm"
+    if not rimm_dir.is_dir():
+        return {}
+    candidates = sorted(
+        p for p in rimm_dir.iterdir() if p.is_file() and p.suffix.lower() in {".tif", ".tiff"}
+    )
+    found: dict[str, Path] = {}
+    for pollutant in ("pm25", "no2"):
+        matches = [p for p in candidates if _matches_pollutant_and_year(p.name, pollutant, year)]
+        for path in matches:
+            verified = verified_ie1_file(path)
+            if verified is not None:
+                _validate_rimm_grid(verified)
+                found[pollutant] = verified
+                break
+    return found if set(found) == {"pm25", "no2"} else {}
+
+
+def download_eea_rimm(
+    raw_dir: Path, *, refresh: bool = False
+) -> dict[str, Path] | None:
+    """Ensure the 2022 PM2.5 and NO2 EEA-HE RIMM COGs exist under `raw_dir / 'eea_rimm'`."""
+    if not refresh:
+        existing = find_eea_rimm_rasters(raw_dir)
+        if existing:
+            return existing
+    return _try_download_geotiffs(raw_dir / "eea_rimm", "eea_rimm", EEA_RIMM_URLS)
 
 
 def _parse_airquality_ie_html(
@@ -397,6 +555,56 @@ def validate_airquality_stations(
             )
 
 
+def _eligible_stations(stations: pd.DataFrame, pollutant: str, min_hours: int) -> pd.DataFrame:
+    values = stations[f"{pollutant}_ugm3"]
+    valid = stations.loc[
+        stations[f"{pollutant}_hours"].ge(min_hours)
+        & np.isfinite(values) & values.ge(0)
+        & np.isfinite(stations["lon"]) & np.isfinite(stations["lat"])
+    ]
+    if pollutant == "no2" and "station_type" in valid and valid["station_type"].notna().any():
+        types = valid["station_type"].astype("string").str.lower()
+        return valid.loc[types.str.contains("background|suburban", na=False)]
+    return valid
+
+
+def _station_points(stations: pd.DataFrame) -> np.ndarray:
+    transform = Transformer.from_crs(4326, 2157, always_xy=True)
+    x, y = transform.transform(stations["lon"].to_numpy(), stations["lat"].to_numpy())
+    return shapely.points(x, y)
+
+
+def _station_idw(
+    targets: np.ndarray,
+    station_points: np.ndarray,
+    values: np.ndarray,
+    radius_m: float,
+    power: float = IDW_POWER,
+    *,
+    leave_one_out: bool = False,
+) -> np.ndarray:
+    """Interpolate signed or unsigned values in Irish Transverse Mercator."""
+    target_ix, station_ix = shapely.STRtree(station_points).query(
+        targets, predicate="dwithin", distance=radius_m
+    )
+    keep = np.isfinite(values[station_ix])
+    if leave_one_out:
+        # In validation the target array is the station array in the same order.
+        keep &= target_ix != station_ix
+    target_ix, station_ix = target_ix[keep], station_ix[keep]
+    dist = shapely.distance(shapely.centroid(targets[target_ix]), station_points[station_ix])
+    pairs = pd.DataFrame({"target": target_ix, "dist": dist, "value": values[station_ix]})
+    exact = pairs.loc[pairs["dist"].eq(0)].groupby("target")["value"].mean()
+    positive = pairs.loc[pairs["dist"].gt(0)].copy()
+    positive["weight"] = positive["dist"] ** (-power)
+    positive["weighted_value"] = positive["weight"] * positive["value"]
+    sums = positive.groupby("target")[["weighted_value", "weight"]].sum()
+    out = np.full(len(targets), np.nan, dtype=float)
+    out[sums.index.to_numpy(dtype=int)] = sums["weighted_value"] / sums["weight"]
+    out[exact.index.to_numpy(dtype=int)] = exact
+    return out
+
+
 def attach_station_zonal_means(
     areas: pd.DataFrame,
     boundaries: gpd.GeoDataFrame,
@@ -405,6 +613,7 @@ def attach_station_zonal_means(
     min_hours: int = MIN_STATION_HOURS,
     radius_m: float | dict[str, float] | None = None,
     power: float = IDW_POWER,
+    target_columns: dict[str, str] | None = None,
 ) -> pd.DataFrame:
     """Assign each SA inverse-distance weighted (power 2) station means within radius.
 
@@ -416,10 +625,7 @@ def attach_station_zonal_means(
     """
     out = areas.copy()
     sa = boundaries.loc[boundaries["sa_code"].isin(out["sa_code"])].to_crs(2157)
-    sa_codes = sa["sa_code"].to_numpy()
     sa_geom = shapely.make_valid(sa.geometry.to_numpy())
-    sa_centroids = shapely.centroid(sa_geom)
-    tr = Transformer.from_crs(4326, 2157, always_xy=True)
 
     if radius_m is None:
         radii = STATION_RADII_M
@@ -430,54 +636,145 @@ def attach_station_zonal_means(
 
     for pol in ("pm25", "no2"):
         col = f"{pol}_ugm3"
-        hcol = f"{pol}_hours"
-        valid = stations[stations[hcol].ge(min_hours) & np.isfinite(stations[col]) & stations[col].ge(0)]
-        if pol == "no2" and "station_type" in valid.columns and valid["station_type"].notna().any():
-            stype = valid["station_type"].astype("string").str.lower()
-            valid = valid[stype.str.contains("background|suburban", na=False)]
-        if valid.empty or sa.empty:
-            out[col] = np.nan
-            continue
-        sx, sy = tr.transform(valid["lon"].to_numpy(dtype=float), valid["lat"].to_numpy(dtype=float))
-        pts = shapely.points(sx, sy)
-        sa_ix, st_ix = shapely.STRtree(pts).query(
-            sa_geom, predicate="dwithin", distance=radii[pol]
+        dest_col = (target_columns or {}).get(pol, col)
+        valid = _eligible_stations(stations, pol, min_hours)
+        interpolated = _station_idw(
+            sa_geom, _station_points(valid), valid[col].to_numpy(dtype=float), radii[pol], power
         )
-        if len(sa_ix) == 0:
-            out[col] = np.nan
-            continue
-        dist = shapely.distance(sa_centroids[sa_ix], pts[st_ix])
-        vals = valid[col].to_numpy(dtype=float)[st_ix]
-        pairs = pd.DataFrame({"sa_ix": sa_ix, "dist": dist, "val": vals})
-        exact = pairs.loc[pairs["dist"] == 0].groupby("sa_ix")["val"].mean()
-        positive = pairs.loc[pairs["dist"] > 0].copy()
-        if not positive.empty:
-            positive["w"] = positive["dist"] ** (-power)
-            positive["wv"] = positive["w"] * positive["val"]
-            agg = positive.groupby("sa_ix")[["wv", "w"]].sum()
-            idw = agg["wv"] / agg["w"].where(agg["w"] > 0)
-        else:
-            idw = pd.Series(dtype=float)
-        combined = idw.reindex(idw.index.union(exact.index))
-        combined.update(exact)
-        mapped = pd.Series(
-            combined.to_numpy(dtype=float), index=sa_codes[combined.index.to_numpy(dtype=int)]
-        )
-        out[col] = out["sa_code"].map(mapped)
+        out[dest_col] = out["sa_code"].map(pd.Series(interpolated, index=sa["sa_code"]))
     return out
 
 
+def sample_raster_at_points(points: pd.DataFrame, raster_path: Path) -> pd.Series:
+    """Sample numeric concentration raster (band 1) at WGS84 (lon, lat) point coordinates."""
+    if points.empty:
+        return pd.Series(dtype=float, index=points.index)
+    validate_concentration_raster(raster_path)
+    out = np.full(len(points), np.nan, dtype=float)
+    lon = pd.to_numeric(points["lon"], errors="coerce").to_numpy(dtype=float)
+    lat = pd.to_numeric(points["lat"], errors="coerce").to_numpy(dtype=float)
+    finite_mask = np.isfinite(lon) & np.isfinite(lat)
+    if not finite_mask.any():
+        return pd.Series(out, index=points.index, dtype=float)
+    with rasterio.open(raster_path) as src:
+        tr = Transformer.from_crs(4326, src.crs, always_xy=True)
+        xs, ys = tr.transform(lon[finite_mask], lat[finite_mask])
+        left, bottom, right, top = src.bounds
+        in_bounds = (xs >= left) & (xs < right) & (ys > bottom) & (ys <= top)
+        coords = zip(xs[in_bounds], ys[in_bounds], strict=True)
+        for index, val in zip(np.flatnonzero(finite_mask)[in_bounds], src.sample(coords, indexes=1, masked=True), strict=True):
+            value = np.ma.asarray(val, dtype=float).filled(np.nan)[0]
+            if np.isfinite(value) and value >= 0:
+                out[index] = value
+    return pd.Series(out, index=points.index, dtype=float)
+
+
+def station_residual_corrections(
+    boundaries: gpd.GeoDataFrame, stations: pd.DataFrame, raster_path: Path, pollutant: str,
+) -> pd.Series:
+    """Interpolate station-minus-grid residuals around Small Area centroids."""
+    valid = _eligible_stations(stations, pollutant, MIN_STATION_HOURS)
+    residuals = valid[f"{pollutant}_ugm3"] - sample_raster_at_points(valid, raster_path)
+    centroids = shapely.centroid(shapely.make_valid(boundaries.to_crs(2157).geometry.to_numpy()))
+    corrections = _station_idw(
+        centroids, _station_points(valid), residuals.to_numpy(), STATION_RADII_M[pollutant]
+    )
+    return pd.Series(corrections, index=boundaries.index)
+
+
+def validate_station_loo(stations: pd.DataFrame, grid_paths: dict[str, Path]) -> pd.DataFrame:
+    """Score held-out predictions on common stations and on all available pairs."""
+    rows = []
+    for pollutant, path in grid_paths.items():
+        valid = _eligible_stations(stations, pollutant, MIN_STATION_HOURS)
+        observed = valid[f"{pollutant}_ugm3"].to_numpy(dtype=float)
+        grid = sample_raster_at_points(valid, path).to_numpy()
+        points = _station_points(valid)
+        radius = STATION_RADII_M[pollutant]
+        station_idw = _station_idw(points, points, observed, radius, leave_one_out=True)
+        correction = _station_idw(points, points, observed - grid, radius, leave_one_out=True)
+        predictions = {
+            "grid": grid,
+            "station_idw": station_idw,
+            "grid_plus_residual_idw": grid + np.nan_to_num(correction),
+        }
+        common = np.isfinite(grid) & np.isfinite(station_idw)
+        for method, prediction in predictions.items():
+            for cohort, keep in (("common", common), ("available", np.isfinite(prediction))):
+                pred, obs = prediction[keep], observed[keep]
+                errors = pred - obs
+                rows.append({
+                    "pollutant": pollutant,
+                    "method": method,
+                    "cohort": cohort,
+                    "n": len(errors),
+                    "r": np.corrcoef(pred, obs)[0, 1] if np.unique(pred).size > 1
+                    and np.unique(obs).size > 1 else np.nan,
+                    "rmse": np.sqrt(np.mean(errors**2)) if len(errors) else np.nan,
+                    "bias": errors.mean() if len(errors) else np.nan,
+                })
+    return pd.DataFrame(rows)
+
+
+def crosscheck_grid_and_stations(
+    areas: pd.DataFrame,
+    stations: pd.DataFrame,
+    grid_paths: dict[str, Path],
+) -> dict[str, dict[str, dict[str, float | int | None]]]:
+    """Compare gridded EEA-HE RIMM against EPA stations at station points and Small Areas."""
+    report: dict[str, dict[str, dict[str, float | int | None]]] = {
+        "station_locations": {},
+        "small_areas": {},
+    }
+    for pol in ("pm25", "no2"):
+        col = f"{pol}_ugm3"
+        hcol = f"{pol}_hours"
+        valid_st = stations[
+            stations[hcol].ge(MIN_STATION_HOURS)
+            & np.isfinite(stations[col])
+            & stations[col].ge(0)
+        ].copy()
+        if pol in grid_paths and not valid_st.empty:
+            grid_at_st = sample_raster_at_points(valid_st, grid_paths[pol])
+            pair_st = pd.DataFrame({"station": valid_st[col], "grid": grid_at_st}).dropna()
+            corr_st = calculate_correlation(pair_st["station"], pair_st["grid"])
+            report["station_locations"][pol] = {
+                "n": corr_st.n,
+                "r": corr_st.r if corr_st.n >= 3 and np.isfinite(corr_st.r) else None,
+                "p_value": corr_st.p_value if corr_st.n >= 3 and np.isfinite(corr_st.p_value) else None,
+                "mean_station": float(pair_st["station"].mean()) if len(pair_st) else None,
+                "mean_grid": float(pair_st["grid"].mean()) if len(pair_st) else None,
+            }
+        idw_col = f"{pol}_station_idw_ugm3"
+        if col in areas.columns and idw_col in areas.columns:
+            pair_sa = areas[[col, idw_col]].dropna()
+            corr_sa = calculate_correlation(pair_sa[idw_col], pair_sa[col])
+            report["small_areas"][pol] = {
+                "n": corr_sa.n,
+                "r": corr_sa.r if corr_sa.n >= 3 and np.isfinite(corr_sa.r) else None,
+                "p_value": corr_sa.p_value if corr_sa.n >= 3 and np.isfinite(corr_sa.p_value) else None,
+                "mean_station_idw": float(pair_sa[idw_col].mean()) if len(pair_sa) else None,
+                "mean_grid": float(pair_sa[col].mean()) if len(pair_sa) else None,
+            }
+    return report
+
+
 def download_air_quality(raw_dir: Path) -> dict[str, Path]:
-    """Try EEA 1 km interpolated grid, then EPA GeoTIFF, then EPA airquality.ie stations."""
+    """Try EEA-HE RIMM 1 km COGs, then legacy EEA/EPA GeoTIFFs, then airquality.ie stations."""
+    from aequitas.ireland.download import verified_ie1_file
+
     raw_ie = raw_dir / "ireland"
     raw_ie.mkdir(parents=True, exist_ok=True)
-    for prefix, urls in (("eea", EEA_INTERPOLATED_URLS), ("epa", EPA_GEOTIFF_URLS)):
-        grid = _try_download_geotiffs(raw_ie, prefix, urls)
-        if grid is not None:
-            return grid
+    grid = download_eea_rimm(raw_dir)
+    if grid is None:
+        grid = _try_download_geotiffs(raw_ie, "eea", EEA_INTERPOLATED_URLS)
+    if grid is None:
+        grid = _try_download_geotiffs(raw_ie, "epa", EPA_GEOTIFF_URLS)
     station_dest = raw_ie / f"airquality_ie_{AIR_QUALITY_YEAR}_stations.csv"
+    paths = grid or {}
     try:
-        return {"stations": download_airquality_ie_stations(station_dest)}
+        stations = verified_ie1_file(station_dest) if grid else None
+        paths["stations"] = stations or download_airquality_ie_stations(station_dest)
     except Exception as exc:  # noqa: BLE001
         logger.warning("airquality.ie station refresh failed: {}", exc)
-        return {}
+    return paths

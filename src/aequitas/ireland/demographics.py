@@ -75,8 +75,12 @@ def build_ie1_indices(areas: pd.DataFrame) -> pd.DataFrame:
 
 
 def _verified_air_quality_source(raw: Path) -> tuple[str | None, dict[str, Path]]:
+    from aequitas.ireland.air_quality import find_eea_rimm_rasters
     from aequitas.ireland.download import verified_ie1_file
 
+    rimm = find_eea_rimm_rasters(raw.parent)
+    if rimm:
+        return "eea_rimm_1km", rimm
     for src_name, prefix in (("eea_interpolated_grid", "eea"), ("epa_geotiff", "epa")):
         pm = verified_ie1_file(raw / f"{prefix}_pm25_2022.tif")
         no = verified_ie1_file(raw / f"{prefix}_no2_2022.tif")
@@ -91,10 +95,15 @@ def _verified_air_quality_source(raw: Path) -> tuple[str | None, dict[str, Path]
 def load_ie1_areas(areas: pd.DataFrame, raw_dir: Path) -> pd.DataFrame:
     """Enrich the normal national Small Area frame from validated IE-1 snapshots."""
     import geopandas as gpd
+    from loguru import logger
 
     from aequitas.ireland.air_quality import (
+        AQ_GAP_FILL_FLAG,
         attach_station_zonal_means,
+        crosscheck_grid_and_stations,
+        nearest_cells_for_gaps,
         read_airquality_stations,
+        station_residual_corrections,
         zonal_mean_raster,
     )
     from aequitas.ireland.crime import (
@@ -166,17 +175,64 @@ def load_ie1_areas(areas: pd.DataFrame, raw_dir: Path) -> pd.DataFrame:
     if has_crime and boundaries_df is not None:
         districts = join_station_counts(read_garda_districts(garda), read_cja11(cja11))
         out = attach_garda_crime(out, boundaries_df, districts)
-    if aq_source in {"eea_interpolated_grid", "epa_geotiff"} and boundaries_df is not None:
-        sa_for_aq = boundaries_df.loc[boundaries_df["sa_code"].isin(out["sa_code"])].copy()
+    if boundaries_df is not None and aq_source in {
+        "eea_rimm_1km", "eea_interpolated_grid", "epa_geotiff",
+    }:
+        sa_for_aq = boundaries_df.loc[boundaries_df["sa_code"].isin(out["sa_code"])]
+        out["aq_gap_fill"] = pd.Series(pd.NA, index=out.index, dtype="string")
         for pollutant in ("pm25", "no2"):
             means = zonal_mean_raster(sa_for_aq, aq_files[pollutant])
+            gaps = sa_for_aq.loc[means.isna()]
+            fill = nearest_cells_for_gaps(gaps, aq_files[pollutant]).dropna()
+            means.update(fill)
+            out.loc[out["sa_code"].isin(sa_for_aq.loc[fill.index, "sa_code"]), "aq_gap_fill"] = (
+                AQ_GAP_FILL_FLAG
+            )
             mapped = pd.Series(means.to_numpy(dtype=float), index=sa_for_aq["sa_code"])
             out[f"{pollutant}_ugm3"] = out["sa_code"].map(mapped)
+        stations_path = verified_ie1_file(raw / "airquality_ie_2022_stations.csv")
+        if stations_path is not None:
+            stations = read_airquality_stations(stations_path)
+            out = attach_station_zonal_means(
+                out,
+                sa_for_aq,
+                stations,
+                target_columns={"pm25": "pm25_station_idw_ugm3", "no2": "no2_station_idw_ugm3"},
+            )
+            crosscheck = crosscheck_grid_and_stations(out, stations, aq_files)
+            out.attrs["air_quality_crosscheck"] = crosscheck
+            for scope_name, metrics in crosscheck.items():
+                for pol, stats in metrics.items():
+                    logger.info(
+                        "AQ cross-check ({}, {}): r={}, n={}",
+                        scope_name,
+                        pol,
+                        stats.get("r"),
+                        stats.get("n"),
+                    )
+            if aq_source == "eea_rimm_1km":
+                # The matched-station 2022 LOO comparison selected the hybrid for PM2.5
+                # and grid alone for NO2. Apply residuals only where the grid has a value.
+                corrections = station_residual_corrections(
+                    sa_for_aq, stations, aq_files["pm25"], "pm25"
+                )
+                pm25 = out["pm25_ugm3"]
+                offsets = out["sa_code"].map(
+                    pd.Series(corrections.to_numpy(), index=sa_for_aq["sa_code"])
+                )
+                if (pm25.notna() & offsets.notna()).any():
+                    out["pm25_ugm3"] = pm25 + offsets.fillna(0)
+                    aq_source = "eea_rimm_1km_epa_residual"
+        else:
+            out["pm25_station_idw_ugm3"] = np.nan
+            out["no2_station_idw_ugm3"] = np.nan
         out["air_quality_source"] = aq_source
         out.attrs["air_quality_source"] = aq_source
     elif aq_source == "airquality_ie_stations" and boundaries_df is not None:
         stations = read_airquality_stations(aq_files["stations"])
         out = attach_station_zonal_means(out, boundaries_df, stations)
+        out["pm25_station_idw_ugm3"] = out["pm25_ugm3"]
+        out["no2_station_idw_ugm3"] = out["no2_ugm3"]
         out["air_quality_source"] = aq_source
         out.attrs["air_quality_source"] = aq_source
     return build_ie1_indices(out)
@@ -190,7 +246,10 @@ IE1_EXTERNAL_COLUMNS = (
     "crime_per_1k",
     "pm25_ugm3",
     "no2_ugm3",
+    "pm25_station_idw_ugm3",
+    "no2_station_idw_ugm3",
     "air_quality_source",
+    "aq_gap_fill",
     "environment_score",
     "barriers_score",
 )

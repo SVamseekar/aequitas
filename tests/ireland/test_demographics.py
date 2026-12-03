@@ -205,6 +205,220 @@ def test_garda_crime_fails_loudly_on_unmatched_or_silent_district_drop():
         attach_garda_crime(areas_null_pop, shapes, gd_ok_geom)
 
 
+def test_zonal_mean_reprojects_to_epsg3035_and_keeps_nodata_null(tmp_path: Path) -> None:
+    import rasterio
+    from pyproj import Transformer
+    from rasterio.transform import from_origin
+
+    from aequitas.ireland.air_quality import (
+        crosscheck_grid_and_stations,
+        sample_raster_at_points,
+        zonal_mean_raster,
+    )
+
+    # Synthetic 1 km grid in EPSG:3035 (LAEA Europe) covering a 3x2 km patch over Ireland.
+    tif_pm = tmp_path / "pm25_2022.tif"
+    tif_no = tmp_path / "no2_2022.tif"
+    origin_x, origin_y = 3_200_000.0, 3_400_000.0
+    pm_arr = np.array([[10.0, 20.0, -9999.0], [30.0, -9999.0, -9999.0]], dtype="float32")
+    no_arr = np.array([[12.0, 24.0, -9999.0], [36.0, -9999.0, -9999.0]], dtype="float32")
+    for tif, arr in ((tif_pm, pm_arr), (tif_no, no_arr)):
+        with rasterio.open(
+            tif,
+            "w",
+            driver="GTiff",
+            height=2,
+            width=3,
+            count=1,
+            dtype="float32",
+            crs="EPSG:3035",
+            transform=from_origin(origin_x, origin_y, 1000, 1000),
+            nodata=-9999.0,
+        ) as dst:
+            dst.write(arr, 1)
+
+    # Build polygons in EPSG:3035, then reproject to EPSG:4326 (like CSO sa_2022.geojson)
+    # to verify zonal_mean_raster reprojects polygons to EPSG:3035 accurately.
+    sa_3035 = gpd.GeoDataFrame(
+        {"sa_code": ["MIXED_2_CELLS", "PARTIAL_NODATA", "ALL_NODATA", "OUTSIDE"]},
+        geometry=[
+            # 75% in cell (0,0)=10 and 25% in cell (0,1)=20 -> 12.5 (PM2.5)
+            box(origin_x + 250, origin_y - 1000, origin_x + 1250, origin_y),
+            # 50% in valid cell (0,1)=20 and 50% in nodata cell (0,2) -> 20.0 (valid only)
+            box(origin_x + 1500, origin_y - 1000, origin_x + 2500, origin_y),
+            # Entirely inside nodata cell (1,1) -> null
+            box(origin_x + 1100, origin_y - 1900, origin_x + 1900, origin_y - 1100),
+            # Completely outside grid -> null
+            box(origin_x + 10_000, origin_y + 10_000, origin_x + 11_000, origin_y + 11_000),
+        ],
+        crs=3035,
+    )
+    sa_wgs = sa_3035.to_crs(4326)
+    pm_means = zonal_mean_raster(sa_wgs, tif_pm)
+    assert pm_means.iloc[0] == pytest.approx(12.5, abs=1e-3)
+    assert pm_means.iloc[1] == pytest.approx(20.0, abs=1e-3)
+    assert pd.isna(pm_means.iloc[2])
+    assert pd.isna(pm_means.iloc[3])
+
+    # Verify point sampling & cross-check helper against synthetic stations in EPSG:4326.
+    tr = Transformer.from_crs(3035, 4326, always_xy=True)
+    pts_x = [origin_x + 500, origin_x + 1500, origin_x + 500, origin_x + 2500]
+    pts_y = [origin_y - 500, origin_y - 500, origin_y - 1500, origin_y - 500]
+    lons, lats = tr.transform(pts_x, pts_y)
+    stations = pd.DataFrame(
+        {
+            "station_code": ["EPA-1", "EPA-2", "EPA-3", "EPA-4"],
+            "location": ["A", "B", "C", "Nodata"],
+            "lat": lats,
+            "lon": lons,
+            "pm25_hours": [8000, 8000, 8000, 8000],
+            "pm25_ugm3": [10.0, 20.0, 30.0, 99.0],
+            "no2_hours": [8000, 8000, 8000, 8000],
+            "no2_ugm3": [12.0, 24.0, 36.0, 99.0],
+        }
+    )
+    sampled = sample_raster_at_points(stations, tif_pm)
+    assert sampled.iloc[:3].tolist() == pytest.approx([10.0, 20.0, 30.0])
+    assert pd.isna(sampled.iloc[3])
+
+    areas = pd.DataFrame(
+        {
+            "sa_code": ["MIXED_2_CELLS", "PARTIAL_NODATA", "ALL_NODATA", "OUTSIDE"],
+            "pm25_ugm3": pm_means.to_numpy(),
+            "no2_ugm3": zonal_mean_raster(sa_wgs, tif_no).to_numpy(),
+            "pm25_station_idw_ugm3": [12.0, 21.0, 29.0, np.nan],
+            "no2_station_idw_ugm3": [14.0, 25.0, 35.0, np.nan],
+        }
+    )
+    report = crosscheck_grid_and_stations(areas, stations, {"pm25": tif_pm, "no2": tif_no})
+    assert report["station_locations"]["pm25"]["n"] == 3
+    assert report["station_locations"]["pm25"]["r"] == pytest.approx(1.0)
+    assert report["small_areas"]["pm25"]["n"] == 2
+
+
+def test_load_ie1_areas_applies_pm25_residuals_and_coastal_gap_rule(tmp_path: Path) -> None:
+    import rasterio
+    from pyproj import Transformer
+    from rasterio.transform import from_origin
+
+    from aequitas.ingestion.download import _write_meta
+    from aequitas.ireland.air_quality import find_eea_rimm_rasters, validate_station_loo
+    from aequitas.ireland.demographics import load_ie1_areas
+
+    raw_ie = tmp_path / "ireland"
+    rimm = tmp_path / "eea_rimm"
+    raw_ie.mkdir()
+    rimm.mkdir()
+
+    origin_x, origin_y = 3_200_000.0, 3_400_000.0
+    pm_arr = np.full((2, 32), np.nan, dtype="float32")
+    no_arr = np.full_like(pm_arr, np.nan)
+    pm_arr[:, :2] = [[8.0, 12.0], [-9999.0, 16.0]]
+    no_arr[:, :2] = [[15.0, 25.0], [-9999.0, 35.0]]
+    pm_arr[0, -1], no_arr[0, -1] = 22.0, 42.0
+    for name, arr in (
+        ("pm2.5_mean_annual_1km_s_20220101_20221231_eu_epsg.3035_v20250306.tif", pm_arr),
+        ("no2_mean_annual_1km_s_20220101_20221231_eu_epsg.3035_v20250306.tif", no_arr),
+    ):
+        tif = rimm / name
+        with rasterio.open(
+            tif,
+            "w",
+            driver="GTiff",
+            height=2,
+            width=32,
+            count=1,
+            dtype="float32",
+            crs="EPSG:3035",
+            transform=from_origin(origin_x, origin_y, 1000, 1000),
+            nodata=-9999.0,
+        ) as dst:
+            dst.write(arr, 1)
+        _write_meta(tif, "https://zenodo.org/records/19566932", {}, None)
+
+    sa_3035 = gpd.GeoDataFrame(
+        {
+            "SA_GUID_2022": ["SA1", "SA2", "SA_NEAR_GAP", "SA_FAR_GAP", "SA_FAR_GRID"],
+            "SA_PUB2022": ["001", "002", "003", "004", "005"],
+            "ED_GUID": "ed1",
+            "ED_ID_STR": "000001",
+            "SA_NUTS1": "IE0",
+        },
+        geometry=[
+            box(origin_x + 100, origin_y - 900, origin_x + 900, origin_y - 100),
+            box(origin_x + 1100, origin_y - 900, origin_x + 1900, origin_y - 100),
+            box(origin_x + 100, origin_y - 1750, origin_x + 900, origin_y - 1150),
+            box(origin_x + 6100, origin_y - 900, origin_x + 6900, origin_y - 100),
+            box(origin_x + 31100, origin_y - 900, origin_x + 31900, origin_y - 100),
+        ],
+        crs=3035,
+    )
+    sa_3035.to_crs(4326).to_file(raw_ie / "sa_2022.geojson", driver="GeoJSON")
+
+    tr = Transformer.from_crs(3035, 4326, always_xy=True)
+    lons, lats = tr.transform(
+        [origin_x + 500, origin_x + 1500, origin_x + 1500],
+        [origin_y - 500, origin_y - 500, origin_y - 1500],
+    )
+    stations = pd.DataFrame(
+        {
+            "station_code": ["EPA-1", "EPA-2", "EPA-3"],
+            "location": ["A", "B", "C"],
+            "lat": lats,
+            "lon": lons,
+            "pm25_hours": [8000, 8000, 8000],
+            "pm25_ugm3": [7.5, 11.5, 15.5],
+            "no2_hours": [8000, 8000, 8000],
+            "no2_ugm3": [14.0, 24.0, 34.0],
+            "source_url": ["https://airquality.ie"] * 3,
+        }
+    )
+    st_path = raw_ie / "airquality_ie_2022_stations.csv"
+    stations.to_csv(st_path, index=False)
+    _write_meta(st_path, "https://airquality.ie/assets/php/get-monitors.php", {}, None)
+
+    out = load_ie1_areas(pd.DataFrame({"sa_code": sa_3035["SA_GUID_2022"]}), tmp_path)
+    assert out["air_quality_source"].eq("eea_rimm_1km_epa_residual").all()
+    assert out.loc[[0, 1, 2, 4], "pm25_ugm3"].tolist() == pytest.approx([7.5, 11.5, 7.5, 22.0])
+    assert out.loc[[0, 1, 2, 4], "no2_ugm3"].tolist() == pytest.approx([15, 25, 15, 42])
+    assert out.loc[3, ["pm25_ugm3", "no2_ugm3"]].isna().all()
+    assert out["aq_gap_fill"].dropna().to_dict() == {2: "nearest_cell_<=3km"}
+    # Station IDW cross-check stays independent and populated for SAs within station radius,
+    # even where the raster cell itself is nodata.
+    assert out.loc[0, "pm25_station_idw_ugm3"] == pytest.approx(7.5, abs=1e-2)
+    assert out.loc[1, "no2_station_idw_ugm3"] == pytest.approx(24.0, abs=1e-2)
+    assert pd.notna(out.loc[3, "pm25_station_idw_ugm3"])
+    assert out.attrs["air_quality_crosscheck"]["station_locations"]["pm25"]["n"] == 3
+    assert out.attrs["air_quality_crosscheck"]["station_locations"]["pm25"]["r"] == pytest.approx(1.0)
+    loo = validate_station_loo(stations, find_eea_rimm_rasters(tmp_path))
+    paired = loo.loc[loo["cohort"].eq("common")].set_index(["pollutant", "method"])
+    assert paired["n"].eq(3).all()
+    assert paired.loc[("pm25", "grid"), "bias"] == pytest.approx(0.5)
+    assert paired.loc[("pm25", "grid_plus_residual_idw"), "rmse"] == pytest.approx(0)
+    assert paired.loc[("no2", "station_idw"), "rmse"] > 0
+
+
+def test_raster_gap_distance_is_inclusive_and_searches_past_polygon_bounds(tmp_path: Path) -> None:
+    import rasterio
+    from rasterio.transform import from_origin
+
+    from aequitas.ireland.air_quality import nearest_cells_for_gaps
+
+    tif = tmp_path / "coast.tif"
+    with rasterio.open(
+        tif, "w", driver="GTiff", height=1, width=2, count=1, dtype="float32",
+        crs="EPSG:2157", transform=from_origin(500_000, 601_000, 1000, 1000),
+    ) as dst:
+        dst.write(np.array([[8.0, np.nan]], dtype="float32"), 1)
+    boundaries = gpd.GeoDataFrame(
+        geometry=[box(x - 5, 600_495, x + 5, 600_505) for x in (503_499, 503_500, 503_501)],
+        crs=2157,
+    )
+    fill = nearest_cells_for_gaps(boundaries, tif)
+    assert fill.iloc[:2].tolist() == [8.0, 8.0]
+    assert pd.isna(fill.iloc[2])
+
+
 def test_unrecognised_saps_columns_leave_population_null(tmp_path: Path) -> None:
     from aequitas.ireland.pipeline import _attach_population
 
