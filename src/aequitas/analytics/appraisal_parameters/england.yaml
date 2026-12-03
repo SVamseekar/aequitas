@@ -1,0 +1,372 @@
+vot:
+  value: {"commute":15.5126,"business":15.6232,"other":7.0804}
+  unit: "GBP/hour"
+  price_base: 2023
+  source_title: "DfT TAG Data Book v2.03, May 2026"
+  url: "https://assets.publishing.service.gov.uk/media/6a576e102f6185941a9a6569/tag-data-book-v2-03.xlsm"
+  table_page: "A1.3.1 F34, F47–48, market prices"
+
+vot_growth:
+  value: 0.015
+  unit: "fraction"
+  price_base: "not monetary"
+  source_title: "DfT TAG Data Book v2.03, May 2026"
+  url: "https://assets.publishing.service.gov.uk/media/6a576e102f6185941a9a6569/tag-data-book-v2-03.xlsm"
+  table_page: "A1.3.1 F18"
+
+tax_factor:
+  value: 1.19
+  unit: "multiplier"
+  price_base: "not monetary"
+  source_title: "DfT TAG Data Book v2.03, May 2026"
+  url: "https://assets.publishing.service.gov.uk/media/6a576e102f6185941a9a6569/tag-data-book-v2-03.xlsm"
+  table_page: >-
+    Indirect tax correction C15. TAG A1.1 §§2.5.1–2.5.4 (market-price account)
+    and A1.3 §§7.1.2, 7.1.5 (provider receipts and costs) require conversion
+    of the operator account, including VAT-exclusive bus operating costs.
+    https://www.gov.uk/government/publications/tag-unit-a1-1-cost-benefit-analysis
+    https://assets.publishing.service.gov.uk/media/6a034015e71c4cdf4026baae/tag-unit-a1-3-user-and-provider-impacts.pdf
+
+mcpf:
+  value: 1
+  unit: multiplier on market-price public expenditure
+  price_base: not monetary
+  source_title: DfT TAG Unit A1.1, Cost-Benefit Analysis
+  url: https://www.gov.uk/government/publications/tag-unit-a1-1-cost-benefit-analysis
+  table_page: "§2.8.6 and §3.1.1. PVC measures the impact on the broad transport budget at market prices."
+
+discount:
+  value: {"1":0.035,"31":0.03,"76":0.025}
+  unit: "fraction"
+  price_base: "not monetary"
+  source_title: "DfT TAG Data Book v2.03, May 2026"
+  url: "https://assets.publishing.service.gov.uk/media/6a576e102f6185941a9a6569/tag-data-book-v2-03.xlsm"
+  table_page: "A1.1.1 (first year of each band)"
+
+carbon:
+  value:
+    "2010": {low: 138.74, central: 277.49, high: 416.23}
+    "2011": {low: 140.86, central: 281.71, high: 422.57}
+    "2012": {low: 143.00, central: 286.00, high: 429.01}
+    "2013": {low: 145.18, central: 290.36, high: 435.54}
+    "2014": {low: 147.39, central: 294.78, high: 442.17}
+    "2015": {low: 149.64, central: 299.27, high: 448.91}
+    "2016": {low: 151.91, central: 303.83, high: 455.74}
+    "2017": {low: 154.23, central: 308.45, high: 462.68}
+    "2018": {low: 156.58, central: 313.15, high: 469.73}
+    "2019": {low: 158.96, central: 317.92, high: 476.88}
+    "2020": {low: 161.38, central: 322.76, high: 484.14}
+    "2021": {low: 164.41, central: 328.81, high: 493.22}
+    "2022": {low: 166.91, central: 333.82, high: 500.73}
+    "2023": {low: 169.45, central: 338.90, high: 508.35}
+    "2024": {low: 172.03, central: 344.06, high: 516.10}
+    "2025": {low: 174.65, central: 349.30, high: 523.96}
+    "2026": {low: 177.31, central: 354.62, high: 531.93}
+    "2027": {low: 180.01, central: 360.02, high: 540.03}
+    "2028": {low: 182.75, central: 365.51, high: 548.26}
+    "2029": {low: 185.54, central: 371.07, high: 556.61}
+    "2030": {low: 188.36, central: 376.72, high: 565.08}
+    "2031": {low: 191.23, central: 382.46, high: 573.69}
+    "2032": {low: 194.14, central: 388.28, high: 582.43}
+    "2033": {low: 197.10, central: 394.20, high: 591.29}
+    "2034": {low: 200.10, central: 400.20, high: 600.30}
+    "2035": {low: 203.15, central: 406.29, high: 609.44}
+    "2036": {low: 206.24, central: 412.48, high: 618.72}
+    "2037": {low: 209.38, central: 418.76, high: 628.14}
+    "2038": {low: 212.57, central: 425.14, high: 637.71}
+    "2039": {low: 215.81, central: 431.61, high: 647.42}
+    "2040": {low: 219.09, central: 438.19, high: 657.28}
+    "2041": {low: 222.38, central: 444.76, high: 667.14}
+    "2042": {low: 225.72, central: 451.43, high: 677.15}
+    "2043": {low: 229.10, central: 458.20, high: 687.30}
+    "2044": {low: 232.54, central: 465.08, high: 697.61}
+    "2045": {low: 236.03, central: 472.05, high: 708.08}
+    "2046": {low: 239.57, central: 479.13, high: 718.70}
+    "2047": {low: 243.16, central: 486.32, high: 729.48}
+    "2048": {low: 246.81, central: 493.61, high: 740.42}
+    "2049": {low: 250.51, central: 501.02, high: 751.53}
+    "2050": {low: 254.27, central: 508.53, high: 762.80}
+    "2051": {low: 258.08, central: 516.16, high: 774.24}
+    "2052": {low: 261.95, central: 523.90, high: 785.86}
+    "2053": {low: 265.88, central: 531.76, high: 797.64}
+    "2054": {low: 269.87, central: 539.74, high: 809.61}
+    "2055": {low: 273.92, central: 547.84, high: 821.75}
+    "2056": {low: 278.03, central: 556.05, high: 834.08}
+    "2057": {low: 282.20, central: 564.39, high: 846.59}
+    "2058": {low: 286.43, central: 572.86, high: 859.29}
+    "2059": {low: 290.73, central: 581.45, high: 872.18}
+    "2060": {low: 295.09, central: 590.17, high: 885.26}
+    "2061": {low: 299.51, central: 599.03, high: 898.54}
+    "2062": {low: 304.01, central: 608.01, high: 912.02}
+    "2063": {low: 308.57, central: 617.13, high: 925.70}
+    "2064": {low: 313.19, central: 626.39, high: 939.58}
+    "2065": {low: 317.89, central: 635.79, high: 953.68}
+    "2066": {low: 322.66, central: 645.32, high: 967.98}
+    "2067": {low: 327.50, central: 655.00, high: 982.50}
+    "2068": {low: 332.41, central: 664.83, high: 997.24}
+    "2069": {low: 337.40, central: 674.80, high: 1012.20}
+    "2070": {low: 342.46, central: 684.92, high: 1027.38}
+    "2071": {low: 347.60, central: 695.19, high: 1042.79}
+    "2072": {low: 352.81, central: 705.62, high: 1058.43}
+    "2073": {low: 358.10, central: 716.21, high: 1074.31}
+    "2074": {low: 363.48, central: 726.95, high: 1090.43}
+    "2075": {low: 368.93, central: 737.85, high: 1106.78}
+    "2076": {low: 374.46, central: 748.92, high: 1123.38}
+    "2077": {low: 380.08, central: 760.16, high: 1140.23}
+    "2078": {low: 385.78, central: 771.56, high: 1157.34}
+    "2079": {low: 391.57, central: 783.13, high: 1174.70}
+    "2080": {low: 397.44, central: 794.88, high: 1192.32}
+    "2081": {low: 403.40, central: 806.80, high: 1210.20}
+    "2082": {low: 409.45, central: 818.90, high: 1228.36}
+    "2083": {low: 415.59, central: 831.19, high: 1246.78}
+    "2084": {low: 421.83, central: 843.66, high: 1265.48}
+    "2085": {low: 428.16, central: 856.31, high: 1284.47}
+    "2086": {low: 434.58, central: 869.15, high: 1303.73}
+    "2087": {low: 441.10, central: 882.19, high: 1323.29}
+    "2088": {low: 447.71, central: 895.43, high: 1343.14}
+    "2089": {low: 454.43, central: 908.86, high: 1363.28}
+    "2090": {low: 461.24, central: 922.49, high: 1383.73}
+    "2091": {low: 468.16, central: 936.33, high: 1404.49}
+    "2092": {low: 475.19, central: 950.37, high: 1425.56}
+    "2093": {low: 482.31, central: 964.63, high: 1446.94}
+    "2094": {low: 489.55, central: 979.10, high: 1468.64}
+    "2095": {low: 496.89, central: 993.78, high: 1490.67}
+    "2096": {low: 504.34, central: 1008.69, high: 1513.03}
+    "2097": {low: 511.91, central: 1023.82, high: 1535.73}
+    "2098": {low: 519.59, central: 1039.18, high: 1558.77}
+    "2099": {low: 527.38, central: 1054.77, high: 1582.15}
+    "2100": {low: 535.29, central: 1070.59, high: 1605.88}
+  unit: "GBP/tCO2e, market price unit of account"
+  price_base: 2023
+  source_title: "DfT TAG Data Book v2.03, May 2026 (updated 5 November 2026)"
+  url: "https://assets.publishing.service.gov.uk/media/6a576e102f6185941a9a6569/tag-data-book-v2-03.xlsm"
+  table_page: "A3.4, Table A3.4.1, G:I rows 26–116, low / central / high (nearest penny)"
+
+carbon_factor_cost:
+  value:
+    "2010": {low: 116.59, central: 233.18, high: 349.77}
+    "2011": {low: 118.37, central: 236.73, high: 355.10}
+    "2012": {low: 120.17, central: 240.34, high: 360.51}
+    "2013": {low: 122.00, central: 244.00, high: 366.00}
+    "2014": {low: 123.86, central: 247.72, high: 371.57}
+    "2015": {low: 125.74, central: 251.49, high: 377.23}
+    "2016": {low: 127.66, central: 255.32, high: 382.98}
+    "2017": {low: 129.60, central: 259.21, high: 388.81}
+    "2018": {low: 131.58, central: 263.15, high: 394.73}
+    "2019": {low: 133.58, central: 267.16, high: 400.74}
+    "2020": {low: 135.61, central: 271.23, high: 406.84}
+    "2021": {low: 138.16, central: 276.31, high: 414.47}
+    "2022": {low: 140.26, central: 280.52, high: 420.78}
+    "2023": {low: 142.40, central: 284.79, high: 427.19}
+    "2024": {low: 144.56, central: 289.13, high: 433.69}
+    "2025": {low: 146.77, central: 293.53, high: 440.30}
+    "2026": {low: 149.00, central: 298.00, high: 447.00}
+    "2027": {low: 151.27, central: 302.54, high: 453.81}
+    "2028": {low: 153.57, central: 307.15, high: 460.72}
+    "2029": {low: 155.91, central: 311.82, high: 467.74}
+    "2030": {low: 158.29, central: 316.57, high: 474.86}
+    "2031": {low: 160.70, central: 321.39, high: 482.09}
+    "2032": {low: 163.14, central: 326.29, high: 489.43}
+    "2033": {low: 165.63, central: 331.26, high: 496.89}
+    "2034": {low: 168.15, central: 336.30, high: 504.45}
+    "2035": {low: 170.71, central: 341.42, high: 512.14}
+    "2036": {low: 173.31, central: 346.62, high: 519.93}
+    "2037": {low: 175.95, central: 351.90, high: 527.85}
+    "2038": {low: 178.63, central: 357.26, high: 535.89}
+    "2039": {low: 181.35, central: 362.70, high: 544.05}
+    "2040": {low: 184.11, central: 368.22, high: 552.34}
+    "2041": {low: 186.87, central: 373.75, high: 560.62}
+    "2042": {low: 189.68, central: 379.35, high: 569.03}
+    "2043": {low: 192.52, central: 385.04, high: 577.57}
+    "2044": {low: 195.41, central: 390.82, high: 586.23}
+    "2045": {low: 198.34, central: 396.68, high: 595.02}
+    "2046": {low: 201.32, central: 402.63, high: 603.95}
+    "2047": {low: 204.34, central: 408.67, high: 613.01}
+    "2048": {low: 207.40, central: 414.80, high: 622.20}
+    "2049": {low: 210.51, central: 421.02, high: 631.54}
+    "2050": {low: 213.67, central: 427.34, high: 641.01}
+    "2051": {low: 216.87, central: 433.75, high: 650.62}
+    "2052": {low: 220.13, central: 440.26, high: 660.38}
+    "2053": {low: 223.43, central: 446.86, high: 670.29}
+    "2054": {low: 226.78, central: 453.56, high: 680.34}
+    "2055": {low: 230.18, central: 460.37, high: 690.55}
+    "2056": {low: 233.64, central: 467.27, high: 700.91}
+    "2057": {low: 237.14, central: 474.28, high: 711.42}
+    "2058": {low: 240.70, central: 481.39, high: 722.09}
+    "2059": {low: 244.31, central: 488.62, high: 732.92}
+    "2060": {low: 247.97, central: 495.94, high: 743.92}
+    "2061": {low: 251.69, central: 503.38, high: 755.08}
+    "2062": {low: 255.47, central: 510.93, high: 766.40}
+    "2063": {low: 259.30, central: 518.60, high: 777.90}
+    "2064": {low: 263.19, central: 526.38, high: 789.57}
+    "2065": {low: 267.14, central: 534.27, high: 801.41}
+    "2066": {low: 271.14, central: 542.29, high: 813.43}
+    "2067": {low: 275.21, central: 550.42, high: 825.63}
+    "2068": {low: 279.34, central: 558.68, high: 838.02}
+    "2069": {low: 283.53, central: 567.06, high: 850.59}
+    "2070": {low: 287.78, central: 575.56, high: 863.35}
+    "2071": {low: 292.10, central: 584.20, high: 876.30}
+    "2072": {low: 296.48, central: 592.96, high: 889.44}
+    "2073": {low: 300.93, central: 601.85, high: 902.78}
+    "2074": {low: 305.44, central: 610.88, high: 916.32}
+    "2075": {low: 310.02, central: 620.05, high: 930.07}
+    "2076": {low: 314.67, central: 629.35, high: 944.02}
+    "2077": {low: 319.39, central: 638.79, high: 958.18}
+    "2078": {low: 324.18, central: 648.37, high: 972.55}
+    "2079": {low: 329.05, central: 658.09, high: 987.14}
+    "2080": {low: 333.98, central: 667.97, high: 1001.95}
+    "2081": {low: 338.99, central: 677.98, high: 1016.98}
+    "2082": {low: 344.08, central: 688.15, high: 1032.23}
+    "2083": {low: 349.24, central: 698.48, high: 1047.72}
+    "2084": {low: 354.48, central: 708.95, high: 1063.43}
+    "2085": {low: 359.79, central: 719.59, high: 1079.38}
+    "2086": {low: 365.19, central: 730.38, high: 1095.57}
+    "2087": {low: 370.67, central: 741.34, high: 1112.01}
+    "2088": {low: 376.23, central: 752.46, high: 1128.69}
+    "2089": {low: 381.87, central: 763.75, high: 1145.62}
+    "2090": {low: 387.60, central: 775.20, high: 1162.80}
+    "2091": {low: 393.41, central: 786.83, high: 1180.24}
+    "2092": {low: 399.32, central: 798.63, high: 1197.95}
+    "2093": {low: 405.31, central: 810.61, high: 1215.92}
+    "2094": {low: 411.39, central: 822.77, high: 1234.16}
+    "2095": {low: 417.56, central: 835.11, high: 1252.67}
+    "2096": {low: 423.82, central: 847.64, high: 1271.46}
+    "2097": {low: 430.18, central: 860.35, high: 1290.53}
+    "2098": {low: 436.63, central: 873.26, high: 1309.89}
+    "2099": {low: 443.18, central: 886.36, high: 1329.54}
+    "2100": {low: 449.83, central: 899.65, high: 1349.48}
+  unit: "GBP/tCO2e, factor cost unit of account"
+  price_base: 2023
+  source_title: "DfT TAG Data Book v2.03, May 2026 (updated 5 November 2026)"
+  url: "https://assets.publishing.service.gov.uk/media/6a576e102f6185941a9a6569/tag-data-book-v2-03.xlsm"
+  table_page: "A3.4, Table A3.4.1, D:F rows 26–116, low / central / high (nearest penny)"
+
+external:
+  value: {"london_other":[60.38,4.97,1.28,0.33,0.16,-4.5],"urban_other":[30.76,4.97,0.29,0.33,0.16,-3.49],"conurbation_other":[39.23,4.97,0.49,0.33,0.16,-3.69],"rural_a":[5.81,1.16,0.1,0,0.16,-2.87]}
+  unit: "pence/car-km"
+  price_base: 2023
+  source_title: "DfT TAG Data Book v2.03, May 2026"
+  url: "https://assets.publishing.service.gov.uk/media/6a576e102f6185941a9a6569/tag-data-book-v2-03.xlsm"
+  table_page: "A5.4.2a 2025 average congestion, rows 31–38. Congestion, accidents, air, noise, infrastructure and indirect tax. GHG excluded."
+
+period:
+  value: 60
+  unit: "years"
+  price_base: "not monetary"
+  source_title: "TAG A1.1 Cost-Benefit Analysis"
+  url: "https://assets.publishing.service.gov.uk/media/6a0da3794ea6d8f759662dc9/tag-unit-a1-1-cost-benefit-analysis-may-2025.pdf"
+  table_page: "§2.3 pp. 5–7"
+
+capital_ob:
+  value: 0.2
+  unit: "fraction"
+  price_base: "not monetary"
+  source_title: "DfT Greener Bus Tool"
+  url: "https://assets.publishing.service.gov.uk/media/69a81745a2495f2d259f1437/greener-bus-tool.xlsm"
+  table_page: "I- User Parameters C39:H42, bus capital without QRA"
+
+opex:
+  value: {"outside_london":3.64,"metro":4.39,"non_metro":3.3}
+  unit: "GBP/vehicle-km"
+  price_base: "2025/26"
+  source_title: "DfT Bus Statistics, June 2026"
+  url: "https://assets.publishing.service.gov.uk/media/6b0057698d5e3dc4db765740/bus04ii.ods"
+  table_page: >-
+    BUS04gii_km row 31. STATS100 §6 Q12 collects operators’ expenditure.
+    BUS04ii expresses this in constant 2025/26 prices. That inflation adjustment
+    preserves the provider unit of account. Apply tax_factor once (TAG A1.3 §7.1.5).
+    https://www.gov.uk/government/publications/buses-statistics-guidance/annual-bus-statistics-survey-guidance-for-operators
+
+revenue_total:
+  value: 1.88
+  unit: "GBP/trip"
+  price_base: "2025/26"
+  source_title: "DfT Bus Statistics, June 2026"
+  url: "https://assets.publishing.service.gov.uk/media/6b0057698d5e3dc4db765740/bus04ii.ods"
+  table_page: "BUS04bii England, year ending March 2026"
+
+fare_share:
+  value: 0.5220369267421084
+  unit: "fraction"
+  price_base: "not monetary"
+  source_title: "DfT Bus Statistics, June 2026"
+  url: "https://assets.publishing.service.gov.uk/media/6b0057698d5e3dc4db76573e/bus05ii.ods"
+  table_page: "BUS05aii, England, passenger receipts £3,506m / total £6,716m"
+
+indices:
+  value: {"2020":82.2004,"2023":92.9927,"2025/26":100.77282499999998}
+  unit: "index"
+  price_base: "2025=100"
+  source_title: "ONS GDP implied deflator, QNA"
+  url: "https://www.ons.gov.uk/economy/grossdomesticproductgdp/timeseries/mnf2/qna"
+  table_page: "MNF2 2023 annual and mean 2025 Q2–2026 Q1"
+
+gjt_elasticity:
+  value: -0.58
+  unit: "fraction"
+  price_base: "not monetary"
+  source_title: "DfT/RAND Bus fare and journey time elasticities"
+  url: "https://assets.publishing.service.gov.uk/media/5b320789e5274a55d7a54aa0/bus-fare-journey-time-elasticities.pdf"
+  table_page: "§6.3, p. 56"
+
+wait_weight:
+  value: {"low":1.5,"central":2,"high":2.5}
+  unit: "multiplier"
+  price_base: "not monetary"
+  source_title: "DfT Public Transport Assignment Modelling"
+  url: "https://assets.publishing.service.gov.uk/media/666af32effd07973a043d110/tag-unit-m3.2-public-transport-assignment-modelling.pdf"
+  table_page: "§3.2, Table 1, p. 20"
+
+vfm:
+  value: {"Very High":4,"High":2,"Medium":1.5,"Low":1,"Poor":0}
+  unit: "lower inclusive BCR"
+  price_base: "not monetary"
+  source_title: "DfT Value for Money Framework"
+  url: "https://assets.publishing.service.gov.uk/media/6899c8393080e72710b2e338/dft-value-for-money-framework.pdf"
+  table_page: "Table 5.1 p. 24 and supplementary categories for negative ratios"
+
+car_factor:
+  value: 0.16725
+  unit: "kgCO2e/vehicle-km"
+  price_base: "not monetary"
+  source_title: "DESNZ GHG conversion factors 2025"
+  url: "https://assets.publishing.service.gov.uk/media/6846a4e6d25e6f6afd4c0180/ghg-conversion-factors-2025-condensed-set.xlsx"
+  table_page: "Business travel - land, X53, average car unknown fuel"
+
+bus_factor:
+  value: 0.10385
+  unit: "kgCO2e/passenger-km"
+  price_base: "not monetary"
+  source_title: "DESNZ GHG conversion factors 2025"
+  url: "https://assets.publishing.service.gov.uk/media/6846a4e6d25e6f6afd4c0180/ghg-conversion-factors-2025-condensed-set.xlsx"
+  table_page: "Business travel - land, D81, average local bus"
+
+elasticity:
+  value:
+    "1": {low: 0.10, central: 0.38, high: 0.74}
+    "10": {low: 0.22, central: 0.66, high: 1.04}
+  unit: demand elasticity to vehicle-km by operating year
+  price_base: not monetary
+  source_title: Balcombe et al. (2004), TRL593, The Demand for Public Transport
+  url: https://www.trl.co.uk/uploads/trl/documents/TRL593%20-%20The%20Demand%20for%20Public%20Transport.pdf
+  table_page: >-
+    Table 7.32 p. 83, bus means and observed ranges. Section 5.4.4 pp. 44–45
+    puts full adjustment to local bus service changes at about ten years.
+    Model convention: retain the short-run estimates until operating year 10,
+    then use the long-run estimates. The table supplies no annual trajectory.
+
+outside_london_purpose:
+  value: {"commute": 0.17, "business": 0.01, "other": 0.82}
+  unit: "share of journeys"
+  price_base: "not monetary"
+  source_title: "DfT Valuing the social impacts of public transport"
+  url: "https://assets.publishing.service.gov.uk/media/5a7ccf45e5274a2c9a4843f4/final-report.pdf"
+  table_page: "Figure 4.2 discussion and footnote 103, NTS 2010 local bus trips outside London"
+
+cost_per_journey:
+  value: {"outside_london": 2.59, "metro": 2.47, "non_metro": 2.66}
+  unit: "GBP/passenger journey"
+  price_base: "2025/26"
+  source_title: "DfT Bus Statistics operating costs"
+  url: "https://assets.publishing.service.gov.uk/media/6b0057698d5e3dc4db765740/bus04ii.ods"
+  table_page: "BUS04fii, year ending March 2026. Same provider costs and TAG A1.3 §7.1.5 conversion as BUS04gii_km"

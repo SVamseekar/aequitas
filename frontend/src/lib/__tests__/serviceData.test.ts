@@ -1,6 +1,15 @@
 import { describe, expect, it } from 'vitest'
 import type { SectionItem } from '@/api/types'
-import { operatingHours, rankedRoutes, serviceClock } from '../serviceData'
+import { operatingHours, rankedRoutes, serviceClock, serviceObservation } from '../serviceData'
+
+describe('Unavailable service observations', () => {
+  it('renders null/NaN as Unavailable and keeps real zero', () => {
+    expect(serviceObservation(null)).toBe('Unavailable')
+    expect(serviceObservation(Number.NaN, 1, '%')).toBe('Unavailable')
+    expect(serviceObservation(0, 1, '%')).toBe('0.0%')
+    expect(serviceObservation(12.34, 1, '%')).toBe('12.3%')
+  })
+})
 
 describe('Scheduled service contracts', () => {
   it('retains midnight, missing endpoints and next-day service minutes distinctly', () => {

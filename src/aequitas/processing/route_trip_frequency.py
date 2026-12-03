@@ -1,19 +1,21 @@
 """Route trip frequency intermediate — per-route daily trip counts from BODS.
 
-Computes `n_trips_per_day` per route_id by counting rows in BODS GTFS
-trips.txt grouped by route_id (one row per scheduled trip on a representative
-day), then joins route_short_name, agency_name, and primary_region from
-route_geometries.parquet for display/filtering.
+Computes `n_trips_per_day` per route_id from BODS trips active on the GTFS
+reference weekday. Joins route_short_name, agency_name, and primary_region
+from route_geometries.parquet for display/filtering.
 
 Output contract (consumed by b4_route_frequency):
     route_id, n_trips_per_day, route_short_name, agency_name, primary_region
 """
 
+from zipfile import ZipFile
+
 import pandas as pd
 from loguru import logger
 
 from aequitas.core.config import PipelineConfig
-from aequitas.ingestion.bods import load_bods_routes, load_bods_trips
+from aequitas.core.gtfs_calendar import load_trip_flags, read_frequencies, trip_departure_counts
+from aequitas.ingestion.bods import load_bods_routes
 
 # GTFS route_type 3 = Bus. BODS includes other modes (rail, tube, DLR, coach,
 # tram, ferry) under the same trips.txt — restricting to type 3 matches the
@@ -26,7 +28,7 @@ def compute_route_trip_frequency(cfg: PipelineConfig) -> pd.DataFrame:
     """Build the route_id -> n_trips_per_day intermediate.
 
     Counts daily trips per bus route (GTFS route_type == 3) from BODS GTFS
-    trips.txt and joins route_short_name, agency_name, and primary_region
+    trips.txt on the reference weekday. Joins display and filtering fields
     from route_geometries.parquet.
 
     Args:
@@ -38,17 +40,23 @@ def compute_route_trip_frequency(cfg: PipelineConfig) -> pd.DataFrame:
         agency_name, primary_region.
     """
     zip_path = cfg.raw_dir / "bods" / "bods_gtfs_all.zip"
-    trips = load_bods_trips(zip_path)
+    with ZipFile(zip_path) as zf, zf.open("trips.txt") as fh:
+        trips = pd.read_csv(
+            fh, dtype={"trip_id": str, "service_id": str}, keep_default_na=False,
+            usecols=["trip_id", "service_id", "route_id"],
+        ).drop_duplicates("trip_id")
+        frequencies = read_frequencies(zf)
+        flags = load_trip_flags(zf, trips, country="england", frequencies=frequencies)
     routes = load_bods_routes(zip_path)
 
     bus_route_ids = set(routes.loc[routes["route_type"] == _BUS_ROUTE_TYPE, "route_id"])
-    trips = trips[trips["route_id"].isin(bus_route_ids)]
+    trips = trips.loc[
+        trips["route_id"].isin(bus_route_ids) & trips["trip_id"].isin(flags.index[flags["weekday"]])
+    ]
 
-    counts = (
-        trips.groupby("route_id")
-        .size()
-        .reset_index(name="n_trips_per_day")
-    )
+    routes_by_trip = trips.set_index("trip_id")["route_id"]
+    departures = trip_departure_counts(routes_by_trip.index, frequencies)
+    counts = departures.groupby(routes_by_trip).sum().reset_index(name="n_trips_per_day")
     logger.info(
         "route_trip_frequency: {} routes, n_trips_per_day min={}, median={}, max={}",
         len(counts),
@@ -68,4 +76,5 @@ def compute_route_trip_frequency(cfg: PipelineConfig) -> pd.DataFrame:
             "route_trip_frequency: {} routes have no match in route_geometries", n_unmatched
         )
 
+    result.attrs.update(flags.attrs)
     return result

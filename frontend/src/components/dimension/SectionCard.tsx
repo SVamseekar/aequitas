@@ -4,7 +4,7 @@ import type { SectionItem } from "@/api/types"
 import { Markdown } from "@/components/shared/Markdown"
 import { ChartRenderer } from "@/components/charts/ChartRenderer"
 import { HIDDEN_STAT_KEYS, statLabel, sectionTitle } from "@/lib/constants"
-import { packEquityDisplayValue } from "@/lib/metricsCanon"
+import { formatConcentrationIndex, formatPalma } from "@/lib/metricsCanon"
 import { extractHeadline } from "@/lib/narrative"
 import { ProvenancePanel } from "./ProvenancePanel"
 import { useFilters } from "@/api/hooks"
@@ -13,16 +13,18 @@ import { modelFeatureLabel } from '@/lib/modelLabels'
 import { ChartInsights } from './ChartInsights'
 import { chartMethod } from '@/lib/chartInsights'
 
-function formatValue(key: string, v: unknown, country: string): string {
-  if (v === null || v === undefined) return "—"
+function formatValue(key: string, v: unknown, country: string, unavailable = "—"): string {
+  if (key === "palma" || key === "palma_ratio") return formatPalma(v)
+  if (key === "concentration_index") return formatConcentrationIndex(v)
+  if (key === "bcr") return typeof v === "number" && Number.isFinite(v) ? v.toFixed(2) : "Unavailable"
+  if (v === null || v === undefined) return unavailable
   if (typeof v === "number") {
-    if (!Number.isFinite(v)) return '—'
+    if (!Number.isFinite(v)) return unavailable
     if (key === 'r2' || key === 'top_importance') return v.toFixed(4)
     if (key === 'p_value') return v < 0.0001 ? '< 0.0001' : v.toFixed(4)
-    if (key === 'r' || key === 'concentration_index') return `${v > 0 ? '+' : ''}${v.toFixed(4)}`
+    if (key === 'r') return `${v > 0 ? '+' : ''}${v.toFixed(4)}`
+    if (key === "gini") return v.toFixed(4)
     if (v === 0) return key.includes("pct") ? "0.0%" : "0.0"
-    const packed = packEquityDisplayValue(key, v)
-    if (packed !== null) return packed
     if (key === "hhi" || key.includes("hhi")) return `${v.toLocaleString("en-GB", { maximumFractionDigits: 1 })} / 10,000`
     if (key.includes("pct")) return `${v.toFixed(1)}%`
     if (key.includes("cost") || key.includes("benefit") || key.includes("value_k")) {
@@ -118,7 +120,6 @@ export function SectionCard({ section, featured = false }: Props) {
   for (const [k, v] of Object.entries(section.stats ?? {})) {
     if (k === 'n_observations' && section.stats.n === v) continue
     if (Array.isArray(v) || (HIDDEN_STAT_KEYS.has(k) && !(featured && k === 'n_lsoas'))) continue
-    if (k === "bcr" && (v === null || v === undefined) && section.stats?.omit_euro) continue
     if (typeof v === "object" && v !== null) {
       const obj = v as Record<string, unknown>
       if ("best" in obj) continue
@@ -151,6 +152,9 @@ export function SectionCard({ section, featured = false }: Props) {
     ([, v]) => typeof v === "object" && v !== null && "best" in (v as Record<string, unknown>)
   )
 
+  const unavailable = /^(b[1235]_|f5_rural_penalty$|ps2_evening_extension$)/.test(section.section_id)
+    ? 'Unavailable'
+    : '—'
   const hasRanking = rankingStats.length > 0
   const rawAvg = section.stats?.national_avg
   const nationalAvg = typeof rawAvg === "number" ? rawAvg : undefined
@@ -221,7 +225,7 @@ export function SectionCard({ section, featured = false }: Props) {
                     {settlementSummary && key === 'urban_value' ? section.section_id === 'f5_rural_penalty' ? 'Urban SQI' : 'Urban trips per capita' : settlementSummary && key === 'rural_value' ? section.section_id === 'f5_rural_penalty' ? 'Rural SQI' : 'Rural trips per capita' : settlementSummary && key === 'gap_pct' ? 'Relative gap' : key === 'pct_covered' && country === 'england' ? 'LSOAs with non-zero access score' : key === 'n_lsoas' ? `Observations (${country === 'ireland' ? 'Small Areas' : country === 'netherlands' ? 'buurten' : country === 'france' ? 'IRIS' : 'LSOAs'})` : formatKey(key, country)}
                   </p>
                   <p className="text-sm font-semibold text-foreground mt-1 tabular-nums">
-                    {formatValue(key, val, country)}
+                    {formatValue(key, val, country, unavailable)}
                   </p>
                 </div>
               ))}

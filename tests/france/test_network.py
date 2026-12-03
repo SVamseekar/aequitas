@@ -1,0 +1,672 @@
+"""France route network: lengths, trips/day, classes, cross-AOM, HHI, dedup, null rules."""
+
+from __future__ import annotations
+
+import io
+import zipfile
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+import pytest
+
+from aequitas.france import network as nw
+from aequitas.france import process as pr
+from aequitas.processing.route_geometry import _haversine_km
+
+NATIONAL = {"weekday": "2026-12-02", "saturday": "2026-12-05", "sunday": "2026-12-06"}
+STOPS = {  # id: (lat, lon)
+    "S1": (48.800, 2.300), "S2": (48.810, 2.310), "S3": (48.900, 2.400),
+    "S4": (47.000, 1.000), "S5": (47.010, 1.010),
+}
+
+
+def km(a: str, b: str) -> float:
+    (la, lo), (lb, ob) = STOPS[a], STOPS[b]
+    return float(_haversine_km(np.array([la]), np.array([lo]), np.array([lb]), np.array([ob]))[0])
+
+
+def write_feed(
+    path: Path, *, routes: list[tuple], trips: list[tuple], stop_times: list[tuple],
+    agencies: list[tuple] | None = None, shapes: list[tuple] | None = None,
+    frequencies: list[tuple] | None = None, weekday_only: bool = True, stops=STOPS,
+) -> Path:
+    """routes: (route_id, route_type, short, agency_id); trips: (trip_id, route_id, shape_id|'');
+    stop_times: (trip_id, seq, stop_id, 'HH:MM:SS')."""
+    agencies = agencies if agencies is not None else [("A1", "Alpha Bus")]
+    files = {
+        "agency.txt": "agency_id,agency_name\n" + "".join(f"{i},{n}\n" for i, n in agencies),
+        "stops.txt": "stop_id,stop_lat,stop_lon\n" + "".join(f"{s},{la},{lo}\n" for s, (la, lo) in stops.items()),
+        "routes.txt": "route_id,route_type,route_short_name,agency_id\n"
+        + "".join(f"{r},{t},{s},{a}\n" for r, t, s, a in routes),
+        "trips.txt": "trip_id,route_id,service_id,shape_id\n" + "".join(f"{t},{r},SV,{sh}\n" for t, r, sh in trips),
+        "stop_times.txt": "trip_id,stop_sequence,stop_id,departure_time,arrival_time\n"
+        + "".join(f"{t},{q},{s},{h},{h}\n" for t, q, s, h in stop_times),
+        "calendar.txt": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+        f"SV,1,1,1,1,1,{0 if weekday_only else 1},{0 if weekday_only else 1},20261101,20261231\n",
+        "calendar_dates.txt": "service_id,date,exception_type\n",
+    }
+    if shapes:
+        files["shapes.txt"] = "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n" + "".join(
+            f"{s},{la},{lo},{q}\n" for s, q, la, lo in shapes)
+    if frequencies:
+        files["frequencies.txt"] = "trip_id,start_time,end_time,headway_secs\n" + "".join(
+            f"{t},{a},{b},{h}\n" for t, a, b, h in frequencies)
+    with zipfile.ZipFile(path, "w") as zf:
+        for name, text in files.items():
+            zf.writestr(name, text)
+    return path
+
+
+def scan(path: Path) -> dict:
+    out = nw.scan_feed(path, NATIONAL, None)
+    assert out["status"] == "ok", out
+    return out
+
+
+def geography() -> nw.FrGeography:
+    cents = pd.DataFrame({
+        "com": ["11111", "22222", "33333"],
+        "lat": [48.800, 48.900, 47.000], "lon": [2.300, 2.400, 1.000],
+        "region": ["ile-de-france", "ile-de-france", "centre-val-de-loire"],
+    })
+    density = pd.DataFrame({"com": ["11111", "22222", "33333"], "density_level": [1.0, 2.0, 6.0]})
+    aom = pd.DataFrame({"com": ["11111", "22222", "33333"], "aom_id": ["AOM1", "AOM2", "AOM3"],
+                        "aom_name": ["Un", "Deux", "Trois"]})
+    return nw.FrGeography.from_tables(cents, density, aom)
+
+
+@pytest.fixture
+def feed_a(tmp_path: Path) -> Path:
+    return write_feed(
+        tmp_path / "100.zip",
+        routes=[("R1", 3, "1", "A1"), ("R2", 3, "2", "A1"), ("R3", 3, "3", "A1"), ("R4", 3, "4", "A1"),
+                ("RT", 2, "T", "A1")],
+        trips=[("t1", "R1", ""), ("t1b", "R1", ""), ("t2", "R2", "SH2"), ("t3", "R3", ""), ("t4", "R4", ""),
+               ("tt", "RT", "")],
+        stop_times=[
+            ("t1", 1, "S1", "08:00:00"), ("t1", 2, "S2", "08:10:00"),
+            ("t1b", 1, "S1", "09:00:00"), ("t1b", 2, "S2", "09:10:00"),
+            ("t2", 1, "S1", "08:00:00"), ("t2", 2, "S3", "08:30:00"),
+            ("t3", 1, "S1", "07:00:00"), ("t3", 2, "S4", "08:30:00"),
+            ("t4", 1, "S4", "10:00:00"), ("t4", 2, "S5", "10:20:00"),
+            ("tt", 1, "S1", "06:00:00"), ("tt", 2, "S3", "06:20:00"),
+        ],
+        shapes=[("SH2", 1, 48.800, 2.300), ("SH2", 2, 48.850, 2.350), ("SH2", 3, 48.900, 2.400)],
+    )
+
+
+def test_length_from_shapes_with_stop_sequence_fallback(feed_a: Path):
+    tables = nw.build_route_tables({"100": scan(feed_a)}, geography(), mode="all")
+    rg = tables.route_geometries.set_index("route_id")
+    shape_len = float(
+        _haversine_km(np.array([48.8, 48.85]), np.array([2.3, 2.35]), np.array([48.85, 48.9]), np.array([2.35, 2.4])).sum()
+    )
+    assert rg.loc["100:R2", "length_source"] == "shapes"
+    assert rg.loc["100:R2", "length_km"] == pytest.approx(shape_len, rel=1e-6)
+    # no shape: ordered stops
+    assert rg.loc["100:R1", "length_source"] == "stop_sequence"
+    assert rg.loc["100:R1", "length_km"] == pytest.approx(km("S1", "S2"), rel=1e-6)
+    assert rg.loc["100:R3", "length_km"] == pytest.approx(km("S1", "S4"), rel=1e-6)
+
+
+def test_corrupt_shape_is_rejected_for_stop_sequence_length(tmp_path: Path):
+    path = write_feed(
+        tmp_path / "150.zip", routes=[("R", 3, "1", "A1")], trips=[("t", "R", "BAD")],
+        stop_times=[("t", 1, "S1", "08:00:00"), ("t", 2, "S2", "08:10:00")],
+        shapes=[("BAD", 1, 48.8, 2.3), ("BAD", 2, 40.0, 20.0), ("BAD", 3, 48.81, 2.31)],  # detours to Greece
+    )
+    rg = nw.build_route_tables({"150": scan(path)}, geography(), mode="bus").route_geometries
+    assert rg["length_source"].iloc[0] == "stop_sequence"
+    assert rg["length_km"].iloc[0] == pytest.approx(km("S1", "S2"), rel=1e-6)
+    assert rg["n_shape_trips_rejected"].iloc[0] == 1
+
+
+def test_placeholder_coordinates_do_not_create_huge_routes(tmp_path: Path):
+    stops = {"S1": STOPS["S1"], "Z": (0.0, 0.0), "S2": STOPS["S2"]}
+    path = write_feed(
+        tmp_path / "160.zip", stops=stops, routes=[("R", 3, "1", "A1")], trips=[("t", "R", "")],
+        stop_times=[("t", 1, "S1", "08:00:00"), ("t", 2, "Z", "08:05:00"), ("t", 3, "S2", "08:10:00")],
+    )
+    rg = nw.build_route_tables({"160": scan(path)}, geography(), mode="bus").route_geometries
+    assert rg["length_km"].iloc[0] < 5000 and rg["stop_count"].iloc[0] == 3
+
+
+def test_stops_per_route_and_trips_per_day(feed_a: Path):
+    tables = nw.build_route_tables({"100": scan(feed_a)}, geography(), mode="all")
+    rg = tables.route_geometries.set_index("route_id")
+    assert rg.loc["100:R1", "stop_count"] == 2  # S1,S2 over two trips: unique stops
+    assert rg.loc["100:R1", "n_trips_per_day"] == 2  # t1 + t1b on the reference Wednesday
+    assert rg.loc["100:R2", "n_trips_per_day"] == 1
+    # No feed has a Sunday reference date: Sunday departures are unknown (NULL), never 0.
+    assert pd.isna(rg.loc["100:R1", "n_trips_sunday"])
+    assert tables.extras["trips_per_day_sunday"] is None
+    assert tables.extras["trips_per_day_national"] == int(rg["n_trips_per_day"].sum())
+    freq = tables.route_trip_frequency.set_index("route_id")
+    assert freq.loc["100:R1", "n_trips_per_day"] == 2
+    assert list(freq.columns) == ["n_trips_per_day", "route_short_name", "agency_name", "primary_region"]
+
+
+def test_bus_mode_excludes_rail(feed_a: Path):
+    scans = {"100": scan(feed_a)}
+    allm = nw.build_route_tables(scans, geography(), mode="all").route_geometries
+    bus = nw.build_route_tables(scans, geography(), mode="bus").route_geometries
+    assert "100:RT" in set(allm["route_id"]) and "100:RT" not in set(bus["route_id"])
+
+
+def test_urban_rural_mixed_and_cross_aom(feed_a: Path):
+    tables = nw.build_route_tables({"100": scan(feed_a)}, geography(), mode="bus")
+    cls = tables.route_urban_rural.set_index("route_id")["urban_rural_classification"].to_dict()
+    assert cls["100:R1"] == "urban"  # both stops level 1
+    assert cls["100:R2"] == "urban"  # level 1 + level 2
+    assert cls["100:R3"] == "mixed"  # one urban, one rural: neither share > 80 %
+    assert cls["100:R4"] == "rural"
+    rg = tables.route_geometries.set_index("route_id")
+    assert rg.loc["100:R1", "n_aoms"] == 1 and not rg.loc["100:R1", "cross_aom"]
+    assert rg.loc["100:R2", "n_aoms"] == 2 and rg.loc["100:R2", "cross_aom"]
+    assert rg.loc["100:R3", "cross_aom"] and not rg.loc["100:R4", "cross_aom"]
+    assert (rg["cross_la"] == rg["cross_aom"]).all()  # alias England's builders read
+    ex = tables.extras
+    assert ex["n_cross_aom"] == 2 and ex["pct_cross_aom"] == 50.0
+    assert ex["urban_rural_routes"]["urban"] == 2 and ex["urban_rural_routes"]["mixed"] == 1
+
+
+def test_no_geography_leaves_classes_null_not_rural(feed_a: Path):
+    tables = nw.build_route_tables({"100": scan(feed_a)}, None, mode="bus")
+    assert tables.route_urban_rural.empty
+    assert tables.route_geometries["cross_aom"].isna().all()
+    assert tables.extras["pct_cross_aom"] is None
+
+
+def test_route_with_no_stop_in_france_is_out_of_scope(tmp_path: Path):
+    far = {"X1": (52.0, 13.0), "X2": (52.01, 13.01), "S1": STOPS["S1"], "S2": STOPS["S2"]}
+    path = write_feed(
+        tmp_path / "200.zip", stops=far, routes=[("R", 3, "9", "A1"), ("Q", 3, "8", "A1")],
+        trips=[("t", "R", ""), ("u", "Q", "")],
+        stop_times=[("t", 1, "X1", "08:00:00"), ("t", 2, "X2", "08:10:00"),
+                    ("u", 1, "X1", "09:00:00"), ("u", 2, "S1", "09:30:00")],
+    )
+    tables = nw.build_route_tables({"200": scan(path)}, geography(), mode="bus")
+    assert tables.route_geometries["route_id"].tolist() == ["200:Q"]  # Berlin-only route dropped, cross-border kept
+    assert tables.extras["out_of_scope"] == {"routes": 1, "weekday_trips": 1}
+    assert tables.extras["trips_per_day_national"] == 1
+
+
+def test_stops_in_commune_without_density_leave_route_unclassified_not_rural(tmp_path: Path):
+    cents = pd.DataFrame({"com": ["44444"], "lat": [45.0], "lon": [3.0], "region": ["occitanie"]})
+    geo = nw.FrGeography.from_tables(cents, pd.DataFrame({"com": ["99999"], "density_level": [1.0]}), None)
+    path = write_feed(
+        tmp_path / "210.zip", stops={"A": (45.0, 3.0), "B": (45.01, 3.01)}, routes=[("R", 3, "9", "A1")],
+        trips=[("t", "R", "")], stop_times=[("t", 1, "A", "08:00:00"), ("t", 2, "B", "08:10:00")],
+    )
+    tables = nw.build_route_tables({"210": scan(path)}, geo, mode="bus")
+    assert tables.route_urban_rural.empty
+    assert tables.route_geometries["urban_rural_classification"].isna().all()
+    assert tables.extras["urban_rural_routes"]["n_unclassified"] == 1
+    assert tables.route_geometries["cross_aom"].isna().all()  # no AOM table: null, not False
+
+
+def test_route_without_geometry_has_null_length_not_zero(tmp_path: Path):
+    path = write_feed(
+        tmp_path / "300.zip", stops={"Z": (48.8, 2.3)}, routes=[("R", 3, "1", "A1")], trips=[("t", "R", "")],
+        stop_times=[("t", 1, "Z", "08:00:00")],  # one stop: no leg to measure
+    )
+    rg = nw.build_route_tables({"300": scan(path)}, geography(), mode="bus").route_geometries
+    assert rg["length_km"].isna().all() and not rg["has_geometry"].any()
+    assert rg["length_source"].isna().all()
+
+
+def test_feed_with_headerless_calendar_dates_is_still_read(tmp_path: Path):
+    path = write_feed(
+        tmp_path / "450.zip", routes=[("R", 3, "1", "A1")], trips=[("t", "R", "")],
+        stop_times=[("t", 1, "S1", "08:00:00"), ("t", 2, "S2", "08:10:00")],
+    )
+    broken = tmp_path / "451.zip"
+    with zipfile.ZipFile(path) as src, zipfile.ZipFile(broken, "w") as dst:
+        for name in src.namelist():
+            dst.writestr(name, "" if name == "calendar_dates.txt" else src.read(name))  # published empty
+    out = scan(broken)
+    assert out["meta"]["calendar_tables_ignored"] == ["calendar_dates.txt"]
+    rg = nw.build_route_tables({"451": out}, geography(), mode="bus").route_geometries
+    assert rg["n_trips_per_day"].iloc[0] == 1  # calendar.txt alone still defines service
+
+    no_end = tmp_path / "452.zip"
+    with zipfile.ZipFile(path) as src, zipfile.ZipFile(no_end, "w") as dst:
+        for name in src.namelist():
+            text = src.read(name).decode()
+            if name == "calendar.txt":
+                text = "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date\n" \
+                       "SV,1,1,1,1,1,0,0,20261101\n"
+            if name == "calendar_dates.txt":
+                text = "service_id,date,exception_type\nSV,20261202,1\n"
+            dst.writestr(name, text)
+    out2 = scan(no_end)
+    assert out2["meta"]["calendar_tables_ignored"] == ["calendar.txt"]
+    rg2 = nw.build_route_tables({"452": out2}, geography(), mode="bus").route_geometries
+    assert rg2["n_trips_per_day"].iloc[0] == 1  # the dated addition on the reference Wednesday
+
+
+def test_flex_feed_without_stop_ids_is_skipped_with_reason(tmp_path: Path):
+    path = write_feed(
+        tmp_path / "460.zip", routes=[("R", 3, "1", "A1")], trips=[("t", "R", "")],
+        stop_times=[("t", 1, "S1", "08:00:00")],
+    )
+    flex = tmp_path / "461.zip"
+    with zipfile.ZipFile(path) as src, zipfile.ZipFile(flex, "w") as dst:
+        for name in src.namelist():
+            body = "trip_id,stop_sequence,location_id\nt,1,zone1\n" if name == "stop_times.txt" else src.read(name)
+            dst.writestr(name, body)
+    out = nw.scan_feed(flex, NATIONAL, None)
+    assert out["status"] == "no-fixed-stops"
+    tables = nw.build_route_tables({"461": out}, geography(), mode="bus")
+    assert tables.route_geometries.empty and tables.extras["n_routes"] == 0
+
+
+def test_frequency_templates_count_departures(tmp_path: Path):
+    path = write_feed(
+        tmp_path / "400.zip", routes=[("R", 3, "F", "A1")], trips=[("tf", "R", "")],
+        stop_times=[("tf", 1, "S1", "06:00:00"), ("tf", 2, "S2", "06:10:00")],
+        frequencies=[("tf", "06:00:00", "08:00:00", 600)],  # 12 departures
+    )
+    rg = nw.build_route_tables({"400": scan(path)}, geography(), mode="bus").route_geometries
+    assert rg["n_trips_per_day"].iloc[0] == 12
+
+
+def test_agency_id_omitted_with_single_agency(tmp_path: Path):
+    path = write_feed(
+        tmp_path / "500.zip", routes=[("R", 3, "1", "")], trips=[("t", "R", "")], agencies=[("", "Solo Mobilité")],
+        stop_times=[("t", 1, "S1", "08:00:00"), ("t", 2, "S2", "08:10:00")],
+    )
+    rg = nw.build_route_tables({"500": scan(path)}, geography(), mode="bus").route_geometries
+    assert rg["agency_name"].iloc[0] == "Solo Mobilité"
+
+
+def test_hhi_regional_and_national(tmp_path: Path):
+    stops = {"S1": STOPS["S1"], "S2": STOPS["S2"], "S4": STOPS["S4"], "S5": STOPS["S5"]}
+    a = write_feed(
+        tmp_path / "601.zip", stops=stops, agencies=[("A1", "Alpha")],
+        routes=[("R1", 3, "1", "A1"), ("R2", 3, "2", "A1"), ("R3", 3, "3", "A1")],
+        trips=[("t1", "R1", ""), ("t2", "R2", ""), ("t3", "R3", "")],
+        stop_times=[("t1", 1, "S1", "08:00:00"), ("t1", 2, "S2", "08:10:00"),
+                    ("t2", 1, "S1", "09:00:00"), ("t2", 2, "S2", "09:10:00"),
+                    ("t3", 1, "S1", "10:00:00"), ("t3", 2, "S2", "10:10:00")],
+    )
+    b = write_feed(  # same operator name in another feed + one more operator, in another region
+        tmp_path / "602.zip", stops=stops, agencies=[("B1", "ALPHA"), ("B2", "Béta Cars")],
+        routes=[("Q1", 3, "q1", "B1"), ("Q2", 3, "q2", "B2")],
+        trips=[("u1", "Q1", ""), ("u2", "Q2", "")],
+        stop_times=[("u1", 1, "S4", "08:00:00"), ("u1", 2, "S5", "08:10:00"),
+                    ("u2", 1, "S4", "11:00:00"), ("u2", 2, "S5", "11:10:00")],
+    )
+    tables = nw.build_route_tables({"601": scan(a), "602": scan(b)}, geography(), mode="bus")
+    ex = tables.extras
+    # Alpha: 4 of 5 routes (matched across feeds on normalised name), Béta: 1 of 5
+    assert ex["n_agencies"] == 2 and ex["n_routes"] == 5
+    assert ex["hhi"] == pytest.approx(80.0**2 + 20.0**2)
+    by = {r["region"]: r for r in ex["hhi_by_region"]}
+    assert by["Île-de-France"]["hhi"] == 10_000.0 and by["Île-de-France"]["n_operators"] == 1
+    assert by["Centre-Val de Loire"]["hhi"] == pytest.approx(50.0**2 + 50.0**2)
+
+
+def test_dedup_counts_overlapping_feed_once(tmp_path: Path):
+    stops = {"S1": STOPS["S1"], "S2": STOPS["S2"]}
+    st = [("t1", 1, "S1", "08:00:00"), ("t1", 2, "S2", "08:10:00"),
+          ("t2", 1, "S1", "09:00:00"), ("t2", 2, "S2", "09:10:00")]
+    local = write_feed(tmp_path / "701.zip", stops=stops, routes=[("L", 3, "L", "A1")],
+                       trips=[("t1", "L", ""), ("t2", "L", "")], stop_times=st)
+    # regional aggregate re-publishes both trips under other ids/stop ids and adds one new trip
+    agg_st = [("a1", 1, "S1", "08:00:00"), ("a1", 2, "S2", "08:10:00"),
+              ("a2", 1, "S1", "09:00:00"), ("a2", 2, "S2", "09:10:00"),
+              ("a3", 1, "S1", "17:00:00"), ("a3", 2, "S2", "17:10:00")]
+    aggregate = write_feed(
+        tmp_path / "702.zip", stops=stops, agencies=[("G", "Région")], routes=[("G1", 3, "G", "G")],
+        trips=[("a1", "G1", ""), ("a2", "G1", ""), ("a3", "G1", "")], stop_times=agg_st,
+    )
+    # a copy of the aggregate with different priority ordering must not change the outcome
+    scans = {"701": scan(local), "702": scan(aggregate)}
+    tables = nw.build_route_tables(scans, geography(), mode="bus")
+    ex = tables.extras
+    assert ex["dedup"]["weekday"]["trips_before"] == 5
+    assert ex["dedup"]["weekday"]["trips_after"] == 3
+    assert ex["dedup"]["weekday"]["duplicate_trips_removed"] == 2
+    assert ex["trips_per_day_national"] == 3
+    rg = tables.route_geometries.set_index("route_id")
+    assert rg.loc["701:L", "n_trips_per_day"] == 2  # narrower feed keeps its trips and operator
+    assert rg.loc["702:G1", "n_trips_per_day"] == 1  # aggregate keeps only the extra trip
+    assert ex["agencies"][0]["n_routes"] == 1
+
+
+def test_dedup_fully_duplicated_route_disappears_and_is_deterministic(tmp_path: Path):
+    stops = {"S1": STOPS["S1"], "S2": STOPS["S2"]}
+    st = [("t1", 1, "S1", "08:00:00"), ("t1", 2, "S2", "08:10:00")]
+    a = write_feed(tmp_path / "801.zip", stops=stops, routes=[("L", 3, "L", "A1")], trips=[("t1", "L", "")], stop_times=st)
+    b = write_feed(tmp_path / "802.zip", stops=stops, routes=[("M", 3, "M", "A1")], trips=[("t1", "M", "")], stop_times=st)
+    results = []
+    for order in (("801", "802"), ("802", "801")):
+        scans = {k: scan(tmp_path / f"{k}.zip") for k in order}
+        results.append(nw.build_route_tables(scans, geography(), mode="bus").route_geometries["route_id"].tolist())
+    assert results[0] == results[1]  # same survivor whatever the input order
+    assert len(results[0]) == 1  # one of two identical single-trip routes remains
+
+
+def test_within_feed_double_departure_is_not_deduplicated():
+    trips = pd.DataFrame({
+        "feed": ["a", "a"], "trip_id": ["t1", "t2"], "route_type": [3, 3],
+        "first_lat": [48.0, 48.0], "first_lon": [2.0, 2.0], "last_lat": [48.1, 48.1], "last_lon": [2.1, 2.1],
+        "first_dep_min": [480.0, 480.0], "weight": [1, 1],
+        "weekday": [True, True], "saturday": [False, False], "sunday": [False, False],
+    })
+    out, report = pr.deduplicate_trips(trips)
+    assert not out["dup_weekday"].any() and report["weekday"]["trips_after"] == 2
+
+
+def test_multiplicity_keeps_largest_single_feed_count():
+    base = {"route_type": 3, "first_lat": 48.0, "first_lon": 2.0, "last_lat": 48.1, "last_lon": 2.1,
+            "first_dep_min": 480.0, "weight": 1, "weekday": True, "saturday": False, "sunday": False}
+    rows = [{**base, "feed": "small", "trip_id": f"s{i}"} for i in range(2)]
+    rows += [{**base, "feed": "big", "trip_id": f"b{i}"} for i in range(3)] + [
+        {**base, "feed": "big", "trip_id": f"x{i}", "first_dep_min": 600.0} for i in range(2)]
+    out, report = pr.deduplicate_trips(pd.DataFrame(rows))
+    # 'small' (fewer trips) keeps 2; 'big' keeps 3 - 2 = 1 of the 480-minute trips + its two 600 trips
+    assert report["weekday"]["trips_after"] == 3 + 2
+    assert out.loc[out["feed"] == "small", "dup_weekday"].sum() == 0
+    assert out.loc[(out["feed"] == "big") & out["trip_id"].str.startswith("b"), "dup_weekday"].sum() == 2
+
+
+def test_trips_without_keys_are_never_matched():
+    base = {"route_type": 3, "first_lat": np.nan, "first_lon": 2.0, "last_lat": 48.1, "last_lon": 2.1,
+            "first_dep_min": 480.0, "weight": 1, "weekday": True, "saturday": False, "sunday": False}
+    out, report = pr.deduplicate_trips(pd.DataFrame([{**base, "feed": "a", "trip_id": "1"},
+                                                     {**base, "feed": "b", "trip_id": "2"}]))
+    assert not out["dup_weekday"].any() and report["unmatchable_trips"] == 2
+
+
+def test_section_stats_use_england_builders(feed_a: Path):
+    tables = nw.build_route_tables({"100": scan(feed_a)}, geography(), mode="bus")
+    stats = nw.section_stats(tables)
+    b4 = stats["b4_route_frequency"]
+    assert b4["top_routes"][0]["route_short_name"] == "1" and b4["top_routes"][0]["n_trips_per_day"] == 2
+    assert set(b4["top_routes"][0]) == {"route_short_name", "agency_name", "n_trips_per_day", "primary_region"}
+    assert stats["c1_route_length"]["unit"] == "km" and stats["c2_stops_per_route"]["unit"] == "stops"
+    c4 = stats["c4_urban_rural_routes"]
+    assert c4["n_urban"] == 2 and c4["n_cross_aom"] == 2 and "n_cross_la" not in c4
+    assert stats["c7_network_topology"]["n_cross_aom"] == 2
+    assert stats["c3_operator_hhi"]["hhi"] == 10_000.0
+    assert stats["bsa2_operator_concentration"]["by_region"]
+    assert "area_km2_pending" in stats["a1_route_density"]
+    dens = nw.section_stats(tables, area_km2_by_region={"Île-de-France": 12000.0, "Centre-Val de Loire": 39000.0})
+    assert dens["a1_route_density"]["regions"][0]["routes_per_km2"] > 0
+    assert set(stats["c5_length_vs_frequency"]) >= {"r"} or stats["c5_length_vs_frequency"] == {}
+
+
+def test_top_and_bottom_routes_do_not_overlap(tmp_path: Path):
+    routes = [(f"R{i}", 3, str(i), "A1") for i in range(14)]
+    trips, stt = [], []
+    for i in range(14):
+        for j in range(i + 1):  # route i has i+1 trips
+            tid = f"t{i}_{j}"
+            trips.append((tid, f"R{i}", ""))
+            stt += [(tid, 1, "S1", f"{6 + j % 10:02d}:{j:02d}:00"), (tid, 2, "S2", f"{6 + j % 10:02d}:{j + 5:02d}:00")]
+    path = write_feed(tmp_path / "900.zip", routes=routes, trips=trips, stop_times=stt)
+    ex = nw.build_route_tables({"900": scan(path)}, geography(), mode="bus").extras
+    top = {r["route_short_name"] for r in ex["top_routes"]}
+    bottom = {r["route_short_name"] for r in ex["bottom_routes"]}
+    assert not top & bottom and len(top) == len(bottom) == 5
+    assert ex["top_routes"][0]["n_trips_per_day"] == 14 and ex["bottom_routes"][0]["n_trips_per_day"] == 1
+
+
+def test_scan_cache_roundtrip(feed_a: Path, tmp_path: Path):
+    cache = tmp_path / "cache"
+    first = nw.scan_feed(feed_a, NATIONAL, cache)
+    second = nw.scan_feed(feed_a, NATIONAL, cache)
+    assert second.get("cached") and first["status"] == second["status"] == "ok"
+    pd.testing.assert_frame_equal(
+        first["trips"].sort_values("trip_id").reset_index(drop=True),
+        second["trips"].sort_values("trip_id").reset_index(drop=True),
+        check_dtype=False,
+    )
+
+
+def test_read_ods_sheet_and_commune_aom(tmp_path: Path):
+    ns = ('xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+          'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+          'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0"')
+
+    def row(*cells, repeat=None):
+        r = f' table:number-rows-repeated="{repeat}"' if repeat else ""
+        body = "".join(f"<table:table-cell office:value-type=\"string\"><text:p>{c}</text:p></table:table-cell>" for c in cells)
+        return f"<table:table-row{r}>{body}</table:table-row>"
+
+    content = (
+        f'<office:document-content {ns}><office:body><office:spreadsheet>'
+        '<table:table table:name="Other">' + row("x", "y") + "</table:table>"
+        f'<table:table table:name="{nw.AOM_SHEET}">'
+        + row("Nom membre", "N° INSEE", "N° SIRENAOM", "Nom de l’AOM")
+        + row("Aast", "64001", "200053759", "Nouvelle-Aquitaine")
+        + row("Paris 1er", "1001", "200054781", "Île-de-France Mobilités")
+        + row("", "", "", "", repeat=1000)
+        + "</table:table></office:spreadsheet></office:body></office:document-content>"
+    )
+    ods = tmp_path / "aom.ods"
+    with zipfile.ZipFile(ods, "w") as zf:
+        zf.writestr("content.xml", content)
+    aom = nw.load_commune_aom(ods, tmp_path / "cache")
+    assert aom.set_index("com")["aom_id"].to_dict() == {"64001": "200053759", "01001": "200054781"}
+    assert nw.load_commune_aom(ods, tmp_path / "cache").equals(aom)  # served from cache
+
+
+def test_arrondissement_density_and_aom_use_parent():
+    cents = pd.DataFrame({"com": ["75101", "13201"], "lat": [48.86, 43.30], "lon": [2.34, 5.38],
+                          "region": ["ile-de-france", "provence-alpes-cote-dazur"]})
+    dens = pd.DataFrame({"com": ["75056", "13055"], "density_level": [1.0, 1.0]})
+    aom = pd.DataFrame({"com": ["75056"], "aom_id": ["IDFM"], "aom_name": ["IDFM"]})
+    geo = nw.FrGeography.from_tables(cents, dens, aom)
+    got = geo.assign(np.array([48.86, 43.30]), np.array([2.34, 5.38]))
+    assert got["density_level"].tolist() == [1.0, 1.0]
+    assert got["aom_id"].iloc[0] == "IDFM" and pd.isna(got["aom_id"].iloc[1])
+
+
+# --------------------------------------------------------------------------- process.py: F-EDI / null rules
+
+
+def _areas() -> pd.DataFrame:
+    return pd.DataFrame({
+        "iris_code": [f"7510{i}0101" for i in range(1, 4)] + ["010010000"],
+        "com": ["75101", "75102", "75103", "01001"],
+        "lat": [48.86, 48.87, 48.88, 46.0], "lon": [2.34, 2.35, 2.36, 5.0],
+        "population": [1000.0, 0.0, np.nan, 500.0],
+        "density_level": [np.nan, np.nan, np.nan, 6.0],
+        "fedi_score": [1.0, 2.0, 3.0, 4.0],
+    })
+
+
+def test_build_fr_areas_does_not_alias_fedi_as_imd_hp_ses():
+    stops = pd.DataFrame({"stop_id": ["x"], "stop_lat": [48.86], "stop_lon": [2.34]})
+    out = pr.build_fr_areas(areas=_areas(), stops=stops)
+    for col in ("imd_decile", "imd_score", "hp_decile", "hp_relative", "ses_decile", "ses_score", "lsoa_code", "sa_code"):
+        assert col not in out.columns
+    assert {"fedi_score", "fedi_decile"} <= set(out.columns)
+
+
+def test_sfca_is_null_without_2sfca_and_never_binary():
+    stops = pd.DataFrame({"stop_id": ["x"], "stop_lat": [48.86], "stop_lon": [2.34]})
+    out = pr.build_fr_areas(areas=_areas(), stops=stops)
+    assert out["sfca_score_norm"].isna().all() and out["within_400m"].dtype == bool
+    sfca = pd.DataFrame({"iris_code": ["010010000"], "sfca_score_norm": [0.37]})
+    out2 = pr.build_fr_areas(areas=_areas(), stops=stops, sfca=sfca)
+    assert out2.set_index("iris_code").loc["010010000", "sfca_score_norm"] == pytest.approx(0.37)
+    assert out2["sfca_score_norm"].isna().sum() == 3
+
+
+def test_per_capita_null_when_population_missing_or_zero():
+    stops = pd.DataFrame({"stop_id": ["x"], "stop_lat": [48.86], "stop_lon": [2.34]})
+    out = pr.build_fr_areas(areas=_areas(), stops=stops).set_index("com")
+    assert out.loc["75101", "trips_per_capita"] == 0.0  # real zero: population 1,000, no service
+    assert pd.isna(out.loc["75102", "trips_per_capita"]) and pd.isna(out.loc["75103", "stops_per_1k"])
+
+
+def test_urban_rural_null_when_density_unknown_and_arrondissement_parent():
+    stops = pd.DataFrame({"stop_id": ["x"], "stop_lat": [48.86], "stop_lon": [2.34]})
+    dens = pd.DataFrame({"com": ["75056"], "density_level": [1.0]})
+    without = pr.build_fr_areas(areas=_areas(), stops=stops).set_index("com")
+    assert without.loc["75101", "urban_rural"] is None or pd.isna(without.loc["75101", "urban_rural"])
+    assert without.loc["01001", "urban_rural"] == "rural"
+    with_parent = pr.build_fr_areas(areas=_areas(), stops=stops, density=dens).set_index("com")
+    assert with_parent.loc["75101", "urban_rural"] == "urban" and with_parent.loc["75103", "density_level"] == 1.0
+
+
+def test_apply_warehouse_aliases_is_explicit_and_marked():
+    stops = pd.DataFrame({"stop_id": ["x"], "stop_lat": [48.86], "stop_lon": [2.34]})
+    base = pr.build_fr_areas(areas=_areas(), stops=stops)
+    view = pr.apply_warehouse_aliases(base)
+    assert (view["imd_score"].fillna(-1) == view["fedi_score"].fillna(-1)).all()
+    assert view.attrs["fedi_aliases"]["imd_decile"] == "fedi_decile"
+    assert "imd_score" not in base.columns  # source frame untouched
+
+
+def test_select_feed_zips_uses_manifest_and_drops_orphans(tmp_path: Path):
+    folder = tmp_path / "france" / "nap_gtfs"
+    folder.mkdir(parents=True)
+    for n in ("1", "2", "3"):
+        (folder / f"{n}.zip").write_bytes(b"x")
+    assert [p.name for p in pr.select_feed_zips(folder)] == ["1.zip", "2.zip", "3.zip"]
+    (tmp_path / "france" / pr.MANIFEST_NAME).write_text(
+        '{"feeds":[{"status":"present","path":"a/1.zip"},{"status":"recovered","path":"a/2.zip"},'
+        '{"status":"orphan","path":"a/3.zip"}]}')
+    assert [p.name for p in pr.select_feed_zips(folder)] == ["1.zip", "2.zip"]
+
+
+def test_collapse_cross_feed_stops_sums_service_and_keeps_same_feed_stops():
+    stops = pd.DataFrame({
+        "stop_id": ["1:a", "1:b", "2:a", "2:c"], "stop_lat": [48.0] * 4, "stop_lon": [2.0] * 4,
+        "stop_name": ["Gare", "Gare", "GARE ", "Mairie"],
+    })
+    svc = pd.DataFrame({
+        "stop_id": ["1:a", "1:b", "2:a", "2:c"], "weekday": [3, 1, 2, 4], "evening": [1, 0, 1, 0],
+        "sunday": [0, 0, 1, 0],
+    })
+    kept, merged, report = pr.collapse_cross_feed_stops(stops, svc)
+    # feed 2's copy of "Gare" folds into feed 1's; feed 1's own pair and the differently named stop stay
+    assert set(kept["stop_id"]) == {"1:a", "1:b", "2:c"}
+    assert merged.set_index("stop_id").loc["1:a", "weekday"] == 5
+    assert report == {"stops_before": 4, "stops_after": 3}
+    assert merged["weekday"].sum() == svc["weekday"].sum()  # no departure lost
+
+
+def test_collapse_cross_feed_stops_needs_a_name_to_fold():
+    stops = pd.DataFrame({"stop_id": ["1:a", "2:a"], "stop_lat": [48.0, 48.0], "stop_lon": [2.0, 2.0]})
+    svc = pd.DataFrame({"stop_id": ["1:a", "2:a"], "weekday": [1, 1], "evening": [0, 0], "sunday": [0, 0]})
+    kept, merged, report = pr.collapse_cross_feed_stops(stops, svc)
+    assert len(kept) == 2 and len(merged) == 2 and report["stops_after"] == 2
+
+
+def test_harvest_one_gtfs_skips_duplicate_trips(feed_a: Path):
+    stops, svc, meta = pr.harvest_one_gtfs(feed_a, "100", mode="bus", national_dates=NATIONAL)
+    full = int(svc["weekday"].sum())
+    stops2, svc2, meta2 = pr.harvest_one_gtfs(
+        feed_a, "100", mode="bus", national_dates=NATIONAL, duplicates={"weekday": {"t1", "t1b"}},
+    )
+    assert full - int(svc2["weekday"].sum()) == 4  # two trips x two stops
+    assert meta2["duplicate_weekday_trips"] == 2
+
+
+# --------------------------------------------------------------------------- FR-2 follow-ups
+
+
+def _mini_feed(path: Path, *, dates: dict[str, list[str]], routes: dict[str, str], trips: list[tuple]) -> Path:
+    """dates: service_id -> YYYYMMDD adds; routes: route_id -> route_type; trips: (trip_id, route_id, service_id)."""
+    files = {
+        "stops.txt": "stop_id,stop_lat,stop_lon\nA,48.80,2.30\nB,48.81,2.31\n",
+        "routes.txt": "route_id,route_type\n" + "".join(f"{r},{t}\n" for r, t in routes.items()),
+        "trips.txt": "route_id,service_id,trip_id\n" + "".join(f"{r},{s},{t}\n" for t, r, s in trips),
+        "stop_times.txt": "trip_id,stop_sequence,stop_id,departure_time\n"
+        + "".join(f"{t},{q},{s},08:00:00\n" for t, _, _ in trips for q, s in ((1, "A"), (2, "B"))),
+        "calendar_dates.txt": "service_id,date,exception_type\n"
+        + "".join(f"{s},{d},1\n" for s, ds in dates.items() for d in ds),
+    }
+    with zipfile.ZipFile(path, "w") as zf:
+        for name, text in files.items():
+            zf.writestr(name, text)
+    return path
+
+
+@pytest.fixture
+def rail_blocks_bus(tmp_path: Path) -> Path:
+    """1 rail trip on Fri 8 Jan 2027 and 10 bus trips on Thu 7 Jan: bus activity must not follow rail."""
+    return _mini_feed(
+        tmp_path / "7.zip", dates={"rail": ["20270108"], "bus": ["20270107"]},
+        routes={"RR": "2", "BB": "3"},
+        trips=[("r1", "RR", "rail")] + [(f"b{i}", "BB", "bus") for i in range(10)],
+    )
+
+
+def test_reference_dates_follow_the_mode_set(rail_blocks_bus: Path):
+    bus = pr._nap_reference_counts(rail_blocks_bus, "bus")
+    both = pr._nap_reference_counts(rail_blocks_bus, "all")
+    assert [d.date().isoformat() for d in bus.index] == ["2027-01-07"]
+    assert {d.date().isoformat() for d in both.index} == {"2027-01-07", "2027-01-08"}
+    # the national date (set by other feeds) is Fri 8 Jan: the bus service is not dropped, it falls back
+    nat = {"weekday": "2027-01-08", "saturday": None, "sunday": None}
+    stops, svc, meta = pr.harvest_one_gtfs(rail_blocks_bus, "7", mode="bus", national_dates=nat)
+    assert int(svc["weekday"].sum()) == 20  # 10 bus trips x 2 stops, on the feed's own bus date
+    assert meta[pr.FALLBACK_FEEDS]["7.zip"]["weekday"]["feed_date"] == "2027-01-07"
+    assert meta[pr.FALLBACK_FEEDS]["7.zip"]["weekday"]["national_date"] == "2027-01-08"
+    assert int(svc["weekday_fallback"].sum()) == 20
+
+
+def test_fallback_feed_share_per_iris_and_null_unavailable_day_types():
+    stops = pd.DataFrame({"stop_id": ["f:a", "g:a"], "stop_lat": [48.86, 48.86], "stop_lon": [2.34, 2.34]})
+    svc = pd.DataFrame({
+        "stop_id": ["f:a", "g:a"], "weekday": [6, 4], "evening": [0, 0], "sunday": [0, 0],
+        "weekday_fallback": [0, 4],
+    })
+    svc.attrs[pr.REFERENCE_DATES] = {
+        "f.zip": {"weekday": "2027-01-06", "saturday": None, "sunday": None},
+        "g.zip": {"weekday": "2027-01-07", "saturday": None, "sunday": None},
+    }
+    areas = _areas().iloc[[0, 3]].reset_index(drop=True)
+    out = pr.attach_service_flags(areas, svc, stops)
+    assert out.loc[0, "weekday_trips"] == 10
+    assert out.loc[0, "fallback_feed_share"] == pytest.approx(0.4)
+    assert np.isnan(out.loc[1, "fallback_feed_share"])  # no service within 400 m: no share
+    # no feed has a Sunday date: NULL, not 0 and not "desert"
+    assert out["sunday_trips"].isna().all() and out["sunday_desert"].isna().all()
+    assert out["weekday_trips"].notna().all()
+
+
+def _trip(feed: str, dep: int, *, last_lat: float = 48.9) -> dict:
+    return {
+        "feed": feed, "trip_id": "1", "route_type": 3, "first_lat": 48.8, "first_lon": 2.3,
+        "last_lat": last_lat, "last_lon": 2.4, "first_dep_min": dep, "weight": 1,
+        "weekday": True, "saturday": False, "sunday": False,
+    }
+
+
+def test_fallback_feed_is_not_deduplicated_against_the_national_date():
+    trips = pd.DataFrame([_trip("a", 480), _trip("b", 480)])
+    _, rep = pr.deduplicate_trips(trips)
+    assert rep["weekday"]["trips_before"] == 2 and rep["weekday"]["trips_after"] == 1
+    _, rep = pr.deduplicate_trips(trips, off_date={"weekday": {"b"}})
+    assert rep["weekday"]["trips_after"] == 2  # b runs on another date: a different day, not a copy
+
+
+def test_trip_with_one_cell_origin_and_destination_is_never_matched():
+    trips = pd.DataFrame([_trip("a", 480, last_lat=48.8), _trip("b", 480, last_lat=48.8)])
+    trips["last_lon"] = 2.3
+    _, rep = pr.deduplicate_trips(trips)
+    assert rep["weekday"]["duplicate_trips_removed"] == 0 and rep["unmatchable_trips"] == 2
+
+
+def test_undated_feed_keeps_routes_with_null_trips(tmp_path: Path):
+    zp = tmp_path / "9.zip"
+    with zipfile.ZipFile(zp, "w") as zf:
+        zf.writestr("routes.txt", "route_id,route_type\nR,3\n")
+        zf.writestr("trips.txt", "route_id,trip_id\nR,t\n")  # no service_id, no calendar
+        zf.writestr("stop_times.txt", "trip_id,stop_id\nt,A\nt,B\nt,C\n")
+    out = nw.scan_feed(zp, NATIONAL, None, mode="bus")
+    assert out["status"] == "ok"
+    tables = nw.build_route_tables({"9": out}, None, mode="bus")
+    rg = tables.route_geometries
+    assert rg["stop_count"].tolist() == [3] and rg["n_trips_per_day"].isna().all()
+    assert tables.extras["trips_per_day_national"] is None and tables.extras["n_routes_undated"] == 1
+    assert tables.route_trip_frequency.empty  # unknown departures are not ranked as zero

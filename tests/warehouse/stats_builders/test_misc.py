@@ -5,6 +5,33 @@ import pytest
 from aequitas.warehouse.stats_builders.misc import build_misc_stats
 
 
+def test_null_sunday_and_evening_are_unknown_not_zero():
+    from aequitas.warehouse.stats_builders.misc import _build_operating_hours, _build_weekend_penalty
+
+    na = pd.DataFrame({
+        "total_weekday_departures": [10.0, 20.0],
+        "total_sunday_departures": [float("nan")] * 2,
+        "sunday_desert": pd.array([pd.NA, pd.NA], dtype="boolean"),
+        "evening_isolated": pd.array([pd.NA, pd.NA], dtype="boolean"),
+        "first_service_min": [300.0, 320.0],
+        "last_service_min": [1200.0, 1210.0],
+    })
+    assert _build_weekend_penalty(na) == dict.fromkeys(["sunday_pct_drop", "n_sunday_desert", "pct_sunday_desert"])
+    assert _build_operating_hours(na) == dict.fromkeys([
+        "median_first_service", "median_last_service", "n_evening_isolated", "pct_evening_isolated",
+    ])
+    mixed = na.assign(
+        total_sunday_departures=[5.0, float("nan")],
+        sunday_desert=pd.array([False, pd.NA], dtype="boolean"),
+        evening_isolated=pd.array([True, pd.NA], dtype="boolean"),
+    )
+    w = _build_weekend_penalty(mixed)
+    assert w["n_sunday_desert"] == 0 and w["pct_sunday_desert"] == 0.0
+    assert w["sunday_pct_drop"] == 50.0
+    o = _build_operating_hours(mixed)
+    assert o["n_evening_isolated"] == 1 and o["pct_evening_isolated"] == 100.0
+
+
 def _policy_df():
     return pd.DataFrame({
         "lsoa_cd": [f"E0100000{i}" for i in range(1, 7)],

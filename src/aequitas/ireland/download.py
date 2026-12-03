@@ -2,14 +2,12 @@
 
 from __future__ import annotations
 
-import shutil
-import zipfile
 from pathlib import Path
 
 import requests
 from loguru import logger
 
-from aequitas.ingestion.download import _stream_to
+from aequitas.ingestion.download import _stream_to, refresh_gtfs_zip
 from aequitas.ireland.constants import (
     CSO_SA_2022_URLS,
     CSO_SAPS_POP_URLS,
@@ -22,30 +20,19 @@ from aequitas.ireland.constants import (
 _TIMEOUT = (30, 600)
 
 
-def download_tfi_gtfs(raw_dir: Path, stamp: str | None = None) -> Path:
-    """Fetch TFI GTFS_All.zip into data/raw/tfi/ (gitignored)."""
-    dest_dir = raw_dir / "tfi"
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / "GTFS_All.zip"
-    if dest.exists() and dest.stat().st_size > 1_000_000 and zipfile.is_zipfile(dest):
-        logger.info("TFI GTFS already present ({:.1f} MB)", dest.stat().st_size / 1e6)
-        return dest
-    if stamp:
-        snap = raw_dir / "snapshots" / stamp / "tfi"
-        snap.mkdir(parents=True, exist_ok=True)
-        snap_zip = snap / "GTFS_All.zip"
-        _stream_to(TFI_GTFS_URL, snap_zip)
-        if dest.exists():
-            dest.unlink()
-        try:
-            dest.symlink_to(snap_zip.resolve())
-        except OSError:
-            shutil.copy2(snap_zip, dest)
-    else:
-        _stream_to(TFI_GTFS_URL, dest)
-    if dest.stat().st_size < 100_000 or not zipfile.is_zipfile(dest):
-        raise RuntimeError(f"TFI GTFS download looks empty: {dest}")
-    return dest
+def download_tfi_gtfs(raw_dir: Path, stamp: str | None = None, *, refresh: bool = True) -> Path:
+    """Fetch TFI GTFS_All.zip into data/raw/tfi/ (gitignored); latest unless refresh=False."""
+    dest = raw_dir / "tfi" / "GTFS_All.zip"
+    res = refresh_gtfs_zip(
+        (TFI_GTFS_URL,),
+        dest,
+        raw_dir=raw_dir,
+        source="tfi",
+        stamp=stamp,
+        refresh=refresh,
+        min_bytes=1_000_000,
+    )
+    return res.path
 
 
 def _try_urls(urls: tuple[str, ...], dest: Path, *, min_bytes: int = 200) -> Path:

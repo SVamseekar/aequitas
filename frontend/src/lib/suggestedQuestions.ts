@@ -8,7 +8,7 @@ export const SUGGESTIONS: Record<string, string[]> = {
   equity: [
     "Explain the Gini coefficient for bus services",
     "Which regions have the highest Palma ratio?",
-    "How does the Concentration Index show pro-rich bias?",
+    "How should I interpret the sign of the concentration index?",
     "What are triple-deprived LSOAs?",
   ],
   accessibility: [
@@ -37,7 +37,7 @@ export const SUGGESTIONS: Record<string, string[]> = {
   ],
   economic: [
     "How is the Benefit-Cost Ratio calculated?",
-    "What is the GDP multiplier for bus investment?",
+    "What inputs does a sourced BCR appraisal need?",
     "Which regions have the largest investment gap?",
     "Explain the Green Book NPV methodology",
   ],

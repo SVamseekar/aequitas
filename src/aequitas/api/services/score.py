@@ -2,12 +2,12 @@
 
 from __future__ import annotations
 
-import json
 from typing import Any
 
 import duckdb
 
 from aequitas.analytics.score import ScoreResult, compute_score, terms_from_section_stats
+from aequitas.warehouse.json_values import read_json_values
 
 try:
     from aequitas.ireland.constants import COUNTY_NAME_BY_SLUG
@@ -50,13 +50,8 @@ def coverage_metadata(country: str) -> dict[str, str]:
 
 
 def _parse_stats(raw: object) -> dict[str, Any]:
-    if raw is None:
-        return {}
-    if isinstance(raw, str):
-        return json.loads(raw)
-    if isinstance(raw, dict):
-        return raw
-    return {}
+    parsed = read_json_values(raw)
+    return parsed if isinstance(parsed, dict) else {}
 
 
 def load_section_stats(
@@ -95,10 +90,13 @@ def score_for_filter(
     a3 = by_id.get("a3_walking_distance") or {}
     if a3.get("insufficient_data") and int(a3.get("n_lsoas") or a3.get("n_sas") or 0) == 0:
         return compute_score({}, n_areas=0, region=region, urban_rural=urban_rural)
+    frequency = by_id.get("b1_frequency") or {}
+    if region != "all":
+        frequency = {**frequency, "national_avg": None}
     terms, n_areas = terms_from_section_stats(
         by_id.get("a3_walking_distance"),
         by_id.get("b2_operating_hours"),
-        by_id.get("b1_frequency"),
+        frequency,
         by_id.get("d1_coverage_deprivation"),
     )
     return compute_score(terms, n_areas=n_areas, region=region, urban_rural=urban_rural)

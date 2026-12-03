@@ -9,10 +9,13 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
+from aequitas.analytics.appraisal import load_schemes
+
 import pandas as pd
 from loguru import logger
 
 from aequitas.core.config import PipelineConfig
+from aequitas.core.timing import StageTimer, run_timings
 from aequitas.ireland.constants import IRELAND_EVENING_NOTE
 from aequitas.ireland.download import (
     download_cso_sa_geojson,
@@ -236,12 +239,21 @@ def _merge_hp(areas: pd.DataFrame, hp: pd.DataFrame) -> pd.DataFrame:
     return left
 
 
+_C = "ireland"
+
+
 def run_ireland_pack(cfg: PipelineConfig | None = None, *, skip_download: bool = False) -> Path:
+    with run_timings(_C):
+        return _run_ireland_pack(cfg, skip_download=skip_download)
+
+
+def _run_ireland_pack(cfg: PipelineConfig | None = None, *, skip_download: bool = False) -> Path:
     cfg = cfg or PipelineConfig()
     raw = cfg.raw_dir
     processed = cfg.processed_dir
     dest = ireland_warehouse_path(cfg.project_root)
 
+    t_dl = StageTimer(_C, "download").start() if not skip_download else None
     if not skip_download:
         try:
             download_tfi_gtfs(raw)
@@ -260,6 +272,9 @@ def run_ireland_pack(cfg: PipelineConfig | None = None, *, skip_download: bool =
             public_boundaries=cfg.project_root / "frontend" / "public" / "boundaries" / "ireland_counties.geojson",
         )
 
+    if t_dl is not None:
+        t_dl.stop()
+
     gtfs = tfi_gtfs_path(raw)
     hp_path = raw / "ireland" / "hp_deprivation_2022.csv"
     sa_path = raw / "ireland" / "sa_2022.geojson"
@@ -268,18 +283,24 @@ def run_ireland_pack(cfg: PipelineConfig | None = None, *, skip_download: bool =
     if gtfs is None:
         raise FileNotFoundError("TFI GTFS missing — run download or place data/raw/tfi/GTFS_All.zip")
 
-    stops = load_tfi_stops(gtfs)
+    with StageTimer(_C, "load_gtfs") as t:
+        stops = load_tfi_stops(gtfs)
+        t.rows_out = len(stops)
     # Full TFI stop_times (not a row cap).
     logger.info("Reading TFI stop_times (evening / Sunday)…")
-    stop_times = load_tfi_stop_times_sample(gtfs)
+    with StageTimer(_C, "load_stop_times") as t:
+        stop_times = load_tfi_stop_times_sample(gtfs)
+        t.rows_out = len(stop_times)
     extras: dict = {}
-    try:
-        from aequitas.ireland.network import load_tfi_network
+    with StageTimer(_C, "network"):
+        try:
+            from aequitas.ireland.network import load_tfi_network
 
-        extras = load_tfi_network(gtfs)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("TFI network/HHI: {}", exc)
+            extras = load_tfi_network(gtfs)
+        except Exception as exc:  # noqa: BLE001
+            logger.warning("TFI network/HHI: {}", exc)
 
+    t_geo = StageTimer(_C, "load_geography_population_deprivation").start()
     if sa_path.exists():
         areas = _load_sa_geojson(sa_path)
     else:
@@ -332,6 +353,13 @@ def run_ireland_pack(cfg: PipelineConfig | None = None, *, skip_download: bool =
         pass
     areas["hp_decile"] = pd.to_numeric(areas.get("hp_decile"), errors="coerce")
     areas["hp_relative"] = pd.to_numeric(areas.get("hp_relative"), errors="coerce")
+    # Keep the observed deprivation ranks for equity before filling the
+    # compatibility columns used by other sections and the score.
+    areas["hp_equity_decile"] = areas["hp_decile"].where(areas["hp_relative"].notna())
+    if not hp_path.exists() or areas.attrs.get("hp_join") in {
+        "HP missing", "county-mean fallback (SA codes did not match Pobal CSV)",
+    }:
+        areas["hp_equity_decile"] = float("nan")
     if areas["hp_decile"].isna().any():
         fill_d = int(areas["hp_decile"].median()) if areas["hp_decile"].notna().any() else 5
         areas["hp_decile"] = areas["hp_decile"].fillna(fill_d).astype(int)
@@ -339,8 +367,14 @@ def run_ireland_pack(cfg: PipelineConfig | None = None, *, skip_download: bool =
         fill_r = float(areas["hp_relative"].median()) if areas["hp_relative"].notna().any() else 0.0
         areas["hp_relative"] = areas["hp_relative"].fillna(fill_r)
 
-    built = build_ireland_areas(areas=areas, stops=stops, stop_times=stop_times)
-    write_processed(built, processed)
+    t_geo.rows_out = len(areas)
+    t_geo.stop()
+
+    with StageTimer(_C, "build_areas", rows_in=len(areas)) as t:
+        built = build_ireland_areas(areas=areas, stops=stops, stop_times=stop_times)
+        t.rows_out = len(built)
+    with StageTimer(_C, "write_processed", rows_in=len(built)):
+        write_processed(built, processed)
 
     join_rate = float(built["sa_code"].notna().mean())
     n_with_pop = int((built["population"] > 0).sum())
@@ -354,8 +388,11 @@ def run_ireland_pack(cfg: PipelineConfig | None = None, *, skip_download: bool =
     }
     (processed / "ireland" / "vintages.json").write_text(json.dumps(vintages, indent=2), encoding="utf-8")
 
-    path = build_ireland_warehouse(built, dest, stops=stops, vintages=vintages, extras=extras)
+    with StageTimer(_C, "warehouse", rows_in=len(built)):
+        extras["bus_appraisals"] = load_schemes(processed, "ireland")
+        path = build_ireland_warehouse(built, dest, stops=stops, vintages=vintages, extras=extras)
     from aequitas.ireland.bands import write_ireland_bands
 
-    write_ireland_bands(cfg)
+    with StageTimer(_C, "bands"):
+        write_ireland_bands(cfg)
     return path

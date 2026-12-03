@@ -11,6 +11,16 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
+from aequitas.core.gtfs_calendar import (
+    count_stop_service,
+    load_trip_flags,
+    mask_unavailable_service,
+    read_cached_counts,
+    reference_date_overrides,
+    reference_provenance,
+    unavailable_day_types,
+    write_cached_counts,
+)
 from aequitas.netherlands.constants import (
     ALL_PT_ROUTE_TYPES,
     BUS_ROUTE_TYPES,
@@ -95,135 +105,32 @@ def load_ovapi_stops(gtfs_zip: Path, *, mode: str = "bus") -> pd.DataFrame:
 
 def load_ovapi_stop_times(gtfs_zip: Path, *, mode: str = "bus") -> pd.DataFrame:
     cache = gtfs_zip.parent / f"stop_service_{mode}.parquet"
-    if cache.exists() and cache.stat().st_mtime >= gtfs_zip.stat().st_mtime:
+    overrides = reference_date_overrides(gtfs_zip.name)
+    cached = read_cached_counts(cache, gtfs_zip, overrides)
+    if cached is not None:
         logger.info("Using cached OVapi stop service {}", cache.name)
-        return pd.read_parquet(cache)
+        return cached
     with ZipFile(gtfs_zip) as zf:
         names = {Path(n).name.lower(): n for n in zf.namelist()}
         trips = pd.read_csv(
             BytesIO(zf.read(names["trips.txt"])),
             dtype=str,
-            usecols=lambda c: c in {"trip_id", "service_id", "route_id"},
+            keep_default_na=False,
+            usecols=["trip_id", "service_id", "route_id"],
         )
         routes = pd.read_csv(BytesIO(zf.read(names["routes.txt"])), dtype=str)
-        cal = None
-        cal_dates = None
-        if "calendar.txt" in names:
-            cal = pd.read_csv(BytesIO(zf.read(names["calendar.txt"])), dtype=str)
-        if "calendar_dates.txt" in names:
-            cal_dates = pd.read_csv(
-                BytesIO(zf.read(names["calendar_dates.txt"])),
-                dtype=str,
-                usecols=lambda c: c in {"service_id", "date", "exception_type"},
-            )
-    allowed = BUS_ROUTE_TYPES if mode == "bus" else ALL_PT_ROUTE_TYPES
-    routes["route_type"] = pd.to_numeric(routes.get("route_type"), errors="coerce")
-    keep_routes = set(routes.loc[routes["route_type"].isin(allowed), "route_id"].astype(str))
-    trips = trips[trips["route_id"].astype(str).isin(keep_routes)]
-    trip_cal = trips[["trip_id", "service_id"]].copy()
-    if cal is not None and "service_id" in cal.columns:
-        for col in ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"):
-            if col in cal.columns:
-                cal[col] = pd.to_numeric(cal[col], errors="coerce").fillna(0).astype(int)
-        trip_cal = trip_cal.merge(cal, on="service_id", how="left")
-    if cal_dates is not None and not cal_dates.empty:
-        # OVapi publishes calendar_dates only (no calendar.txt). exception_type 1 = service added.
-        cd = cal_dates.copy()
-        cd["exception_type"] = pd.to_numeric(cd["exception_type"], errors="coerce").fillna(1).astype(int)
-        cd = cd[cd["exception_type"] == 1]
-        cd["date"] = pd.to_datetime(cd["date"], format="%Y%m%d", errors="coerce")
-        cd = cd.dropna(subset=["date"])
-        cd["dow"] = cd["date"].dt.dayofweek
-        by_svc = cd.groupby(cd["service_id"].astype(str))["dow"].agg(
-            monday=lambda s: int((s == 0).any()),
-            tuesday=lambda s: int((s == 1).any()),
-            wednesday=lambda s: int((s == 2).any()),
-            thursday=lambda s: int((s == 3).any()),
-            friday=lambda s: int((s == 4).any()),
-            saturday=lambda s: int((s == 5).any()),
-            sunday=lambda s: int((s == 6).any()),
+        allowed = BUS_ROUTE_TYPES if mode == "bus" else ALL_PT_ROUTE_TYPES
+        routes["route_type"] = pd.to_numeric(routes["route_type"], errors="coerce")
+        keep_routes = routes.loc[routes["route_type"].isin(allowed), "route_id"]
+        keep_trips = trips.loc[trips["route_id"].isin(keep_routes), "trip_id"]
+        flags = load_trip_flags(zf, trips, country="netherlands", reference_dates=overrides)
+        result = count_stop_service(
+            zf, names["stop_times.txt"], flags.loc[flags.index.isin(keep_trips)],
+            evening_start=EVENING_START_MIN, unavailable_as_null=True,
         )
-        trip_cal["service_id"] = trip_cal["service_id"].astype(str)
-        trip_cal = trip_cal.merge(by_svc, left_on="service_id", right_index=True, how="left", suffixes=("", "_cd"))
-        for col in ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"):
-            alt = f"{col}_cd"
-            if alt in trip_cal.columns:
-                base = pd.to_numeric(trip_cal[col], errors="coerce").fillna(0) if col in trip_cal.columns else 0
-                trip_cal[col] = (base + pd.to_numeric(trip_cal[alt], errors="coerce").fillna(0)).clip(0, 1).astype(int)
-                trip_cal.drop(columns=[alt], inplace=True)
-    if "sunday" not in trip_cal.columns:
-        trip_cal["sunday"] = 0
-    if "monday" not in trip_cal.columns:
-        trip_cal["monday"] = 1
-    def _day(name: str) -> pd.Series:
-        if name in trip_cal.columns:
-            return pd.to_numeric(trip_cal[name], errors="coerce").fillna(0)
-        return pd.Series(0, index=trip_cal.index)
-
-    weekday_svc = (_day("monday") + _day("tuesday") + _day("wednesday") + _day("thursday") + _day("friday")) > 0
-    flags = pd.DataFrame(
-        {
-            "trip_id": trip_cal["trip_id"].astype(str),
-            "is_weekday": weekday_svc.astype(int),
-            "is_sunday": _day("sunday").gt(0).astype(int),
-        }
-    )
-    flag_map = flags.drop_duplicates("trip_id").set_index("trip_id")
-    acc: dict[str, list[int]] = {}
-    read = 0
-    with ZipFile(gtfs_zip) as zf:
-        names = {Path(n).name.lower(): n for n in zf.namelist()}
-        with zf.open(names["stop_times.txt"]) as fh:
-            for chunk in pd.read_csv(
-                fh,
-                dtype=str,
-                usecols=lambda c: c in {"trip_id", "stop_id", "departure_time"},
-                chunksize=400_000,
-            ):
-                chunk["trip_id"] = chunk["trip_id"].astype(str)
-                chunk = chunk.join(flag_map, on="trip_id")
-                if "is_weekday" not in chunk.columns:
-                    continue
-                chunk = chunk.dropna(subset=["is_weekday"])
-                mins = chunk["departure_time"].map(_hhmmss_to_min)
-                eve = pd.to_numeric(mins, errors="coerce").ge(EVENING_START_MIN).fillna(False).astype(int)
-                g = chunk.assign(evening=eve).groupby("stop_id", sort=False)[
-                    ["is_weekday", "evening", "is_sunday"]
-                ].sum()
-                for sid, row in g.iterrows():
-                    cur = acc.get(str(sid))
-                    if cur is None:
-                        acc[str(sid)] = [int(row["is_weekday"]), int(row["evening"]), int(row["is_sunday"])]
-                    else:
-                        cur[0] += int(row["is_weekday"])
-                        cur[1] += int(row["evening"])
-                        cur[2] += int(row["is_sunday"])
-                read += len(chunk)
-                logger.info("OVapi stop_times ({}) aggregated {:,} rows / {} stops", mode, read, len(acc))
-    out = pd.DataFrame(
-        [(k, v[0], v[1], v[2]) for k, v in acc.items()],
-        columns=["stop_id", "weekday", "evening", "sunday"],
-    )
-    logger.info("OVapi per-stop service rows ({}): {}", mode, len(out))
-    try:
-        out.to_parquet(cache, index=False)
-    except Exception:  # noqa: BLE001
-        pass
-    return out
-
-
-def _hhmmss_to_min(value: object) -> float | None:
-    if value is None or (isinstance(value, float) and math.isnan(value)):
-        return None
-    text = str(value).strip()
-    parts = text.split(":")
-    if len(parts) < 2:
-        return None
-    try:
-        h, m = int(parts[0]), int(parts[1])
-        return h * 60 + m
-    except ValueError:
-        return None
+    logger.info("OVapi per-stop service rows ({}): {}", mode, len(result))
+    write_cached_counts(result, cache, gtfs_zip, overrides)
+    return result
 
 
 def _rd_xy(lat: np.ndarray, lon: np.ndarray) -> np.ndarray:
@@ -266,7 +173,9 @@ def attach_service_flags(
     stop_times: pd.DataFrame | None,
     stops: pd.DataFrame,
 ) -> pd.DataFrame:
+    """Weekday, evening and Sunday departures; a day type without a date is NULL, never 0."""
     out = areas.copy()
+    unavailable = unavailable_day_types(stop_times) if stop_times is not None else set()
     if stop_times is None or stop_times.empty or stops.empty:
         out["weekday_trips"] = 0
         out["evening_trips"] = 0
@@ -275,7 +184,7 @@ def attach_service_flags(
         out["sunday_desert"] = True
         out["no_service"] = True
         out["sqi"] = 0.0
-        return out
+        return mask_unavailable_service(out, unavailable)
     st = stop_times.copy()
     st["stop_id"] = st["stop_id"].astype(str)
     per_stop = st.groupby("stop_id", as_index=False)[["weekday", "evening", "sunday"]].sum()
@@ -304,7 +213,7 @@ def attach_service_flags(
     out["sunday_desert"] = out["sunday_trips"].eq(0)
     mx = max(float(out["weekday_trips"].max()), 1.0)
     out["sqi"] = (np.log1p(out["weekday_trips"].astype(float)) / math.log1p(mx) * 100.0).clip(0, 100)
-    return out
+    return mask_unavailable_service(out, unavailable)
 
 
 def assign_stedelijkheid(areas: pd.DataFrame) -> pd.DataFrame:
@@ -338,6 +247,8 @@ def build_nl_areas(
         raise ValueError(f"areas missing {missing}")
     joined = join_buurt_stops(areas, stops)
     joined = attach_service_flags(joined, stop_times, stops)
+    if stop_times is not None:
+        joined.attrs.update(reference_provenance(stop_times))
     if "ses_score" in joined.columns:
         joined["ses_decile"] = ses_decile_from_score(joined["ses_score"])
     else:
@@ -349,7 +260,10 @@ def build_nl_areas(
         joined["name"] = joined["buurt_code"].astype(str)
     joined = assign_stedelijkheid(joined)
     joined["trips_per_capita"] = joined["weekday_trips"].astype(float) / joined["population"].replace(0, np.nan)
-    joined["trips_per_capita"] = joined["trips_per_capita"].fillna(0.0)
+    # Zero population fills 0, but unavailable weekday trips stay NULL.
+    joined["trips_per_capita"] = joined["trips_per_capita"].where(
+        joined["weekday_trips"].isna(), joined["trips_per_capita"].fillna(0.0),
+    )
     joined["stops_per_1k"] = joined["stop_count"].astype(float) / joined["population"].replace(0, np.nan) * 1000.0
     joined["stops_per_1k"] = joined["stops_per_1k"].replace([np.inf, -np.inf], 0).fillna(0.0)
     # warehouse reuse only — UI says SES-WOA

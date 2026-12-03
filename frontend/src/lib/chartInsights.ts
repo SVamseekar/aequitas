@@ -33,8 +33,8 @@ export function chartInsights(section:SectionItem,country='england'):string[] {
  }
  if(finite(s.gini)){
   items.push(`The service-distribution Gini is ${bold(s.gini,4)}; zero represents equal distribution.`)
-  add(finite(s.palma),`The Palma ratio is ${bold(s.palma,3)}. It measures a different part of the distribution from Gini.`)
-  add(finite(s.concentration_index),`The deprivation concentration index is ${bold(s.concentration_index,4)}; it is distinct from the Gini measure.`)
+  add(finite(s.palma),`The Palma ratio is ${bold(s.palma,3)}. It divides the service share of the least-deprived 10% by that of the most-deprived 40%.`)
+  add(finite(s.concentration_index),`The deprivation concentration index is ${bold(s.concentration_index,4)}. Negative values indicate concentration among more deprived people.`)
   return items
  }
  if(finite(s.most_deprived_value)||finite(s.least_deprived_value)){
@@ -150,8 +150,8 @@ export function chartInsights(section:SectionItem,country='england'):string[] {
   if(s.higher_is_better===false)items.push('Lower values indicate lower vulnerability; a larger value does not mean better service.')
   return items
  }
- if(id==='j1_economic_value')add(finite(s.annual_benefit),`Annual modelled user benefits are **£${number(Number(s.annual_benefit)/1e6,1)} million**; this is not GDP.`)
- if(id==='j2_bcr')add(finite(s.bcr),`The stored BCR is ${bold(s.bcr,2)}${text(s.vfm_band)?` (${text(s.vfm_band)} model value-for-money band)`:''}; this is not appraisal approval.`)
+ if(id==='j1_economic_value')add(finite(s.annual_benefit),`Annual passenger time benefits are **${s.currency === 'EUR' ? '€' : '£'}${number(Number(s.annual_benefit)/1e6,1)} million**; this is not GDP.`)
+ if(id==='j2_bcr')add(true,finite(s.bcr)?`The stored BCR is ${bold(s.bcr,2)}${text(s.vfm_band)?` (${text(s.vfm_band)} value-for-money band)`:''}.`:'Benefit-cost ratio unavailable.')
  if(id==='j3_carbon'){
   add(finite(s.co2_saving_tonnes),`Modelled CO₂ saving: ${bold(s.co2_saving_tonnes,1)} tonnes per year.`)
   add(finite(s.co2_value_k),`Annual carbon value is **£${number(s.co2_value_k,2)} thousand**, not millions.`)

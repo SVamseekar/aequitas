@@ -1,0 +1,36 @@
+- metric: area_count
+  value: 48592
+  tolerance: 0
+  source_url: https://www.insee.fr/fr/statistiques/5650720
+  publication: INSEE Recensement 2018 population IRIS, metropolitan IRIS and undivided communes
+  year: 2018
+  local_evidence: data/raw/france/iris_pop_extract/base-ic-evol-struct-pop-2018.CSV, distinct IRIS excluding overseas
+- metric: total_population
+  value: 64844037
+  tolerance: 1
+  source_url: https://www.insee.fr/fr/statistiques/5650720
+  publication: INSEE Recensement 2018 population IRIS, metropolitan sum of P18_POP
+  year: 2018
+  local_evidence: data/raw/france/iris_pop_extract/base-ic-evol-struct-pop-2018.CSV, excluding overseas
+- metric: total_population
+  region: ile-de-france
+  value: 12213447
+  tolerance: 1
+  source_url: https://www.insee.fr/fr/statistiques/5650720
+  publication: INSEE Recensement 2018 population IRIS, Île-de-France sum of P18_POP
+  year: 2018
+  local_evidence: data/raw/france/iris_pop_extract/base-ic-evol-struct-pop-2018.CSV, departments 75/77/78/91–95
+- metric: decile_share
+  value: 0.10
+  tolerance: 0.01
+  source_url: https://www.data.gouv.fr/api/1/datasets/r/8c8b3425-b6bf-40d5-8e02-559d40d687a6
+  publication: European Deprivation Index 2021 France métropolitaine, Aequitas equal-area rank-band check
+  year: 2021
+  local_evidence: data/raw/france/EDI2021_IRIS_FM.xlsx, nominal 1/10 among ranked areas
+- metric: national_stop_count
+  status: TODO
+  tolerance: 0
+  source_url: https://transport.data.gouv.fr/resources/81333
+  publication: "Point d’Accès National, Arrêts de transport en France, gtfs_stops_france_export_2026-01-13.csv (experimental)"
+  year: 2026
+  reason: Obtain the PAN stop export and its resource-level GTFS route types. Align feed vintages and count metropolitan bus stop IDs by resource, retaining the pack's feed-level ID scope.

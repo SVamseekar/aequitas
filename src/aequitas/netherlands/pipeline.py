@@ -10,12 +10,15 @@ import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
 
+from aequitas.analytics.appraisal import load_schemes
+
 import numpy as np
 import pandas as pd
 from loguru import logger
 
 from aequitas.analytics.score import compute_score
 from aequitas.core.config import PipelineConfig
+from aequitas.core.timing import StageTimer, run_timings
 from aequitas.netherlands.constants import slug_province
 from aequitas.netherlands.download import (
     download_kerncijfers,
@@ -245,20 +248,33 @@ def _load_kerncijfers(path: Path) -> pd.DataFrame:
     return out.drop_duplicates("buurt_code")
 
 
+_C = "netherlands"
+
+
 def run_netherlands_pack(cfg: PipelineConfig | None = None, *, skip_download: bool = False) -> Path:
+    with run_timings(_C):
+        return _run_netherlands_pack(cfg, skip_download=skip_download)
+
+
+def _run_netherlands_pack(cfg: PipelineConfig | None = None, *, skip_download: bool = False) -> Path:
     cfg = cfg or PipelineConfig()
     raw = cfg.raw_dir
     dest = netherlands_warehouse_path(cfg.project_root)
 
     if not skip_download:
-        download_ovapi_gtfs(raw)
-        download_ses_woa(raw)
-        download_kerncijfers(raw)
-        download_wijkbuurtkaart(raw)
-        download_provincie_geojson(
-            raw,
-            public_boundaries=cfg.project_root / "frontend" / "public" / "boundaries" / "netherlands_provincies.geojson",
-        )
+        with StageTimer(_C, "download"):
+            download_ovapi_gtfs(raw)
+            download_ses_woa(raw)
+            download_kerncijfers(raw)
+            download_wijkbuurtkaart(raw)
+            download_provincie_geojson(
+                raw,
+                public_boundaries=cfg.project_root
+                / "frontend"
+                / "public"
+                / "boundaries"
+                / "netherlands_provincies.geojson",
+            )
 
     gtfs = ovapi_gtfs_path(raw)
     if gtfs is None:
@@ -270,6 +286,7 @@ def run_netherlands_pack(cfg: PipelineConfig | None = None, *, skip_download: bo
         alt = raw / "netherlands" / "WijkBuurtkaart_2025_v1.zip"
         wb = alt if alt.exists() else wb
 
+    t_geo = StageTimer(_C, "load_geography_population_deprivation").start()
     areas = _load_buurt_geometry(wb)
     areas = _attach_provincie(areas)
     if ses_path.exists():
@@ -299,6 +316,8 @@ def run_netherlands_pack(cfg: PipelineConfig | None = None, *, skip_download: bo
     else:
         areas["ses_decile"] = np.nan
     # Do not invent SES-WOA scores or deciles for the unmatched share.
+    t_geo.rows_out = len(areas)
+    t_geo.stop()
 
     modes = ("bus", "all")
     areas_by_mode: dict[str, pd.DataFrame] = {}
@@ -306,12 +325,19 @@ def run_netherlands_pack(cfg: PipelineConfig | None = None, *, skip_download: bo
     stops_by_mode: dict[str, pd.DataFrame] = {}
     for mode in modes:
         logger.info("Building NL areas for mode={}", mode)
-        stops = load_ovapi_stops(gtfs, mode=mode)
-        stop_times = load_ovapi_stop_times(gtfs, mode=mode)
-        built = build_nl_areas(areas=areas, stops=stops, stop_times=stop_times)
-        write_processed(built, cfg.processed_dir, mode=mode)
-        extras = load_ovapi_network(gtfs, mode=mode)
+        with StageTimer(_C, f"load_gtfs[{mode}]") as t:
+            stops = load_ovapi_stops(gtfs, mode=mode)
+            stop_times = load_ovapi_stop_times(gtfs, mode=mode)
+            t.rows_out = len(stop_times)
+        with StageTimer(_C, f"build_areas[{mode}]", rows_in=len(areas)) as t:
+            built = build_nl_areas(areas=areas, stops=stops, stop_times=stop_times)
+            t.rows_out = len(built)
+        with StageTimer(_C, f"write_processed[{mode}]", rows_in=len(built)):
+            write_processed(built, cfg.processed_dir, mode=mode)
+        with StageTimer(_C, f"network[{mode}]"):
+            extras = load_ovapi_network(gtfs, mode=mode)
         areas_by_mode[mode] = built
+        extras["bus_appraisals"] = load_schemes(cfg.processed_dir, "netherlands")
         extras_by_mode[mode] = extras
         stops_by_mode[mode] = stops
 
@@ -356,13 +382,14 @@ def run_netherlands_pack(cfg: PipelineConfig | None = None, *, skip_download: bo
             "score_groningen": score_gr,
         },
     )
-    built_path = build_netherlands_warehouse(
-        areas_by_mode,
-        dest,
-        extras_by_mode=extras_by_mode,
-        vintages=vintages,
-        stops_by_mode=stops_by_mode,
-    )
+    with StageTimer(_C, "warehouse", rows_in=n):
+        built_path = build_netherlands_warehouse(
+            areas_by_mode,
+            dest,
+            extras_by_mode=extras_by_mode,
+            vintages=vintages,
+            stops_by_mode=stops_by_mode,
+        )
     from aequitas.warehouse.packs import ensure_current_registered
 
     ensure_current_registered("netherlands", built_path, pack_id=datetime.now(timezone.utc).date().isoformat())

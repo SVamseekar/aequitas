@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest'
 import type { SectionItem } from '@/api/types'
 import { ServiceEvidence } from '../ServiceEvidence'
 import { ServiceRoutes } from '../ServiceRoutes'
+import { OperatingHours } from '../OperatingHours'
 
 const base: SectionItem = { section_id: 'b4_route_frequency', dimension: 'service_quality', suppressed: false, narrative: '', stats: {}, chart_data: {} }
 function Location() { return <output data-testid='location'>{useLocation().search}</output> }
@@ -21,17 +22,31 @@ describe('Service evidence controls', () => {
     expect(screen.getByTestId('location')).toHaveTextContent('pack=2026-08-01')
   })
   it('pages only actual sample rows, retains zero, and keeps missing values unavailable', () => {
-    const rows = Array.from({ length: 26 }, (_, index) => ({ id: `E${String(index).padStart(4, '0')}`, x: index === 0 ? null : index, y: index === 0 ? 0 : index }))
+    const rows = Array.from({ length: 26 }, (_, index) => ({ id: `E${String(index).padStart(4, '0')}`, x: index === 0 ? null : index, y: index === 0 ? 0 : index === 1 ? null : index }))
     render(wrapper(<ServiceEvidence table section={{ ...base, section_id: 'b5_frequency_deprivation', stats: { n: 33755 }, chart_data: { data: rows, sample_size: 33755, x_label: 'IMD score', y_label: 'SQI points' } }} />))
     const table = screen.getByRole('table', { name: 'Small-area service sample' })
     expect(within(table).getAllByRole('row')).toHaveLength(26)
     const first = within(table).getByRole('row', { name: /E0000/ })
     expect(within(first).getByText('—')).toBeInTheDocument()
     expect(within(first).getByText('0.000')).toBeInTheDocument()
+    expect(within(table).getByText('Unavailable')).toBeInTheDocument()
     expect(screen.getByText(/26 supplied sample rows from 33,755/)).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Next sample page' }))
     expect(within(table).getAllByRole('row')).toHaveLength(2)
     expect(within(table).getByText('E0025')).toBeInTheDocument()
     expect(screen.getByRole('button', { name: 'Next sample page' })).toBeDisabled()
   })
+  it('renders unavailable evening isolation separately from a measured zero', () => {
+    const section = { ...base, section_id: 'b2_operating_hours' }
+    const { rerender } = render(<OperatingHours section={{
+      ...section, stats: { n_evening_isolated: null, pct_evening_isolated: null },
+    }} />)
+    const share = () => screen.getByRole('heading', { name: 'Share of areas evening-isolated' }).closest('section')!
+    expect(within(share()).getByText('Unavailable')).toBeInTheDocument()
+    rerender(<OperatingHours section={{
+      ...section, stats: { n_evening_isolated: 0, pct_evening_isolated: 0 },
+    }} />)
+    expect(within(share()).getByText('0.0%')).toBeInTheDocument()
+  })
+
 })

@@ -8,6 +8,8 @@ from __future__ import annotations
 import json
 from datetime import datetime, timezone
 from pathlib import Path
+
+from aequitas.analytics.appraisal import load_schemes
 from zipfile import ZipFile
 
 import numpy as np
@@ -17,6 +19,7 @@ from loguru import logger
 from aequitas.analytics.score import compute_score
 from aequitas.core.config import PipelineConfig
 from aequitas.core.datastore import data_dir
+from aequitas.core.timing import StageTimer, run_timings
 from aequitas.france.constants import (
     DENSITY_NOTE,
     MAINLAND_DEPS,
@@ -264,31 +267,43 @@ def _rebuild_from_processed(cfg: PipelineConfig, dest: Path) -> Path | None:
         "n_with_index": str(n_with),
         "n_without_index": str(len(bus) - n_with),
     }
+    for extra in extras_by_mode.values():
+        extra["bus_appraisals"] = load_schemes(cfg.processed_dir, "france")
     return build_france_warehouse(areas_by_mode, dest, extras_by_mode=extras_by_mode, vintages=vintages, stops_by_mode=None)
 
 
+_C = "france"
+
+
 def run_france_pack(cfg: PipelineConfig | None = None, *, skip_download: bool = False) -> Path:
+    with run_timings(_C):
+        return _run_france_pack(cfg, skip_download=skip_download)
+
+
+def _run_france_pack(cfg: PipelineConfig | None = None, *, skip_download: bool = False) -> Path:
     cfg = cfg or PipelineConfig()
     raw = cfg.raw_dir
     dest = france_warehouse_path(cfg.project_root)
     nap_limit = None  # full harvest; set via env if needed
 
     if skip_download:
-        rebuilt = _rebuild_from_processed(cfg, dest)
+        with StageTimer(_C, "rebuild_from_processed"):
+            rebuilt = _rebuild_from_processed(cfg, dest)
         if rebuilt is not None:
             return rebuilt
 
     if not skip_download:
-        download_fedi_iris(raw)
-        download_insee_density(raw)
-        download_insee_iris_pop(raw)
-        download_filosofi_iris(raw)
-        download_iris_wfs(raw)
-        download_region_geojson(
-            raw,
-            public_boundaries=cfg.project_root / "frontend" / "public" / "boundaries" / "france_regions.geojson",
-        )
-        download_nap_gtfs(raw, limit=nap_limit)
+        with StageTimer(_C, "download"):
+            download_fedi_iris(raw)
+            download_insee_density(raw)
+            download_insee_iris_pop(raw)
+            download_filosofi_iris(raw)
+            download_iris_wfs(raw)
+            download_region_geojson(
+                raw,
+                public_boundaries=cfg.project_root / "frontend" / "public" / "boundaries" / "france_regions.geojson",
+            )
+            download_nap_gtfs(raw, limit=nap_limit)
 
     fedi_path = raw / "france" / "EDI2021_IRIS_FM.xlsx"
     # also accept data/france/raw copy
@@ -299,6 +314,7 @@ def run_france_pack(cfg: PipelineConfig | None = None, *, skip_download: bool = 
 
         shutil.copy2(alt_fedi, fedi_path)
 
+    t_geo = StageTimer(_C, "load_geography_population_deprivation").start()
     iris_cent = raw / "france" / "iris_centroids.parquet"
     areas = pd.read_parquet(iris_cent)
     areas["iris_code"] = areas["iris_code"].map(iris_text)
@@ -341,6 +357,8 @@ def run_france_pack(cfg: PipelineConfig | None = None, *, skip_download: bool = 
         areas["fedi_decile"] = fedi_decile_from_score(areas["fedi_score"])
     else:
         areas["fedi_decile"] = np.nan
+    t_geo.rows_out = len(areas)
+    t_geo.stop()
 
     gtfs_dir = raw / "france" / "nap_gtfs"
     modes = ("bus", "all")
@@ -350,13 +368,20 @@ def run_france_pack(cfg: PipelineConfig | None = None, *, skip_download: bool = 
     missing_by_mode: dict[str, list[str]] = {}
     for mode in modes:
         logger.info("Building FR areas for mode={}", mode)
-        stops, stop_times, _merge_meta = merge_nap_feeds(gtfs_dir, mode=mode)
-        built = build_fr_areas(areas=areas, stops=stops, stop_times=stop_times)
-        write_processed(built, cfg.processed_dir, mode=mode)
-        extras = load_nap_network(gtfs_dir, mode=mode)
-        extras["missing_deps"] = _missing_deps(stops, built)
+        with StageTimer(_C, f"load_gtfs[{mode}]") as t:
+            stops, stop_times, _merge_meta = merge_nap_feeds(gtfs_dir, mode=mode)
+            t.rows_out = len(stop_times)
+        with StageTimer(_C, f"build_areas[{mode}]", rows_in=len(areas)) as t:
+            built = build_fr_areas(areas=areas, stops=stops, stop_times=stop_times)
+            t.rows_out = len(built)
+        with StageTimer(_C, f"write_processed[{mode}]", rows_in=len(built)):
+            write_processed(built, cfg.processed_dir, mode=mode)
+        with StageTimer(_C, f"network[{mode}]"):
+            extras = load_nap_network(gtfs_dir, mode=mode)
+            extras["missing_deps"] = _missing_deps(stops, built)
         missing_by_mode[mode] = extras["missing_deps"]
         areas_by_mode[mode] = built
+        extras["bus_appraisals"] = load_schemes(cfg.processed_dir, "france")
         extras_by_mode[mode] = extras
         stops_by_mode[mode] = stops
 
@@ -417,11 +442,12 @@ def run_france_pack(cfg: PipelineConfig | None = None, *, skip_download: bool = 
             "density": DENSITY_NOTE,
         },
     )
-    written = build_france_warehouse(
-        areas_by_mode,
-        dest,
-        extras_by_mode=extras_by_mode,
-        vintages=vintages,
-        stops_by_mode=stops_by_mode,
-    )
+    with StageTimer(_C, "warehouse", rows_in=n):
+        written = build_france_warehouse(
+            areas_by_mode,
+            dest,
+            extras_by_mode=extras_by_mode,
+            vintages=vintages,
+            stops_by_mode=stops_by_mode,
+        )
     return written

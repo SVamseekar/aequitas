@@ -1,3 +1,4 @@
+import { finiteObservation } from '@/lib/serviceData'
 import { lazy, Suspense, useMemo } from "react"
 import { useSearchParams } from 'react-router'
 import { useFilters, useTimeSeries } from "@/api/hooks"
@@ -45,8 +46,9 @@ export default function TimePage() {
   const deltaUnit = unit === '%' ? ' pp' : ' points'
   const exportObservations = () => downloadCsv('aequitas-network-observations.csv', ['country', 'region', 'area', 'metric', 'network_date', 'value', 'areas', 'current'], points.map(point => [country, region, urbanRural, metric, point.as_of, point.value, point.n_areas, point.current ? 'true' : 'false']))
   const latest = points.at(-1)
+  const unavailable = metric === 'mean_sqi' || metric === 'evening_isolated_pct' ? 'Unavailable' : '—'
   const compare = useMemo(() => {
-    const numbered = points.filter((p) => typeof p.value === "number")
+    const numbered = points.filter((p) => finiteObservation(p.value))
     if (numbered.length < 2) return null
     const a = numbered[0]
     const b = numbered[numbered.length - 1]
@@ -141,7 +143,7 @@ export default function TimePage() {
           </section>
           <aside className='app-panel'>
             <h2>Latest value</h2><p>{latest?.as_of ?? 'No dated observation'}</p>
-            <p className='app-score-number'>{latest?.value == null ? '—' : latest.value.toFixed(digits)}<span>{unit}</span></p>
+            <p className='app-score-number'>{finiteObservation(latest?.value) ? <>{latest.value.toFixed(digits)}<span>{unit}</span></> : unavailable}</p>
           {compare ? (
             <p className="text-sm mt-4" data-testid="time-delta">
               Δ from {compare.from}: {compare.delta > 0 ? "+" : ""}
@@ -149,7 +151,7 @@ export default function TimePage() {
             </p>
           ) : null}
           <h3 className='mt-6 mb-3'>Registered observations</h3>
-          <dl>{points.map(point => <div key={point.pack_id} className='flex justify-between gap-4 py-3 border-t border-border text-sm'><dt>{point.as_of}{point.current ? ' (current)' : ''}</dt><dd>{point.value == null ? '—' : `${point.value.toFixed(digits)}${unit}`}</dd></div>)}</dl>
+          <dl>{points.map(point => <div key={point.pack_id} className='flex justify-between gap-4 py-3 border-t border-border text-sm'><dt>{point.as_of}{point.current ? ' (current)' : ''}</dt><dd>{finiteObservation(point.value) ? `${point.value.toFixed(digits)}${unit}` : unavailable}</dd></div>)}</dl>
           <p className='mt-5'>{metric === 'pct_400m' ? coveragePresentation(country).definition : metric === 'evening_isolated_pct' ? 'Share of areas with no service after 19:00 on a typical weekday.' : metric === 'mean_sqi' ? 'Mean scheduled service quality index.' : 'Composite in-country score; missing components are dropped and weights renormalised.'}</p>
           </aside></div>
         </>

@@ -3,7 +3,7 @@ from pydantic import BaseModel, Field
 
 
 class HeadlineStat(BaseModel):
-    value: float
+    value: float | None
     label: str
     severity: str  # "high", "medium", "low"
 
@@ -46,7 +46,7 @@ class LsoaResponse(BaseModel):
 
 class ProvenanceResponse(BaseModel):
     metric_id: str
-    value: float
+    value: float | None
     formula: str
     inputs: dict
     source_files: list[str]

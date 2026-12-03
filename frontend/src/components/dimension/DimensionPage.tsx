@@ -221,7 +221,7 @@ function DimensionPageContent() {
         : selected && country === 'england' && ['d6_transport_poverty','g2_anomalies'].includes(selected.section_id) ? <CorrelationGroups section={selected} />
         : selected?.section_id==='d7_deprivation_urban_rural'&&country==='england'?<CorrelationRural section={selected} />
         : selected?.section_id === 'g5_scenario_model' && country === 'england' ? <ScenarioModel section={selected} />
-        : selected && country === 'england' && apiDimensionId === 'economic' ? <EconomicEvidence section={selected} />
+        : selected && apiDimensionId === 'economic' && (country === 'england' || ['j1_economic_value','j2_bcr'].includes(selected.section_id)) ? <EconomicEvidence section={selected} />
         : selected && country === 'england' && apiDimensionId === 'bus_services_act' ? <PolicyEvidence section={selected} sections={unique} />
         : selected && country==='england' && (apiDimensionId==='equity'||selected.section_id==='a4_coverage_equity') ? <EquityEvidence section={selected} />
         : selected ? <SectionCard key={selected.section_id} section={selected} featured />

@@ -14,6 +14,15 @@ describe('reference equity composition',()=>{
   expect(screen.queryByText('Guaranteed policy effects')).toBeNull()
   expect(within(screen.getByRole('region',{name:'Key points'})).getAllByText('0.0000')).toHaveLength(2)
  })
+ it('shows the signed CI, exact Palma definition and an unavailable ratio',()=>{
+  render(<MemoryRouter><EquityEvidence section={{...source,stats:{...source.stats,palma:null,concentration_index:-0.25}}} /></MemoryRouter>)
+  const palma=screen.getByRole('heading',{name:'Palma ratio'}).parentElement!
+  expect(palma).toHaveTextContent('Unavailable')
+  expect(palma).toHaveTextContent('Service share of the least-deprived 10% divided by the service share of the most-deprived 40%.')
+  const ci=screen.getByRole('heading',{name:'Concentration index'}).parentElement!
+  expect(ci).toHaveTextContent('-0.2500')
+  expect(ci).toHaveTextContent('Negative values indicate concentration among more deprived people.')
+ })
  it('keeps suppressed observations unavailable',()=>{
   render(<MemoryRouter><EquityEvidence section={{...source,suppressed:true}} /></MemoryRouter>)
   expect(screen.getByText('Not available for this filter')).toBeVisible()

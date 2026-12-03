@@ -12,7 +12,7 @@ import pandas as pd
 import requests
 from loguru import logger
 
-from aequitas.ingestion.download import _stream_to
+from aequitas.ingestion.download import _stream_to, refresh_gtfs_zip
 from aequitas.netherlands.constants import (
     KERNCIJFERS_TABLE,
     KERNCIJFERS_TYPED,
@@ -36,26 +36,23 @@ def ovapi_gtfs_path(raw_dir: Path) -> Path | None:
     return None
 
 
-def download_ovapi_gtfs(raw_dir: Path) -> Path:
-    dest_dir = raw_dir / "ovapi"
-    dest_dir.mkdir(parents=True, exist_ok=True)
-    dest = dest_dir / "gtfs-nl.zip"
-    if dest.exists() and dest.stat().st_size > 1_000_000 and zipfile.is_zipfile(dest):
-        logger.info("OVapi GTFS already present ({:.1f} MB)", dest.stat().st_size / 1e6)
-        return dest
-    last: Exception | None = None
-    for url in (OVAPI_GTFS_URL, OVAPI_GTFS_URL_ALT):
-        try:
-            _stream_to(url, dest)
-            if dest.stat().st_size < 1_000_000 or not zipfile.is_zipfile(dest):
-                raise RuntimeError(f"OVapi zip looks empty: {dest}")
-            dest.with_suffix(".zip.url.txt").write_text(url + "\n", encoding="utf-8")
-            logger.info("Saved {} from {} ({:.1f} MB)", dest.name, url, dest.stat().st_size / 1e6)
-            return dest
-        except Exception as exc:  # noqa: BLE001
-            last = exc
-            logger.warning("OVapi download failed ({}): {}", url, exc)
-    raise RuntimeError(f"OVapi GTFS download failed: {last}")
+def download_ovapi_gtfs(raw_dir: Path, *, refresh: bool = True, stamp: str | None = None) -> Path:
+    """Fetch OVapi gtfs-nl.zip; latest unless refresh=False."""
+    dest = raw_dir / "ovapi" / "gtfs-nl.zip"
+    try:
+        res = refresh_gtfs_zip(
+            (OVAPI_GTFS_URL, OVAPI_GTFS_URL_ALT),
+            dest,
+            raw_dir=raw_dir,
+            source="ovapi",
+            stamp=stamp,
+            refresh=refresh,
+            min_bytes=1_000_000,
+        )
+    except RuntimeError as exc:
+        raise RuntimeError(f"OVapi GTFS download failed: {exc}") from exc
+    dest.with_suffix(".zip.url.txt").write_text(res.url + "\n", encoding="utf-8")
+    return res.path
 
 
 def _odata_pages(url: str, dest_parquet: Path) -> Path:

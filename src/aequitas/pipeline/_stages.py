@@ -31,6 +31,10 @@ class StageReport:
             f"Stage '{self.stage}' complete in {self.duration_s:.1f}s — "
             f"{self.checks_passed} checks PASS, status: {status}"
         )
+        # Feed the per-run timing JSON when one is active (cli `run`).
+        from aequitas.core.timing import record_stage
+
+        record_stage("england", self.stage, self.duration_s, source="stage_report", ok=self.checks_failed == 0)
 
 
 def run_ingestion(cfg: PipelineConfig | None = None) -> StageReport:

@@ -1,0 +1,1036 @@
+"""France governance, economics and policy-scenario stats (FR-5).
+
+Sections: a7_investment_gap, g5_scenario_model, j1_economic_value, j2_bcr, j3_carbon,
+bsa1_franchising_readiness, bsa3_tier_distribution, ps1..ps5.
+
+Pure functions over DataFrames; the FR-6 integration wires them into sections.py /
+warehouse.py. Stats dicts mirror the England builders so the same templates and
+charts render (``warehouse/stats_builders/{economic,policy_scenario,misc,ranking}.py``).
+
+Input contract (``areas``: one row per IRIS, already filtered to the active
+région / INSEE density cut; ``national_areas``: unfiltered metropolitan France):
+    iris_code, population, fedi_decile (1 = most deprived, NaN = no F-EDI),
+    trips_per_capita (NAP weekday departures per capita), within_400m (bool),
+    evening_isolated (bool), density (INSEE grille 1-7), urban_rural,
+    elderly_share (% aged 65+), aom_id, region.
+``aom_df``: aom_id, forme_juridique, optional aom_name, vm_taux, region, is_idfm.
+
+Hard rules enforced here:
+* null is never 0: a missing input gives ``None`` plus a reason in ``unavailable``.
+* j1 and j2 use the same scoped frequency-restoration appraisal as ps1.
+* Official values (Quinet value of carbon, DGITM value of time, ADEME factors,
+  Cerema unit costs) must carry source URL + year, else ``PolicyParameters``
+  raises. There are no defaults for value of time or ADEME factors: they are
+  ``None`` (unavailable) until the caller loads them from the official source.
+* In-country only; no England constant (DESNZ, TAG, GBP) is used.
+"""
+
+from __future__ import annotations
+
+import math
+import re
+import unicodedata
+from dataclasses import dataclass, field
+from typing import Any, Mapping
+
+import numpy as np
+import pandas as pd
+
+from aequitas.france.policy_sources import (
+    ADEME_BASE_CARBONE_PAGE,
+    CEREMA_AOM_LICENCE,
+    CEREMA_AOM_URL,
+    CEREMA_AOM_YEAR,
+    QUINET_VAC_URL,
+)
+from aequitas.intelligence import chart_data_builder
+from aequitas.analytics.appraisal import Scheme
+from aequitas.warehouse.stats_builders.economic import build_economic_stats, scenario_fields
+from aequitas.warehouse.stats_builders.ranking import build_ranking_stats
+
+# --------------------------------------------------------------------------- constants
+
+# Value of carbon recorded in docs/parity/FR_packages.md (France Stratégie / Quinet 2025,
+# EUR 256 per tCO2e in 2023 euros). Re-verify at QUINET_VAC_URL before publication.
+QUINET_VAC_EUR_PER_TCO2E = 256.0
+QUINET_VAC_PRICE_YEAR = 2023
+QUINET_VAC_YEAR = 2025
+
+MIN_AREAS_DEFAULT = 30
+SCENARIO_IDS = ("ps1", "ps2", "ps3", "ps4")
+
+SECTION_TITLES: dict[str, str] = {
+    "a7_investment_gap": "Investment to reach national median service",
+    "g5_scenario_model": "Scenario modelling",
+    "j1_economic_value": "Economic value per région",
+    "j2_bcr": "BCR for coverage gaps",
+    "j3_carbon": "Carbon reduction from modal shift",
+    "bsa1_franchising_readiness": "AOM governance readiness",
+    "bsa3_tier_distribution": "AOM governance tier distribution",
+    "ps1_freq_restoration": "Frequency restoration",
+    "ps2_evening_extension": "Evening extension",
+    "ps3_drt_rural": "Rural demand-responsive transport",
+    "ps4_franchise": "Combined AOM package",
+    "ps5_scenario_comparison": "Scenario comparison",
+}
+
+TIER_LABELS: dict[int, str] = {
+    1: "Tier 1 — Métropoles / IDFM / communautés urbaines",
+    2: "Tier 2 — Communautés d'agglomération",
+    3: "Tier 3 — Communautés de communes / Régions / syndicats",
+}
+
+_SCENARIO_META: dict[str, dict[str, str]] = {
+    "ps1": {
+        "section": "ps1_freq_restoration",
+        "name": "Frequency restoration (F-EDI decile 1)",
+        "scope": "IRIS in F-EDI decile 1 (most deprived)",
+        "confidence": "medium",
+    },
+    "ps2": {
+        "section": "ps2_evening_extension",
+        "name": "Evening extension (after 19:00)",
+        "scope": "IRIS with no departure from 19:00",
+        "confidence": "medium",
+    },
+    "ps3": {
+        "section": "ps3_drt_rural",
+        "name": "Rural demand-responsive transport (TAD)",
+        "scope": "Rural IRIS (INSEE density 5-7) above the national 65+ upper-quartile share",
+        "confidence": "low",
+    },
+    "ps4": {
+        "section": "ps4_franchise",
+        "name": "Combined AOM package (top-5 underserved AOMs, excl. IDFM)",
+        "scope": "IRIS in the five AOMs with the largest service deficit, Île-de-France Mobilités excluded",
+        "confidence": "low",
+    },
+}
+
+_SOURCES: dict[str, dict[str, Any]] = {
+    "quinet_vac": {
+        "name": "France Stratégie — La valeur de l'action pour le climat (Quinet)",
+        "url": QUINET_VAC_URL,
+        "year": QUINET_VAC_YEAR,
+        "price_year": QUINET_VAC_PRICE_YEAR,
+        "unit": "EUR per tCO2e",
+    },
+    "cerema_aom": {
+        "name": "Cerema — Base nationale des AOM",
+        "url": CEREMA_AOM_URL,
+        "year": CEREMA_AOM_YEAR,
+        "licence": CEREMA_AOM_LICENCE,
+    },
+    "fedi": {
+        "name": "Inserm — F-EDI (European Deprivation Index), France métropolitaine",
+        "url": "https://www.data.gouv.fr/datasets/indice-de-defavorisation-sociale-edi-european-deprivation-index-pour-la-france-metropolitaine-version-2021",
+        "year": 2021,
+    },
+    "insee_population": {
+        "name": "INSEE — Recensement, population principale par IRIS",
+        "url": "https://catalogue-donnees.insee.fr/fr/catalogue/donnees/DS_RP_POPULATION_PRINC_IRIS",
+        "year": 2023,
+    },
+    "nap": {
+        "name": "transport.data.gouv.fr — Point d'accès national (GTFS)",
+        "url": "https://transport.data.gouv.fr/api/datasets",
+        "year": 2026,
+    },
+}
+
+
+# --------------------------------------------------------------------------- parameters
+
+
+@dataclass(frozen=True)
+class PolicyParameters:
+    """Official values (with citation) and explicit modelling assumptions.
+
+    Official values need ``*_source_url`` and ``*_year`` or construction raises.
+    ``None`` means unavailable: the dependent output becomes ``None`` plus a reason.
+    """
+
+    # Value of carbon (Quinet). Defaults recorded in docs/parity/FR_packages.md.
+    vac_eur_per_tco2e: float | None = QUINET_VAC_EUR_PER_TCO2E
+    vac_price_year: int | None = QUINET_VAC_PRICE_YEAR
+    vac_year: int | None = QUINET_VAC_YEAR
+    vac_source_url: str | None = QUINET_VAC_URL
+    # DGITM / France Stratégie value of time. No default.
+    vot_eur_per_hour: float | None = None
+    vot_price_year: int | None = None
+    vot_year: int | None = None
+    vot_source_url: str | None = None
+    # ADEME Base Carbone factors, gCO2e per passenger-km. No default.
+    bus_gco2e_per_pkm: float | None = None
+    car_gco2e_per_pkm: float | None = None
+    ademe_year: int | None = None
+    ademe_source_url: str | None = ADEME_BASE_CARBONE_PAGE
+    # Official operating cost per additional trip (EUR). No default.
+    cost_per_trip_eur: float | None = None
+    cost_price_year: int | None = None
+    cost_year: int | None = None
+    cost_source_url: str | None = None
+    # Modelling assumptions (not official statistics; caller states them).
+    uplift_pct: float | None = None
+    uplift_pct_by_scenario: Mapping[str, float] = field(default_factory=dict)
+    frequency_elasticity: float | None = None
+    modal_shift_fraction: float | None = None
+    avg_trip_km: float | None = None
+    avg_trip_duration_h: float | None = None
+    baseline_annual_trips_per_capita: float | None = None
+
+    def __post_init__(self) -> None:
+        def need(value: Any, label: str, *cites: Any) -> None:
+            if value is not None and any(c is None or c == "" for c in cites):
+                raise ValueError(f"{label} needs source URL and year (official values are cited)")
+
+        need(self.vac_eur_per_tco2e, "value of carbon", self.vac_source_url, self.vac_year, self.vac_price_year)
+        need(
+            self.vot_eur_per_hour, "value of time",
+            self.vot_source_url, self.vot_year, self.vot_price_year,
+        )
+        need(
+            self.bus_gco2e_per_pkm if self.bus_gco2e_per_pkm is not None else self.car_gco2e_per_pkm,
+            "ADEME factor", self.ademe_source_url, self.ademe_year,
+        )
+        need(
+            self.cost_per_trip_eur, "cost per trip",
+            self.cost_source_url, self.cost_year, self.cost_price_year,
+        )
+
+    def uplift_for(self, scenario_id: str | None) -> float | None:
+        if scenario_id is not None and scenario_id in self.uplift_pct_by_scenario:
+            return float(self.uplift_pct_by_scenario[scenario_id])
+        return self.uplift_pct
+
+    def assumptions(self) -> dict[str, Any]:
+        return {
+            "uplift_pct": self.uplift_pct,
+            "uplift_pct_by_scenario": dict(self.uplift_pct_by_scenario),
+            "frequency_elasticity": self.frequency_elasticity,
+            "modal_shift_fraction": self.modal_shift_fraction,
+            "avg_trip_km": self.avg_trip_km,
+            "avg_trip_duration_h": self.avg_trip_duration_h,
+            "baseline_annual_trips_per_capita": self.baseline_annual_trips_per_capita,
+        }
+
+
+def _official_sources(params: PolicyParameters, *used: str) -> list[dict[str, Any]]:
+    """Provenance list (URL + year) for the official sources a stats dict relied on."""
+    out: list[dict[str, Any]] = []
+    for key in used:
+        if key == "quinet_vac":
+            if params.vac_eur_per_tco2e is not None:
+                out.append(
+                    {**_SOURCES[key], "url": params.vac_source_url, "year": params.vac_year,
+                     "price_year": params.vac_price_year}
+                )
+        elif key == "ademe":
+            if params.bus_gco2e_per_pkm is not None and params.car_gco2e_per_pkm is not None:
+                out.append(
+                    {"name": "ADEME — Base Carbone®", "url": params.ademe_source_url,
+                     "year": params.ademe_year, "unit": "gCO2e per passenger-km"}
+                )
+        elif key == "dgitm_vot":
+            if params.vot_eur_per_hour is not None:
+                out.append(
+                    {"name": "DGITM / France Stratégie — value of time", "url": params.vot_source_url,
+                     "year": params.vot_year, "price_year": params.vot_price_year, "unit": "EUR per hour"}
+                )
+        elif key == "cost_per_trip":
+            if params.cost_per_trip_eur is not None:
+                out.append(
+                    {"name": "Operating cost per trip (official)", "url": params.cost_source_url,
+                     "year": params.cost_year, "price_year": params.cost_price_year, "unit": "EUR per trip"}
+                )
+        else:
+            out.append(dict(_SOURCES[key]))
+    return out
+
+
+# --------------------------------------------------------------------------- helpers
+
+
+def _num(series: pd.Series) -> pd.Series:
+    return pd.to_numeric(series, errors="coerce")
+
+
+def _fold(text: Any) -> str:
+    if text is None or (isinstance(text, float) and math.isnan(text)):
+        return ""
+    s = unicodedata.normalize("NFKD", str(text))
+    s = "".join(c for c in s if not unicodedata.combining(c))
+    return re.sub(r"[^a-z0-9]+", " ", s.lower()).strip()
+
+
+def _population(df: pd.DataFrame) -> float | None:
+    """Sum of population; ``None`` when the column is absent, 0.0 for an empty scope."""
+    if "population" not in df.columns:
+        return None
+    return float(_num(df["population"]).sum())
+
+
+def _int_or_none(value: float | None) -> int | None:
+    return None if value is None else int(round(value))
+
+
+def _need(areas: pd.DataFrame, *cols: str) -> str | None:
+    missing = [c for c in cols if c not in areas.columns]
+    return f"missing column(s): {', '.join(missing)}" if missing else None
+
+
+# --------------------------------------------------------------------------- modal shift / money
+
+
+def modal_shift_effects(
+    population: float | None, params: PolicyParameters, scenario_id: str | None = None
+) -> tuple[dict[str, float | None], dict[str, str]]:
+    """Demand, CO2 and money effects for ``population`` residents.
+
+    Formulas (each output is ``None`` + reason when any input is missing):
+        new_trips        = population * baseline_trips_pc * elasticity * uplift
+        modal_shift      = new_trips * modal_shift_fraction
+        co2_t            = modal_shift * avg_trip_km * (car_g - bus_g) / 1e6
+        co2_value_eur    = co2_t * Quinet value of carbon
+        time_benefit_eur = new_trips * avg_trip_duration_h * value_of_time
+        annual_cost_eur  = new_trips * official cost per trip
+    """
+    out: dict[str, float | None] = {
+        k: None
+        for k in (
+            "annual_additional_trips", "modal_shift_trips", "vkm_avoided", "co2_saved_tonnes",
+            "co2_value_eur", "time_benefit_eur", "annual_cost_eur",
+        )
+    }
+    why: dict[str, str] = {}
+
+    def lacking(**inputs: Any) -> str | None:
+        miss = [k for k, v in inputs.items() if v is None]
+        return f"missing input(s): {', '.join(miss)}" if miss else None
+
+    uplift = params.uplift_for(scenario_id)
+    r = lacking(
+        population=population,
+        baseline_annual_trips_per_capita=params.baseline_annual_trips_per_capita,
+        frequency_elasticity=params.frequency_elasticity,
+        uplift_pct=uplift,
+    )
+    if r:
+        why["annual_additional_trips"] = r
+    else:
+        out["annual_additional_trips"] = (
+            float(population) * params.baseline_annual_trips_per_capita
+            * params.frequency_elasticity * uplift
+        )
+    new_trips = out["annual_additional_trips"]
+
+    r = (
+        "depends on annual_additional_trips" if new_trips is None
+        else lacking(modal_shift_fraction=params.modal_shift_fraction)
+    )
+    if r:
+        why["modal_shift_trips"] = r
+    else:
+        out["modal_shift_trips"] = new_trips * params.modal_shift_fraction
+    shift = out["modal_shift_trips"]
+
+    r = (
+        "depends on modal_shift_trips" if shift is None
+        else lacking(avg_trip_km=params.avg_trip_km)
+    )
+    if r:
+        why["vkm_avoided"] = r
+    else:
+        out["vkm_avoided"] = shift * params.avg_trip_km
+    vkm = out["vkm_avoided"]
+
+    r = (
+        "depends on vkm_avoided" if vkm is None
+        else lacking(bus_gco2e_per_pkm=params.bus_gco2e_per_pkm, car_gco2e_per_pkm=params.car_gco2e_per_pkm)
+    )
+    if r:
+        why["co2_saved_tonnes"] = r
+    else:
+        out["co2_saved_tonnes"] = vkm * (params.car_gco2e_per_pkm - params.bus_gco2e_per_pkm) / 1e6
+    co2 = out["co2_saved_tonnes"]
+
+    r = (
+        "depends on co2_saved_tonnes" if co2 is None
+        else lacking(vac_eur_per_tco2e=params.vac_eur_per_tco2e)
+    )
+    if r:
+        why["co2_value_eur"] = r
+    else:
+        out["co2_value_eur"] = co2 * params.vac_eur_per_tco2e
+
+    why["time_benefit_eur"] = "A trip duration does not measure a travel-time saving."
+
+    r = (
+        "depends on annual_additional_trips" if new_trips is None
+        else lacking(cost_per_trip_eur=params.cost_per_trip_eur)
+    )
+    if r:
+        why["annual_cost_eur"] = r
+    else:
+        out["annual_cost_eur"] = new_trips * params.cost_per_trip_eur
+    return out, why
+
+
+# --------------------------------------------------------------------------- scenario scopes
+
+
+def elderly_q3_threshold(national_areas: pd.DataFrame) -> float | None:
+    """75th percentile of ``elderly_share`` over national IRIS (NaN excluded); freeze it once."""
+    if "elderly_share" not in national_areas.columns:
+        return None
+    vals = _num(national_areas["elderly_share"]).dropna()
+    return float(np.percentile(vals, 75)) if len(vals) else None
+
+
+def ps1_scope(areas: pd.DataFrame) -> tuple[pd.DataFrame | None, str | None]:
+    """IRIS with ``fedi_decile == 1``. IRIS without F-EDI are out of scope (never imputed)."""
+    miss = _need(areas, "fedi_decile")
+    if miss:
+        return None, miss
+    return areas[_num(areas["fedi_decile"]) == 1], None
+
+
+def ps2_scope(areas: pd.DataFrame) -> tuple[pd.DataFrame | None, str | None]:
+    """IRIS with ``evening_isolated`` True (no departure from 19:00). Null flag is out of scope."""
+    miss = _need(areas, "evening_isolated")
+    if miss:
+        return None, miss
+    return areas[areas["evening_isolated"].eq(True)], None
+
+
+def ps3_scope(
+    areas: pd.DataFrame, elderly_threshold: float | None
+) -> tuple[pd.DataFrame | None, str | None]:
+    """Rural IRIS (INSEE density 5-7, else ``urban_rural == 'rural'``) with 65+ share above threshold."""
+    if elderly_threshold is None:
+        return None, "elderly threshold unavailable (no elderly_share on national IRIS)"
+    miss = _need(areas, "elderly_share")
+    if miss:
+        return None, miss
+    if "density" in areas.columns:
+        dens = _num(areas["density"])
+        rural = (dens >= 5) & (dens <= 7)
+    elif "urban_rural" in areas.columns:
+        rural = areas["urban_rural"].astype(str).eq("rural")
+    else:
+        return None, "missing column(s): density or urban_rural"
+    return areas[rural & (_num(areas["elderly_share"]) > elderly_threshold)], None
+
+
+def _is_idfm(row: Mapping[str, Any]) -> bool:
+    flag = row.get("is_idfm")
+    if flag is not None and not (isinstance(flag, float) and math.isnan(flag)) and bool(flag):
+        return True
+    name = _fold(row.get("aom_name"))
+    return "ile de france mobilites" in name or "idfm" in name
+
+
+def aom_service_deficit(areas: pd.DataFrame, national_median_tpc: float) -> pd.DataFrame:
+    """Per-AOM service deficit: sum(population * max(0, national_median - trips_per_capita)).
+
+    Rows lacking population or trips_per_capita are skipped, never zero-filled.
+    Columns: aom_id, population, deficit_trips, n_iris.
+    """
+    cols = ["aom_id", "population", "deficit_trips", "n_iris"]
+    if _need(areas, "aom_id", "population", "trips_per_capita"):
+        return pd.DataFrame(columns=cols)
+    work = areas[["aom_id", "population", "trips_per_capita"]].copy()
+    work["population"] = _num(work["population"])
+    work["trips_per_capita"] = _num(work["trips_per_capita"])
+    work = work.dropna(subset=["aom_id", "population", "trips_per_capita"])
+    work["deficit_trips"] = work["population"] * (national_median_tpc - work["trips_per_capita"]).clip(lower=0)
+    grouped = work.groupby("aom_id").agg(
+        population=("population", "sum"), deficit_trips=("deficit_trips", "sum"), n_iris=("population", "size")
+    )
+    return grouped.reset_index()[cols]
+
+
+def top_underserved_aoms(
+    national_areas: pd.DataFrame,
+    aom_df: pd.DataFrame | None,
+    *,
+    n: int = 5,
+    national_median_tpc: float | None = None,
+) -> tuple[pd.DataFrame | None, str | None]:
+    """Top-``n`` AOMs by service deficit, Île-de-France Mobilités excluded.
+
+    AOMs with zero deficit are not "underserved" and are dropped (so fewer than
+    ``n`` rows can come back). Ties break on ``aom_id``.
+    """
+    if aom_df is None or "aom_id" not in aom_df.columns:
+        return None, "AOM table unavailable: cannot identify and exclude Île-de-France Mobilités"
+    if _need(national_areas, "aom_id", "population", "trips_per_capita"):
+        return None, _need(national_areas, "aom_id", "population", "trips_per_capita")
+    if national_median_tpc is None:
+        tpc = _num(national_areas["trips_per_capita"]).dropna()
+        if tpc.empty:
+            return None, "no trips_per_capita values"
+        national_median_tpc = float(tpc.median())
+    deficits = aom_service_deficit(national_areas, national_median_tpc)
+    idfm_ids = {str(r["aom_id"]) for r in aom_df.to_dict("records") if _is_idfm(r)}
+    deficits = deficits[~deficits["aom_id"].astype(str).isin(idfm_ids)]
+    deficits = deficits[deficits["deficit_trips"] > 0]
+    deficits = deficits.sort_values(["deficit_trips", "aom_id"], ascending=[False, True]).head(n)
+    return deficits.reset_index(drop=True), None
+
+
+# --------------------------------------------------------------------------- scenarios
+
+
+def build_scenario(
+    scenario_id: str,
+    scope: pd.DataFrame | None,
+    reason: str | None,
+    params: PolicyParameters,
+) -> dict[str, Any]:
+    """One scenario dict in the England ``_row_to_scenario`` shape (+ ``unavailable`` reasons).
+
+    ``population_affected`` is ``None`` when the scope could not be built (reason in
+    ``unavailable``); an empty but valid scope gives 0.
+    """
+    meta = _SCENARIO_META[scenario_id]
+    pop = _population(scope) if scope is not None else None
+    effects, why = modal_shift_effects(pop, params, scenario_id)
+    unavailable: dict[str, str] = {}
+    if pop is None:
+        unavailable["population_affected"] = reason or "scope unavailable"
+    unavailable.update(why)
+    cost_eur = effects["annual_cost_eur"]
+    return {
+        "id": scenario_id,
+        "name": meta["name"],
+        "scope": meta["scope"],
+        "population_affected": _int_or_none(pop),
+        "n_iris": None if scope is None else int(len(scope)),
+        "annual_additional_trips": _int_or_none(effects["annual_additional_trips"]),
+        "estimated_annual_cost_m": None if cost_eur is None else cost_eur / 1e6,
+        "co2_saving_t_yr": effects["co2_saved_tonnes"],
+        "co2_value_eur": effects["co2_value_eur"],
+        "time_benefit_eur": effects["time_benefit_eur"],
+        "confidence": meta["confidence"],
+        "currency": "EUR",
+        "unavailable": unavailable,
+    }
+
+
+def _scenario_stats(scenario: dict[str, Any], params: PolicyParameters) -> dict[str, Any]:
+    return {
+        "scenario": scenario,
+        "appraisal": scenario.get("appraisal"),
+        "insufficient_data": scenario["population_affected"] is None,
+        "currency": "EUR",
+        "price_year": params.cost_price_year if scenario["estimated_annual_cost_m"] is not None else None,
+        "assumptions": params.assumptions(),
+        "provenance": _official_sources(
+            params, "fedi", "insee_population", "nap", "quinet_vac", "ademe", "dgitm_vot", "cost_per_trip"
+        ),
+    }
+
+
+def build_ps_scenarios(
+    areas: pd.DataFrame,
+    national_areas: pd.DataFrame,
+    aom_df: pd.DataFrame | None,
+    params: PolicyParameters,
+    *,
+    elderly_threshold: float | None = None,
+    n_aoms: int = 5,
+) -> dict[str, dict[str, Any]]:
+    """The four scenarios ps1..ps4 keyed by id. ps4 is AOM-grain (always national, like England's LAD set)."""
+    if elderly_threshold is None:
+        elderly_threshold = elderly_q3_threshold(national_areas)
+    out: dict[str, dict[str, Any]] = {}
+    scope, reason = ps1_scope(areas)
+    out["ps1"] = build_scenario("ps1", scope, reason, params)
+    scope, reason = ps2_scope(areas)
+    out["ps2"] = build_scenario("ps2", scope, reason, params)
+    scope, reason = ps3_scope(areas, elderly_threshold)
+    out["ps3"] = build_scenario("ps3", scope, reason, params)
+    top, reason = top_underserved_aoms(national_areas, aom_df, n=n_aoms)
+    if top is None:
+        scope4 = None
+    else:
+        scope4 = national_areas[national_areas["aom_id"].isin(top["aom_id"])]
+    out["ps4"] = build_scenario("ps4", scope4, reason, params)
+    if top is not None:
+        out["ps4"]["aom_ids"] = [str(a) for a in top["aom_id"]]
+    return out
+
+
+def build_ps_stats(scenario: dict[str, Any], params: PolicyParameters) -> dict[str, Any]:
+    """ps1..ps4 / g5 stats (``{"scenario": ...}`` — policy_scenario.j2 shape)."""
+    return _scenario_stats(scenario, params)
+
+
+def build_ps5_stats(scenarios: Mapping[str, dict[str, Any]], params: PolicyParameters) -> dict[str, Any]:
+    """ps5 comparison built from the SAME dicts as ps1..ps4 (no recomputation, so no drift).
+
+    ``rows`` are the scenario dicts themselves (``rows[0]`` is ps1);
+    ``scenarios`` is the scenario_comparison.j2 shape.
+    """
+    ordered = [scenarios[sid] for sid in SCENARIO_IDS if sid in scenarios]
+    best_name: str | None = None
+    best_ratio = math.inf
+    items: list[dict[str, Any]] = []
+    for sc in ordered:
+        pop = sc["population_affected"]
+        cost = sc["estimated_annual_cost_m"]
+        items.append(
+            {"id": sc["id"], "name": sc["name"], "population": pop, "cost_m": cost, "co2_t": sc["co2_saving_t_yr"]}
+        )
+        if cost is not None and cost > 0 and pop:
+            ratio = cost * 1e6 / pop
+            if ratio < best_ratio:
+                best_ratio, best_name = ratio, sc["name"]
+    return {
+        "scenarios": items,
+        "rows": ordered,
+        "lowest_cost_per_person_scenario": best_name,
+        "insufficient_data": not ordered or all(s["population_affected"] is None for s in ordered),
+        "currency": "EUR",
+        "assumptions": params.assumptions(),
+        "provenance": _official_sources(params, "fedi", "insee_population", "nap", "cerema_aom"),
+    }
+
+
+# --------------------------------------------------------------------------- a7
+
+
+def build_a7_stats(
+    areas: pd.DataFrame,
+    national_areas: pd.DataFrame,
+    params: PolicyParameters,
+    *,
+    min_areas: int = MIN_AREAS_DEFAULT,
+) -> dict[str, Any]:
+    """a7 gap-to-target (gap_to_target.j2 shape; ``n_lsoas`` is kept as an alias of ``n_iris``).
+
+    target       = median trips_per_capita over national IRIS
+    gap          = max(0, target - trips_per_capita), IRIS with null tpc skipped
+    gap_trips    = sum(population * gap)   (weekday departures per person x people)
+    mean_gap     = mean gap over the IRIS below target
+    cost         = gap_trips * official cost per trip, else None + reason
+    people_gap   = people below the national share within 400 m (preserved from v0)
+    """
+    n = int(len(areas))
+    base: dict[str, Any] = {
+        "n_iris": n, "n_lsoas": n, "unit": "weekday departures per person",
+        "currency": "EUR", "unavailable": {},
+        "provenance": _official_sources(params, "insee_population", "nap", "cost_per_trip"),
+    }
+    miss = _need(areas, "trips_per_capita", "population") or _need(national_areas, "trips_per_capita")
+    if miss:
+        return {**base, "insufficient_data": True, "reason": miss}
+    if n < min_areas:
+        return {**base, "insufficient_data": True, "reason": f"fewer than {min_areas} IRIS in this filter"}
+    nat_tpc = _num(national_areas["trips_per_capita"]).dropna()
+    if nat_tpc.empty:
+        return {**base, "insufficient_data": True, "reason": "no national trips_per_capita"}
+    target = float(nat_tpc.median())
+
+    work = pd.DataFrame(
+        {"tpc": _num(areas["trips_per_capita"]), "pop": _num(areas["population"])}
+    ).dropna()
+    gap = (target - work["tpc"]).clip(lower=0)
+    below = gap > 0
+    n_below = int(below.sum())
+    gap_trips = float((work["pop"] * gap).sum())
+    cost_eur = None if params.cost_per_trip_eur is None else gap_trips * params.cost_per_trip_eur
+    unavailable = {}
+    if cost_eur is None:
+        unavailable["total_annual_cost_m"] = "no official operating cost per trip supplied"
+    people_gap, people_reason = _people_gap(areas, national_areas)
+    if people_reason:
+        unavailable["people_gap"] = people_reason
+    return {
+        **base,
+        "insufficient_data": False,
+        "target": target,
+        "n_below": n_below,
+        "n_iris_scored": int(len(work)),
+        "n_iris_null_tpc": n - int(len(work)),
+        "pct_below": (n_below / len(work) * 100.0) if len(work) else None,
+        "mean_gap": float(gap[below].mean()) if n_below else None,
+        "gap_trips": gap_trips,
+        "total_annual_cost_m": None if cost_eur is None else cost_eur / 1e6,
+        "price_year": params.cost_price_year if cost_eur is not None else None,
+        "people_gap": people_gap,
+        "chart_rows": a7_chart_rows(areas, national_areas),
+        "unavailable": unavailable,
+    }
+
+
+def _people_gap(areas: pd.DataFrame, national: pd.DataFrame) -> tuple[float | None, str | None]:
+    miss = _need(areas, "within_400m", "population") or _need(national, "within_400m", "population")
+    if miss:
+        return None, miss
+
+    def share(df: pd.DataFrame) -> tuple[float, float] | None:
+        ok = df["within_400m"].notna() & _num(df["population"]).notna()
+        pop = _num(df.loc[ok, "population"])
+        if pop.sum() <= 0:
+            return None
+        covered = float(pop[df.loc[ok, "within_400m"].astype(bool)].sum())
+        return covered / float(pop.sum()), float(pop.sum())
+
+    nat, loc = share(national), share(areas)
+    if nat is None or loc is None:
+        return None, "no population with a known within_400m flag"
+    return max(0.0, nat[0] - loc[0]) * loc[1], None
+
+
+def a7_chart_rows(areas: pd.DataFrame, national_areas: pd.DataFrame) -> list[dict[str, Any]]:
+    """Per-région service deficit (departures x people) for the a7 horizontal bar."""
+    if _need(areas, "region", "trips_per_capita", "population") or _need(national_areas, "trips_per_capita"):
+        return []
+    nat_tpc = _num(national_areas["trips_per_capita"]).dropna()
+    if nat_tpc.empty:
+        return []
+    target = float(nat_tpc.median())
+    rows = []
+    for region, grp in areas.groupby("region"):
+        d = pd.DataFrame({"t": _num(grp["trips_per_capita"]), "p": _num(grp["population"])}).dropna()
+        rows.append({"label": str(region), "value": float((d["p"] * (target - d["t"]).clip(lower=0)).sum())})
+    return sorted(rows, key=lambda r: -r["value"])
+
+
+# --------------------------------------------------------------------------- j1 / j2 / j3
+
+
+def _by_region_effects(areas: pd.DataFrame, params: PolicyParameters, field_name: str) -> list[dict[str, Any]]:
+    if _need(areas, "region", "population"):
+        return []
+    rows = []
+    for region, grp in areas.groupby("region"):
+        eff, _ = modal_shift_effects(_population(grp), params)
+        if eff[field_name] is not None:
+            rows.append({"name": str(region), "value": float(eff[field_name])})
+    return sorted(rows, key=lambda r: -r["value"])
+
+
+def build_j1_stats(
+    areas: pd.DataFrame, params: PolicyParameters, region_name: str = "France", *, scheme: Scheme | None = None,
+) -> dict[str, Any]:
+    stats = build_economic_stats("j1_economic_value", None, region_name, country="france", scheme=scheme)
+    stats["people_beyond_400m"], _ = _people_beyond_400m(areas)
+    stats.update(by_region=[], insufficient_data=areas.empty)
+    if stats["annual_benefit"] is None:
+        stats["unavailable"]["annual_benefit"] = stats["reason"]
+    return stats
+
+
+def _people_beyond_400m(areas: pd.DataFrame) -> tuple[float | None, str | None]:
+    miss = _need(areas, "within_400m", "population")
+    if miss:
+        return None, miss
+    ok = areas["within_400m"].notna() & _num(areas["population"]).notna()
+    out = ~areas.loc[ok, "within_400m"].astype(bool)
+    return float(_num(areas.loc[ok, "population"])[out].sum()), None
+
+
+def build_j2_stats(
+    areas: pd.DataFrame, region_name: str = "France", *, scheme: Scheme | None = None,
+) -> dict[str, Any]:
+    stats = build_economic_stats("j2_bcr", None, region_name, country="france", scheme=scheme)
+    stats["people_gap"], stats["people_gap_unavailable_reason"] = _people_beyond_400m(areas)
+    stats.update(omit_euro=stats["bcr"] is None, insufficient_data=areas.empty)
+    return stats
+
+
+def build_j3_stats(areas: pd.DataFrame, params: PolicyParameters, scope: str = "France") -> dict[str, Any]:
+    """j3 carbon (carbon_reduction.j2 shape). CO2 in tonnes, value in k EUR (``co2_value_k``).
+
+    Net saving per shifted trip = (car - bus) gCO2e/pkm from ADEME Base Carbone;
+    monetised with the Quinet value of carbon (price year in ``price_year``).
+    """
+    pop = _population(areas)
+    eff, why = modal_shift_effects(pop, params)
+    co2 = eff["co2_saved_tonnes"]
+    unavailable = {}
+    if co2 is None:
+        unavailable["co2_saving_tonnes"] = why.get("co2_saved_tonnes", "unavailable")
+    if eff["co2_value_eur"] is None:
+        unavailable["co2_value_k"] = why.get("co2_value_eur", "unavailable")
+    return {
+        "co2_saving_tonnes": co2,
+        "co2_value_k": None if eff["co2_value_eur"] is None else eff["co2_value_eur"] / 1000.0,
+        "scope": scope,
+        "carbon_price": params.vac_eur_per_tco2e,
+        "carbon_price_unit": "EUR per tCO2e",
+        "price_year": params.vac_price_year if params.vac_eur_per_tco2e is not None else None,
+        "modal_shift_trips": eff["modal_shift_trips"],
+        "factors_g_per_pkm": {"bus": params.bus_gco2e_per_pkm, "car": params.car_gco2e_per_pkm},
+        "by_region": _by_region_effects(areas, params, "co2_saved_tonnes"),
+        "insufficient_data": pop is None or len(areas) == 0,
+        "assumptions": params.assumptions(),
+        "unavailable": unavailable,
+        "provenance": _official_sources(params, "insee_population", "nap", "ademe", "quinet_vac"),
+    }
+
+
+# --------------------------------------------------------------------------- bsa1 / bsa3
+
+
+def governance_tier(forme_juridique: Any, name: Any = None, is_idfm: bool = False) -> int | None:
+    """AOM governance tier from the legal form (Cerema). ``None`` when unrecognised.
+
+    1 = Métropole / communauté urbaine / Île-de-France Mobilités
+    2 = Communauté d'agglomération
+    3 = Communauté de communes / commune / Région / département / syndicat
+    """
+    form = _fold(forme_juridique)
+    if is_idfm or "ile de france mobilites" in _fold(name) or "idfm" in form:
+        return 1
+    if "metropole" in form or "communaute urbaine" in form or "ile de france mobilites" in form:
+        return 1
+    if "agglomeration" in form:
+        return 2
+    if any(k in form for k in ("communaute de communes", "commune", "region", "syndicat", "departement")):
+        return 3
+    return None
+
+
+def build_aom_readiness(aom_df: pd.DataFrame, areas: pd.DataFrame) -> pd.DataFrame:
+    """Per-AOM governance readiness (0-100) — an Aequitas index, not an official statistic.
+
+    Equal-weight mean of the AVAILABLE components (at least 2 needed, else NaN):
+        tier_points   = (4 - governance_tier) / 3 * 100
+        vm_percentile = percentile rank of the Versement Mobilité rate among AOMs
+                        with a published rate (needs >= 2 rates)
+        coverage_pct  = population-weighted % within 400 m of a stop (IRIS joined on aom_id)
+    """
+    recs = aom_df.to_dict("records")
+    out = pd.DataFrame(
+        {
+            "aom_id": [r["aom_id"] for r in recs],
+            "aom_name": [r.get("aom_name") for r in recs],
+            "region": [r.get("region") for r in recs],
+            "vm_taux": [r.get("vm_taux") for r in recs],
+        }
+    )
+    tiers = [governance_tier(r.get("forme_juridique"), r.get("aom_name"), _is_idfm(r)) for r in recs]
+    out["governance_tier"] = pd.array(tiers, dtype="Int64")
+    out["tier_label"] = [TIER_LABELS.get(t) if t is not None else None for t in tiers]
+    out["tier_points"] = [None if t is None else (4 - t) / 3 * 100.0 for t in tiers]
+    out["tier_points"] = _num(out["tier_points"])
+
+    vm = _num(out["vm_taux"])
+    out["vm_taux"] = vm
+    out["vm_percentile"] = vm.rank(pct=True) * 100.0 if vm.notna().sum() >= 2 else np.nan
+
+    cov = pd.Series(np.nan, index=out.index)
+    if not _need(areas, "aom_id", "population", "within_400m"):
+        a = areas[["aom_id", "population", "within_400m"]].copy()
+        a["population"] = _num(a["population"])
+        a = a[a["population"].notna() & a["within_400m"].notna()]
+        a["covered"] = a["population"].where(a["within_400m"].astype(bool), 0.0)
+        g = a.groupby("aom_id").agg(pop=("population", "sum"), cov=("covered", "sum"))
+        pct = (g["cov"] / g["pop"] * 100.0).where(g["pop"] > 0)
+        cov = out["aom_id"].map(pct)
+    out["coverage_pct"] = _num(cov)
+
+    comps = out[["tier_points", "vm_percentile", "coverage_pct"]]
+    out["n_components"] = comps.notna().sum(axis=1)
+    out["franchising_readiness"] = comps.mean(axis=1).where(out["n_components"] >= 2)
+    return out
+
+
+def build_bsa1_stats(
+    readiness: pd.DataFrame, params: PolicyParameters, region: str = "all", region_name: str | None = None
+) -> dict[str, Any]:
+    """bsa1 ranking.j2 stats: best/worst région by mean AOM readiness (reuses England ``build_ranking_stats``).
+
+    ``readiness.region`` must use the same label as ``region_name``. AOMs with a null
+    score or no région are left out of the ranking, not scored 0.
+    """
+    frame = readiness.dropna(subset=["franchising_readiness", "region"])[["region", "franchising_readiness"]]
+    ranking = build_ranking_stats("bsa1_franchising_readiness", frame, frame, region, region_name)
+    prov = _official_sources(params, "cerema_aom", "nap")
+    if not ranking:
+        return {
+            "insufficient_data": True,
+            "reason": "fewer than two régions with a scored AOM" if region == "all" else "région has no scored AOM",
+            "n_aom_scored": int(len(frame)),
+            "provenance": prov,
+        }
+    return {
+        **ranking,
+        "insufficient_data": False,
+        "n_aom_scored": int(len(frame)),
+        "n_aom_total": int(len(readiness)),
+        "method": "equal-weight mean of governance tier, Versement Mobilité percentile, 400 m coverage",
+        "provenance": prov,
+    }
+
+
+def build_bsa3_stats(
+    readiness: pd.DataFrame, params: PolicyParameters, urban_rural: str = "all"
+) -> dict[str, Any]:
+    """bsa3 tier_distribution.j2 stats; tiers are AOM governance tiers (not score bands)."""
+    if readiness.empty:
+        return {"insufficient_data": True, "reason": "no AOM", "provenance": _official_sources(params, "cerema_aom")}
+    tiers = readiness["governance_tier"]
+    counts = {t: int((tiers == t).sum()) for t in (1, 2, 3)}
+    top_name = top_score = None
+    scored = readiness.dropna(subset=["franchising_readiness"])
+    if not scored.empty:
+        best = scored.sort_values(["franchising_readiness", "aom_id"], ascending=[False, True]).iloc[0]
+        top_name = str(best["aom_name"]) if pd.notna(best["aom_name"]) else str(best["aom_id"])
+        top_score = float(best["franchising_readiness"])
+    return {
+        "n_total": int(len(readiness)),
+        "n_tier1": counts[1],
+        "n_tier2": counts[2],
+        "n_tier3": counts[3],
+        "n_unclassified": int(tiers.isna().sum()),
+        "tier_basis": "governance legal form (Cerema forme_juridique)",
+        "tier_labels": {str(k): v for k, v in TIER_LABELS.items()},
+        "top_lad": top_name,
+        "top_score": top_score,
+        "is_lad_level_unfiltered": urban_rural != "all",
+        "insufficient_data": False,
+        "provenance": _official_sources(params, "cerema_aom"),
+    }
+
+
+# --------------------------------------------------------------------------- orchestration
+
+
+def build_policy_section_stats(
+    areas: pd.DataFrame,
+    national_areas: pd.DataFrame,
+    aom_df: pd.DataFrame | None,
+    params: PolicyParameters,
+    *,
+    region: str = "all",
+    region_name: str = "France",
+    urban_rural: str = "all",
+    min_areas: int = MIN_AREAS_DEFAULT,
+    schemes: Mapping[str, Scheme] | None = None,
+) -> dict[str, dict[str, Any]]:
+    """Stats for all 12 FR-5 sections, keyed by section_id.
+
+    ``g5_scenario_model`` is the ps1 stats (headline scenario) and ``ps5`` is built from
+    the same scenario dicts, so ``ps5["rows"][0] is ps1["scenario"]``.
+    """
+    scenarios = build_ps_scenarios(areas, national_areas, aom_df, params)
+    schemes = schemes or {}
+    for sid, sc in scenarios.items():
+        result = build_economic_stats(_SCENARIO_META[sid]["section"], None, region_name,
+                                      country="france", scheme=schemes.get(sid))
+        sc.update(scenario_fields(result), appraisal=result, time_benefit_eur=result["time_benefit"],
+                  co2_value_eur=result["carbon_benefit"], unavailable=result["unavailable"].copy())
+    ps1 = build_ps_stats(scenarios["ps1"], params)
+    stats: dict[str, dict[str, Any]] = {
+        "a7_investment_gap": build_a7_stats(areas, national_areas, params, min_areas=min_areas),
+        "g5_scenario_model": ps1,
+        "j1_economic_value": build_j1_stats(areas, params, region_name, scheme=schemes.get("ps1")),
+        "j2_bcr": build_j2_stats(areas, region_name, scheme=schemes.get("ps1")),
+        "j3_carbon": build_j3_stats(areas, params, region_name),
+        "ps1_freq_restoration": ps1,
+        "ps2_evening_extension": build_ps_stats(scenarios["ps2"], params),
+        "ps3_drt_rural": build_ps_stats(scenarios["ps3"], params),
+        "ps4_franchise": build_ps_stats(scenarios["ps4"], params),
+        "ps5_scenario_comparison": build_ps5_stats(scenarios, params),
+    }
+    if aom_df is not None and "aom_id" in aom_df.columns and "forme_juridique" in aom_df.columns:
+        readiness = build_aom_readiness(aom_df, national_areas)
+        stats["bsa1_franchising_readiness"] = {
+            **build_bsa1_stats(readiness, params, region, region_name),
+            "chart_rows": readiness_chart_rows(readiness),
+        }
+        stats["bsa3_tier_distribution"] = build_bsa3_stats(readiness, params, urban_rural)
+    else:
+        reason = "Cerema AOM table (aom_id, forme_juridique) unavailable"
+        for sid in ("bsa1_franchising_readiness", "bsa3_tier_distribution"):
+            stats[sid] = {"insufficient_data": True, "reason": reason, "provenance": []}
+    return stats
+
+
+# --------------------------------------------------------------------------- charts
+
+
+def _bar(rows: list[dict[str, Any]], section_id: str, x_label: str, y_label: str = "Région") -> dict[str, Any]:
+    if not rows:
+        return {}
+    data = pd.DataFrame({"label": [r["label"] for r in rows], "value": [r["value"] for r in rows]})
+    return chart_data_builder.build_horizontal_bar(
+        data=data, title=SECTION_TITLES[section_id], x_label=x_label, y_label=y_label
+    )
+
+
+def policy_chart(section_id: str, stats: dict[str, Any]) -> dict[str, Any]:
+    """chart_data for a FR-5 section; ``{}`` when there is nothing real to draw (j2 always)."""
+    if not stats:
+        return {}
+    if section_id in {"j1_economic_value", "j2_bcr"}:
+        field, label, unit = (("annual_benefit", "Annual passenger time benefit", "EUR/year")
+                              if section_id == "j1_economic_value" else ("bcr", "Benefit-cost ratio", "BCR"))
+        value = stats.get(field)
+        if value is None:
+            return {}
+        return chart_data_builder.build_kpi_tiles(
+            tiles=[{"label": label, "value": value, "unit": unit}], title=label,
+        )
+    title = SECTION_TITLES[section_id]
+    if section_id in ("ps1_freq_restoration", "ps2_evening_extension", "ps3_drt_rural", "ps4_franchise",
+                      "g5_scenario_model"):
+        sc = stats.get("scenario")
+        if not sc or sc["population_affected"] is None:
+            return {}
+        tiles = [
+            {"label": "Population affected", "value": int(sc["population_affected"]), "unit": "people"},
+            {"label": "Annual cost", "unit": "€m/yr",
+             "value": None if sc["estimated_annual_cost_m"] is None else round(sc["estimated_annual_cost_m"], 2)},
+            {"label": "CO₂ saved", "unit": "t/yr",
+             "value": None if sc["co2_saving_t_yr"] is None else round(sc["co2_saving_t_yr"], 1)},
+        ]
+        return chart_data_builder.build_kpi_tiles(tiles=tiles, title=title)
+    if section_id == "ps5_scenario_comparison":
+        if not stats.get("scenarios"):
+            return {}
+        rows = []
+        for s in sorted(stats["scenarios"], key=lambda s: -(s["population"] or 0)):
+            pop, cost, co2 = s["population"], s["cost_m"], s["co2_t"]
+            rows.append({
+                "Scenario": s["name"],
+                "Population affected": pop,
+                "Cost €m/yr": None if cost is None else round(cost, 2),
+                "CO2 t/yr": None if co2 is None else round(co2, 1),
+                "Cost/beneficiary (€)": round(cost * 1e6 / pop, 2) if cost is not None and pop else None,
+            })
+        return chart_data_builder.build_table(
+            columns=["Scenario", "Population affected", "Cost €m/yr", "CO2 t/yr", "Cost/beneficiary (€)"],
+            rows=rows, title=title,
+        )
+    if section_id == "a7_investment_gap":
+        return _bar(stats.get("chart_rows") or [], section_id, "Service deficit (departures × people)")
+    if section_id == "j3_carbon":
+        rows = [{"label": r["name"], "value": r["value"]} for r in stats.get("by_region") or []]
+        return _bar(rows, section_id, "Net CO₂ saved (t/yr)")
+    if section_id == "bsa1_franchising_readiness":
+        return _bar(stats.get("chart_rows") or [], section_id, "Readiness score (0-100)")
+    if section_id == "bsa3_tier_distribution":
+        if stats.get("insufficient_data"):
+            return {}
+        cats = [TIER_LABELS[1], TIER_LABELS[2], TIER_LABELS[3]]
+        return chart_data_builder.build_grouped_bar(
+            categories=cats,
+            series=[{"name": "AOMs", "values": [stats["n_tier1"], stats["n_tier2"], stats["n_tier3"]]}],
+            title=title,
+        )
+    return {}
+
+
+def readiness_chart_rows(readiness: pd.DataFrame) -> list[dict[str, Any]]:
+    """Mean readiness per région for the bsa1 bar (attach to bsa1 stats as ``chart_rows``)."""
+    frame = readiness.dropna(subset=["franchising_readiness", "region"])
+    if frame.empty:
+        return []
+    by = frame.groupby("region")["franchising_readiness"].mean().sort_values(ascending=False)
+    return [{"label": str(k), "value": float(v)} for k, v in by.items()]

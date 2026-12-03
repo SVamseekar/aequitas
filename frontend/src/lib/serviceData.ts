@@ -3,6 +3,10 @@ import type { SectionItem } from '@/api/types'
 export const finiteObservation = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
 export const serviceNumber = (value: unknown, digits = 0) => finiteObservation(value) ? value.toLocaleString('en-GB', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—'
 
+/** Null/NaN/non-finite (e.g. no GTFS reference date for that day type) reads "Unavailable", never 0. */
+export const serviceObservation = (value: unknown, digits = 0, suffix = '') =>
+  finiteObservation(value) ? `${serviceNumber(value, digits)}${suffix}` : 'Unavailable'
+
 export function serviceClock(value: unknown): string {
   if (!finiteObservation(value) || value < 0) return '—'
   const minutes = Math.round(value), day = Math.floor(minutes / 1440)

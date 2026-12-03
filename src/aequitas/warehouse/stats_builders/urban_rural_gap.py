@@ -165,9 +165,9 @@ def build_urban_rural_gap_stats(
             "n_rural": int(len(rural)),
         }
 
-    urban_value = float(urban[column].mean())
-    rural_value = float(rural[column].mean())
-    if urban_value == 0:
+    urban_value = urban[column].mean()
+    rural_value = rural[column].mean()
+    if pd.isna(urban_value) or pd.isna(rural_value) or urban_value == 0:
         return {
             "insufficient_data": True,
             "n_lsoas": len(region_df),

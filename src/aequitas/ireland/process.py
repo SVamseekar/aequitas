@@ -11,6 +11,13 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
+from aequitas.core.gtfs_calendar import (
+    count_stop_service,
+    load_trip_flags,
+    mask_unavailable_service,
+    reference_provenance,
+    unavailable_day_types,
+)
 from aequitas.ireland.constants import (
     COUNTY_NAME_BY_SLUG,
     EVENING_START_MIN,
@@ -79,88 +86,14 @@ def load_tfi_stop_times_sample(gtfs_zip: Path, *, max_rows: int | None = None) -
         trips = pd.read_csv(
             BytesIO(zf.read(names["trips.txt"])),
             dtype=str,
-            usecols=lambda c: c in {"trip_id", "service_id", "route_id"},
+            keep_default_na=False,
+            usecols=["trip_id", "service_id"],
         )
-        cal = None
-        if "calendar.txt" in names:
-            cal = pd.read_csv(BytesIO(zf.read(names["calendar.txt"])), dtype=str)
-        trip_cal = trips[["trip_id", "service_id"]].copy()
-        if cal is not None and "service_id" in cal.columns:
-            for col in ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"):
-                if col in cal.columns:
-                    cal[col] = pd.to_numeric(cal[col], errors="coerce").fillna(0).astype(int)
-            trip_cal = trip_cal.merge(cal, on="service_id", how="left")
-        else:
-            trip_cal["monday"] = 1
-            trip_cal["sunday"] = 0
-        weekday_svc = (
-            trip_cal.get("monday", 0).fillna(0).astype(float)
-            + trip_cal.get("tuesday", 0).fillna(0).astype(float)
-            + trip_cal.get("wednesday", 0).fillna(0).astype(float)
-            + trip_cal.get("thursday", 0).fillna(0).astype(float)
-            + trip_cal.get("friday", 0).fillna(0).astype(float)
-        ) > 0
-        flags = pd.DataFrame(
-            {
-                "trip_id": trip_cal["trip_id"].astype(str),
-                "is_weekday": weekday_svc.astype(int),
-                "is_sunday": trip_cal.get("sunday", 0).fillna(0).astype(float).gt(0).astype(int),
-            }
+        flags = load_trip_flags(zf, trips, country="ireland")
+        return count_stop_service(
+            zf, names["stop_times.txt"], flags, evening_start=EVENING_START_MIN, max_rows=max_rows,
+            unavailable_as_null=True,
         )
-        flag_map = flags.drop_duplicates("trip_id").set_index("trip_id")
-
-        acc: dict[str, list[int]] = {}
-        read = 0
-        with zf.open(names["stop_times.txt"]) as fh:
-            for chunk in pd.read_csv(
-                fh,
-                dtype=str,
-                usecols=lambda c: c in {"trip_id", "stop_id", "departure_time"},
-                chunksize=400_000,
-            ):
-                chunk["trip_id"] = chunk["trip_id"].astype(str)
-                chunk["stop_id"] = chunk["stop_id"].astype(str)
-                chunk = chunk.join(flag_map, on="trip_id")
-                chunk["is_weekday"] = chunk["is_weekday"].fillna(0).astype(int)
-                chunk["is_sunday"] = chunk["is_sunday"].fillna(0).astype(int)
-                mins = chunk["departure_time"].map(_hhmmss_to_min)
-                eve = pd.to_numeric(mins, errors="coerce").ge(EVENING_START_MIN).fillna(False).astype(int)
-                g = chunk.assign(evening=eve).groupby("stop_id", sort=False)[
-                    ["is_weekday", "evening", "is_sunday"]
-                ].sum()
-                for sid, row in g.iterrows():
-                    cur = acc.get(sid)
-                    if cur is None:
-                        acc[sid] = [int(row["is_weekday"]), int(row["evening"]), int(row["is_sunday"])]
-                    else:
-                        cur[0] += int(row["is_weekday"])
-                        cur[1] += int(row["evening"])
-                        cur[2] += int(row["is_sunday"])
-                read += len(chunk)
-                if max_rows is not None and read >= max_rows:
-                    break
-                logger.info("TFI stop_times aggregated {:,} rows / {} stops", read, len(acc))
-
-    out = pd.DataFrame(
-        [(k, v[0], v[1], v[2]) for k, v in acc.items()],
-        columns=["stop_id", "weekday", "evening", "sunday"],
-    )
-    logger.info("TFI per-stop service rows: {}", len(out))
-    return out
-
-
-def _hhmmss_to_min(value: object) -> float | None:
-    if value is None or (isinstance(value, float) and math.isnan(value)):
-        return None
-    text = str(value).strip()
-    parts = text.split(":")
-    if len(parts) < 2:
-        return None
-    try:
-        h, m = int(parts[0]), int(parts[1])
-        return h * 60 + m
-    except ValueError:
-        return None
 
 
 def load_pobal_hp(path: Path) -> pd.DataFrame:
@@ -312,8 +245,12 @@ def attach_service_flags(
     stop_times: pd.DataFrame | None,
     stops: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Evening / Sunday / weekday trips using stop_times joined via nearest stop."""
+    """Evening, Sunday and weekday departures from the feed's per-stop counts.
+
+    A day type without a reference date gives NULL counts and flags, never 0.
+    """
     out = areas.copy()
+    unavailable = unavailable_day_types(stop_times) if stop_times is not None else set()
     if stop_times is None or stop_times.empty or stops.empty:
         out["weekday_trips"] = 0
         out["evening_trips"] = 0
@@ -322,28 +259,11 @@ def attach_service_flags(
         out["sunday_desert"] = True
         out["no_service"] = True
         out["sqi"] = 0.0
-        return out
+        return mask_unavailable_service(out, unavailable)
 
     st = stop_times.copy()
     st["stop_id"] = st["stop_id"].astype(str)
-    if {"weekday", "evening", "sunday"}.issubset(st.columns) and "departure_min" not in st.columns:
-        per_stop = (
-            st.groupby("stop_id", as_index=False)[["weekday", "evening", "sunday"]].sum()
-        )
-    else:
-        weekday = (st.get("monday", 0).fillna(0).astype(float) > 0) | (
-            st.get("tuesday", 0).fillna(0).astype(float) > 0
-        )
-        sunday = st.get("sunday", 0).fillna(0).astype(float) > 0
-        eve = pd.to_numeric(st["departure_min"], errors="coerce") >= EVENING_START_MIN
-        per_stop = pd.DataFrame(
-            {
-                "stop_id": st["stop_id"],
-                "weekday": weekday.astype(int),
-                "sunday": sunday.astype(int),
-                "evening": eve.fillna(False).astype(int),
-            }
-        ).groupby("stop_id", as_index=False).sum()
+    per_stop = st.groupby("stop_id", as_index=False)[["weekday", "evening", "sunday"]].sum()
 
     stop_xy = stops[["stop_id", "stop_lat", "stop_lon"]].copy()
     stop_xy["stop_id"] = stop_xy["stop_id"].astype(str)
@@ -378,7 +298,7 @@ def attach_service_flags(
     # SQI analogue 0–100: log1p weekday trips, scaled to the pack max.
     mx = max(float(out["weekday_trips"].max()), 1.0)
     out["sqi"] = (np.log1p(out["weekday_trips"].astype(float)) / math.log1p(mx) * 100.0).clip(0, 100)
-    return out
+    return mask_unavailable_service(out, unavailable)
 
 
 def hp_decile_from_relative(series: pd.Series) -> pd.Series:
@@ -399,6 +319,8 @@ def build_ireland_areas(
         raise ValueError(f"areas missing {missing}")
     joined = join_sa_stops(areas, stops)
     joined = attach_service_flags(joined, stop_times, stops)
+    if stop_times is not None:
+        joined.attrs.update(reference_provenance(stop_times))
     if "hp_relative" in joined.columns and "hp_decile" not in joined.columns:
         joined["hp_decile"] = hp_decile_from_relative(joined["hp_relative"])
     if "hp_decile" not in joined.columns:
@@ -410,7 +332,10 @@ def build_ireland_areas(
         joined["name"] = joined["sa_code"].astype(str)
     joined = assign_urban_rural(joined)
     joined["trips_per_capita"] = joined["weekday_trips"].astype(float) / joined["population"].replace(0, np.nan)
-    joined["trips_per_capita"] = joined["trips_per_capita"].fillna(0.0)
+    # Zero population fills 0, but unavailable weekday trips stay NULL.
+    joined["trips_per_capita"] = joined["trips_per_capita"].where(
+        joined["weekday_trips"].isna(), joined["trips_per_capita"].fillna(0.0),
+    )
     joined["stops_per_1k"] = joined["stop_count"].astype(float) / joined["population"].replace(0, np.nan) * 1000.0
     joined["stops_per_1k"] = joined["stops_per_1k"].replace([np.inf, -np.inf], 0).fillna(0.0)
     joined["imd_decile"] = joined["hp_decile"]  # warehouse reuse only — UI says HP

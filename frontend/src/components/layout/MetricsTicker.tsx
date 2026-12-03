@@ -1,9 +1,6 @@
 import { useQuery } from "@tanstack/react-query"
-import { tickerFallbackMetrics } from "@/lib/metricsCanon"
 import { tickerForUnknownPack, type TickerChip } from "@/lib/tickerCountry"
 import { useFilters, useOps } from "@/api/hooks"
-
-const ENGLAND_FALLBACK: TickerChip[] = [...tickerFallbackMetrics()]
 
 const LIVE_TICKER = new Set(["england", "ireland", "netherlands", "france"])
 
@@ -27,7 +24,7 @@ function useTickerMetrics() {
 
 export function MetricsTicker() {
   const { country, pack } = useFilters()
-  const { data: metrics, isError } = useTickerMetrics()
+  const { data: metrics, isError, isPending } = useTickerMetrics()
   const ops = useOps(country, pack)
   const unknownPack = Boolean(pack) && isError
   const base: TickerChip[] =
@@ -37,15 +34,12 @@ export function MetricsTicker() {
         ? tickerForUnknownPack(country)
         : Array.isArray(metrics) && metrics.length > 0
           ? metrics
-          : country === "ireland" || country === "netherlands" || country === "france"
-            ? [{
-                key: "pack",
-                label:
-                  country === "ireland" ? "Ireland" : country === "netherlands" ? "Netherlands" : "France",
-                value: "…",
-                sub: "loading filter",
-              }]
-            : ENGLAND_FALLBACK
+          : [{
+              key: "pack",
+              label: country.charAt(0).toUpperCase() + country.slice(1),
+              value: isPending ? "…" : null,
+              sub: isPending ? "loading filter" : "no ticker figures",
+            }]
   const opsChip: TickerChip | null =
     unknownPack || !ops.data
       ? null
@@ -78,7 +72,7 @@ export function MetricsTicker() {
         {doubled.map((m, i) => (
           <div key={`${m.key}-${i}`} className="flex items-center gap-3 px-5 shrink-0">
             <span className="text-xs text-muted-foreground">{m.label}</span>
-            <span className="text-xs font-semibold tabular-nums text-primary">{m.value}</span>
+            <span className="text-xs font-semibold tabular-nums text-primary">{m.value ?? "Unavailable"}</span>
             <span className="text-xs text-muted-foreground/90">{m.sub}</span>
             <span className="text-border text-xs ml-1">·</span>
           </div>

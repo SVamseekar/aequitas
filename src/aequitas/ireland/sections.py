@@ -5,14 +5,14 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
+from aequitas.warehouse.stats_builders.economic import apply_country_appraisals
+
 import pandas as pd
-from loguru import logger
 
 from aequitas.analytics.route_distributions import LENGTH_OMIT, STOPS_OMIT, network_charts
 from aequitas.ireland.constants import COUNTY_NAME_BY_SLUG, IRELAND_EVENING_NOTE
 from aequitas.warehouse.stats_builders.equity import (
-    _concentration_index,
-    _palma_ratio,
+    build_deprivation_stats,
     _population_weighted_gini,
 )
 
@@ -123,8 +123,8 @@ TITLES: dict[str, str] = {
     "g3_coverage_model": "Coverage prediction",
     "g4_shap": "Feature importance (HP + density)",
     "g5_scenario_model": "Irish intervention KPIs",
-    "j1_economic_value": "Priority population by county (CAF/PAG scope)",
-    "j2_bcr": "People-gap (no published CAF €)",
+    "j1_economic_value": "Frequency restoration — annual user time benefit",
+    "j2_bcr": "Frequency restoration — benefit-cost appraisal",
     "j3_carbon": "No published EPA Ireland factor",
     "j4_investment_priority": "County × HP coverage gap",
     "bsa1_franchising_readiness": "Connecting Ireland, BusConnects, Local Link, PSO",
@@ -165,6 +165,25 @@ def _corr(x: pd.Series, y: pd.Series) -> float | None:
         return None
     r = float(x.corr(y))
     return None if r != r else r
+
+
+_EVENING_UNAVAILABLE = "Evening service unavailable: no usable GTFS reference date for the feed."
+_SUNDAY_UNAVAILABLE = "Sunday service unavailable: no usable GTFS reference date for the feed."
+
+
+def _flag_counts(areas: pd.DataFrame, col: str) -> tuple[int | None, int]:
+    """(flagged, observed) for a nullable flag; flagged is None when nothing is observed.
+
+    NULL means the service day was unavailable upstream: never counted as False/0.
+    """
+    if col not in areas:
+        return None, 0
+    obs = areas[col].astype("boolean").dropna()
+    return (int(obs.sum()) if len(obs) else None), int(len(obs))
+
+
+def _pct(num: int | None, den: int) -> float | None:
+    return None if num is None or not den else num / den * 100.0
 
 
 def _omit(reason: str) -> dict[str, Any]:
@@ -347,8 +366,8 @@ def _section_bundle(
     n_zero = int((~areas["within_400m"]).sum()) if n else 0
     pop_zero = float(areas.loc[~areas["within_400m"], "population"].sum()) if n else 0.0
     mean_sqi = float(areas["sqi"].mean()) if n and "sqi" in areas else 0.0
-    n_eve = int(areas["evening_isolated"].sum()) if n and "evening_isolated" in areas else 0
-    n_sun = int(areas["sunday_desert"].sum()) if n and "sunday_desert" in areas else 0
+    n_eve, n_eve_obs = _flag_counts(areas, "evening_isolated") if n else (None, 0)
+    n_sun, n_sun_obs = _flag_counts(areas, "sunday_desert") if n else (None, 0)
     hhi = extras.get("hhi")
     agencies = extras.get("agencies") or []
     spr = extras.get("stops_per_route") or []
@@ -360,21 +379,16 @@ def _section_bundle(
     if n >= 3 and "hp_relative" in areas and "sqi" in areas:
         r_freq = _corr(areas["hp_relative"].astype(float), areas["sqi"].astype(float))
 
-    gini = palma = ci = None
+    gini = None
+    equity_areas = areas if n >= 3 else areas.iloc[:0]
+    if "hp_equity_decile" in equity_areas:
+        deprivation = build_deprivation_stats(equity_areas, "hp_equity_decile")
+    else:
+        deprivation = build_deprivation_stats(equity_areas, "hp_decile")
     if n >= 3 and "trips_per_capita" in areas:
-        slice_df = pd.DataFrame(
-            {
-                "trips_per_capita": areas["trips_per_capita"].astype(float),
-                "population": areas["population"].astype(float),
-                "imd_decile": areas["hp_decile"].astype(int) if "hp_decile" in areas else 5,
-            }
+        gini = _population_weighted_gini(
+            areas["trips_per_capita"].astype(float), areas["population"].astype(float)
         )
-        try:
-            gini = _population_weighted_gini(slice_df["trips_per_capita"], slice_df["population"])
-            palma = _palma_ratio(slice_df, "trips_per_capita")
-            ci = _concentration_index(slice_df, "trips_per_capita")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Ireland Gini failed: {}", exc)
 
     # County rankings from the unfiltered pack (national view) or this cut.
     src = all_areas if region == "all" else areas
@@ -449,11 +463,17 @@ def _section_bundle(
 
     # Scenarios (people, no invented €)
     rural = areas[areas["urban_rural"] == "rural"] if n and "urban_rural" in areas else areas.iloc[0:0]
-    low_freq = areas[areas["weekday_trips"] < areas["weekday_trips"].median()] if n else areas.iloc[0:0]
-    eve = areas[areas["evening_isolated"]] if n else areas.iloc[0:0]
+    wk_trips = pd.to_numeric(areas["weekday_trips"], errors="coerce") if n else pd.Series(dtype=float)
+    wk_known = bool(n and wk_trips.notna().any())
+    low_freq = areas[wk_trips < wk_trips.median()] if wk_known else areas.iloc[0:0]
+    eve = (
+        areas[areas["evening_isolated"].astype("boolean").fillna(False).astype(bool)]  # NULL = unknown, not in scope
+        if n and n_eve is not None
+        else areas.iloc[0:0]
+    )
     rural_desert = rural[~rural["within_400m"]] if len(rural) else rural
-    ps1_pop = float(low_freq["population"].sum()) if len(low_freq) else 0.0
-    ps2_pop = float(eve["population"].sum()) if len(eve) else 0.0
+    ps1_pop = (float(low_freq["population"].sum()) if len(low_freq) else 0.0) if wk_known or not n else None
+    ps2_pop = (float(eve["population"].sum()) if len(eve) else 0.0) if n_eve is not None or not n else None
     ps3_pop = float(rural_desert["population"].sum()) if len(rural_desert) else 0.0
     ps4_pop = float(areas.loc[~areas["within_400m"], "population"].sum()) if n else 0.0
 
@@ -515,13 +535,6 @@ def _section_bundle(
         top = max(agencies, key=lambda a: float(a.get("n_routes") or 0))
         top_agency_name = top.get("name")
         top_agency_share = float(top.get("n_routes") or 0) / total_r * 100.0
-
-    palma_explain = (
-        "Palma is 0.000 here because the bottom 40% of people (ranked by weekday trips per capita) "
-        "have zero TFI weekday trips — the ratio is undefined as a share, not locked to a seed."
-        if palma == 0.0
-        else None
-    )
 
     stats_map: dict[str, dict[str, Any]] = {
         "a1_route_density": {
@@ -587,15 +600,21 @@ def _section_bundle(
             "insufficient_data": empty,
         },
         "b2_operating_hours": {
-            "pct_evening_isolated": (n_eve / n * 100.0) if n else 0.0,
-            "n_evening_isolated": n_eve,
+            "pct_evening_isolated": _pct(n_eve, n_eve_obs) if n else 0.0,
+            "n_evening_isolated": n_eve if n else 0,
+            "n_observed": n_eve_obs,
+            "unavailable": bool(n and n_eve is None),
+            "reason": _EVENING_UNAVAILABLE if n and n_eve is None else None,
             "insufficient_data": empty,
         },
         "b3_weekend_penalty": {
-            "pct_sunday_deserts": (n_sun / n * 100.0) if n else 0.0,
-            "n_sunday_deserts": n_sun,
-            "pct_sunday_desert": (n_sun / n * 100.0) if n else 0.0,
-            "n_sunday_desert": n_sun,
+            "pct_sunday_deserts": _pct(n_sun, n_sun_obs) if n else 0.0,
+            "n_sunday_deserts": n_sun if n else 0,
+            "pct_sunday_desert": _pct(n_sun, n_sun_obs) if n else 0.0,
+            "n_sunday_desert": n_sun if n else 0,
+            "n_observed": n_sun_obs,
+            "unavailable": bool(n and n_sun is None),
+            "reason": _SUNDAY_UNAVAILABLE if n and n_sun is None else None,
             "insufficient_data": empty,
         },
         "b4_route_frequency": {
@@ -718,17 +737,10 @@ def _section_bundle(
         "d9e_barriers_access": omit_barr,
         "f1_gini": {
             "gini": gini,
-            "palma": palma,
-            "concentration_index": ci,
+            **deprivation,
             "n_sas": n,
             "insufficient_data": gini is None,
             "metric": "trips_per_capita (TFI weekday)",
-            "palma_note": (
-                "Palma is 0.000 because the poorest 40% of people (by trips per capita) "
-                "have zero weekday TFI trips in this cut — not a seed lock."
-                if palma == 0.0
-                else None
-            ),
         },
         "f2_disparity_ratio": {
             "by_decile": by_decile,
@@ -932,13 +944,22 @@ def _section_bundle(
                     f"{caveat_base} Built from TFI stop_times.",
                 ),
                 "b2_operating_hours": _brief(
-                    f"{eve_pct:.1f}% of Small Areas in {place} have no departure after 19:00 "
-                    f"({n_eve:,} SAs).",
+                    (
+                        f"{eve_pct:.1f}% of Small Areas in {place} have no departure after 19:00 "
+                        f"({n_eve:,} of {n_eve_obs:,} observed SAs)."
+                    )
+                    if eve_pct is not None
+                    else f"Evening service in {place} is unavailable (no GTFS reference date).",
                     "Evening isolation is a clock-time question, distinct from weekday frequency.",
                     f"{caveat_base} {IRELAND_EVENING_NOTE}",
                 ),
                 "b3_weekend_penalty": _brief(
-                    f"{sun_pct:.1f}% of Small Areas in {place} have no Sunday TFI trip ({n_sun:,} SAs).",
+                    (
+                        f"{sun_pct:.1f}% of Small Areas in {place} have no Sunday TFI trip "
+                        f"({n_sun:,} of {n_sun_obs:,} observed SAs)."
+                    )
+                    if sun_pct is not None
+                    else f"Sunday service in {place} is unavailable (no GTFS reference date).",
                     "Sunday is the weekend penalty — not a third county ranking of weekday SQI.",
                     caveat_base,
                 ),
@@ -1064,8 +1085,7 @@ def _section_bundle(
                 "f1_gini": _brief(
                     f"Gini of TFI weekday trips per capita in {place} is {gini_txt} "
                     f"({int(pop):,} people).",
-                    palma_explain
-                    or "One Lorenz curve for this question. Palma and CI sit in the chips.",
+                    "The Lorenz curve shows service distribution. Palma and the concentration index rank people by Pobal HP deprivation.",
                     caveat_base,
                 ),
                 "f2_disparity_ratio": _brief(
@@ -1166,12 +1186,16 @@ def _section_bundle(
                     caveat_base,
                 ),
                 "ps1_freq_restoration": _brief(
-                    f"{int(ps1_pop):,} people in {place} live in Small Areas below median weekday TFI trips.",
+                    f"{int(ps1_pop):,} people in {place} live in Small Areas below median weekday TFI trips."
+                    if ps1_pop is not None
+                    else f"Weekday TFI trips in {place} are unavailable.",
                     "Restore TFI / Local Link weekday frequency — people only.",
                     caveat_base,
                 ),
                 "ps2_evening_extension": _brief(
-                    f"{int(ps2_pop):,} people in {place} live in Small Areas with no TFI departure after 19:00.",
+                    f"{int(ps2_pop):,} people in {place} live in Small Areas with no TFI departure after 19:00."
+                    if ps2_pop is not None
+                    else f"Evening service in {place} is unavailable (no GTFS reference date).",
                     "Evening Local Link / urban TFI — not the weekday-frequency card.",
                     caveat_base,
                 ),
@@ -1281,7 +1305,11 @@ def _section_bundle(
                 "x_label": "Small Areas",
                 "data": [
                     {"label": "Evening", "group": "Isolated", "value": n_eve},
-                    {"label": "Evening", "group": "Has a departure after 19:00", "value": max(n - n_eve, 0)},
+                    {
+                        "label": "Evening",
+                        "group": "Has a departure after 19:00",
+                        "value": None if n_eve is None else max(n_eve_obs - n_eve, 0),
+                    },
                 ],
             },
             "b3_weekend_penalty": {
@@ -1290,7 +1318,11 @@ def _section_bundle(
                 "x_label": "Small Areas",
                 "data": [
                     {"label": "Sunday", "group": "No Sunday trip", "value": n_sun},
-                    {"label": "Sunday", "group": "Has a Sunday trip", "value": max(n - n_sun, 0)},
+                    {
+                        "label": "Sunday",
+                        "group": "Has a Sunday trip",
+                        "value": None if n_sun is None else max(n_sun_obs - n_sun, 0),
+                    },
                 ],
             },
             "b4_route_frequency": _ranking_chart(
@@ -1626,7 +1658,7 @@ def _section_bundle(
                 "data": [
                     {
                         "Intervention": row["title"],
-                        "People": int(row["people"]),
+                        "People": None if row["people"] is None else int(row["people"]),
                     }
                     for row in stats_map["ps5_scenario_comparison"]["rows"]
                 ],
@@ -1635,6 +1667,8 @@ def _section_bundle(
         for sid in omit_ids:
             charts[sid] = {}
 
+    apply_country_appraisals("ireland", region, urban_rural, "bus", place, extras,
+                             stats_map, narratives, charts, TITLES)
     out = []
     for sid in CATALOGUE:
         st = dict(stats_map[sid])

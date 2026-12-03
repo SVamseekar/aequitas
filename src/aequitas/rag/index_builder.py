@@ -16,6 +16,7 @@ from sentence_transformers import SentenceTransformer
 
 from aequitas.core.config import PipelineConfig
 from aequitas.core.datastore import data_dir
+from aequitas.warehouse.provenance import EQUITY_APPRAISAL_SECTIONS, has_legacy_metric_narrative
 
 _EMBEDDING_MODEL = "all-MiniLM-L6-v2"
 _EMBEDDING_DIM = 384
@@ -59,7 +60,7 @@ def _load_narratives(db_path: Path) -> list[dict]:
     try:
         rows = conn.execute(
             """
-            SELECT section_id, region, urban_rural, narrative
+            SELECT section_id, region, urban_rural, narrative, stats
             FROM section_results
             WHERE narrative IS NOT NULL AND narrative != ''
             """
@@ -67,15 +68,17 @@ def _load_narratives(db_path: Path) -> list[dict]:
     finally:
         conn.close()
 
-    return [
-        {
-            "section_id": r[0],
-            "region": r[1],
-            "urban_rural": r[2],
-            "narrative": r[3],
-        }
-        for r in rows
-    ]
+    narratives = []
+    for section_id, region, urban_rural, narrative, stats in rows:
+        if section_id in EQUITY_APPRAISAL_SECTIONS:
+            parsed = json.loads(stats) if isinstance(stats, str) else stats
+            if has_legacy_metric_narrative(section_id, parsed or {}, narrative):
+                continue
+        narratives.append({
+            "section_id": section_id, "region": region, "urban_rural": urban_rural,
+            "narrative": narrative,
+        })
+    return narratives
 
 
 def ireland_index_paths(project_root: Path) -> tuple[Path, Path]:
@@ -136,6 +139,7 @@ def build_faiss_index(
                 "urban_rural": row["urban_rural"],
                 "country": country,
                 "text": chunk,
+                "equity_appraisal_current": True,
             })
 
     if not texts:

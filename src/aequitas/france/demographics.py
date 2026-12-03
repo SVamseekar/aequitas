@@ -1,0 +1,930 @@
+"""France FR-1 census, geography, and socioeconomic exhibits."""
+
+from __future__ import annotations
+
+from collections.abc import Iterable, Iterator, Mapping
+from pathlib import Path
+from typing import Any
+from zipfile import ZipFile
+
+import geopandas as gpd
+import numpy as np
+import pandas as pd
+import shapely
+from affine import Affine
+from loguru import logger
+
+from aequitas.france.constants import FR_REGIONS
+from aequitas.intelligence.calculators import calculate_correlation
+from aequitas.intelligence.chart_data_builder import (
+    build_horizontal_bar,
+    build_kpi_tiles,
+    build_scatter_regression,
+)
+from aequitas.warehouse.stats_builders.ranking import build_ranking_stats
+
+REGIONS = {code: name for _slug, name, code in FR_REGIONS}
+POPULATION_REFERENCE_2023 = 66_165_815
+# BPE 2025 nomenclature (labels checked in INSEE's DS_BPE_2025 metadata): food retail (hypermarché,
+# supermarché, supérette, épicerie, boulangerie-pâtisserie), pharmacy, post (bureau, relais, agence)
+# and schools (maternelle, primaire, élémentaire). Local essential-service count for d9e.
+BPE_ESSENTIAL_SERVICES = frozenset(
+    {
+        "B104",
+        "B105",
+        "B201",
+        "B202",
+        "B207",
+        "D307",
+        "A206",
+        "A207",
+        "A208",
+        "C107",
+        "C108",
+        "C109",
+    }
+)
+# Published population-based categories counted in the same unit (Infractions).
+CRIME_CATEGORIES = (
+    "Vols avec armes",
+    "Vols violents sans arme",
+    "Destructions et dégradations volontaires",
+)
+
+POPULATION_FILTERS = {
+    "SEX": "_T",
+    "AGE": "_T",
+    "IMMI": "_T",
+    "NATIONALITY_TYPE": "_T",
+    "HAR": "_T",
+    "RP_MEASURE": "POP",
+}
+LABOUR_FILTERS = {
+    "SEX": "_T",
+    "AGE": "Y15T64",
+    "EMPSTA_ENQ": "_T",
+    "EDUC": "_T",
+    "RP_MEASURE": "POP",
+}
+ACTIVITY_FILTERS = {
+    "WKTIME": "_T",
+    "SEX": "_T",
+    "AGE": "Y_GE15",
+    "EMPFORM": "_T",
+    "EMPSTA_ENQ": "1",
+    "RP_MEASURE": "POP",
+}
+HOUSING_FILTERS = {
+    "OCS": "DW_MAIN",
+    "L_STAY": "_T",
+    "TDW": "_T",
+    "NRG_SRC": "_T",
+    "CARS": "_T",
+    "RP_MEASURE": "DWELLINGS",
+    "CARPARK": "_T",
+    "NOR": "_T",
+    "TSH": "_T",
+    "BUILD_END": "_T",
+    "UFS": "_T",
+}
+CENSUS_SELECTORS = {
+    "population": (
+        POPULATION_FILTERS,
+        {
+            "population": {},
+            "elderly_65plus": {"AGE": "Y_GE65"},
+            "immigrants": {"IMMI": "1"},
+        },
+    ),
+    "employment": (
+        LABOUR_FILTERS,
+        {
+            "working_age_population": {},
+            "active_15_64": {"EMPSTA_ENQ": "1T2"},
+            "employed_15_64": {"EMPSTA_ENQ": "1"},
+            "unemployed_15_64": {"EMPSTA_ENQ": "2"},
+        },
+    ),
+    "activity": (ACTIVITY_FILTERS, {"employed_residents_15plus": {}}),
+    "housing": (
+        HOUSING_FILTERS,
+        {
+            "main_residences": {},
+            "no_car_households": {"CARS": "C0"},
+            "hlm_households": {"TSH": "221"},
+        },
+    ),
+}
+
+CORRELATIONS = {
+    "d1_coverage_deprivation": ("fedi_score", "stops_per_1k", "F-EDI 2021", "Stop density"),
+    "d2_coverage_unemployment": (
+        "unemp_rate",
+        "trips_per_capita",
+        "Unemployment rate (%)",
+        "Trips per capita",
+    ),
+    "d3_coverage_car": (
+        "no_car_share",
+        "trips_per_capita",
+        "Car-free households (%)",
+        "Trips per capita",
+    ),
+    "d4_coverage_elderly": (
+        "elderly_share",
+        "trips_per_capita",
+        "Population aged 65+ (%)",
+        "Trips per capita",
+    ),
+    "d5_coverage_income": (
+        "median_disposable_income",
+        "trips_per_capita",
+        "Median disposable income (€/consumption unit)",
+        "Trips per capita",
+    ),
+    "d9a_health_access": (
+        "gp_apl",
+        "trips_per_capita",
+        "GP consultations per resident/year (APL)",
+        "Trips per capita",
+    ),
+    "d9b_employment_access": (
+        "employment_rate",
+        "trips_per_capita",
+        "Employment rate, ages 15–64 (%)",
+        "Trips per capita",
+    ),
+    "d9c_crime_access": (
+        "crime_per_1k",
+        "sqi",
+        "Selected recorded offences per 1,000 residents",
+        "Service quality index",
+    ),
+    "d9d_environment_access": (
+        "pm25_ug_m3",
+        "sqi",
+        "Annual mean PM₂.₅ (µg/m³)",
+        "Service quality index",
+    ),
+    "d9e_barriers_access": (
+        "bpe_service_count",
+        "trips_per_capita",
+        "Local essential services (count)",
+        "Trips per capita",
+    ),
+    "f3_ethnic_access": ("immig_share", "stops_per_1k", "Immigrant residents (%)", "Stop density"),
+}
+SHARE_COLUMNS = {
+    "unemp_rate",
+    "no_car_share",
+    "elderly_share",
+    "employment_rate",
+    "immig_share",
+    "hlm_share",
+}
+STOP_LABEL = "Stops per 1,000 residents"
+
+
+def _codes(values: pd.Series, width: int) -> pd.Series:
+    text = values.astype("string").str.strip().str.upper().str.replace(r"\.0$", "", regex=True)
+    valid = text.str.fullmatch(r"[0-9]+|2[AB][0-9]+").fillna(False) & text.str.len().le(
+        width
+    ).fillna(False)
+    return text.where(valid).str.zfill(width)
+
+
+def _numeric(values: pd.Series) -> pd.Series:
+    if not pd.api.types.is_numeric_dtype(values):
+        values = values.astype("string").str.replace(",", ".", regex=False)
+    return pd.to_numeric(values, errors="coerce").astype(float).replace([np.inf, -np.inf], np.nan)
+
+
+def _strict_keys(frame: pd.DataFrame, key: str) -> pd.DataFrame:
+    if frame[key].isna().any():
+        raise ValueError(f"missing {key}")
+    if frame[key].duplicated().any():
+        raise ValueError(f"duplicate {key}")
+    return frame
+
+
+def _ratio(numerator: pd.Series, denominator: pd.Series) -> pd.Series:
+    return _numeric(numerator).div(_numeric(denominator).where(lambda value: value.gt(0)))
+
+
+def _iris_source(frame: pd.DataFrame, key: str = "iris_code") -> pd.DataFrame:
+    out = frame.rename(columns={key: "iris_code"}).copy()
+    out["iris_code"] = _codes(out["iris_code"], 9)
+    return _strict_keys(out, "iris_code")
+
+
+def build_commune_crosswalk(
+    movements: pd.DataFrame,
+    codes: Iterable[str],
+    source_year: int,
+    target_year: int,
+) -> dict[str, tuple[str, ...]]:
+    """Return all successor COM codes at 1 January, without allocating counts across splits."""
+    if not 2021 <= source_year <= target_year <= 2026:
+        raise ValueError("expected forward COG vintages between 2021 and 2026")
+    dates = pd.to_datetime(movements["DATE_EFF"], errors="raise")
+    active = movements.loc[
+        dates.gt(pd.Timestamp(source_year, 1, 1))
+        & dates.le(pd.Timestamp(target_year, 1, 1))
+        & movements["TYPECOM_AV"].eq("COM")
+        & movements["TYPECOM_AP"].eq("COM")
+    ]
+    mapping = {code: {code} for code in codes}
+    for _, same_day in active.groupby("DATE_EFF", sort=True):
+        successors = same_day.groupby("COM_AV")["COM_AP"].agg(set).to_dict()
+        mapping = {
+            origin: set().union(*(successors.get(code, {code}) for code in destinations))
+            for origin, destinations in mapping.items()
+        }
+    return {code: tuple(sorted(destinations)) for code, destinations in mapping.items()}
+
+
+def _affected_communes(movements: pd.DataFrame, source_year: int, target_year: int) -> set[str]:
+    """Identify codes on either end of non-identity COM changes, including reused merge codes."""
+    dates = pd.to_datetime(movements["DATE_EFF"], errors="raise")
+    changed = movements.loc[
+        dates.gt(pd.Timestamp(source_year, 1, 1))
+        & dates.le(pd.Timestamp(target_year, 1, 1))
+        & movements["TYPECOM_AV"].eq("COM")
+        & movements["TYPECOM_AP"].eq("COM")
+        & movements["COM_AV"].ne(movements["COM_AP"])
+    ]
+    return set(changed["COM_AV"]) | set(changed["COM_AP"])
+
+
+def build_iris_geography(shapes: gpd.GeoDataFrame, cog: pd.DataFrame) -> gpd.GeoDataFrame:
+    """Project the COG 2025 metropolitan partition to Lambert-93 and measure its area."""
+    columns = {col: col.upper() for col in shapes.columns if col != shapes.geometry.name}
+    shapes = shapes.rename(columns=columns)
+    out = _iris_source(shapes[["CODE_IRIS", shapes.geometry.name]], "CODE_IRIS")
+    local = cog.loc[cog["TYPECOM"].isin(["COM", "ARM"]), ["COM", "COMPARENT", "REG"]].copy()
+    local["COM"] = _codes(local["COM"], 5)
+    local["COMPARENT"] = _codes(local["COMPARENT"], 5)
+    local["REG"] = _codes(local["REG"], 2)
+    _strict_keys(local, "COM")
+    out["local_code"] = out["iris_code"].str[:5]
+    out = out.merge(local, left_on="local_code", right_on="COM", how="left", validate="many_to_one")
+    out = out.loc[out["REG"].isin(REGIONS)].to_crs(2154).copy()
+    out["geometry"] = out.geometry.make_valid()
+    out["area_km2"] = (out.geometry.area / 1_000_000).where(lambda value: value.gt(0))
+    out["com"] = out["COMPARENT"].fillna(out["COM"])
+    out["region"] = out["REG"].map(REGIONS)
+    out["geography_level"] = np.where(out["iris_code"].str.endswith("0000"), "commune", "IRIS")
+    return out[
+        ["iris_code", "com", "region", "geography_level", "area_km2", "geometry"]
+    ].reset_index(drop=True)
+
+
+def _census_keys(source: pd.DataFrame) -> pd.DataFrame:
+    keys = source.loc[
+        source["GEO_OBJECT"].isin(["IRIS", "COM"]), ["GEO", "GEO_OBJECT"]
+    ].drop_duplicates()
+    area = keys["GEO_OBJECT"].eq("IRIS")
+    keys["iris_code"] = _codes(keys["GEO"], 9).where(area, _codes(keys["GEO"], 5) + "0000")
+    subdivided = set(keys.loc[area, "iris_code"].str[:5])
+    return keys.loc[area | ~keys["iris_code"].str[:5].isin(subdivided)]
+
+
+def select_census_counts(
+    source: pd.DataFrame,
+    measures: Mapping[str, Mapping[str, str]],
+    *,
+    totals: Mapping[str, str],
+) -> pd.DataFrame:
+    """Select published Mélodi cells once per IRIS or non-subdivided commune."""
+    source = source.loc[source["TIME_PERIOD"].astype(str).eq("2023")]
+    keys = _strict_keys(_census_keys(source), "iris_code")
+    out = keys.set_index(["GEO", "GEO_OBJECT"])[["iris_code"]].sort_values("iris_code")
+    for name, overrides in measures.items():
+        mask = pd.Series(True, index=source.index)
+        for column, value in (totals | overrides).items():
+            mask &= source[column].astype("string").eq(value).fillna(False)
+        selected = source.loc[mask & source["GEO_OBJECT"].isin(["IRIS", "COM"])]
+        if selected.empty:
+            raise ValueError(f"2023 census measure {name} absent")
+        selected = selected.set_index(["GEO", "GEO_OBJECT"])["OBS_VALUE"]
+        if selected.index.has_duplicates:
+            raise ValueError(f"duplicate cells for {name}")
+        out[name] = _numeric(selected)
+    return out.reset_index(drop=True)
+
+
+def _zip_csv(archive: ZipFile, suffix: str) -> str:
+    names = [
+        name
+        for name in archive.namelist()
+        if Path(name).name.endswith(suffix) and not Path(name).name.startswith("meta_")
+    ]
+    if len(names) != 1:
+        raise ValueError(f"expected one CSV ending in {suffix} in {archive.filename}")
+    return names[0]
+
+
+def read_census(path: Path, theme: str) -> pd.DataFrame:
+    """Read a plain CSV, Mélodi CSV ZIP, or the same published Parquet release."""
+    totals, measures = CENSUS_SELECTORS[theme]
+    columns = ["GEO", "GEO_OBJECT", "TIME_PERIOD", "OBS_VALUE", *totals]
+    if path.suffix == ".parquet":
+        source = pd.read_parquet(path, columns=columns)
+    elif path.suffix == ".zip":
+        with ZipFile(path) as archive, archive.open(_zip_csv(archive, "_data.csv")) as csv:
+            source = pd.read_csv(csv, sep=";", dtype="string", usecols=columns)
+    else:
+        source = pd.read_csv(path, sep=";", dtype="string", usecols=columns)
+    return select_census_counts(source, measures, totals=totals)
+
+
+def read_filosofi(path: Path) -> pd.DataFrame:
+    """Read the 2021 disposable-income release and keep suppressed cells missing."""
+    with ZipFile(path) as archive, archive.open(_zip_csv(archive, "_DISP.csv")) as csv:
+        source = pd.read_csv(csv, sep=";", dtype="string", usecols=["IRIS", "DISP_MED21"])
+    out = _iris_source(source, "IRIS").rename(columns={"DISP_MED21": "median_disposable_income"})
+    out["median_disposable_income"] = _numeric(out["median_disposable_income"])
+    return out
+
+
+def read_filosofi_population_grid(path: Path) -> Iterator[gpd.GeoDataFrame]:
+    """Read the metropolitan 200 m cells in batches, including INSEE's imputed counts."""
+    with ZipFile(path) as archive, archive.open(_zip_csv(archive, "carreaux_200m_met.csv")) as csv:
+        for chunk in pd.read_csv(
+            csv,
+            usecols=["idcar_200m", "ind"],
+            dtype={"idcar_200m": "string", "ind": float},
+            chunksize=100_000,
+        ):
+            # The INSPIRE coordinates describe the lower-left corner in LAEA.
+            corners = chunk["idcar_200m"].str.extract(r"^CRS3035RES200mN(?P<y>\d+)E(?P<x>\d+)$")
+            if corners.isna().any().any():
+                raise ValueError(f"invalid metropolitan 200 m cell identifier in {path}")
+            weight = chunk["ind"]
+            positive = weight.gt(0) & np.isfinite(weight)
+            centres = corners.loc[positive].astype(float) + 100
+            yield gpd.GeoDataFrame(
+                {"ind": weight.loc[positive]},
+                geometry=gpd.points_from_xy(centres.x, centres.y),
+                crs=3035,
+            )
+
+
+def split_cells_by_overlap(
+    cells: gpd.GeoDataFrame, polygons: np.ndarray, tree: shapely.STRtree
+) -> tuple[np.ndarray, np.ndarray, np.ndarray, int, float]:
+    """Split each cell's ``ind`` over the polygons (EPSG:3035) by overlap area of its 200 m square.
+
+    Renormalize over the total IRIS-covered area so each cell with positive overlap keeps its
+    full population. Filosofi counts households geolocated in France. Counted residents live
+    on the IRIS-covered land, so treating sea or foreign territory outside coverage as
+    populated would discard real residents when assigning counts to IRIS.
+
+    Return the polygon index, population share, and Lambert-93 centroid of each piece, followed
+    by the count and total population of cells with less than half of their 40,000 m² covered.
+    This diagnostic includes cells with zero coverage.
+    """
+    centres = shapely.get_coordinates(cells.to_crs(3035).geometry.array)
+    squares = shapely.box(
+        centres[:, 0] - 100, centres[:, 1] - 100, centres[:, 0] + 100, centres[:, 1] + 100
+    )
+    cell_index, area_index = tree.query(squares, predicate="intersects")
+    pieces = shapely.intersection(squares[cell_index], polygons[area_index])
+    overlap = shapely.area(pieces)
+    keep = overlap > 0
+    cell_index, area_index = cell_index[keep], area_index[keep]
+    pieces, overlap = pieces[keep], overlap[keep]
+    covered = np.bincount(cell_index, weights=overlap, minlength=len(squares))
+    population = cells["ind"].to_numpy()
+    weights = population[cell_index] * overlap / covered[cell_index]
+    if not np.isclose(weights.sum(), population[covered > 0].sum(), rtol=1e-9):
+        raise ValueError("IRIS overlap weights do not conserve covered cell population")
+
+    below_half = covered < 20_000
+    metric = shapely.get_coordinates(
+        gpd.GeoSeries(shapely.centroid(pieces), crs=3035).to_crs(2154).array
+    )
+    return area_index, weights, metric, int(below_half.sum()), float(population[below_half].sum())
+
+
+def weighted_iris_origins(
+    legacy: pd.DataFrame, shapes: gpd.GeoDataFrame, cell_batches: Iterable[gpd.GeoDataFrame]
+) -> pd.DataFrame:
+    """Replace legacy WGS84 origins with population-weighted 200 m cell pieces in Lambert-93.
+
+    Each cell is the true 200 m square (centre +/- 100 m in EPSG:3035, an equal-area grid). It is
+    intersected with the IRIS polygons and its count is split by overlap area, so a cell straddling
+    a boundary is shared between the IRIS and none is dropped. The weighted mean uses the centroid
+    of each intersection piece, taken in EPSG:2154.
+    """
+    out = legacy.copy()
+    codes = _codes(out["iris_code"], 9)
+    areas = _iris_source(shapes, "code_iris")
+    areas = areas.loc[areas["iris_code"].isin(codes)].set_index("iris_code")
+    polygons = shapely.make_valid(areas.geometry.to_crs(3035).array)
+    areas = areas.to_crs(2154)
+    tree = shapely.STRtree(polygons)
+    # Each row holds sum(weight), sum(weight * easting), sum(weight * northing).
+    sums = np.zeros((3, len(areas)))
+    cells_below_half = 0
+    population_below_half = 0.0
+    for cells in cell_batches:
+        cells = cells.loc[cells["ind"].gt(0) & np.isfinite(cells["ind"])].to_crs(3035)
+        if cells.empty:
+            continue
+        area_index, weights, metric, low_count, low_population = split_cells_by_overlap(
+            cells, polygons, tree
+        )
+        cells_below_half += low_count
+        population_below_half += low_population
+        moments = (weights, weights * metric[:, 0], weights * metric[:, 1])
+        for total, values in zip(sums, moments, strict=True):
+            total += np.bincount(area_index, weights=values, minlength=len(areas))
+
+    weighted = sums[0] > 0
+    x, y = sums[1:, weighted] / sums[0, weighted]
+    points = gpd.GeoSeries(gpd.points_from_xy(x, y), index=areas.index[weighted], crs=2154)
+    metric_points = points.reindex(codes)
+    legacy_points = gpd.GeoSeries(
+        gpd.points_from_xy(out["lon"], out["lat"]), index=metric_points.index, crs=4326
+    ).to_crs(2154)
+    valid_legacy = np.isfinite(out["lat"]) & np.isfinite(out["lon"])
+    out["origin_shift_m"] = np.where(valid_legacy, 0.0, np.nan)
+    has_weight = metric_points.notna().to_numpy()
+    shift = metric_points.distance(legacy_points).to_numpy()
+    out.loc[has_weight, "origin_shift_m"] = shift[has_weight]
+    wgs84 = metric_points.to_crs(4326)
+    out.loc[has_weight, "lat"] = wgs84.y.to_numpy()[has_weight]
+    out.loc[has_weight, "lon"] = wgs84.x.to_numpy()[has_weight]
+    out["origin_method"] = np.where(has_weight, "filosofi_200m_2021", "legacy_no_grid_weight")
+    diagnostics = {
+        "cells_below_half_coverage": cells_below_half,
+        "population_below_half_coverage": population_below_half,
+    }
+    out.attrs.update(diagnostics)
+    logger.info("Weighted IRIS origins: {}", diagnostics)
+    return out
+
+
+def read_fedi(path: Path) -> pd.DataFrame:
+    """Load the metropolitan F-EDI score and the publisher's ordinal quintile."""
+    source = pd.read_excel(path, sheet_name="EDI2021_IRIS", dtype={"IRIS": str})
+    out = _iris_source(source[["IRIS", "EDI2021", "quintileEDI2021"]], "IRIS")
+    out = out.rename(columns={"EDI2021": "fedi_score", "quintileEDI2021": "fedi_quintile"})
+    out["fedi_score"] = _numeric(out["fedi_score"])
+    out["fedi_quintile"] = _numeric(out["fedi_quintile"]).where(out["fedi_score"].notna())
+    return out
+
+
+def read_bpe_counts(
+    path: Path,
+    universe: pd.DataFrame,
+    service_types: Iterable[str] = BPE_ESSENTIAL_SERVICES,
+) -> pd.DataFrame:
+    """Sum published BPE facility counts per IRIS of ``universe`` (columns iris_code, com).
+
+    An IRIS with nothing listed has zero facilities. Equipment whose IRIS is undetermined
+    (published as ``<commune>_IND``) is added to a single-IRIS commune and otherwise leaves every
+    IRIS of that commune unknown (null), because the share belonging to each is not published.
+    """
+    with ZipFile(path) as archive, archive.open(_zip_csv(archive, ".csv")) as csv:
+        source = pd.read_csv(
+            csv, sep=";", dtype="string", usecols=["GEO", "FACILITY_TYPE", "OBS_VALUE"]
+        )
+    chosen = source.loc[source["FACILITY_TYPE"].isin(set(service_types))].copy()
+    chosen["value"] = _numeric(chosen["OBS_VALUE"])
+    unlocated = chosen["GEO"].str.endswith("_IND").fillna(False)
+    by_iris = (
+        chosen.loc[~unlocated]
+        .assign(iris_code=lambda f: _codes(f["GEO"], 9))
+        .groupby("iris_code")["value"]
+        .sum()
+    )
+    ind = (
+        chosen.loc[unlocated]
+        .assign(com=lambda f: _codes(f["GEO"].str[:5], 5))
+        .groupby("com")["value"]
+        .sum()
+    )
+    out = universe[["iris_code", "com"]].copy()
+    out["bpe_service_count"] = out["iris_code"].map(by_iris).fillna(0.0)
+    sizes = out.groupby("com")["iris_code"].transform("size")
+    extra = out["com"].map(ind).fillna(0.0)
+    out["bpe_service_count"] = (out["bpe_service_count"] + extra).where(extra.eq(0) | sizes.eq(1))
+    return out[["iris_code", "bpe_service_count"]]
+
+
+def read_apl(path: Path, sheet: str = "APL 2024") -> pd.DataFrame:
+    """Read the DREES GP APL (consultations per standardised inhabitant per year) by commune."""
+    source = pd.read_excel(
+        path, sheet_name=sheet, header=8, skiprows=[9], dtype={"Code commune INSEE": str}
+    )
+    out = pd.DataFrame(
+        {
+            "com": _codes(source["Code commune INSEE"], 5),
+            "gp_apl": _numeric(source["APL aux médecins généralistes"]),
+        }
+    )
+    return _strict_keys(out.dropna(subset=["com"]), "com")
+
+
+def stable_communes(
+    movements: pd.DataFrame, communes: Iterable[str], source_year: int, target_year: int
+) -> set[str]:
+    """Communes whose code and territory are unchanged between two COG vintages."""
+    return set(communes) - _affected_communes(movements, source_year, target_year)
+
+
+def read_density(path: Path) -> pd.DataFrame:
+    """Read the INSEE 2025 municipal density grid."""
+    source = pd.read_excel(path, sheet_name="Maille communale", header=4, dtype={"CODGEO": str})
+    out = pd.DataFrame(
+        {"com": _codes(source["CODGEO"], 5), "density_level": _numeric(source["DENS7"])}
+    )
+    return _strict_keys(out.dropna(subset=["com"]), "com")
+
+
+def count_bpe_services(
+    geography: pd.DataFrame,
+    records: pd.DataFrame,
+    service_types: Iterable[str] = BPE_ESSENTIAL_SERVICES,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Count listed equipment at each supported grain and flag uncertain IRIS allocation."""
+    units = geography[["iris_code", "com"]]
+    communes = units["com"].drop_duplicates()
+    service = records.loc[records["TYPEQU"].isin(service_types), ["iris_code", "com"]].copy()
+    service["iris_code"] = _codes(service["iris_code"], 9)
+    service["com"] = _codes(service["com"], 5)
+    iris_to_com = units.set_index("iris_code")["com"]
+    official_com = service["iris_code"].map(iris_to_com)
+    service["com"] = official_com.fillna(service["com"])
+    service = service.loc[service["com"].isin(communes)].copy()
+    service.loc[~service["iris_code"].isin(units["iris_code"]), "iris_code"] = pd.NA
+
+    sizes = units.groupby("com")["iris_code"].size()
+    sole = units.loc[units["com"].map(sizes).eq(1)].set_index("com")["iris_code"]
+    service["iris_code"] = service["iris_code"].fillna(service["com"].map(sole))
+    missing_location = service.loc[service["iris_code"].isna(), "com"].unique()
+    by_iris = units.copy()
+    by_iris["bpe_service_count"] = (
+        by_iris["iris_code"].map(service["iris_code"].value_counts()).fillna(0)
+    )
+    by_iris.loc[by_iris["com"].isin(missing_location), "bpe_service_count"] = np.nan
+    by_com = communes.to_frame()
+    by_com["bpe_service_count"] = by_com["com"].map(service["com"].value_counts()).fillna(0)
+    return by_iris.drop(columns="com"), by_com
+
+
+def build_crime_rates(source: pd.DataFrame) -> pd.DataFrame:
+    """Sum selected published infraction counts only where all components are available."""
+    selected = source.loc[
+        source["annee"].astype(str).eq("2025")
+        & source["indicateur"].isin(CRIME_CATEGORIES)
+        & source["unite_de_compte"].eq("Infraction")
+    ].copy()
+    selected["com"] = _codes(selected["CODGEO_2026"], 5)
+    selected["insee_pop"] = _numeric(selected["insee_pop"])
+    selected["nombre"] = _numeric(selected["nombre"]).where(selected["est_diffuse"].eq("diff"))
+    counts = selected.pivot(index="com", columns="indicateur", values="nombre").reindex(
+        columns=CRIME_CATEGORIES
+    )
+    population = selected.groupby("com")["insee_pop"].agg(["min", "max", "count"])
+    same_population = population["min"].where(
+        population["min"].eq(population["max"]) & population["count"].eq(len(CRIME_CATEGORIES))
+    )
+    observed = counts.sum(axis=1, min_count=len(CRIME_CATEGORIES))
+    return pd.DataFrame(
+        {
+            "crime_per_1k": 1000 * _ratio(observed, same_population),
+            "crime_offences": observed,
+            "crime_population": same_population,
+        }
+    ).reset_index()
+
+
+def zonal_pm25(
+    geography: gpd.GeoDataFrame,
+    values: np.ndarray,
+    transform: Affine,
+    crs: Any,  # noqa: ANN401 - any pyproj-compatible CRS
+) -> pd.DataFrame:
+    """Area-weight valid grid-cell intersections, including zones smaller than a pixel."""
+    if transform.b or transform.d or transform.a <= 0 or transform.e >= 0:
+        raise ValueError("expected a north-up PM2.5 grid")
+    polygons = geography.to_crs(crs)
+    raster = np.ma.asarray(values, dtype=float).filled(np.nan)
+    raster[~np.isfinite(raster) | (raster < 0)] = np.nan
+    inverse = ~transform
+    means = np.full(len(polygons), np.nan)
+    coverage = np.full(len(polygons), np.nan)
+    for index, shape in enumerate(polygons.geometry):
+        if shape is None or shape.is_empty or shape.area <= 0:
+            continue
+        left, bottom, right, top = shape.bounds
+        col_start, row_start = np.floor(inverse @ (left, top)).astype(int)
+        col_end, row_end = np.ceil(inverse @ (right, bottom)).astype(int)
+        rows, cols = np.mgrid[
+            max(0, row_start) : min(raster.shape[0], row_end),
+            max(0, col_start) : min(raster.shape[1], col_end),
+        ]
+        samples = raster[rows, cols]
+        valid = np.isfinite(samples)
+        if not valid.any():
+            coverage[index] = 0
+            continue
+        x = transform.c + cols[valid] * transform.a
+        y = transform.f + rows[valid] * transform.e
+        cells = shapely.box(x, y + transform.e, x + transform.a, y)
+        weights = shapely.area(shapely.intersection(shape, cells))
+        coverage[index] = min(1.0, weights.sum() / shape.area)
+        if weights.sum() > 0:
+            means[index] = np.average(samples[valid], weights=weights)
+    return pd.DataFrame(
+        {
+            "iris_code": geography["iris_code"].to_numpy(),
+            "pm25_ug_m3": means,
+            "pm25_coverage": coverage,
+        }
+    )
+
+
+def _join_iris(
+    left: pd.DataFrame, right: pd.DataFrame
+) -> tuple[pd.DataFrame, dict[str, int | float]]:
+    right = _iris_source(right)
+    overlap = (set(left.columns) & set(right.columns)) - {"iris_code"}
+    if overlap:
+        raise ValueError(f"overlapping source columns: {sorted(overlap)}")
+    matched = int(left["iris_code"].isin(right["iris_code"]).sum())
+    total = len(left)
+    return left.merge(right, on="iris_code", how="left", validate="one_to_one"), {
+        "matched": matched,
+        "total": total,
+        "rate": matched / total if total else 0.0,
+    }
+
+
+def build_iris_table(
+    geography: pd.DataFrame,
+    sources: Mapping[str, pd.DataFrame],
+    *,
+    density: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, dict[str, dict[str, int | float]]]:
+    """Assemble one row per area and recompute all ratios from their recorded components."""
+    result = _iris_source(geography)
+    joins = {}
+    for name, source in sources.items():
+        result, joins[name] = _join_iris(result, source)
+    if density is not None:
+        result = result.merge(density, on="com", how="left", validate="many_to_one")
+        level = result["density_level"].where(result["density_level"].between(1, 7))
+        result["urban_rural"] = level.map(
+            {**dict.fromkeys(range(1, 5), "urban"), **dict.fromkeys(range(5, 8), "rural")}
+        )
+    for metric, numerator, denominator, multiplier in (
+        ("elderly_share", "elderly_65plus", "population", 1),
+        ("immig_share", "immigrants", "population", 1),
+        ("unemp_rate", "unemployed_15_64", "active_15_64", 1),
+        ("activity_rate", "active_15_64", "working_age_population", 1),
+        ("employment_rate", "employed_15_64", "working_age_population", 1),
+        ("no_car_share", "no_car_households", "main_residences", 1),
+        ("hlm_share", "hlm_households", "main_residences", 1),
+        ("trips_per_capita", "weekday_trips", "population", 1),
+        ("stops_per_1k", "stop_count", "population", 1000),
+    ):
+        if {numerator, denominator} <= set(result.columns):
+            result[metric] = multiplier * _ratio(result[numerator], result[denominator])
+    return result, joins
+
+
+def _commune_service(iris: pd.DataFrame) -> pd.DataFrame:
+    """Aggregate the complete service numerator/denominator before computing commune rates."""
+    work = iris.reindex(columns=["com", "population", "weekday_trips", "sqi"]).copy()
+    for name in ["population", "weekday_trips", "sqi"]:
+        work[name] = _numeric(work[name])
+    work["weighted_sqi"] = (work["sqi"] * work["population"]).where(work["population"].ne(0), 0)
+    group = work.groupby("com")
+    metrics = ["population", "weekday_trips", "weighted_sqi"]
+    totals = group[metrics].sum(min_count=1).where(group[metrics].count().eq(group.size(), axis=0))
+    return totals.assign(
+        trips_per_capita=_ratio(totals["weekday_trips"], totals["population"]),
+        sqi=_ratio(totals["weighted_sqi"], totals["population"]),
+    ).reset_index()
+
+
+def _correlation(
+    frame: pd.DataFrame,
+    key: str,
+    x: str,
+    y: str,
+    x_label: str,
+    y_label: str,
+    title: str,
+) -> dict[str, Any]:
+    pair = frame.reindex(columns=[key, x, y]).copy()
+    pair[x] = _numeric(pair[x]) * (100 if x in SHARE_COLUMNS else 1)
+    pair[y] = _numeric(pair[y])
+    pair = pair.dropna().sort_values(key)
+    n = len(pair)
+    stats = {"x_label": x_label, "y_label": y_label, "n": n, "n_observations": n}
+    if n < 3 or pair[x].nunique() < 2 or pair[y].nunique() < 2:
+        return {
+            "stats": {**stats, "r": None, "p_value": None, "insufficient_data": True},
+            "chart_data": {},
+        }
+    result = calculate_correlation(pair[x], pair[y])
+    chart = build_scatter_regression(pair, x, y, key, title, x_label, y_label)
+    return {
+        "stats": {
+            **stats,
+            "r": result.r,
+            "p_value": result.p_value,
+            "strength": result.strength,
+            "direction": result.direction,
+        },
+        "chart_data": chart,
+    }
+
+
+def build_section_results(
+    iris: pd.DataFrame,
+    *,
+    health: pd.DataFrame | None = None,
+    crime: pd.DataFrame | None = None,
+    region: str = "all",
+    urban_rural: str = "all",
+) -> dict[str, dict[str, Any]]:
+    """Return England-compatible stats and charts, with France-native metric labels and grains."""
+    ranking_id = "a2_stop_density"
+    scoped = iris if region == "all" else iris.loc[iris["region"].eq(region)]
+    if urban_rural != "all":
+        scoped = scoped.loc[scoped["urban_rural"].eq(urban_rural)]
+    ranking = build_ranking_stats(ranking_id, scoped, iris, region, region)
+    chart = {}
+    if ranking:
+        if region == "all":
+            means = iris.groupby("region")["stops_per_1k"].mean().dropna()
+            chart = build_horizontal_bar(
+                means.rename_axis("label").reset_index(name="value"),
+                "Stop density by région",
+                STOP_LABEL,
+                "Région",
+                float(means.mean()),
+            )
+        else:
+            chart = build_kpi_tiles(
+                [
+                    {"label": region, "value": ranking["value"], "unit": ranking["unit"]},
+                    {
+                        "label": "National average",
+                        "value": ranking["national_avg"],
+                        "unit": ranking["unit"],
+                    },
+                    {"label": "vs National", "value": ranking["vs_national_pct"], "unit": "%"},
+                ],
+                "Stop density by région",
+            )
+    results = {ranking_id: {"stats": ranking, "chart_data": chart}}
+
+    commune = _commune_service(iris)
+    if region != "all":
+        commune = commune.loc[commune["com"].isin(scoped["com"])]
+    if urban_rural != "all":
+        commune = commune.loc[commune["com"].isin(scoped["com"])]
+    for section, (x, y, x_label, title_y) in CORRELATIONS.items():
+        y_label = STOP_LABEL if y == "stops_per_1k" else title_y
+        key, frame, fallback = "iris_code", scoped, None
+        if section == "d9a_health_access" or section == "d9c_crime_access":
+            key, frame = "com", commune
+            fallback = health if section == "d9a_health_access" else crime
+            if fallback is not None:
+                frame = frame.merge(fallback[[key, x]], on=key, how="left", validate="one_to_one")
+        payload = _correlation(frame, key, x, y, x_label, y_label, f"{y_label} vs {x_label}")
+        level = "commune" if key == "com" else "IRIS / undivided commune"
+        payload["stats"]["geography_level"] = level
+        if payload["chart_data"]:
+            payload["chart_data"]["geography_level"] = level
+        if section == "d9e_barriers_access":
+            payload["housing"] = _correlation(
+                scoped,
+                "iris_code",
+                "hlm_share",
+                y,
+                "HLM households (%)",
+                y_label,
+                "Trips per capita vs HLM household share",
+            )
+        results[section] = payload
+    return results
+
+
+def _read_service_inputs(warehouse: Path) -> pd.DataFrame:
+    """Read the NAP service columns (FR-2 owns them) without opening the warehouse for writing."""
+    import duckdb
+
+    with duckdb.connect(str(warehouse), read_only=True) as con:
+        return con.execute(
+            "select iris_code, stop_count, weekday_trips, sqi from lsoa_demographics"
+        ).df()
+
+
+def run_france_demographics(
+    raw_dir: Path,
+    warehouse: Path,
+    *,
+    bpe_types: Iterable[str] = BPE_ESSENTIAL_SERVICES,
+    apl_sheet: str = "APL 2024",
+) -> dict[str, Any]:
+    """Build the metropolitan IRIS table and the twelve FR-1 section payloads from raw downloads.
+
+    Returns ``table`` (one row per IRIS or undivided commune), ``results`` (section -> stats and
+    chart_data), ``joins`` (per-source match counts) and ``totals`` (national sums).
+    """
+    folder = raw_dir / "france"
+    cog = pd.read_csv(folder / "fr1_cog_2025.csv", dtype=str)
+    shapes = gpd.read_parquet(folder / "fr1_iris_polygons_2154.parquet")
+    geography = build_iris_geography(shapes, cog)
+    sources = {
+        theme: read_census(folder / f"fr1_{theme}_2023_melodi.zip", theme)
+        for theme in ("population", "employment", "activity", "housing")
+    }
+    sources["filosofi"] = read_filosofi(folder / "fr1_filosofi_disposable_2021.zip")
+    sources["fedi"] = read_fedi(folder / "fr1_fedi_2021.xlsx")
+    sources["bpe"] = read_bpe_counts(folder / "fr1_bpe_counts_2025.zip", geography, bpe_types)
+    sources["service"] = _read_service_inputs(warehouse)
+    table, joins = build_iris_table(
+        geography.drop(columns="geometry"),
+        sources,
+        density=read_density(folder / "fr1_density_2025.xlsx"),
+    )
+
+    names = ("fr1_cog_movements_2025.csv", "fr1_cog_movements_2026.csv")
+    moves = pd.concat(
+        [pd.read_csv(folder / name, dtype=str) for name in names if (folder / name).exists()],
+        ignore_index=True,
+    ).drop_duplicates()
+    communes = table["com"].drop_duplicates()
+    apl = read_apl(folder / "fr1_apl.xlsx", apl_sheet)
+    apl = apl.loc[apl["com"].isin(stable_communes(moves, communes, 2023, 2026))]
+    crime = build_crime_rates(pd.read_parquet(folder / "fr1_crime_2025.parquet"))
+    crime = crime.loc[crime["com"].isin(stable_communes(moves, communes, 2025, 2026))]
+    for name, frame in (("apl", apl), ("crime", crime)):
+        matched = int(communes.isin(frame["com"]).sum())
+        joins[name] = {"matched": matched, "total": len(communes), "rate": matched / len(communes)}
+    results = build_section_results(table, health=apl, crime=crime)
+    totals = {
+        "iris_rows": len(table),
+        "population": float(table["population"].sum(min_count=1)),
+        "population_reference_2023": POPULATION_REFERENCE_2023,
+        "area_km2_populated": int(table["area_km2"].notna().sum()),
+    }
+    return {"table": table, "results": results, "joins": joins, "totals": totals}
+
+
+def evidence_report(root: Path) -> dict[str, Any]:
+    """Run the builders and compare national totals with INSEE's commune-grain census release.
+
+    Nothing is written; the figures feed docs/parity/FR-1_evidence.md.
+    """
+    raw = root / "data" / "raw"
+    out = run_france_demographics(raw, root / "data" / "aequitas_france.duckdb")
+    table = out["table"]
+    columns = ["GEO", "GEO_OBJECT", "TIME_PERIOD", "OBS_VALUE", "SEX", "AGE", "RP_MEASURE"]
+    with (
+        ZipFile(raw / "france/fr1_population_communes_2023_melodi.zip") as archive,
+        archive.open(_zip_csv(archive, "_data.csv")) as csv,
+    ):
+        census = pd.read_csv(csv, sep=";", dtype="string", usecols=columns)
+    wanted = {"TIME_PERIOD": "2023", "SEX": "_T", "AGE": "_T", "RP_MEASURE": "POP", "GEO_OBJECT": "COM"}
+    for column, value in wanted.items():
+        census = census.loc[census[column].eq(value)]
+    cog = pd.read_csv(raw / "france/fr1_cog_2025.csv", dtype=str)
+    metro = set(cog.loc[cog["TYPECOM"].eq("COM") & cog["REG"].isin(REGIONS), "COM"])
+    communes = census.loc[census["GEO"].isin(metro)]
+    out["totals"].update(
+        {
+            "insee_commune_level_population_metropolitan": float(_numeric(communes["OBS_VALUE"]).sum()),
+            "insee_commune_rows": len(communes),
+            "metropolitan_communes_in_cog": len(metro),
+            "area_km2_total": float(table["area_km2"].sum()),
+            "unmatched_census_iris": table.loc[table["population"].isna(), "iris_code"].tolist(),
+        }
+    )
+    return out
+
+
+if __name__ == "__main__":
+    import json
+    import sys
+
+    report = evidence_report(Path(sys.argv[1] if len(sys.argv) > 1 else "."))
+    print(
+        json.dumps({"totals": report["totals"], "joins": report["joins"]}, indent=1, default=float)
+    )
+    for name, payload in report["results"].items():
+        info = payload["stats"]
+        print(
+            name,
+            {key: info.get(key) for key in ("n", "r", "p_value", "geography_level")},
+            payload["chart_data"].get("type"),
+        )

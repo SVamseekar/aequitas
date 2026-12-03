@@ -6,6 +6,7 @@ import pytest
 from aequitas.intelligence.section_registry import SECTION_REGISTRY
 from aequitas.warehouse.chart_dispatch import build_chart_data
 from aequitas.warehouse.precompute import _Sources
+from aequitas.warehouse.stats_builders.economic import build_economic_stats
 from aequitas.warehouse.stats_builders.equity import build_equity_stats
 
 
@@ -1337,7 +1338,6 @@ _APPRAISAL_DF = pd.DataFrame(
 @pytest.mark.parametrize(
     "section_id,x_label",
     [
-        ("j1_economic_value", "Annual benefit (£m)"),
         ("j3_carbon", "Net CO₂ saved (t/yr)"),
     ],
 )
@@ -1360,10 +1360,11 @@ def test_appraisal_horizontal_bar_sections(section_id: str, x_label: str) -> Non
 
 
 def test_j2_bcr_gauge() -> None:
-    sources = _empty_sources(appraisal_df=_APPRAISAL_DF)
+    appraisal = _APPRAISAL_DF.assign(appraisal_source="test scheme appraisal", appraisal_years=60)
+    sources = _empty_sources(appraisal_df=appraisal)
     chart = build_chart_data(
         section_id="j2_bcr",
-        stats={"some": "stats"},
+        stats={"bcr": 1.23, "area_name": "England"},
         region="all",
         region_name="England",
         urban_rural="all",
@@ -1374,10 +1375,26 @@ def test_j2_bcr_gauge() -> None:
     )
     assert chart["type"] == "gauge" == SECTION_REGISTRY["j2_bcr"].chart_type
     assert chart["unit"] == "BCR"
-    assert len(chart["markers"]) == 3
+    assert {m["label"]: m["value"] for m in chart["markers"]} == {
+        "England": 1.23,
+    }
     assert chart["reference_lines"] == [1.0, 2.0]
     band_labels = {b["label"] for b in chart["bands"]}
     assert band_labels == {"Poor", "Low", "Medium", "High", "Very High"}
+
+def test_j2_bcr_has_no_gauge_for_unsourced_inputs() -> None:
+    assert build_chart_data(
+        section_id="j2_bcr",
+        stats={"bcr": None},
+        region="all",
+        region_name="England",
+        urban_rural="all",
+        filtered=pd.DataFrame(),
+        region_df=pd.DataFrame(),
+        sources=_empty_sources(appraisal_df=_APPRAISAL_DF),
+        lsoa_cds=_APPRAISAL_DF["lsoa_cd"],
+    ) == {}
+
 
 
 @pytest.mark.parametrize("section_id", ["j2_bcr"])
@@ -1460,6 +1477,65 @@ def test_j3_carbon_region_not_all_returns_kpi_tiles() -> None:
     assert chart["type"] == "kpi_tiles"
     assert chart["title"] == SECTION_REGISTRY["j3_carbon"].title
     assert len(chart["tiles"]) == 3
+
+
+@pytest.mark.parametrize(
+    "saving_kg,trips,expected_tiles,unavailable",
+    [
+        (float("nan"), float("nan"), [None, None, None], True),
+        (float("nan"), 12.0, [None, None, 24.0], True),
+        (0.0, float("nan"), [0.0, 0.0, None], False),
+        (0.0, 0.0, [0.0, 0.0, 0.0], False),
+    ],
+)
+def test_j3_carbon_regional_tiles_preserve_missing_values_and_zero(
+    saving_kg: float, trips: float, expected_tiles: list[float | None], unavailable: bool,
+) -> None:
+    appraisal = _APPRAISAL_DF.loc[_APPRAISAL_DF["region"] == "London"].assign(
+        modal_shift_co2_net_saving_kg=saving_kg,
+        modal_shift_car_trips_replaced=trips,
+    )
+    chart = build_chart_data(
+        section_id="j3_carbon",
+        stats=build_economic_stats("j3_carbon", appraisal, "London"),
+        region="E12000007",
+        region_name="London",
+        urban_rural="all",
+        filtered=pd.DataFrame(),
+        region_df=pd.DataFrame(),
+        sources=_empty_sources(appraisal_df=appraisal),
+        lsoa_cds=appraisal["lsoa_cd"],
+    )
+    assert chart["type"] == "kpi_tiles"
+    assert [tile["value"] for tile in chart["tiles"]] == expected_tiles
+    if unavailable:
+        assert chart["empty_reason"] == "Carbon savings unavailable for this filter."
+    else:
+        assert "empty_reason" not in chart
+
+
+@pytest.mark.parametrize("london_saving_kg", [0.0, float("nan")], ids=["zero", "all-missing"])
+def test_j3_carbon_national_bars_exclude_unobserved_regions(london_saving_kg: float) -> None:
+    appraisal = _APPRAISAL_DF.assign(
+        modal_shift_co2_net_saving_kg=[
+            london_saving_kg, float("nan"), float("nan"), float("nan"), float("nan"), float("nan"),
+        ],
+    )
+    chart = build_chart_data(
+        section_id="j3_carbon",
+        stats={},
+        region="all",
+        region_name="England",
+        urban_rural="all",
+        filtered=pd.DataFrame(),
+        region_df=pd.DataFrame(),
+        sources=_empty_sources(appraisal_df=appraisal),
+        lsoa_cds=appraisal["lsoa_cd"],
+    )
+    if pd.isna(london_saving_kg):
+        assert chart == {}
+    else:
+        assert chart["data"] == [{"label": "London", "value": 0.0, "rank": 1}]
 
 
 def test_j3_carbon_region_not_all_empty_stats_returns_empty() -> None:
@@ -1601,7 +1677,7 @@ _PS5_STATS = {
         {"name": "B", "population": 2_000_000, "cost_m": 20.0, "co2_t": 500.0},
         {"name": "D", "population": 760_008, "cost_m": None, "co2_t": None},
     ],
-    "best_bcr_scenario": "A",
+    "lowest_cost_per_person_scenario": "A",
 }
 
 

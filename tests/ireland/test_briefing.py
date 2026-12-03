@@ -60,7 +60,6 @@ REQUIRED_TYPES = {
     "b3_weekend_penalty": "stacked_bar",
     "ps5_scenario_comparison": "table",
     "bsa3_tier_distribution": "grouped_bar",
-    "j2_bcr": "horizontal_bar",
 }
 
 
@@ -83,6 +82,7 @@ def test_catalogue_exhibits_distinct_and_omit_empty():
 
     for sid, expected in REQUIRED_TYPES.items():
         assert by_id[sid]["chart_data"].get("type") == expected, sid
+    assert by_id["j2_bcr"]["chart_data"]["empty_reason"].startswith("Appraisal unavailable:")
 
     for sid, action in CATALOGUE.items():
         if action == OMIT or by_id[sid]["stats"].get("omit"):
@@ -110,8 +110,8 @@ def test_catalogue_exhibits_distinct_and_omit_empty():
     assert "n_lsoas" not in cork["stats"]
 
     f1 = by_id["f1_gini"]
-    if f1["stats"].get("palma") == 0:
-        assert f1["stats"].get("palma_note")
+    assert f1["stats"]["palma"] is None
+    assert f1["stats"]["concentration_index"] is None
 
     banned = ("BODS", "IMD", "LSOA", "TAG", "BSA", "DfT", "clone bars", "18 clone")
     for r in (cork, dublin, by_id["d7_deprivation_urban_rural"], by_id["d1_coverage_deprivation"]):

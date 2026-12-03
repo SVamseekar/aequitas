@@ -38,7 +38,12 @@ _LAD_ITL1_FALLBACK: dict[str, tuple[str, str]] = {
 SERVICE_SCHEME = "service"
 TRAVEL_SCHEME = "travel_time"
 
+# Band 0 = unknown: a GTFS reference date for a required day type was
+# unavailable, so the inputs are NULL. Never folded into a real band.
+UNKNOWN_BAND = 0
+
 BAND_LABELS: dict[int, str] = {
+    UNKNOWN_BAND: "Unavailable — service inputs unknown",
     1: "1 — no nearby stop or no weekday service",
     2: "2 — stop nearby, evening and Sunday isolated",
     3: "3 — thin weekday service",
@@ -75,6 +80,15 @@ FORMULA_TRAVEL = (
 HANSEN_BETA = 0.05  # documented; used only with minutes, never with counts
 
 
+def _tri(val: Any) -> bool | None:
+    """True/False for a real flag; None when the flag is NULL/NA (unknown)."""
+    if pd.isna(val):
+        return None
+    if isinstance(val, str):
+        return val.strip().lower() in {"1", "true", "yes", "t"}
+    return bool(val)
+
+
 def assign_service_band(
     *,
     stop_count: float | int | None,
@@ -83,13 +97,24 @@ def assign_service_band(
     sunday_desert: bool | int | None = False,
     sqi: float | None = None,
 ) -> tuple[int, str]:
-    """Exact band from known inputs — used by tests and the writer."""
-    stops = 0 if stop_count is None or pd.isna(stop_count) else float(stop_count)
-    if stops <= 0 or bool(no_service):
+    """Exact band from known inputs — used by tests and the writer.
+
+    NULL/NA flags or sqi mean the reference date was unavailable: band 0
+    (unknown) unless an earlier rule already decides the band.
+    """
+    if pd.notna(stop_count) and float(stop_count) <= 0:
         return 1, "No stop within 400 m or no weekday service."
-    if bool(evening_isolated) and bool(sunday_desert):
+    no_svc, evening, sunday = _tri(no_service), _tri(evening_isolated), _tri(sunday_desert)
+    if no_svc:
+        return 1, "No stop within 400 m or no weekday service."
+    unknown = (UNKNOWN_BAND, "Unknown — required service observations unavailable.")
+    if no_svc is None or evening is None or sunday is None or pd.isna(stop_count):
+        return unknown
+    if evening and sunday:
         return 2, "A stop is nearby but evening and Sunday service are isolated."
-    score = 0.0 if sqi is None or pd.isna(sqi) else float(sqi)
+    if sqi is None or pd.isna(sqi):
+        return unknown
+    score = float(sqi)
     if score < 30:
         return 3, f"Weekday service quality index {score:.0f} (thin)."
     if score < 50:
@@ -138,14 +163,6 @@ def bands_output_path(processed_dir: Path) -> Path:
     return processed_dir / "reach" / BANDS_NAME
 
 
-def _truthy(val: Any) -> bool:
-    if val is None or (isinstance(val, float) and pd.isna(val)):
-        return False
-    if isinstance(val, str):
-        return val.strip().lower() in {"1", "true", "yes", "t"}
-    return bool(val)
-
-
 def _norm_urban(series: pd.Series) -> pd.Series:
     return series.astype(str).str.strip().str.lower()
 
@@ -191,6 +208,10 @@ def load_service_quality(cfg) -> pd.DataFrame:
     ):
         if cand.exists():
             df = pd.read_parquet(cand)
+            if "sqi" in df.columns:
+                df = df.drop(columns="service_quality_index", errors="ignore").rename(
+                    columns={"sqi": "service_quality_index"}
+                )
             if "LSOA21CD" in df.columns and "lsoa" not in df.columns:
                 df = df.rename(columns={"LSOA21CD": "lsoa"})
             if "lsoa_cd" in df.columns and "lsoa" not in df.columns:
@@ -255,21 +276,21 @@ def write_access_bands(cfg, reach_df: pd.DataFrame | None = None) -> Path | None
             )
             if c in sq.columns
         ]
-        work = work.merge(sq[keep], on="lsoa", how="left")
+        work = work.drop(columns=keep[1:], errors="ignore").merge(sq[keep], on="lsoa", how="left")
     for col in ("no_service", "evening_isolated", "sunday_desert"):
         if col not in work.columns:
-            work[col] = False
+            work[col] = None
     if "service_quality_index" not in work.columns:
         work["service_quality_index"] = None
     if "stop_count" not in work.columns:
-        work["stop_count"] = work["has_bus"].map(lambda x: 1 if _truthy(x) else 0) if "has_bus" in work.columns else 0
+        work["stop_count"] = work["has_bus"].map(_tri).map({True: 1, False: 0}) if "has_bus" in work.columns else None
 
     svc = work.apply(
         lambda r: assign_service_band(
             stop_count=r.get("stop_count"),
-            no_service=_truthy(r.get("no_service")),
-            evening_isolated=_truthy(r.get("evening_isolated")),
-            sunday_desert=_truthy(r.get("sunday_desert")),
+            no_service=r.get("no_service"),
+            evening_isolated=r.get("evening_isolated"),
+            sunday_desert=r.get("sunday_desert"),
             sqi=r.get("service_quality_index"),
         ),
         axis=1,
@@ -414,7 +435,7 @@ def summarise_bands(
     mode = TRAVEL_SCHEME if n_tt == len(work) else SERVICE_SCHEME if n_tt == 0 else "mixed"
     pop = pd.to_numeric(work.get("population", pd.Series(0, index=work.index)), errors="coerce").fillna(0)
     worst = work["band"].isin([1, 2])
-    people_total = float(pop.sum())
+    people_total = float(pop[work["band"] != UNKNOWN_BAND].sum())
     people_worst = float(pop[worst].sum())
     pct_worst = (100.0 * people_worst / people_total) if people_total else None
 
@@ -468,6 +489,8 @@ def summarise_bands(
     if urban_rural and urban_rural != "all":
         place = f"{place} {urban_rural}"
     n = int(work["lsoa"].nunique())
+    n_unknown = int(work.loc[work["band"] == UNKNOWN_BAND, "lsoa"].nunique())
+    n_classified = n - n_unknown
     band_kind = {
         "mixed": "mixed access / service",
         TRAVEL_SCHEME: "access",
@@ -477,12 +500,14 @@ def summarise_bands(
     if mode == "mixed":
         formula = f"{FORMULA_SERVICE} {FORMULA_TRAVEL}"
     narrative = (
-        f"In {place}, {n:,} LSOAs are assigned an Aequitas "
+        f"In {place}, {n_classified:,} LSOAs are assigned an Aequitas "
         f"{band_kind} band. "
         f"{people_worst:,.0f} people ({pct_worst:.1f}% of {people_total:,.0f}) live in the worst two bands."
         if pct_worst is not None
-        else f"In {place}, {n:,} LSOAs are assigned a band."
+        else f"In {place}, {n_classified:,} LSOAs are assigned a band."
     )
+    if n_unknown:
+        narrative += f" Service bands are unavailable for {n_unknown:,} LSOAs."
     if mode == SERVICE_SCHEME:
         narrative += " This is a service band (no travel-time model) — not 45-minute job access, not official PTAL."
     elif mode == "mixed":
@@ -513,7 +538,7 @@ def summarise_bands(
         "people_by_band_decile": people_by,
         "band_totals": band_totals,
         "n_areas": n,
-        "people": int(people_total),
+        "people": int(pop.sum()),
         "pct_worst_two": pct_worst,
         "narrative": narrative,
         "formula": formula,
@@ -552,11 +577,14 @@ def _band_map(work: pd.DataFrame, region: str) -> dict[str, Any]:
         code = str(key)
         if code in {"Unknown", "nan", "None", ""} or not code.startswith("E"):
             continue
-        people = int(g["_pop"].sum())
-        worst = float(g.loc[g["band"].isin([1, 2]), "_pop"].sum())
+        known = g[g["band"] != UNKNOWN_BAND]  # unknown band never counts as worst or best
+        if known.empty:
+            continue
+        people = int(known["_pop"].sum())
+        worst = float(known.loc[known["band"].isin([1, 2]), "_pop"].sum())
         pct_worst = round(100.0 * worst / people, 1) if people else 0.0
-        weighted = g.groupby("band")["_pop"].sum()
-        band = int(weighted.idxmax()) if not weighted.empty else int(g["band"].mode().iloc[0])
+        weighted = known.groupby("band")["_pop"].sum()
+        band = int(weighted.idxmax())
         why = str(g.loc[g["band"] == band, "why"].mode().iloc[0]) if (g["band"] == band).any() else ""
         dec = pd.to_numeric(g.get("imd_decile", 0), errors="coerce")
         name = str(g[name_col].iloc[0]) if name_col in g.columns else code

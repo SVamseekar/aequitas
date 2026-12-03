@@ -1,5 +1,5 @@
 export interface HeadlineStat {
-  value: number
+  value: number | null
   label: string
   severity: "high" | "medium" | "low"
 }
@@ -237,7 +237,7 @@ export interface SectionsResponse {
 
 export interface ProvenanceResponse {
   metric_id: string
-  value: number
+  value: number | null
   formula: string
   inputs: Record<string, string>
   source_files: string[]

@@ -1,0 +1,176 @@
+vot:
+  value: {"national":10.9,"idf":13.8}
+  unit: "EUR/hour"
+  price_base: 2022
+  source_title: "IGEDD Approfondissement des méthodes d’appréciation de la valeur du temps"
+  url: "https://igedd.documentation.developpement-durable.gouv.fr/documents/Affaires-0012727/014363-01_rapport-publie.pdf"
+  table_page: "Tableau 5 p. 40, EMP 2019 reweighted"
+
+wait_weight:
+  value: 1.5
+  unit: "multiplier"
+  price_base: "not monetary"
+  source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
+  url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
+  table_page: "p. 137, initial wait"
+
+gdp_growth:
+  value: 0.012
+  unit: "fraction"
+  price_base: "not monetary"
+  source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
+  url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
+  table_page: "p. 136, DGITM cadrage"
+
+vot_exponent:
+  value: 0.7
+  unit: "elasticity"
+  price_base: "not monetary"
+  source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
+  url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
+  table_page: "p. 136"
+
+period:
+  value: 15
+  unit: "years"
+  price_base: "not monetary"
+  source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
+  url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
+  table_page: "pp. 123–124, upper end of 10–15 year bus life"
+
+opex_bounds:
+  value: [2,6]
+  unit: "EUR/vehicle-km"
+  price_base: 2015
+  source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
+  url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
+  table_page: "p. 127, standard bus excl. taxes and depreciation"
+
+opex_growth:
+  value: 0.013
+  unit: "fraction"
+  price_base: "not monetary"
+  source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
+  url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
+  table_page: "p. 128, without dedicated right-of-way"
+
+air:
+  value: {"very_dense":[11.6,83.7],"dense":[3.2,16.9],"urban":[1.3,8.3],"diffuse":[1.1,4.5],"interurban":[0.8,3.1]}
+  unit: "EUR/100 vehicle-km"
+  price_base: 2015
+  source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
+  url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
+  table_page: "p. 155, VP and bus"
+
+noise:
+  value: {"very_dense":2.76,"dense":2.44,"urban":2.02,"diffuse":1.08,"interurban":0.67}
+  unit: "EUR/1000 vehicle-km"
+  price_base: 2015
+  source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
+  url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
+  table_page: "pp. 149–150, communal road, marginal car"
+
+capital_ob:
+  value: 0
+  unit: "fraction added to capital cost estimates including scheme risk allowances"
+  price_base: "not monetary"
+  source_title: "France Stratégie, Guide de l’évaluation socioéconomique des investissements publics (2023)"
+  url: "https://www.strategie-plan.gouv.fr/files/files/Publications/Rapport/fs-2023-guide-evaluation-investissements-publics-septembre.pdf"
+  table_page: >-
+    Complément I, pp. 165–166. The discount rate incorporates systematic risk
+    (1.2% + 2% × β). The model adds 0% for that risk to capital estimates
+    already including project-specific allowances.
+
+discount:
+  value: {"1":0.034}
+  unit: "fraction"
+  price_base: "not monetary"
+  source_title: "France Stratégie Guide de l’évaluation socioéconomique des investissements publics"
+  url: "https://www.strategie-plan.gouv.fr/files/files/Publications/Rapport/fs-2023-guide-evaluation-investissements-publics-septembre.pdf"
+  table_page: "pp. 165–166, 2021–2070 rate 1.2% + 2% × β, urban passenger β = 1.1"
+
+rural_discount:
+  value: {"1":0.036}
+  unit: "fraction"
+  price_base: "not monetary"
+  source_title: "France Stratégie Guide de l’évaluation socioéconomique des investissements publics"
+  url: "https://www.strategie-plan.gouv.fr/files/files/Publications/Rapport/fs-2023-guide-evaluation-investissements-publics-septembre.pdf"
+  table_page: "pp. 165–166, 2021–2070 rate 1.2% + 2% × β, regional passenger β = 1.2"
+
+mcpf:
+  value: 1.2
+  unit: "multiplier"
+  price_base: "not monetary"
+  source_title: "France Stratégie Guide de l’évaluation socioéconomique des investissements publics"
+  url: "https://www.strategie-plan.gouv.fr/files/files/Publications/Rapport/fs-2023-guide-evaluation-investissements-publics-septembre.pdf"
+  table_page: "pp. 42–43, 95–97"
+
+elasticity:
+  value:
+    "1": {low: 0.10, central: 0.38, high: 0.74}
+    "10": {low: 0.22, central: 0.66, high: 1.04}
+  unit: demand elasticity to vehicle-km by operating year
+  price_base: not monetary
+  source_title: Balcombe et al. (2004), TRL593, The Demand for Public Transport
+  url: https://www.trl.co.uk/uploads/trl/documents/TRL593%20-%20The%20Demand%20for%20Public%20Transport.pdf
+  table_page: >-
+    Table 7.32 p. 83, bus means and observed ranges. Section 5.4.4 pp. 44–45
+    puts full adjustment to local bus service changes at about ten years.
+    Model convention: retain the short-run estimates until operating year 10,
+    then use the long-run estimates. The table supplies no annual trajectory.
+
+indices:
+  value: {"2015":100,"2022":112.01,"2023":117.47,"2024":119.82}
+  unit: "index"
+  price_base: "2015=100"
+  source_title: "INSEE Indice des prix à la consommation, moyennes annuelles"
+  url: "https://www.insee.fr/fr/statistiques/8330913"
+  table_page: "Moyennes annuelles, ensemble des ménages, ensemble"
+
+carbon:
+  value: 256
+  unit: "EUR/tCO2e"
+  price_base: 2023
+  source_title: "France Stratégie La valeur de l’action pour le climat"
+  url: "https://www.strategie-plan.gouv.fr/publications/la-valeur-de-laction-pour-le-climat-une-reference-pour-evaluer-et-agir"
+  table_page: "Graphique 31 p. 108, base value 2025"
+
+carbon_growth:
+  value: 0.032
+  unit: "fraction"
+  price_base: "not monetary"
+  source_title: "France Stratégie La valeur de l’action pour le climat"
+  url: "https://www.strategie-plan.gouv.fr/publications/la-valeur-de-laction-pour-le-climat-une-reference-pour-evaluer-et-agir"
+  table_page: "p. 108, annual Hotelling growth"
+
+car_factor:
+  value: 0.256
+  unit: "kgCO2e/vehicle-km"
+  price_base: "not monetary"
+  source_title: "ADEME Base Carbone"
+  url: "https://data.ademe.fr/datasets/base-carboner"
+  table_page: "ID 43791 average car"
+
+bus_factor:
+  value: 0.122
+  unit: "kgCO2e/passenger-km"
+  price_base: "not monetary"
+  source_title: "ADEME Base Carbone"
+  url: "https://data.ademe.fr/datasets/base-carboner"
+  table_page: "ID 43739 diesel bus"
+
+infrastructure_period:
+  value: 50
+  unit: years
+  price_base: not monetary
+  source_title: France Stratégie Guide de l’évaluation socioéconomique des investissements publics
+  url: https://www.strategie-plan.gouv.fr/files/files/Publications/Rapport/fs-2023-guide-evaluation-investissements-publics-septembre.pdf
+  table_page: Complément F p. 117, infrastructure horizon with renewals
+
+public_funds_scarcity:
+  value: 0.05
+  unit: additional multiplier on net public funds
+  price_base: not monetary
+  source_title: Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif
+  url: https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf
+  table_page: p. 130, PFRFP under binding budget constraints

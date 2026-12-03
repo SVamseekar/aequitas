@@ -1,3 +1,4 @@
+import { serviceObservation } from '@/lib/serviceData'
 import { ChartInsights } from '@/components/dimension/ChartInsights'
 import { lazy, Suspense } from 'react'
 import { useSearchParams } from 'react-router'
@@ -19,8 +20,8 @@ function SundayDeserts({ section }: { section: SectionItem }) {
     {query.isPending && <p role='status'>Loading Sunday-service summary…</p>}
     {query.error && <div role='alert'><p>Sunday-service summary could not be loaded.</p><button type='button' className='app-panel-button' onClick={() => void query.refetch()}>Retry Sunday summary</button></div>}
     <div className='access-metrics'>{[
-      ['Sunday-desert areas (LSOAs)', number(stats?.n_sunday_desert)],
-      ['Areas with no Sunday service', number(stats?.pct_sunday_desert,1,'%')],
+      ['Sunday-desert areas (LSOAs)', serviceObservation(stats?.n_sunday_desert)],
+      ['Areas with no Sunday service', serviceObservation(stats?.pct_sunday_desert, 1, '%')],
       ['Population in Sunday-desert areas', '—'], ['Mean IMD of Sunday-desert areas', '—'],
     ].map(([label,value]) => <section className='app-panel' key={label}><h2>{label}</h2><strong>{value}</strong></section>)}</div>
     <div className='access-desert-layout'><section className='app-panel'><h2>Sunday deserts by local authority district</h2><p>Percentage of LSOAs with no Sunday service. District rates use all area types; headline counts follow the selected area filter.</p><div className='access-desert-legend'><span>0% · lower rate</span><i aria-hidden='true' /><span>100% · higher rate</span><span>Grey: unavailable</span></div>{raw.length ? <Suspense fallback={<p role='status'>Loading district boundaries…</p>}><ChoroplethMap onAreaClick={select} chartData={{ ...section.chart_data, title: 'Sunday-desert rate by district', color_mode: 'desert_rate', metric_label: 'LSOAs with no Sunday service (%)' }} /></Suspense> : <p>No district map observations are stored for this filter.</p>}</section>

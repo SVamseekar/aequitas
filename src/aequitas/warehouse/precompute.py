@@ -17,6 +17,7 @@ from aequitas.core.types import RegionCode
 from aequitas.intelligence.engine import InsightEngine
 from aequitas.intelligence.section_registry import SECTION_REGISTRY
 from aequitas.warehouse.stats_builders.correlation import build_correlation_stats
+from aequitas.analytics.appraisal import load_schemes
 from aequitas.warehouse.stats_builders.economic import build_economic_stats
 from aequitas.warehouse.stats_builders import equity
 from aequitas.warehouse.stats_builders.equity import build_equity_stats
@@ -116,6 +117,7 @@ class _Sources:
     ranking_df: pd.DataFrame
     correlation_df: pd.DataFrame
     rf_r2: float | None
+    bus_appraisals: dict | None = None
 
 
 def _read_parquet_or_empty(path) -> pd.DataFrame:
@@ -132,6 +134,10 @@ def _load_service_quality(path) -> pd.DataFrame:
     if not path.exists():
         return pd.DataFrame()
     df = pd.read_parquet(path)
+    if "sqi" in df:
+        df = df.drop(columns="service_quality_index", errors="ignore").rename(
+            columns={"sqi": "service_quality_index"}
+        )
     return df.rename(columns={"LSOA21CD": "lsoa_cd"})
 
 
@@ -236,6 +242,14 @@ def _load_sources(cfg: PipelineConfig) -> _Sources | None:
         return None
 
     policy_df = pd.read_parquet(policy_path)
+    service_quality_df = _load_service_quality(_prefer(cfg, "lsoa_service_quality.parquet"))
+    service_fields = {"service_quality_index", "evening_isolated"}
+    source_fields = [field for field in service_quality_df if field in service_fields]
+    if source_fields:
+        policy_df = policy_df.drop(columns=source_fields, errors="ignore").merge(
+            service_quality_df[["lsoa_cd", *source_fields]], on="lsoa_cd", how="left",
+            validate="one_to_one",
+        )
 
     equity_summary: dict = {}
     summary_path = audit / "equity_summary.json"
@@ -267,7 +281,7 @@ def _load_sources(cfg: PipelineConfig) -> _Sources | None:
 
     route_geometries_df = _read_parquet_or_empty(audit / "route_geometries.parquet")
     route_urban_rural_df = _read_parquet_or_empty(audit / "route_urban_rural.parquet")
-    route_trip_frequency_df = _read_parquet_or_empty(audit / "route_trip_frequency.parquet")
+    route_trip_frequency_df = _read_parquet_or_empty(_prefer(cfg, "route_trip_frequency.parquet"))
     lta_df = _read_parquet_or_empty(audit / "lta_franchising_readiness.parquet")
     service_levels_df = _read_parquet_or_empty(audit / "lsoa_service_levels.parquet")
 
@@ -285,12 +299,13 @@ def _load_sources(cfg: PipelineConfig) -> _Sources | None:
         lta_df=lta_df,
         policy_scenarios_df=_read_parquet_or_empty(audit / "policy_scenarios.parquet"),
         service_levels_df=service_levels_df,
-        service_quality_df=_load_service_quality(audit / "lsoa_service_quality.parquet"),
+        service_quality_df=service_quality_df,
         appraisal_df=appraisal_df,
         national_median_trips_per_capita=float(policy_df["trips_per_capita"].median()),
         ranking_df=_build_ranking_df(policy_df, route_geometries_df, service_levels_df, lta_df),
         correlation_df=_build_correlation_df(policy_df, audit / "master_lsoa_table.parquet", service_levels_df),
         rf_r2=rf_r2,
+        bus_appraisals=load_schemes(cfg.processed_dir, "england"),
     )
 
 
@@ -384,7 +399,7 @@ def precompute_all_sections(cfg: PipelineConfig) -> list[dict]:
                     sources=sources,
                     lsoa_cds=lsoa_cds,
                 )
-                result = engine.generate(section_id=section_id, region=region, urban_rural=urban_rural, stats=stats)
+                narrative = _section_narrative(engine, section_id, region, urban_rural, stats)
                 chart_data = build_chart_data(
                     section_id=section_id,
                     stats=stats,
@@ -399,12 +414,20 @@ def precompute_all_sections(cfg: PipelineConfig) -> list[dict]:
                 results.append(
                     SectionResult(
                         region=region, urban_rural=urban_rural, section_id=section_id,
-                        stats=stats, chart_data=chart_data, narrative=result["narrative"],
+                        stats=stats, chart_data=chart_data, narrative=narrative,
                     ).to_dict()
                 )
 
     logger.info(f"Precomputed {len(results)} section results")
     return results
+
+
+def _section_narrative(engine, section_id: str, region: str, urban_rural: str, stats: dict) -> str:
+    if section_id == "ps2_evening_extension" and stats and stats["scenario"]["population_affected"] is None:
+        return "Evening isolation is unavailable for this filter."
+    if section_id == "ps5_scenario_comparison" and "scenarios" in stats:
+        stats = {**stats, "scenarios": [row for row in stats["scenarios"] if row["population"] is not None]}
+    return engine.generate(section_id=section_id, region=region, urban_rural=urban_rural, stats=stats)["narrative"]
 
 
 def _dispatch(
@@ -479,12 +502,17 @@ def _dispatch(
     if section_id in _URBAN_RURAL_GAP_SECTIONS:
         return build_urban_rural_gap_stats(section_id, region_df=region_df, urban_rural=urban_rural)
 
+    studies = sources.bus_appraisals or {}
     if section_id in _POLICY_SCENARIO_SECTIONS:
         elderly_df = _filter_by_lsoa(sources.correlation_df, lsoa_cds)
-        return build_policy_scenario_stats(section_id, scenarios_df=sources.policy_scenarios_df, elderly_df=elderly_df)
+        scoped = {sid: study for (r, u, mode, sid), study in studies.items()
+                  if (r, u, mode) == (region, urban_rural, "bus")}
+        return build_policy_scenario_stats(section_id, sources.policy_scenarios_df, elderly_df,
+                                           schemes=scoped, region_name=region_name)
 
     if section_id in _ECONOMIC_SECTIONS:
-        return build_economic_stats(section_id, appraisal_df=_filter_by_lsoa(sources.appraisal_df, lsoa_cds), region_name=region_name)
+        return build_economic_stats(section_id, appraisal_df=_filter_by_lsoa(sources.appraisal_df, lsoa_cds), region_name=region_name,
+                                    scheme=studies.get((region, urban_rural, "bus", "ps1")))
 
     if section_id in _EQUITY_SECTIONS:
         return build_equity_stats(section_id, equity_df=_filter_by_lsoa(sources.equity_df, lsoa_cds))

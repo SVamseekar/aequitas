@@ -1,3 +1,4 @@
+import { serviceObservation } from '@/lib/serviceData'
 import {useState} from 'react'
 import {Info} from 'lucide-react'
 import type {SectionItem} from '@/api/types'
@@ -5,6 +6,7 @@ import {ChartRenderer} from '@/components/charts/ChartRenderer'
 import {useFilters} from '@/api/hooks'
 import {sectionPresentation} from '@/lib/sectionPresentation'
 import {finiteObservation as finite,serviceNumber as number} from '@/lib/serviceData'
+import {CONCENTRATION_DEFINITION, formatConcentrationIndex, formatPalma, PALMA_DEFINITION} from '@/lib/metricsCanon'
 import {chartInsights} from '@/lib/chartInsights'
 import {ChartInsights} from './ChartInsights'
 import {ProvenancePanel} from './ProvenancePanel'
@@ -17,8 +19,8 @@ export function EquityEvidence({section}:{section:SectionItem}) {
  const chart={...p.chartData,...(social?{point_color:'#83a47e',line_color:'#d65b2d',show_summary:false}:{}),...(regional?{height:415,color_by:'rank',palette:['#7ba17b','#c4c58a','#eed89c','#eab078','#db6139'],color_reverse:true}:{}),...(deprivation?{color_by:'rank',palette:['#87a184','#b9c6b1','#ced8c8'],order:'source'}:{})}
  const stats=distribution?[
   ['Gini coefficient',number(s.gini,4),'Higher values indicate greater inequality in service distribution.','gini_national'],
-  ['Palma ratio',`${number(s.palma,3)} ×`,"Ratio of the top 10% to bottom 40% of the population’s service.",'palma_ratio'],
-  ['Concentration index',`${finite(s.concentration_index)&&s.concentration_index>0?'+':''}${number(s.concentration_index,4)}`,'Distribution ordered by deprivation; distinct from Gini.','concentration_index'],
+  ['Palma ratio',formatPalma(s.palma),PALMA_DEFINITION,'palma_ratio'],
+  ['Concentration index',formatConcentrationIndex(s.concentration_index),CONCENTRATION_DEFINITION,'concentration_index'],
   ['Small area count',number(s.n_lsoas??s.n),'Number of source areas included in this analysis.',''],
  ]:deprivation?[
   ['Most deprived areas',number(s.most_deprived_value,2),'Trips per capita',''],
@@ -36,8 +38,8 @@ export function EquityEvidence({section}:{section:SectionItem}) {
     {rural&&<><h3>Key points</h3><ChartInsights section={section} country={country} title={null} /></>}
    </aside>}
   </div>
-  {rural&&<section className='app-panel equity-settlement-summary'><div><h3>Summary (selected filter)</h3><dl>{[['Urban SQI',number(s.urban_value,2)],['Rural SQI',number(s.rural_value,2)],['Relative gap',`${number(s.gap_pct,1)}%`],['Observations',`Urban ${number(s.n_urban)} · Rural ${number(s.n_rural)}`]].map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl></div><aside><ChartInsights section={section} country={country} /></aside></section>}
-  {!regional&&<div className='equity-methods app-panel'><section><h3>{social||rural?'Controls and methods':'What this shows'}</h3><p>{distribution?'Population is ordered from lowest to highest trips per capita. A curve below the equality line indicates that a disproportionate share of scheduled service goes to people with higher service levels.':p.interpretation}</p></section><section>{distribution||deprivation?<ChartInsights section={section} country={country} items={distribution?[`Gini **${number(s.gini,4)}**, Palma **${number(s.palma,3)} ×** and deprivation concentration **${number(s.concentration_index,4)}** describe different aspects of service distribution.`]:undefined} />:<><h3>Data and scope</h3><p>{scopeNote}</p><p>Sample points and full-filter summary counts describe distinct scopes. Correlation does not establish causation.</p></>}</section></div>}
+  {rural&&<section className='app-panel equity-settlement-summary'><div><h3>Summary (selected filter)</h3><dl>{[['Urban SQI',serviceObservation(s.urban_value,2)],['Rural SQI',serviceObservation(s.rural_value,2)],['Relative gap',serviceObservation(s.gap_pct,1,'%')],['Observations',`Urban ${number(s.n_urban)} · Rural ${number(s.n_rural)}`]].map(([label,value])=><div key={label}><dt>{label}</dt><dd>{value}</dd></div>)}</dl></div><aside><ChartInsights section={section} country={country} /></aside></section>}
+  {!regional&&<div className='equity-methods app-panel'><section><h3>{social||rural?'Controls and methods':'What this shows'}</h3><p>{distribution?'Population is ordered from lowest to highest trips per capita. A curve below the equality line indicates that a disproportionate share of scheduled service goes to people with higher service levels.':p.interpretation}</p></section><section>{distribution||deprivation?<ChartInsights section={section} country={country} items={distribution?[`Gini **${number(s.gini,4)}**, Palma **${formatPalma(s.palma)}** and deprivation concentration **${formatConcentrationIndex(s.concentration_index)}** describe different aspects of service distribution.`]:undefined} />:<><h3>Data and scope</h3><p>{scopeNote}</p><p>Sample points and full-filter summary counts describe distinct scopes. Correlation does not establish causation.</p></>}</section></div>}
   {metric&&<ProvenancePanel metricId={metric} onClose={()=>setMetric(null)} />}
  </div>
 }

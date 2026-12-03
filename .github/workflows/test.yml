@@ -37,8 +37,9 @@ jobs:
         run: uv python install 3.12
       - name: Install dependencies
         run: uv sync --all-extras
-      - name: Run backend tests
-        # Skip data-heavy / slow pipeline tests; exercise API + auth against Postgres.
+      - name: Run backend tests and verification fixtures
+        # The verification SQL fixtures run here. Warehouse golden checks require local data.
+        # Exercise API and auth against Postgres and exclude slow tests.
         run: uv run pytest tests/ -q -m "not requires_data and not slow" --ignore=tests/api/test_integration.py --tb=line
 
   frontend:

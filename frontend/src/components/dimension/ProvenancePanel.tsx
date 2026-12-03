@@ -1,6 +1,7 @@
 import { X, BookOpen } from "lucide-react"
 import { useEffect, useRef } from 'react'
 import { useFilters, useProvenance } from "@/api/hooks"
+import {CONCENTRATION_DEFINITION, formatConcentrationIndex, formatPalma, PALMA_DEFINITION} from '@/lib/metricsCanon'
 import {GITHUB_URL} from '@/lib/site'
 import {COUNTRIES,regionsForCountry} from '@/lib/constants'
 
@@ -13,7 +14,7 @@ export function ProvenancePanel({ metricId, onClose }: Props) {
   const { country, pack,region } = useFilters()
   const { data, isLoading, error, refetch } = useProvenance(metricId, country, pack)
   const inputs = data?.input_values ?? data?.inputs ?? {}
-  const meaning = metricId === 'gini_national' ? 'Gini describes inequality in the distribution of scheduled trips per capita. Zero indicates equality; higher values indicate greater inequality. This is an in-country service measure.' : metricId === 'palma_ratio' ? 'Ratio of the service share received by the top 10% to that received by the bottom 40% of the population.' : metricId === 'concentration_index' ? 'Service distribution ordered by deprivation. Its sign depends on the stated in-country ordering.' : null
+  const meaning = metricId === 'gini_national' ? 'Gini describes inequality in the distribution of scheduled trips per capita. Zero indicates equality; higher values indicate greater inequality. This is an in-country service measure.' : metricId === 'palma_ratio' ? PALMA_DEFINITION : metricId === 'concentration_index' ? CONCENTRATION_DEFINITION : null
   const panel = useRef<HTMLDivElement>(null)
   useEffect(() => {
     const previous = document.activeElement
@@ -74,7 +75,7 @@ export function ProvenancePanel({ metricId, onClose }: Props) {
 
           {data && (
             <div className="space-y-4">
-              <section><h4 className='text-xs font-semibold'>{metricId==='gini_national'?'Gini of trips per capita':'Stored metric value'}</h4><p className='text-3xl text-primary mt-2'>{Number.isFinite(data.value) ? data.value.toLocaleString('en-GB', { minimumFractionDigits: 4, maximumFractionDigits: 4 }) : 'Unavailable'}</p>{meaning && <><h4 className='text-xs font-semibold mt-4'>What this measures</h4><p className='text-xs text-muted-foreground leading-relaxed mt-2'>{meaning}</p></>}</section>
+              <section><h4 className='text-xs font-semibold'>{metricId==='gini_national'?'Gini of trips per capita':'Stored metric value'}</h4><p className='text-3xl text-primary mt-2'>{metricId === 'palma_ratio' ? formatPalma(data.value) : metricId === 'concentration_index' ? formatConcentrationIndex(data.value) : data.value?.toFixed(4) ?? 'Unavailable'}</p>{meaning && <><h4 className='text-xs font-semibold mt-4'>What this measures</h4><p className='text-xs text-muted-foreground leading-relaxed mt-2'>{meaning}</p></>}</section>
               {data.description && (
                 <section>
                   <p className="text-[11px] font-mono uppercase tracking-wide text-muted-foreground/60 mb-1">Description</p>

@@ -1,0 +1,330 @@
+"""Load independent SQL and expose raw ZIP members to DuckDB as CSV relations."""
+
+import json
+import os
+import shutil
+from dataclasses import dataclass, field
+from datetime import date
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import BadZipFile, ZipFile
+
+import duckdb
+
+from aequitas.verify.calendar_inputs import holidays
+
+SQL = Path(__file__).with_name("second_impl")
+AREA_FILES = {
+    "england": ("processed/master_lsoa_table.parquet", "audit/master_lsoa_table.parquet"),
+    "ireland": ("processed/ireland/sa_table.parquet",),
+    "netherlands": ("processed/netherlands/buurt_table_bus.parquet",),
+    "france": ("processed/france/iris_table_bus.parquet",),
+}
+FEED_FILES = {
+    "england": "bods/bods_gtfs_all.zip",
+    "ireland": "tfi/GTFS_All.zip",
+    "netherlands": "ovapi/gtfs-nl.zip",
+}
+CSV_COLUMNS = {
+    "stops": "stop_id, try_cast(stop_lat AS DOUBLE) AS lat, try_cast(stop_lon AS DOUBLE) AS lon",
+    "trips": "trip_id, route_id, service_id",
+    "routes": "route_id, route_type",
+    "calendar": "service_id, start_date, end_date, monday, tuesday, wednesday, thursday, "
+    "friday, saturday, sunday",
+    "calendar_dates": 'service_id, "date", exception_type',
+    "frequencies": "trip_id, start_time, end_time, headway_secs",
+    "stop_times": "trip_id, stop_id, departure_time, stop_sequence",
+}
+CALENDAR_MEMBERS = ("trips", "routes", "calendar", "calendar_dates", "frequencies")
+OPTIONAL_MEMBERS = {"calendar", "calendar_dates", "frequencies"}
+DAY_TYPES = ("weekday", "saturday", "sunday")
+
+
+@dataclass
+class SecondEvidence:
+    inputs: list[str] = field(default_factory=list)
+    reference_dates: dict[str, dict[str, str | None]] = field(default_factory=dict)
+    national_reference_dates: dict[str, str | None] = field(default_factory=dict)
+    notes: list[str] = field(default_factory=list)
+    blocked: dict[str, str] = field(default_factory=dict)
+
+
+def _run(db: duckdb.DuckDBPyConnection, script: str) -> None:
+    db.execute((SQL / f"{script}.sql").read_text(encoding="utf-8"))
+
+
+def _csv_view(db: duckdb.DuckDBPyConnection, folder: Path, member: str, alias: str) -> None:
+    path = folder / f"{member}.txt"
+    if path.is_file():
+        relation = db.read_csv(
+            str(path),
+            all_varchar=True,
+            header=True,
+            delimiter=",",
+            quotechar='"',
+            escapechar='"',
+        )
+        columns = CSV_COLUMNS[member]
+        if member == "stop_times":
+            missing = {"departure_time", "stop_sequence"} - set(relation.columns)
+            columns = ", ".join(
+                f"NULL::VARCHAR AS {name}" if name in missing else name
+                for name in columns.split(", ")
+            )
+        # Bind the file path directly. Each view must keep its own CSV reference.
+        query = relation.project(columns).sql_query()
+        db.execute(f"CREATE OR REPLACE TEMP VIEW {alias} AS {query}")
+    elif member in OPTIONAL_MEMBERS or member == "routes":
+        columns = ", ".join(
+            f"NULL::VARCHAR AS {name.strip()}" for name in CSV_COLUMNS[member].split(",")
+        )
+        db.execute(f"CREATE OR REPLACE TEMP VIEW {alias} AS SELECT {columns} WHERE false")
+    else:
+        raise ValueError(f"missing {member}.txt")
+
+
+def _extract(
+    db: duckdb.DuckDBPyConnection,
+    path: Path,
+    scratch: Path,
+    *,
+    calendar_only: bool,
+) -> None:
+    with ZipFile(path) as zipped:
+        names = {Path(name).name.lower(): name for name in zipped.namelist()}
+        required = {"trips.txt", "stops.txt", "stop_times.txt"}
+        if db.execute("SELECT getvariable('bus_only')").fetchone()[0]:
+            required.add("routes.txt")
+        if missing := required - names.keys():
+            raise ValueError(f"missing GTFS members: {', '.join(sorted(missing))}")
+        for member in CALENDAR_MEMBERS if calendar_only else CSV_COLUMNS:
+            name = f"{member}.txt"
+            if name in names:
+                with zipped.open(names[name]) as source, (scratch / name).open("wb") as target:
+                    shutil.copyfileobj(source, target)
+            alias = "exceptions" if member == "calendar_dates" else member
+            _csv_view(db, scratch, member, "raw_trips" if member == "trips" else f"feed_{alias}")
+
+
+def _calendar(db: duckdb.DuckDBPyConnection, country: str) -> None:
+    db.execute("""
+        CREATE OR REPLACE TEMP VIEW feed_trips AS
+        SELECT DISTINCT ON (trip_id) trip_id, route_id, service_id FROM raw_trips;
+        CREATE OR REPLACE TEMP VIEW route_modes AS
+        SELECT route_id, try_cast(route_type AS DOUBLE) AS mode FROM feed_routes
+    """)
+    db.execute("DELETE FROM excluded_holidays")
+    first, last = db.execute("""
+        SELECT min(y), max(y) FROM (
+            SELECT try_cast(left(start_date, 4) AS INTEGER) AS y FROM feed_calendar
+            UNION ALL SELECT try_cast(left(end_date, 4) AS INTEGER) FROM feed_calendar
+            UNION ALL SELECT try_cast(left("date", 4) AS INTEGER) FROM feed_exceptions
+        ) WHERE y BETWEEN 1900 AND 2200
+    """).fetchone()
+    excluded = sorted(
+        {d for year in range(first or 1900, (last or 1899) + 1) for d in holidays(country, year)}
+    )
+    if excluded:
+        db.execute("INSERT INTO excluded_holidays SELECT unnest(?::DATE[])", [excluded])
+    _run(db, "frequencies")
+    _run(db, "calendar")
+
+
+def _feed(
+    db: duckdb.DuckDBPyConnection,
+    path: Path,
+    country: str,
+    scratch: Path,
+) -> dict[str, str | None]:
+    _extract(db, path, scratch, calendar_only=False)
+    _calendar(db, country)
+
+    db.execute("DELETE FROM date_overrides")
+    configured = json.loads(os.environ.get("AEQUITAS_GTFS_REFERENCE_DATES", "{}"))
+    if not isinstance(configured, dict) or not isinstance(configured.get(path.name, {}), dict):
+        raise ValueError("GTFS reference date overrides must be keyed by ZIP basename")
+    for kind, value in configured.get(path.name, {}).items():
+        if kind not in DAY_TYPES or not isinstance(value, str):
+            raise ValueError(f"invalid {kind} reference date for {path.name}: {value}")
+        day = date.fromisoformat(value)
+        if (
+            day.weekday()
+            not in {
+                "weekday": range(5),
+                "saturday": (5,),
+                "sunday": (6,),
+            }[kind]
+        ):
+            raise ValueError(f"invalid {kind} reference date for {path.name}: {value}")
+        db.execute("INSERT INTO date_overrides VALUES (?, ?)", [kind, day])
+    _run(db, "reference_dates")
+    dates = {
+        kind: day.isoformat() if day else None
+        for kind, day in db.execute("SELECT kind, day FROM reference_dates").fetchall()
+    }
+    _run(db, "stop_counts")
+    if country == "england":
+        _run(db, "england_service")
+    elif country == "ireland":
+        db.execute(
+            """
+            INSERT INTO proximity_stops
+            SELECT ? || ':' || stop_id, lat, lon, weekday, evening
+            FROM eligible_stops LEFT JOIN feed_counts USING (stop_id)
+        """,
+            [path.stem],
+        )
+    else:
+        db.execute(
+            """
+            INSERT INTO proximity_stops
+            SELECT ? || ':' || stop_id, lat, lon, weekday, evening
+            FROM eligible_stops JOIN feed_counts USING (stop_id)
+        """,
+            [path.stem],
+        )
+    return dates
+
+
+def _national_dates(
+    db: duckdb.DuckDBPyConnection,
+    paths: list[Path],
+    evidence: SecondEvidence,
+) -> list[Path]:
+    """Collect France's calendar totals without extracting any stop-time files."""
+    readable = []
+    db.execute("CREATE TEMP TABLE feed_days (day DATE, kind VARCHAR, trips BIGINT)")
+    for path in paths:
+        folder = None
+        try:
+            with TemporaryDirectory(prefix="aequitas-verify-") as folder:
+                _extract(db, path, Path(folder), calendar_only=True)
+                _calendar(db, "france")
+                db.execute("INSERT INTO feed_days SELECT * FROM eligible_days")
+            readable.append(path)
+        except (duckdb.Error, OSError, ValueError, BadZipFile) as exc:
+            message = str(exc).splitlines()[0]
+            if folder:
+                message = message.replace(folder, "<extracted archive>")
+            evidence.notes.append(f"{path.name} (calendar): {message}")
+    db.execute("""
+        INSERT INTO national_dates
+        SELECT kind, first(day ORDER BY feeds DESC, trips DESC, day)
+        FROM (SELECT kind, day, count(*) AS feeds, sum(trips) AS trips
+              FROM feed_days GROUP BY kind, day)
+        GROUP BY kind
+    """)
+    evidence.national_reference_dates = dict.fromkeys(DAY_TYPES)
+    evidence.national_reference_dates.update(
+        (kind, day.isoformat())
+        for kind, day in db.execute("SELECT * FROM national_dates").fetchall()
+    )
+    return readable
+
+
+def prepare(db: duckdb.DuckDBPyConnection, country: str, root: Path) -> SecondEvidence:
+    """Populate the temporary SQL inputs. Partial feeds are disclosed in evidence."""
+    evidence = SecondEvidence()
+    area_paths = [root / "data" / name for name in AREA_FILES[country]]
+    areas = next((path for path in area_paths if path.is_file()), area_paths[0])
+    db.execute("SET VARIABLE areas_path = ?", [str(areas)])
+    db.execute("SET VARIABLE country = ?", [country])
+    db.execute("SET VARIABLE bus_only = ?", [country in {"netherlands", "france"}])
+    db.execute("SET VARIABLE score_population = NULL")
+    db.execute("""
+        CREATE TEMP TABLE proximity_stops (
+            stop_id VARCHAR, lat DOUBLE, lon DOUBLE, weekday BIGINT, evening BIGINT
+        );
+        CREATE TEMP TABLE england_service (
+            area_id VARCHAR, weekday BIGINT, evening BIGINT, evening_served BOOLEAN, quality DOUBLE
+        );
+        CREATE TEMP TABLE date_overrides (kind VARCHAR, day DATE);
+        CREATE TEMP TABLE national_dates (kind VARCHAR, day DATE);
+        CREATE TEMP TABLE excluded_holidays (day DATE);
+        CREATE TEMP VIEW feed_stops AS SELECT NULL::VARCHAR AS stop_id,
+            NULL::DOUBLE AS lat, NULL::DOUBLE AS lon WHERE false;
+        CREATE TEMP MACRO is_public_holiday(d) AS d IN (SELECT day FROM excluded_holidays);
+    """)
+    evidence.inputs.append(str(areas.relative_to(root)))
+    england = country == "england"
+    proximity = False
+    if england:
+        for variable, name in (
+            ("centroids_path", "data/processed/lsoa_centroids.parquet"),
+            ("stops_path", "data/processed/naptan_stops.parquet"),
+            ("boundaries_path", "data/raw/boundaries/lsoa_2021_england_buc.geojson"),
+        ):
+            db.execute(f"SET VARIABLE {variable} = ?", [str(root / name)])
+            if (root / name).is_file():
+                evidence.inputs.append(name)
+        proximity = True
+    _run(db, country)
+
+    raw = root / "data/raw"
+    paths = (
+        sorted((raw / "france/nap_gtfs").glob("*.zip"))
+        if country == "france"
+        else [raw / FEED_FILES[country]]
+    )
+    unavailable = None
+    if not paths or not any(path.is_file() for path in paths):
+        missing = paths[0].relative_to(root) if paths else "data/raw/france/nap_gtfs/*.zip"
+        unavailable = f"missing national GTFS input: {missing}"
+    elif england and not (raw / "boundaries/lsoa_2021_england_buc.geojson").is_file():
+        unavailable = "missing data/raw/boundaries/lsoa_2021_england_buc.geojson"
+    elif england:
+        try:
+            db.execute("LOAD spatial")
+        except duckdb.Error:
+            unavailable = (
+                "DuckDB spatial extension required locally for England boundary assignment"
+            )
+
+    if unavailable is None:
+        if country == "france":
+            paths = _national_dates(db, paths, evidence)
+        for path in paths:
+            folder = None
+            try:
+                with TemporaryDirectory(prefix="aequitas-verify-") as folder:
+                    dates = _feed(db, path, country, Path(folder))
+                evidence.inputs.append(str(path.relative_to(root)))
+                evidence.reference_dates[path.name] = dates
+            except (duckdb.Error, OSError, ValueError, BadZipFile) as exc:
+                message = str(exc)
+                if folder:
+                    message = message.replace(str(folder), "<extracted archive>")
+                evidence.notes.append(f"{path.name}: {message.splitlines()[0]}")
+    service = any(dates["weekday"] is not None for dates in evidence.reference_dates.values())
+    proximity = proximity or (not england and bool(evidence.reference_dates))
+    if not service:
+        reason = unavailable or "no readable GTFS with a reference weekday"
+        evidence.blocked.update(
+            dict.fromkeys(
+                (
+                    "weekday_trips_per_area",
+                    "evening_trips",
+                    "composite_score",
+                    "gini",
+                    "palma",
+                    "concentration_index",
+                ),
+                reason,
+            )
+        )
+        if not proximity:
+            evidence.blocked.update(
+                dict.fromkeys(
+                    ("population_within_400m", "deprivation_service_r"),
+                    reason,
+                )
+            )
+    elif evidence.notes:
+        evidence.notes.insert(
+            0, "GTFS coverage is limited to readable local feeds listed in inputs."
+        )
+    db.execute("SET VARIABLE proximity_available = ?", [proximity])
+    db.execute("SET VARIABLE service_available = ?", [service])
+    _run(db, "radius")
+    _run(db, "metrics")
+    return evidence

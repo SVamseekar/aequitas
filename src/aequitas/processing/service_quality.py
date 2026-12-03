@@ -1,13 +1,11 @@
-"""Service quality processing — headways, SQI, evening/Sunday flags.
+"""Service quality processing from reference-day GTFS headways.
 
-Ported from Phase 0 notebook 04b. Two modes:
-  1. Fast path: load pre-computed Phase 0 audit Parquets (seconds)
-  2. Full path: stream stop_times.txt (5.8GB) from raw GTFS (~90 min)
-
-The fast path is used when data/audit/stop_headways.parquet exists.
-The full path is a fallback for fresh data without prior audit results.
+Reuse calendar-aware audit headways when they match the feed and date settings.
+Otherwise stream stop_times.txt from the BODS archive.
 """
 
+from collections import Counter
+from collections.abc import Iterable, Mapping
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -17,6 +15,16 @@ import pandas as pd
 from loguru import logger
 
 from aequitas.core.config import PipelineConfig
+from aequitas.core.gtfs_calendar import (
+    load_trip_flags,
+    read_cached_counts,
+    read_frequencies,
+    reference_date_overrides,
+    reference_provenance,
+    stop_visit_store,
+    unavailable_day_types,
+    write_cached_counts,
+)
 from aequitas.ingestion.boundaries import load_lsoa_boundaries
 
 # Time band thresholds (minutes from midnight) — matches Phase 0 notebook 04b exactly
@@ -29,51 +37,33 @@ _EVENING_THRESHOLD = 19 * 60  # 19:00 — last service before 19:00 = evening is
 _NIGHT_THRESHOLD = 22 * 60    # 22:00 — last service before 22:00 = night isolated
 
 
-def _compute_headway_stats(departures: list[int]) -> dict:
-    """Compute headway statistics from a list of departure times (minutes from midnight)."""
-    deps = sorted(set(departures))
-    n = len(deps)
-    if n == 0:
-        return {
-            "n_trips": 0, "mean_headway_min": None, "median_headway_min": None,
-            "max_headway_min": None, "cov_headway": None,
-            "first_dep": None, "last_dep": None, "span_min": None,
-            "peak_interpeak_ratio": None,
-            "n_am_peak": 0, "n_interpeak": 0, "n_pm_peak": 0, "n_evening": 0,
-        }
+def _compute_headway_stats(departures: Mapping[int, int]) -> dict:
+    """Compute headway statistics from counts by departure minute."""
+    # Count departures individually, while preserving the distinct-minute
+    # basis for headway gaps. Only rows placed in time (minute >= 0) count.
+    deps = sorted(minute for minute in departures if minute >= 0)
+    n_placed = sum(departures[d] for d in deps)
+    first_dep = deps[0] if deps else None
+    last_dep = deps[-1] if deps else None
+    span = last_dep - first_dep if first_dep is not None and last_dep is not None else None
+    gaps = np.diff(np.asarray(deps, dtype=float))
+    mean_h = float(gaps.mean()) if len(gaps) else None
 
-    first_dep = deps[0]
-    last_dep = deps[-1]
-    span = last_dep - first_dep
-
-    if n == 1:
-        return {
-            "n_trips": 1, "mean_headway_min": None, "median_headway_min": None,
-            "max_headway_min": None, "cov_headway": None,
-            "first_dep": first_dep, "last_dep": last_dep, "span_min": span,
-            "peak_interpeak_ratio": None,
-            "n_am_peak": 0, "n_interpeak": 0, "n_pm_peak": 0, "n_evening": 0,
-        }
-
-    gaps = np.diff(deps, dtype=float)
-    mean_h = float(gaps.mean())
-    std_h = float(gaps.std())
-
-    n_am = sum(1 for d in deps if _AM_PEAK_START <= d < _AM_PEAK_END)
-    n_inter = sum(1 for d in deps if _AM_PEAK_END <= d < _INTERPEAK_END)
-    n_pm = sum(1 for d in deps if _INTERPEAK_END <= d < _PM_PEAK_END)
-    n_eve = sum(1 for d in deps if d >= _EVENING_START)
+    n_am = sum(departures[d] for d in deps if _AM_PEAK_START <= d < _AM_PEAK_END)
+    n_inter = sum(departures[d] for d in deps if _AM_PEAK_END <= d < _INTERPEAK_END)
+    n_pm = sum(departures[d] for d in deps if _INTERPEAK_END <= d < _PM_PEAK_END)
+    n_eve = sum(departures[d] for d in deps if d >= _EVENING_START)
 
     am_tph = n_am / 2.5 if n_am > 0 else 0.0
     inter_tph = n_inter / 6.5 if n_inter > 0 else 0.0
     peak_interpeak = round(am_tph / inter_tph, 2) if inter_tph > 0 else None
 
     return {
-        "n_trips": n,
-        "mean_headway_min": round(mean_h, 1),
-        "median_headway_min": round(float(np.median(gaps)), 1),
-        "max_headway_min": round(float(gaps.max()), 1),
-        "cov_headway": round(std_h / mean_h, 3) if mean_h > 0 else None,
+        "n_trips": n_placed,
+        "mean_headway_min": round(mean_h, 1) if mean_h is not None else None,
+        "median_headway_min": round(float(np.median(gaps)), 1) if len(gaps) else None,
+        "max_headway_min": round(float(gaps.max()), 1) if len(gaps) else None,
+        "cov_headway": round(float(gaps.std()) / mean_h, 3) if mean_h else None,
         "first_dep": first_dep,
         "last_dep": last_dep,
         "span_min": span,
@@ -85,98 +75,80 @@ def _compute_headway_stats(departures: list[int]) -> dict:
     }
 
 
+# Rule for n_trips, desert flags, headway and time-window counts: every stop
+# visit placed by gtfs_calendar.stop_visit_store counts. That one rule (timed
+# stop, or untimed stop between two timed stops, interpolated in seconds and
+# floored to the minute; frequency templates anchored on their first timed
+# stop) is shared with stop_departure_chunks. Visits are summed per day type.
+_DAY_COUNTS_SQL = """
+SELECT v.stop_id, v.dep_min, {day_sums}
+FROM stop_visits v JOIN flags f ON f.trip_id = v.trip_id
+GROUP BY v.stop_id, v.dep_min
+"""
+
+
+def _add_counts(
+    stop_day_departures: dict[tuple[str, str], Counter[int]],
+    day_type: str,
+    stops: Iterable[str],
+    minutes: Iterable[int],
+    counts: Iterable[int],
+) -> None:
+    for stop_id, minute, count in zip(stops, minutes, counts, strict=True):
+        stop_day_departures.setdefault((stop_id, day_type), Counter())[minute] += count
+
+
 def _stream_stop_times(
     zip_path: Path,
-    trips_df: pd.DataFrame,
+    trips_df: pd.DataFrame | None = None,
     chunk_size: int = 1_000_000,
+    *,
+    reference_dates: dict[str, str] | None = None,
 ) -> pd.DataFrame:
-    """Stream stop_times.txt → per (stop_id, day_type) departure statistics.
-
-    Day type uses Phase 0 notebook 04b priority ordering: weekday > saturday > sunday.
-    A trip that runs Mon-Sun is classified as 'weekday' (not multi-label).
-    """
-    with ZipFile(zip_path) as zf:
-        with zf.open("calendar.txt") as f:
-            calendar = pd.read_csv(f)
-
-    cal = calendar.copy()
-    cal["service_id"] = cal["service_id"].astype(str)
-
-    is_weekday = cal[["monday", "tuesday", "wednesday", "thursday", "friday"]].any(axis=1)
-    is_saturday = cal["saturday"].astype(bool)
-    is_sunday = cal["sunday"].astype(bool)
-
-    weekday_sids = set(cal[is_weekday]["service_id"])
-    saturday_sids = set(cal[is_saturday]["service_id"])
-    sunday_sids = set(cal[is_sunday]["service_id"])
-
-    logger.info(
-        "Calendar: {} weekday / {} saturday / {} sunday service_ids",
-        len(weekday_sids), len(saturday_sids), len(sunday_sids),
-    )
-
-    # Trip → day_type (single-label, priority: weekday > saturday > sunday)
-    svc = trips_df["service_id"].astype(str)
-    trip_ids = trips_df["trip_id"].astype(str)
-
-    day_type_col = pd.Series("other", index=trips_df.index)
-    day_type_col[svc.isin(sunday_sids)] = "sunday"
-    day_type_col[svc.isin(saturday_sids)] = "saturday"
-    day_type_col[svc.isin(weekday_sids)] = "weekday"
-
-    trip_to_day: dict[str, str] = dict(zip(trip_ids, day_type_col))
-    typed_trip_ids = set(k for k, v in trip_to_day.items() if v != "other")
-
+    """Stream departures for each of the feed's reference service dates."""
+    stop_day_departures: dict[tuple[str, str], Counter[int]] = {}
     logger.info("Streaming stop_times.txt for headway computation")
-    stop_day_departures: dict[tuple[str, str], list[int]] = {}
 
     with ZipFile(zip_path) as zf:
-        with zf.open("stop_times.txt") as f:
-            reader = pd.read_csv(
-                f,
-                usecols=["trip_id", "stop_id", "departure_time"],
-                chunksize=chunk_size,
-                dtype={"trip_id": str, "stop_id": str, "departure_time": str},
-            )
-            chunk_num = 0
-            for chunk in reader:
-                chunk_num += 1
-                if chunk_num % 20 == 0:
-                    logger.info("  stop_times chunk {}, {} pairs so far", chunk_num, len(stop_day_departures))
-
-                chunk = chunk[chunk["trip_id"].isin(typed_trip_ids)].copy()
-                if chunk.empty:
-                    continue
-
-                parts = chunk["departure_time"].str.split(":", expand=True)
-                chunk["dep_min"] = (
-                    pd.to_numeric(parts[0], errors="coerce") * 60
-                    + pd.to_numeric(parts[1], errors="coerce")
+        if trips_df is None:
+            with zf.open("trips.txt") as fh:
+                trips_df = pd.read_csv(
+                    fh, dtype=str, keep_default_na=False, usecols=["trip_id", "service_id"],
                 )
-                chunk["dep_min"] = chunk["dep_min"].fillna(-1).astype(int)
-                chunk = chunk[chunk["dep_min"] >= 0]
-                if chunk.empty:
-                    continue
-
-                chunk["day_type"] = chunk["trip_id"].map(trip_to_day)
-
-                for (stop_id, day_type), grp in chunk.groupby(["stop_id", "day_type"]):
-                    key = (str(stop_id), str(day_type))
-                    dep_list = grp["dep_min"].tolist()
-                    if key not in stop_day_departures:
-                        stop_day_departures[key] = dep_list
-                    else:
-                        stop_day_departures[key].extend(dep_list)
+        frequencies = read_frequencies(zf)
+        flags = load_trip_flags(
+            zf, trips_df, country="england", reference_dates=reference_dates,
+            frequencies=frequencies,
+        )
+        active = flags.loc[flags.any(axis=1)]
+        templates = active.index.intersection(pd.Index(list(frequencies)))
+        day_types = [str(day_type) for day_type in flags.columns]
+        with stop_visit_store(
+            zf, "stop_times.txt", active.index, frequencies, templates, chunk_size=chunk_size,
+        ) as con:
+            con.register("flag_rows", active.rename_axis("trip_id").reset_index())
+            con.execute("CREATE TABLE flags AS SELECT * FROM flag_rows")
+            day_sums = ", ".join(
+                f'sum(CAST(f."{day}" AS INTEGER)) AS "{day}"' for day in day_types
+            )
+            cursor = con.execute(_DAY_COUNTS_SQL.format(day_sums=day_sums))
+            while not (batch := cursor.fetch_df_chunk(vectors_per_chunk=256)).empty:
+                for day_type in day_types:
+                    rows = batch.loc[batch[day_type] > 0]
+                    _add_counts(
+                        stop_day_departures, day_type,
+                        rows["stop_id"].tolist(), rows["dep_min"].tolist(),
+                        rows[day_type].tolist(),
+                    )
 
     logger.info("Computing headway stats for {} (stop, day_type) pairs", len(stop_day_departures))
-    records = []
-    for (stop_id, day_type), departures in stop_day_departures.items():
-        stats = _compute_headway_stats(departures)
-        stats["stop_id"] = stop_id
-        stats["day_type"] = day_type
-        records.append(stats)
-
-    return pd.DataFrame(records)
+    records = [
+        {"stop_id": stop_id, "day_type": day_type, **_compute_headway_stats(departures)}
+        for (stop_id, day_type), departures in stop_day_departures.items()
+    ]
+    result = pd.DataFrame(records, columns=["stop_id", "day_type", *_compute_headway_stats({})])
+    result.attrs.update(flags.attrs)
+    return result
 
 
 def _build_bods_stop_lsoa(zip_path: Path, lsoa_gdf: gpd.GeoDataFrame) -> pd.DataFrame:
@@ -221,12 +193,10 @@ def _aggregate_to_lsoa(
     wd = stop_headways[stop_headways["day_type"] == "weekday"].copy()
     wd = wd.merge(stops_with_lsoa, on="stop_id", how="left")
 
-    sun = (
-        stop_headways[stop_headways["day_type"] == "sunday"][["stop_id", "n_trips"]]
-        .rename(columns={"n_trips": "sunday_trips"})
-    )
-    wd = wd.merge(sun, on="stop_id", how="left")
-    wd["sunday_trips"] = wd["sunday_trips"].fillna(0)
+    sunday = stop_headways.loc[
+        stop_headways["day_type"].eq("sunday"), ["stop_id", "n_trips"]
+    ].merge(stops_with_lsoa, on="stop_id", how="left")
+    sunday_totals = sunday.groupby("lsoa_code")["n_trips"].sum().rename("total_sunday_departures")
 
     lsoa_agg = (
         wd.dropna(subset=["lsoa_code"])
@@ -239,7 +209,6 @@ def _aggregate_to_lsoa(
             first_service_min=("first_dep", "min"),
             last_service_min=("last_dep", "max"),
             total_weekday_departures=("n_trips", "sum"),
-            total_sunday_departures=("sunday_trips", "sum"),
             n_stops_with_evening=("n_evening", lambda x: (x > 0).sum()),
             peak_interpeak_ratio=("peak_interpeak_ratio", "median"),
             span_min=("span_min", "mean"),
@@ -249,8 +218,22 @@ def _aggregate_to_lsoa(
 
     all_lsoas = pd.DataFrame({"lsoa_code": lsoa_gdf["LSOA21CD"].values})
     lsoa_quality = all_lsoas.merge(lsoa_agg, on="lsoa_code", how="left")
+    lsoa_quality = lsoa_quality.join(sunday_totals, on="lsoa_code")
+    unavailable = unavailable_day_types(stop_headways)
+    if "sunday" in unavailable:
+        # No Sunday reference date: unknown, not zero departures.
+        lsoa_quality["total_sunday_departures"] = np.nan
+    else:
+        # A Sunday date exists, so an LSOA with no Sunday departure observed has 0 trips: a true
+        # desert. This holds whether or not it has weekday service (and even if weekday is unknown).
+        lsoa_quality["total_sunday_departures"] = lsoa_quality["total_sunday_departures"].fillna(0)
+    lsoa_quality.attrs.update(reference_provenance(stop_headways))
 
-    lsoa_quality["sqi"] = _compute_sqi(lsoa_quality)
+    lsoa_quality["sqi"] = _compute_sqi(
+        lsoa_quality,
+        sunday_available="sunday" not in unavailable,
+        weekday_available="weekday" not in unavailable,
+    )
 
     lsoa_quality["evening_isolated"] = (
         lsoa_quality["last_service_min"].isna()
@@ -260,19 +243,36 @@ def _aggregate_to_lsoa(
         lsoa_quality["last_service_min"].isna()
         | (lsoa_quality["last_service_min"] < _NIGHT_THRESHOLD)
     )
+    # Desert = observed 0 departures; an unknown total (unavailable day type) stays NULL.
     lsoa_quality["sunday_desert"] = (
-        lsoa_quality["total_sunday_departures"].isna()
-        | (lsoa_quality["total_sunday_departures"] == 0)
+        lsoa_quality["total_sunday_departures"].eq(0)
+        .where(lsoa_quality["total_sunday_departures"].notna())
+        .astype("boolean")
     )
     lsoa_quality["no_service"] = lsoa_quality["n_stops_with_service"].isna()
+    # A flag derived from a day type without a reference date is NULL, not True.
+    for day_type, flags in (
+        ("sunday", ("sunday_desert",)),
+        ("weekday", ("evening_isolated", "night_isolated", "no_service")),
+    ):
+        if day_type in unavailable:
+            for flag in flags:
+                lsoa_quality[flag] = pd.array([pd.NA] * len(lsoa_quality), dtype="boolean")
 
     return lsoa_quality.reset_index(drop=True)
 
 
-def _compute_sqi(lsoa_df: pd.DataFrame) -> pd.Series:
+def _compute_sqi(
+    lsoa_df: pd.DataFrame, *, sunday_available: bool = True, weekday_available: bool = True,
+) -> pd.Series:
     """Compute composite Service Quality Index (0-100) for each LSOA.
 
-    Matches Phase 0 notebook 04b exactly:
+    For an area with weekday departures but no measurable headway, omit the
+    headway component. Omit the Sunday component without a Sunday reference
+    date. Divide each area's weighted sum by its remaining component weight.
+    Areas without weekday service score zero. Without a weekday date the SQI is NULL.
+
+    Component scores and nominal weights from Phase 0 notebook 04b:
     1. Headway score  (40%): 0 for no service; 100 - (mean_headway/60)*100 clipped [0,100]
     2. Span score     (20%): (last_service - first_service) / (18*60) * 100 clipped [0,100]
     3. Frequency score(20%): total_weekday_departures / 100 * 100 clipped [0,100]
@@ -281,11 +281,9 @@ def _compute_sqi(lsoa_df: pd.DataFrame) -> pd.Series:
     """
     q = lsoa_df.copy()
 
-    q["score_headway"] = np.where(
-        q["mean_headway_min"].notna(),
-        (100 - (q["mean_headway_min"] / 60) * 100).clip(0, 100),
-        0.0,
-    )
+    has_service = q["total_weekday_departures"].fillna(0).gt(0)
+    headway_score = (100 - q["mean_headway_min"] / 60 * 100).clip(0, 100)
+    q["score_headway"] = headway_score.where(has_service, 0.0)
 
     service_span = (
         q["last_service_min"].fillna(0) - q["first_service_min"].fillna(0)
@@ -301,46 +299,42 @@ def _compute_sqi(lsoa_df: pd.DataFrame) -> pd.Series:
     )
 
     q["score_sunday"] = np.where(
-        q["total_weekday_departures"].fillna(0) > 0,
+        has_service,
         (q["total_sunday_departures"].fillna(0) / q["total_weekday_departures"].fillna(1) * 200).clip(0, 100),
         0.0,
     )
 
+    if not weekday_available:
+        return pd.Series(np.nan, index=q.index)
     sqi = (
-        0.40 * q["score_headway"]
+        0.40 * q["score_headway"].fillna(0)
         + 0.20 * q["score_span"]
         + 0.20 * q["score_frequency"]
         + 0.10 * q["score_evening"]
-        + 0.10 * q["score_sunday"]
     )
-    return sqi.round(2)
+    if sunday_available:
+        sqi += 0.10 * q["score_sunday"]
+    total_weight = (1.0 if sunday_available else 0.90) - 0.40 * q["score_headway"].isna()
+    return (sqi / total_weight).round(2)
 
 
 def compute_service_quality(cfg: PipelineConfig) -> pd.DataFrame:
-    """Compute LSOA-level service quality metrics.
-
-    Fast path: loads Phase 0 audit Parquets (stop_headways.parquet) and
-    re-aggregates to LSOA level. Takes seconds, not 90 minutes.
-
-    Full path (fallback): streams raw GTFS stop_times.txt when audit
-    Parquets don't exist.
-
-    Returns DataFrame with 33,755 rows (all England LSOAs).
-    """
+    """Compute England LSOA service quality on the selected GTFS dates."""
     zip_path = cfg.raw_dir / "bods" / "bods_gtfs_all.zip"
     audit_headways = cfg.audit_dir / "stop_headways.parquet"
+    overrides = reference_date_overrides(zip_path.name)
 
-    # Fast path: use pre-computed Phase 0 stop headways unless a refresh
-    # explicitly asked to re-stream the latest BODS zip.
-    if audit_headways.exists() and not cfg.force_full_network:
-        logger.info("Loading pre-computed stop headways from {}", audit_headways)
-        stop_headways = pd.read_parquet(audit_headways)
+    stop_headways = (
+        None if cfg.force_full_network else read_cached_counts(audit_headways, zip_path, overrides)
+    )
+    if stop_headways is not None:
+        logger.info("Loading calendar-aware stop headways from {}", audit_headways)
     else:
-        logger.info("No audit stop_headways found — streaming from raw GTFS (slow)")
-        with ZipFile(zip_path) as zf:
-            with zf.open("trips.txt") as f:
-                trips_df = pd.read_csv(f, low_memory=False, usecols=["trip_id", "service_id"])
-        stop_headways = _stream_stop_times(zip_path, trips_df, chunk_size=cfg.stop_times_chunk_size)
+        logger.info("Streaming GTFS stop_times to compute calendar-aware headways")
+        stop_headways = _stream_stop_times(
+            zip_path, chunk_size=cfg.stop_times_chunk_size, reference_dates=overrides,
+        )
+        write_cached_counts(stop_headways, audit_headways, zip_path, overrides)
 
     # Spatial join BODS stops → LSOAs
     logger.info("Assigning stops to LSOAs for service quality aggregation")

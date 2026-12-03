@@ -24,7 +24,6 @@ from aequitas.warehouse.precompute import (
 from aequitas.warehouse.stats_builders.correlation import CORRELATION_CONFIG
 from aequitas.warehouse.stats_builders.equity import _MIN_DISTINCT_DECILES
 from aequitas.warehouse.stats_builders.ranking import RANKING_CONFIG
-
 # HM Treasury Green Book VfM bands for BCR gauges (j2_bcr).
 _BCR_VFM_BANDS = [
     {"label": "Poor", "min": 0.0, "max": 1.0, "color_hint": "red"},
@@ -147,14 +146,10 @@ def build_chart_data(
         return _build_disparity_ratio(section_id, stats, sources, lsoa_cds)
 
     if section_id == "j1_economic_value":
-        if region != "all":
-            return _chart_economic_value_kpi_tiles(section_id, stats)
-        return _build_economic_value(section_id, region, sources, lsoa_cds)
+        return _chart_economic_value_kpi_tiles(section_id, stats)
 
     if section_id == "j2_bcr":
-        if region != "all":
-            return _chart_bcr_gauge_single_region(section_id, stats)
-        return _build_bcr(section_id, region, sources, lsoa_cds)
+        return _chart_bcr_gauge_single_region(section_id, stats)
 
     if section_id == "j3_carbon":
         if region != "all":
@@ -287,6 +282,8 @@ def _build_lorenz_curve(
         return {}
     equity_df = _filter_by_lsoa(sources.equity_df, lsoa_cds)
     if equity_df.empty or equity_df["imd_decile"].nunique() < _MIN_DISTINCT_DECILES:
+        return {}
+    if equity_df[["trips_per_capita", "population"]].isna().any().any():
         return {}
     title = SECTION_REGISTRY[section_id].title
     return chart_data_builder.build_lorenz_curve(
@@ -488,12 +485,12 @@ def _build_heatmap(section_id: str, stats: dict, region_df: pd.DataFrame) -> dic
     pivot = (
         clean.groupby(["urban_rural", "imd_decile"])["service_quality_index"]
         .mean()
-        .unstack(fill_value=0)
+        .unstack()
     )
     if pivot.empty or "Urban" not in pivot.index or "Rural" not in pivot.index:
         return {}
 
-    gap = (pivot.loc["Urban"] - pivot.loc["Rural"]).sort_index()
+    gap = (pivot.loc["Urban"] - pivot.loc["Rural"]).dropna().sort_index()
     if gap.empty:
         return {}
 
@@ -591,7 +588,7 @@ def _chart_scenario_kpi_tiles(section_id: str, stats: dict) -> dict:
     tiles = [
         {
             "label": "Population affected",
-            "value": int(scenario["population_affected"]),
+            "value": None if scenario["population_affected"] is None else int(scenario["population_affected"]),
             "unit": "people",
         },
         {
@@ -625,7 +622,10 @@ def _scenario_proportion_chart(section_id: str, stats: dict) -> dict:
     two-category grouped bar: "Population affected" vs "Remaining England
     population".
     """
-    population_affected = int(stats["scenario"]["population_affected"])
+    population_affected = stats["scenario"]["population_affected"]
+    if population_affected is None:
+        return {}
+    population_affected = int(population_affected)
     remaining = max(POPULATION_ENGLAND - population_affected, 0)
 
     return chart_data_builder.build_grouped_bar(
@@ -764,7 +764,7 @@ def _chart_economic_value_kpi_tiles(section_id: str, stats: dict) -> dict:
     annual_benefit (£), n_trips, vot (£/hr).
     """
     required = {"region_name", "annual_benefit", "n_trips", "vot"}
-    if not stats or not required.issubset(stats):
+    if not required.issubset(stats) or any(stats[k] is None for k in required):
         return {}
 
     tiles = [
@@ -790,30 +790,6 @@ def _chart_economic_value_kpi_tiles(section_id: str, stats: dict) -> dict:
     )
 
 
-def _build_economic_value(
-    section_id: str, region: str, sources: _Sources, lsoa_cds: pd.Series
-) -> dict:
-    """Horizontal bar of regional annual time benefit (j1); {} on guard, region=='all' only."""
-    if region != "all":
-        return {}
-
-    appraisal_df = _filter_by_lsoa(sources.appraisal_df, lsoa_cds)
-    if appraisal_df.empty or not {"region", "annual_time_benefit"}.issubset(appraisal_df.columns):
-        return {}
-
-    by_region = appraisal_df.groupby("region")["annual_time_benefit"].sum() / 1e6
-    if len(by_region) < 2:
-        return {}
-
-    data = pd.DataFrame({"label": by_region.index, "value": by_region.round(1).values})
-    return chart_data_builder.build_horizontal_bar(
-        data=data,
-        title=SECTION_REGISTRY[section_id].title,
-        x_label="Annual benefit (£m)",
-        y_label="Region",
-    )
-
-
 def _chart_bcr_gauge_single_region(section_id: str, stats: dict) -> dict:
     """Single-marker BCR gauge for j2_bcr single-region views (E7 follow-up); {} on guard.
 
@@ -822,41 +798,10 @@ def _chart_bcr_gauge_single_region(section_id: str, stats: dict) -> dict:
     the region's BCR is shown against the same HM Treasury thresholds.
     """
     required = {"bcr", "area_name"}
-    if not stats or not required.issubset(stats):
+    if not required.issubset(stats) or stats["bcr"] is None:
         return {}
 
     markers = [{"label": str(stats["area_name"]), "value": round(float(stats["bcr"]), 2)}]
-    return chart_data_builder.build_gauge(
-        markers=markers,
-        bands=_BCR_VFM_BANDS,
-        title=SECTION_REGISTRY[section_id].title,
-        unit="BCR",
-        reference_lines=[1.0, 2.0],
-    )
-
-
-def _build_bcr(section_id: str, region: str, sources: _Sources, lsoa_cds: pd.Series) -> dict:
-    """Threshold-band gauge of regional BCR (j2); {} on guard, region=='all' only."""
-    if region != "all":
-        return {}
-
-    appraisal_df = _filter_by_lsoa(sources.appraisal_df, lsoa_cds)
-    if appraisal_df.empty or not {"region", "pv_benefits", "pv_costs"}.issubset(
-        appraisal_df.columns
-    ):
-        return {}
-
-    by_region = appraisal_df.groupby("region").apply(
-        lambda g: g["pv_benefits"].sum() / g["pv_costs"].sum() if g["pv_costs"].sum() else 0.0,
-        include_groups=False,
-    )
-    if len(by_region) < 2:
-        return {}
-
-    markers = [
-        {"label": str(label), "value": round(float(value), 2)}
-        for label, value in by_region.items()
-    ]
     return chart_data_builder.build_gauge(
         markers=markers,
         bands=_BCR_VFM_BANDS,
@@ -876,19 +821,33 @@ def _chart_carbon_kpi_tiles(section_id: str, stats: dict) -> dict:
     if not stats or not required.issubset(stats):
         return {}
 
+    co2_saving = stats["co2_saving_tonnes"]
+    carbon_value = stats["co2_value_k"]
+    trips = stats["modal_shift_trips"]
     tiles = [
-        {"label": "CO₂ saved", "value": round(stats["co2_saving_tonnes"], 1), "unit": "t/yr"},
-        {"label": "Carbon value", "value": round(stats["co2_value_k"], 1), "unit": "£k/yr"},
+        {
+            "label": "CO₂ saved",
+            "value": round(co2_saving, 1) if co2_saving is not None else None,
+            "unit": "t/yr",
+        },
+        {
+            "label": "Carbon value",
+            "value": round(carbon_value, 1) if carbon_value is not None else None,
+            "unit": "£k/yr",
+        },
         {
             "label": "Modal shift trips",
-            "value": round(stats["modal_shift_trips"], 0),
+            "value": round(trips, 0) if trips is not None else None,
             "unit": "trips/yr",
         },
     ]
-    return chart_data_builder.build_kpi_tiles(
+    chart = chart_data_builder.build_kpi_tiles(
         tiles=tiles,
         title=SECTION_REGISTRY[section_id].title,
     )
+    if co2_saving is None or carbon_value is None:
+        chart["empty_reason"] = "Carbon savings unavailable for this filter."
+    return chart
 
 
 def _build_carbon(section_id: str, region: str, sources: _Sources, lsoa_cds: pd.Series) -> dict:
@@ -902,8 +861,11 @@ def _build_carbon(section_id: str, region: str, sources: _Sources, lsoa_cds: pd.
     ):
         return {}
 
-    by_region = appraisal_df.groupby("region")["modal_shift_co2_net_saving_kg"].sum() / 1000
+    by_region = appraisal_df.groupby("region")["modal_shift_co2_net_saving_kg"].sum(min_count=1) / 1000
     if len(by_region) < 2:
+        return {}
+    by_region = by_region.dropna()
+    if by_region.empty:
         return {}
 
     data = pd.DataFrame({"label": by_region.index, "value": by_region.round(1).values})
@@ -1026,14 +988,14 @@ def _build_urban_rural_gap_chart(section_id: str, region_df: pd.DataFrame) -> di
     if region_df.empty or not {"region", "urban_rural", metric}.issubset(region_df.columns):
         return {}
 
-    pivot = region_df.groupby(["region", "urban_rural"])[metric].mean().unstack(fill_value=0)
+    pivot = region_df.groupby(["region", "urban_rural"])[metric].mean().unstack()
     if pivot.empty or "Urban" not in pivot.columns or "Rural" not in pivot.columns:
         return {}
 
     categories = pivot.index.tolist()
     series = [
-        {"name": "Urban", "values": pivot["Urban"].round(3).tolist()},
-        {"name": "Rural", "values": pivot["Rural"].round(3).tolist()},
+        {"name": "Urban", "values": _rounded_observations(pivot["Urban"], 3)},
+        {"name": "Rural", "values": _rounded_observations(pivot["Rural"], 3)},
     ]
     return chart_data_builder.build_grouped_bar(
         categories=categories,
@@ -1052,7 +1014,7 @@ def _build_scenario_comparison(section_id: str, stats: dict) -> dict:
     if not stats or "scenarios" not in stats:
         return {}
 
-    scenarios = sorted(stats["scenarios"], key=lambda s: s["population"], reverse=True)
+    scenarios = sorted(stats["scenarios"], key=lambda s: (s["population"] is not None, s["population"] or 0), reverse=True)
     rows = []
     for s in scenarios:
         population = s["population"]
@@ -1074,6 +1036,10 @@ def _build_scenario_comparison(section_id: str, stats: dict) -> dict:
         rows=rows,
         title=SECTION_REGISTRY[section_id].title,
     )
+
+
+def _rounded_observations(values: pd.Series, digits: int) -> list[float | None]:
+    return [None if pd.isna(value) else float(value) for value in values.round(digits)]
 
 
 def _build_operating_hours(
@@ -1098,14 +1064,14 @@ def _build_operating_hours(
     if joined.empty or "region" not in joined.columns:
         return {}
 
-    by_region = joined.groupby("region")[["first_service_min", "last_service_min"]].median()
+    by_region = joined.groupby("region")[["first_service_min", "last_service_min"]].median().dropna(how="all")
     if len(by_region) < 2:
         return {}
 
     categories = by_region.index.tolist()
     series = [
-        {"name": "First service (min)", "values": by_region["first_service_min"].round(1).tolist()},
-        {"name": "Last service (min)", "values": by_region["last_service_min"].round(1).tolist()},
+        {"name": "First service (min)", "values": _rounded_observations(by_region["first_service_min"], 1)},
+        {"name": "Last service (min)", "values": _rounded_observations(by_region["last_service_min"], 1)},
     ]
     return chart_data_builder.build_grouped_bar(
         categories=categories,
@@ -1141,16 +1107,18 @@ def _build_weekend_penalty(
     ].mean()
     if len(by_region) < 2:
         return {}
+    if by_region["total_sunday_departures"].isna().all():
+        return {}  # Sunday reference date unavailable: no chart, not zeros
 
     categories = by_region.index.tolist()
     series = [
         {
             "name": "Weekday departures",
-            "values": by_region["total_weekday_departures"].round(1).tolist(),
+            "values": _rounded_observations(by_region["total_weekday_departures"], 1),
         },
         {
             "name": "Sunday departures",
-            "values": by_region["total_sunday_departures"].round(1).tolist(),
+            "values": _rounded_observations(by_region["total_sunday_departures"], 1),
         },
     ]
     return chart_data_builder.build_grouped_bar(
@@ -1196,6 +1164,10 @@ def _build_service_deserts_choropleth(
     section_id: str, region: str, region_name: str, sources: _Sources
 ) -> dict:
     """Choropleth of Sunday-desert rate by LAD (a5); {} on guard."""
+    quality = sources.service_quality_df
+    if "sunday_desert" in quality and not quality["sunday_desert"].notna().any():
+        return {"type": "choropleth", "geography": "lad", "metric": "pct_sunday_desert", "data": []}
+
     lta = sources.lta_df
     required = {"lad_cd", "lad_nm", "sunday_desert_rate", "region"}
     if lta.empty or not required.issubset(lta.columns):
@@ -1213,6 +1185,9 @@ def _build_service_deserts_choropleth(
             "value": (lta["sunday_desert_rate"] * 100).round(1),
         }
     )
+    data = data.dropna(subset=["value"])  # unknown Sunday rate: omit area, never 0
+    if data.empty:
+        return {}
     return chart_data_builder.build_choropleth(
         data=data,
         geography="lad",

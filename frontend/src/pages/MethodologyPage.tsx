@@ -8,6 +8,8 @@ import {
   formatGini,
   formatPalma,
   formatConcentrationIndex,
+  PALMA_DEFINITION,
+  CONCENTRATION_DEFINITION,
 } from "@/lib/metricsCanon"
 import { BriefingLayout } from "./briefing/BriefingLayout"
 import { LandingActions } from "@/components/landing/LandingActions"
@@ -130,13 +132,13 @@ export default function MethodologyPage() {
           <dd className="font-display text-2xl tabular-nums">{formatGini(m.gini)}</dd>
         </div>
         <div>
-          <dt className="text-[var(--l-slate)]">Palma</dt>
-          <dd className="font-display text-2xl tabular-nums">{formatPalma(m.palma)}</dd>
+          <dt className="text-[var(--l-slate)]" title={PALMA_DEFINITION}>Palma ratio</dt>
+          <dd className="font-display text-2xl tabular-nums">{formatPalma(null)}</dd>
         </div>
         <div>
-          <dt className="text-[var(--l-slate)]">Concentration</dt>
+          <dt className="text-[var(--l-slate)]" title={CONCENTRATION_DEFINITION}>Concentration index</dt>
           <dd className="font-display text-2xl tabular-nums">
-            {formatConcentrationIndex(m.concentrationIndex)}
+            {formatConcentrationIndex(null)}
           </dd>
         </div>
         <div>

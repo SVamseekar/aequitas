@@ -1,0 +1,95 @@
+"""NL sections: unknown Sunday/evening service stays NULL, never 0."""
+
+from __future__ import annotations
+
+import pandas as pd
+
+from aequitas.netherlands.constants import PROVINCE_NAME_BY_SLUG
+from aequitas.netherlands.process import ses_decile_from_score
+from aequitas.netherlands.sections import precompute_netherlands
+
+EXTRAS = {"mode": "bus", "hhi": 1333.0, "n_agencies": 26, "n_routes": 3047, "agencies": [], "stops_per_route": [5, 10, 20]}
+
+
+def _toy_areas() -> pd.DataFrame:
+    rows = []
+    i = 0
+    for slug in PROVINCE_NAME_BY_SLUG:
+        for ur, sted in (("urban", 2), ("rural", 5)):
+            for _ in range(4):
+                i += 1
+                rows.append(
+                    {
+                        "buurt_code": f"BU{i:08d}",
+                        "name": f"b{i}",
+                        "lat": 52.0,
+                        "lon": 5.0,
+                        "population": 1000 + i,
+                        "region": slug,
+                        "urban_rural": ur,
+                        "stedelijkheid": sted,
+                        "ses_score": float((i % 10) - 5),
+                        "within_400m": i % 3 != 0,
+                        "sqi": 40.0 + (i % 20),
+                        "stop_count": 2,
+                        "weekday_trips": 10,
+                        "trips_per_capita": 0.1,
+                        "stops_per_1k": 1.5,
+                        "area_km2": 2.0,
+                    }
+                )
+    df = pd.DataFrame(rows)
+    df["ses_decile"] = ses_decile_from_score(df["ses_score"])
+    return df
+
+
+def _with(flag: str, fn) -> pd.DataFrame:
+    areas = _toy_areas()
+    areas[flag] = pd.array([fn(i) for i in range(len(areas))], dtype="boolean")
+    return areas
+
+
+def _row(areas: pd.DataFrame, section: str) -> dict:
+    rows = precompute_netherlands(areas, EXTRAS)
+    return next(r for r in rows if r["section_id"] == section and r["region"] == "all" and r["urban_rural"] == "all")
+
+
+def test_all_null_sunday_is_none_with_reason() -> None:
+    row = _row(_with("sunday_desert", lambda i: None), "b3_weekend_penalty")
+    st = row["stats"]
+    assert st["pct_sunday_deserts"] is None and st["n_sunday_deserts"] is None
+    assert st["pct_sunday_desert"] is None and st["n_sunday_desert"] is None
+    assert st["unavailable"] is True and "unavailable" in st["reason"].lower()
+    assert st["n_observed"] == 0
+    assert all(d["value"] is None for d in row["chart_data"]["data"])
+    assert "unavailable" in row["narrative"].lower()
+
+
+def test_all_null_evening_is_none_and_scenario_unknown() -> None:
+    areas = _with("evening_isolated", lambda i: None)
+    row = _row(areas, "b2_operating_hours")
+    assert row["stats"]["pct_evening_isolated"] is None and row["stats"]["n_evening_isolated"] is None
+    assert row["stats"]["unavailable"] is True
+    assert all(d["value"] is None for d in row["chart_data"]["data"])
+    ps2 = _row(areas, "ps2_evening_extension")
+    assert ps2["stats"]["scenario"]["population_affected"] is None
+    assert "unavailable" in ps2["narrative"].lower()
+
+
+def test_mixed_sunday_uses_observed_only_and_reports_n() -> None:
+    areas = _with("sunday_desert", lambda i: None if i % 2 else (i % 4 == 0))
+    n_obs = int(areas["sunday_desert"].notna().sum())
+    n_true = int(areas["sunday_desert"].sum())
+    st = _row(areas, "b3_weekend_penalty")["stats"]
+    assert 0 < n_obs < len(areas)
+    assert st["n_observed"] == n_obs
+    assert st["n_sunday_deserts"] == n_true
+    assert abs(st["pct_sunday_deserts"] - n_true / n_obs * 100) < 1e-9
+    assert st["unavailable"] is False
+
+
+def test_real_zeros_stay_zero() -> None:
+    st = _row(_with("sunday_desert", lambda i: False), "b3_weekend_penalty")["stats"]
+    assert st["pct_sunday_deserts"] == 0.0 and st["n_sunday_deserts"] == 0
+    ps2 = _row(_with("evening_isolated", lambda i: False), "ps2_evening_extension")
+    assert ps2["stats"]["scenario"]["population_affected"] == 0.0

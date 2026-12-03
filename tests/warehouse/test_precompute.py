@@ -41,7 +41,7 @@ def test_build_equity_provenance():
     entries = build_equity_provenance(gini=0.5741, palma=5.702, ci=0.1358)
     assert len(entries) == 3
     metric_ids = {e.metric_id for e in entries}
-    assert "gini_coefficient" in metric_ids
+    assert "gini_national" in metric_ids
     assert "palma_ratio" in metric_ids
     assert "concentration_index" in metric_ids
 

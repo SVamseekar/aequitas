@@ -25,7 +25,9 @@ def _skew_label(mean: float, median: float, std: float) -> str:
     return "approximately symmetric"
 
 
-def _minutes_to_hhmm(minutes: float) -> str:
+def _minutes_to_hhmm(minutes: float) -> str | None:
+    if pd.isna(minutes):
+        return None
     hours, mins = divmod(int(round(minutes)), 60)
     return f"{hours:02d}:{mins:02d}"
 
@@ -91,14 +93,16 @@ def _build_operating_hours(service_quality_df: pd.DataFrame | None) -> dict:
     if service_quality_df is None or service_quality_df.empty:
         return {}
 
-    n_total = len(service_quality_df)
-    n_evening_isolated = int(service_quality_df["evening_isolated"].sum())
+    # NULL evening_isolated = no evening reference date: unknown, not False.
+    known = service_quality_df["evening_isolated"].astype("boolean").dropna()
+    n_total = len(known)
+    n_evening_isolated = int(known.sum()) if n_total else None
 
     return {
-        "median_first_service": _minutes_to_hhmm(service_quality_df["first_service_min"].median()),
-        "median_last_service": _minutes_to_hhmm(service_quality_df["last_service_min"].median()),
+        "median_first_service": _minutes_to_hhmm(service_quality_df["first_service_min"].median()) if n_total else None,
+        "median_last_service": _minutes_to_hhmm(service_quality_df["last_service_min"].median()) if n_total else None,
         "n_evening_isolated": n_evening_isolated,
-        "pct_evening_isolated": n_evening_isolated / n_total * 100,
+        "pct_evening_isolated": n_evening_isolated / n_total * 100 if n_evening_isolated is not None else None,
     }
 
 
@@ -118,17 +122,16 @@ def _build_weekend_penalty(service_quality_df: pd.DataFrame | None) -> dict:
     if not required.issubset(service_quality_df.columns):
         return {}
 
-    weekday = float(service_quality_df["total_weekday_departures"].sum())
-    if weekday == 0:
-        return {}
-
-    sunday = float(service_quality_df["total_sunday_departures"].sum())
-    sunday_deserts = service_quality_df[service_quality_df["sunday_desert"]]
+    known_deserts = service_quality_df["sunday_desert"].astype("boolean").dropna()
+    paired = service_quality_df.dropna(subset=["total_weekday_departures", "total_sunday_departures"])
+    weekday = float(paired["total_weekday_departures"].sum())
+    sunday = float(paired["total_sunday_departures"].sum())
+    n_deserts = int(known_deserts.sum()) if not known_deserts.empty else None
 
     return {
-        "sunday_pct_drop": (1 - sunday / weekday) * 100,
-        "n_sunday_desert": int(len(sunday_deserts)),
-        "pct_sunday_desert": round(len(sunday_deserts) / len(service_quality_df) * 100, 1),
+        "sunday_pct_drop": (1 - sunday / weekday) * 100 if weekday else None,
+        "n_sunday_desert": n_deserts,
+        "pct_sunday_desert": round(n_deserts / len(known_deserts) * 100, 1) if n_deserts is not None else None,
     }
 
 
@@ -169,7 +172,7 @@ def _build_deprivation_heatmap(policy_df: pd.DataFrame) -> dict:
     if policy_df.empty:
         return {}
 
-    grouped = policy_df.groupby(["imd_decile", "urban_rural"])["service_quality_index"].mean()
+    grouped = policy_df.groupby(["imd_decile", "urban_rural"])["service_quality_index"].mean().dropna()
     if grouped.empty:
         return {}
 

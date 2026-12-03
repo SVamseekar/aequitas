@@ -12,5 +12,13 @@ describe('Economic display units',()=>{
     expect(carbon.map(row=>row.value)).toEqual(['0.0','—','£1,838.62'])
     expect(carbon[2].unit).toBe('thousand / year')
     expect(economyMetrics(section('j2_bcr',{bcr:1.15}))[0].value).toBe('1.15')
+    expect(economyMetrics(section('j2_bcr',{bcr:0}))[0].value).toBe('0.00')
+    expect(economyMetrics(section('j2_bcr',{bcr:null}))[0].value).toBe('Unavailable')
   })
+  it.each([{ bcr: 0 }, { time_benefit: 100 }, { pv_benefits: 100 }])(
+    'keeps the appraisal period for a finite result (%j)', (result) => {
+      const metrics = economyMetrics(section('j2_bcr', { ...result, appraisal_years: 15 }))
+      expect(metrics.find(row => row.label === 'Appraisal period')?.value).toBe('15')
+    },
+  )
 })

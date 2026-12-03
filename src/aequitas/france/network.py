@@ -1,94 +1,1111 @@
-"""NAP agency / route aggregates for HHI and network sections, by mode."""
+"""NAP route-level network: the France counterpart of England's route tables.
+
+England ships three route intermediates (``route_geometries``,
+``route_trip_frequency``, ``route_urban_rural``) and the stats builders read
+them. This module builds the same three frames from the harvested NAP GTFS
+zips, so the same templates and charts render for France.
+
+Method (each step mirrors the England function named in brackets)
+
+* **length_km** [``route_geometry.compute_route_geometries``]: haversine length
+  of the longest ``shapes.txt`` polyline used by an active trip of the route.
+  Routes with no usable shape fall back to the haversine length of the ordered
+  ``stop_times`` stops of their longest active trip. ``length_source`` records
+  which. ``shape_dist_traveled`` is never trusted (units vary by publisher).
+* **stop_count**: unique stops over the route's active trips.
+* **n_trips_per_day** [``route_trip_frequency``]: departures on the national
+  weekday reference date (``core.gtfs_calendar``); ``frequencies.txt`` templates
+  count by departures. Saturday/Sunday counts are kept beside it.
+* **urban/rural/mixed** [``route_urban_rural._classify_route``]: >80 % of the
+  route's classified stops in INSEE grille de densité 2025 levels 1–4 is urban,
+  >80 % in levels 5–7 rural, otherwise mixed. Stops without a density level are
+  left out of the shares; a route with none is ``NaN`` (unclassified), not rural.
+* **cross_aom** [``cross_la``]: stops fall in communes of two or more distinct
+  AOM (Cerema *Base nationale des AOM* 2026, composition communale).
+* **HHI** [``market_concentration``]: route shares per operator, 0–10,000.
+  Operators are matched on normalised agency name across feeds.
+
+Stops are placed in a commune by nearest IRIS centroid (≤ ``MAX_ASSIGN_M``);
+IRIS polygons are not required. Commune is exact for single-IRIS communes and
+approximate for stops near a border between two communes.
+
+Overlapping AOM/regional feeds are de-duplicated trip by trip before anything is
+counted (see ``process.deduplicate_trips``).
+"""
 
 from __future__ import annotations
 
-from io import BytesIO
+import hashlib
+import json
+import re
+import unicodedata
+import zipfile
+from collections.abc import Iterator, Mapping
+from concurrent.futures import ProcessPoolExecutor
+from dataclasses import dataclass, field
 from pathlib import Path
-from zipfile import ZipFile
+from time import perf_counter
+from xml.etree import ElementTree
 
 import numpy as np
 import pandas as pd
 from loguru import logger
 
-from aequitas.analytics.route_distributions import scan_zip_route_stats
-from aequitas.france.constants import ALL_PT_ROUTE_TYPES, BUS_ROUTE_TYPES
+from aequitas.core.gtfs_calendar import (
+    NATIONAL_REFERENCE_DATES,
+    REFERENCE_DATE_REASONS,
+    REFERENCE_DATES,
+    departure_minutes,
+    load_trip_flags,
+    read_frequencies,
+    reference_date_overrides,
+    trip_departure_counts,
+    unavailable_day_types,
+)
+from aequitas.france.constants import (
+    ALL_PT_ROUTE_TYPES,
+    BUS_ROUTE_TYPES,
+    REGION_NAME_BY_SLUG,
+    URBAN_DENSITY_MAX,
+)
+from aequitas.france.process import (
+    ARRONDISSEMENT_PARENT,
+    _CALENDAR_COLUMNS,
+    DAY_TYPES,
+    _l93_xy,
+    calendar_view,
+    deduplicate_trips,
+    national_reference_dates,
+    off_date_feeds,
+    route_types_for,
+    select_feed_zips,
+)
+from aequitas.processing.route_geometry import _haversine_km
+
+SCAN_VERSION = 6  # 6: trips carry last_dep_min (dedup fingerprint)
+# Stop / shape points outside this box (0,0 placeholders, swapped or truncated values) are
+# treated as missing; it still spans every country a French route reaches (GB to Poland).
+COORD_BOX = (35.0, 72.0, -25.0, 45.0)  # lat min, lat max, lon min, lon max
+SHAPE_MAX_RATIO = 3.0
+SHAPE_MIN_RATIO = 0.5
+MAX_ASSIGN_M = 5_000.0
+URBAN_SHARE_THRESHOLD = 0.8  # route_urban_rural._URBAN_RURAL_THRESHOLD
+TOP_N = 5  # route_frequency._TOP_N
+_PT = frozenset(ALL_PT_ROUTE_TYPES)
+AOM_SHEET = "RT_2026_composition_communale"
+AOM_URL = "https://www.data.gouv.fr/api/1/datasets/r/73d0cdbb-cd5e-48df-8159-386a93d1ceae"
+AOM_FILE_URL = (
+    "https://static.data.gouv.fr/resources/liste-et-composition-des-autorites-organisatrices-"
+    "de-la-mobilite-aom/20260716-092939/base-rt-2026.ods"
+)
 
 
-def load_nap_network(gtfs_dir: Path, *, mode: str = "bus") -> dict:
-    allowed = BUS_ROUTE_TYPES if mode == "bus" else ALL_PT_ROUTE_TYPES
-    n_routes: dict[str, int] = {}
-    agency_name: dict[str, str] = {}
-    stops_per_route: list[int] = []
-    route_length_km: list[float] = []
-    saw_shapes = False
-    n_feeds = 0
-    for zp in sorted(gtfs_dir.glob("*.zip")):
-        prefix = zp.stem
-        try:
-            with ZipFile(zp) as zf:
-                names = {Path(n).name.lower(): n for n in zf.namelist()}
-                if "routes.txt" not in names:
+# --------------------------------------------------------------------------- geography
+
+
+@dataclass
+class FrGeography:
+    """Nearest-IRIS-centroid lookup of commune, région, density level and AOM."""
+
+    xy: np.ndarray
+    com: np.ndarray
+    region: np.ndarray
+    density: pd.Series
+    aom_id: pd.Series
+    aom_name: pd.Series
+    _tree: object = field(default=None, repr=False)
+
+    @classmethod
+    def from_tables(
+        cls, centroids: pd.DataFrame, density: pd.DataFrame | None = None,
+        aom: pd.DataFrame | None = None,
+    ) -> FrGeography:
+        """``centroids``: com, lat, lon, region (slug). ``density``: com, density_level.
+        ``aom``: com, aom_id, aom_name."""
+        from scipy.spatial import cKDTree
+
+        c = centroids.dropna(subset=["lat", "lon"]).reset_index(drop=True)
+        xy = _l93_xy(c["lat"].astype(float).to_numpy(), c["lon"].astype(float).to_numpy())
+        dens = pd.Series(dtype=float)
+        if density is not None and not density.empty:
+            dens = density.drop_duplicates("com").set_index("com")["density_level"].astype(float)
+        if "density_level" in c.columns:  # IRIS-table density fills communes the grid lacks
+            own = c.dropna(subset=["density_level"]).drop_duplicates("com").set_index("com")["density_level"]
+            dens = dens.combine_first(own.astype(float))
+        for arr, parent in ARRONDISSEMENT_PARENT.items():
+            if arr not in dens.index and parent in dens.index:
+                dens.loc[arr] = dens.loc[parent]
+        a_id = a_name = pd.Series(dtype=object)
+        if aom is not None and not aom.empty:
+            a = aom.drop_duplicates("com").set_index("com")
+            a_id, a_name = a["aom_id"].astype(str), a["aom_name"].astype(str)
+            for arr, parent in ARRONDISSEMENT_PARENT.items():
+                if arr not in a_id.index and parent in a_id.index:
+                    a_id.loc[arr], a_name.loc[arr] = a_id.loc[parent], a_name.loc[parent]
+        return cls(
+            xy=xy, com=c["com"].astype(str).to_numpy(), region=c["region"].astype(object).to_numpy(),
+            density=dens, aom_id=a_id, aom_name=a_name, _tree=cKDTree(xy),
+        )
+
+    def assign(self, lat: np.ndarray, lon: np.ndarray) -> pd.DataFrame:
+        """Commune, région slug, density level and AOM for each point (NaN beyond MAX_ASSIGN_M)."""
+        pts = _l93_xy(np.asarray(lat, float), np.asarray(lon, float))
+        ok = np.isfinite(pts).all(axis=1)
+        dist = np.full(len(pts), np.inf)
+        idx = np.zeros(len(pts), dtype=int)
+        if ok.any():
+            dist[ok], idx[ok] = self._tree.query(pts[ok], k=1)
+        hit = dist <= MAX_ASSIGN_M
+        com = pd.Series(np.where(hit, self.com[idx], None), dtype=object)
+        out = pd.DataFrame({
+            "com": com,
+            "region": np.where(hit, self.region[idx], None),
+            "density_level": com.map(self.density),
+            "aom_id": com.map(self.aom_id) if len(self.aom_id) else np.nan,
+            "aom_name": com.map(self.aom_name) if len(self.aom_name) else np.nan,
+        })
+        return out
+
+
+def read_ods_sheet(path: Path, sheet: str, columns: Mapping[str, str]) -> pd.DataFrame:
+    """Stream one sheet of an .ods file (odfpy is not a dependency).
+
+    ``columns`` maps wanted header text (matched after whitespace/accents are
+    normalised) to the output name. Cell text is taken as displayed.
+    """
+    table = "{urn:oasis:names:tc:opendocument:xmlns:table:1.0}"
+    text_p = "{urn:oasis:names:tc:opendocument:xmlns:text:1.0}p"
+    want = {_norm(k): v for k, v in columns.items()}
+    rows: list[list[str]] = []
+    header: list[str] | None = None
+    keep: dict[int, str] = {}
+    in_sheet = False
+    with zipfile.ZipFile(path) as zf, zf.open("content.xml") as fh:
+        for event, el in ElementTree.iterparse(fh, events=("start", "end")):
+            if event == "start" and el.tag == table + "table":
+                in_sheet = el.get(table + "name") == sheet
+            elif event == "end" and el.tag == table + "table":
+                if in_sheet:
+                    break
+                el.clear()
+            elif event == "end" and in_sheet and el.tag == table + "table-row":
+                repeat = int(el.get(table + "number-rows-repeated", "1"))
+                cells: list[str] = []
+                for cell in el.findall(table + "table-cell"):
+                    n = int(cell.get(table + "number-columns-repeated", "1"))
+                    txt = "".join("".join(p.itertext()) for p in cell.findall(text_p))
+                    cells.extend([txt] * min(n, 60))
+                el.clear()
+                if not any(cells):
+                    if repeat > 50:
+                        break
                     continue
-                n_feeds += 1
-                routes = pd.read_csv(BytesIO(zf.read(names["routes.txt"])), dtype=str)
-                routes["route_type"] = pd.to_numeric(routes.get("route_type"), errors="coerce")
-                routes = routes[routes["route_type"].isin(allowed)]
-                if "agency.txt" in names:
-                    agencies = pd.read_csv(BytesIO(zf.read(names["agency.txt"])), dtype=str)
-                    ncol = "agency_name" if "agency_name" in agencies.columns else "agency_id"
-                    if "agency_id" in agencies.columns:
-                        for aid, nam in zip(agencies["agency_id"].astype(str), agencies[ncol].astype(str)):
-                            agency_name[f"{prefix}:{aid}"] = nam
-                if "agency_id" not in routes.columns:
-                    routes["agency_id"] = "unknown"
-                for aid, cnt in routes.groupby(routes["agency_id"].astype(str))["route_id"].nunique().items():
-                    key = f"{prefix}:{aid}"
-                    n_routes[key] = n_routes.get(key, 0) + int(cnt)
-                feed_stops, feed_lengths = scan_zip_route_stats(
-                    zf,
-                    names,
-                    set(routes["route_id"].astype(str)),
-                    id_prefix=prefix,
+                if header is None:
+                    header = cells
+                    keep = {i: want[_norm(h)] for i, h in enumerate(header) if _norm(h) in want}
+                    missing = set(want.values()) - set(keep.values())
+                    if missing:
+                        raise ValueError(f"{sheet}: columns not found {sorted(missing)}")
+                    continue
+                rows.append([cells[i] if i < len(cells) else "" for i in keep])
+    return pd.DataFrame(rows, columns=list(keep.values()))
+
+
+def _norm(text: object) -> str:
+    s = unicodedata.normalize("NFKD", str(text))
+    s = "".join(ch for ch in s if not unicodedata.combining(ch))
+    return re.sub(r"[^a-z0-9]+", "", s.lower())
+
+
+def load_commune_aom(ods_path: Path, cache_dir: Path | None = None) -> pd.DataFrame:
+    """commune INSEE -> AOM (Cerema Base nationale des AOM, composition communale)."""
+    cache = None
+    if cache_dir is not None:
+        st = ods_path.stat()
+        cache = cache_dir / f"commune_aom_{st.st_size}_{st.st_mtime_ns}.parquet"
+        if cache.exists():
+            return pd.read_parquet(cache)
+    raw = read_ods_sheet(
+        ods_path, AOM_SHEET,
+        {"N° INSEE": "com", "N° SIRENAOM": "aom_id", "Nom de l’AOM": "aom_name"},
+    )
+    raw["com"] = raw["com"].str.strip().str.zfill(5)
+    raw = raw[raw["com"].str.match(r"^[0-9AB]{5}$") & raw["aom_id"].str.strip().ne("")]
+    out = raw.assign(aom_id=raw["aom_id"].str.strip()).drop_duplicates("com").reset_index(drop=True)
+    if cache is not None:
+        cache_dir.mkdir(parents=True, exist_ok=True)
+        out.to_parquet(cache, index=False)
+    logger.info("Cerema AOM: {} communes, {} AOM", len(out), out["aom_id"].nunique())
+    return out
+
+
+def load_geography(raw_dir: Path, processed_dir: Path, cache_dir: Path | None = None) -> FrGeography:
+    """Geography from the pipeline's own IRIS centroids, INSEE density 2025 and the Cerema AOM base."""
+    from aequitas.france.demographics import read_density
+
+    fr_proc, fr_raw = Path(processed_dir) / "france", Path(raw_dir) / "france"
+    table = next((p for p in (fr_proc / "iris_table_all.parquet", fr_proc / "iris_table.parquet") if p.exists()), None)
+    if table is None:
+        raise FileNotFoundError(f"no IRIS table under {fr_proc}; run the France pipeline first")
+    cols = ["iris_code", "lat", "lon", "region", "density_level"]
+    iris = pd.read_parquet(table, columns=[c for c in cols if c != "density_level"])
+    iris["com"] = iris["iris_code"].astype(str).str.zfill(9).str[:5]
+    density = None
+    dens_path = fr_raw / "fr1_density_2025.xlsx"
+    if dens_path.exists():
+        density = read_density(dens_path)
+    aom = None
+    ods = fr_raw / "cerema_aom_2026" / "base-rt-2026.ods"
+    if ods.exists():
+        aom = load_commune_aom(ods, cache_dir)
+    else:
+        logger.warning("Cerema AOM base missing at {}: cross_aom stays null", ods)
+    return FrGeography.from_tables(iris, density, aom)
+
+
+# --------------------------------------------------------------------------- GTFS streaming
+
+
+def _iter_frames(
+    zf: zipfile.ZipFile, member: str, columns: list[str], *, keep_trips: set[str] | None = None,
+    use_arrow: bool = True,
+) -> Iterator[pd.DataFrame]:
+    """Stream string columns of one GTFS table, optionally restricted to ``trip_id`` in ``keep_trips``."""
+    with zf.open(member) as fh:
+        header = set(pd.read_csv(fh, nrows=0, dtype=str, encoding="utf-8-sig").columns)
+    cols = [c for c in columns if c in header]
+    if not cols:
+        return
+    if use_arrow:
+        import pyarrow as pa
+        import pyarrow.compute as pc
+        import pyarrow.csv as pacsv
+
+        values = pa.array(sorted(keep_trips)) if keep_trips is not None and "trip_id" in cols else None
+        with zf.open(member) as fh:
+            reader = pacsv.open_csv(
+                fh,
+                read_options=pacsv.ReadOptions(block_size=1 << 26, encoding="utf-8-sig"),
+                parse_options=pacsv.ParseOptions(newlines_in_values=True),
+                convert_options=pacsv.ConvertOptions(
+                    include_columns=cols, column_types=dict.fromkeys(cols, pa.string()),
+                    strings_can_be_null=False,
+                ),
+            )
+            for batch in reader:
+                tbl = pa.Table.from_batches([batch])
+                if values is not None:
+                    tbl = tbl.filter(pc.is_in(tbl["trip_id"], value_set=values))
+                if tbl.num_rows:
+                    yield tbl.to_pandas()
+        return
+    with zf.open(member) as fh:
+        for chunk in pd.read_csv(
+            fh, usecols=cols, dtype=str, keep_default_na=False, chunksize=400_000, encoding="utf-8-sig",
+        ):
+            if keep_trips is not None and "trip_id" in chunk:
+                chunk = chunk[chunk["trip_id"].isin(keep_trips)]
+            if len(chunk):
+                yield chunk
+
+
+def _partials(
+    key: pd.Series, seq: np.ndarray, lat: np.ndarray, lon: np.ndarray,
+    extras: Mapping[str, pd.Series] | None = None,
+) -> pd.DataFrame:
+    """Per-key first/last point, row count and polyline length of one batch.
+
+    Rows are ordered by (key, seq). Points without coordinates are stepped over: the length
+    is the sum of legs between consecutive points that have them.
+    """
+    codes, uniques = pd.factorize(key, sort=False)
+    order = np.lexsort((seq, codes))
+    codes, seq = codes[order], seq[order]
+    lat, lon = lat[order], lon[order]
+    n = len(codes)
+    starts = np.r_[0, np.flatnonzero(codes[1:] != codes[:-1]) + 1]
+    ends = np.r_[starts[1:], n] - 1
+    # Length runs between consecutive points that have coordinates, stepping over the others.
+    valid = np.flatnonzero(np.isfinite(lat) & np.isfinite(lon))
+    per_code = np.zeros(len(uniques))
+    if len(valid) > 1:
+        a, b = valid[:-1], valid[1:]
+        d = _haversine_km(lat[a], lon[a], lat[b], lon[b])
+        same = codes[a] == codes[b]
+        per_code = np.bincount(codes[b][same], weights=d[same], minlength=len(uniques))
+    out = pd.DataFrame({
+        "key": uniques[codes[starts]], "first_seq": seq[starts], "last_seq": seq[ends],
+        "first_lat": lat[starts], "first_lon": lon[starts],
+        "last_lat": lat[ends], "last_lon": lon[ends],
+        "n": ends - starts + 1, "length_km": per_code[codes[starts]],
+    })
+    for name, col in (extras or {}).items():
+        vals = col.to_numpy()[order]
+        out[f"first_{name}"] = vals[starts]
+        out[f"last_{name}"] = vals[ends]
+    return out
+
+
+def _combine_partials(parts: list[pd.DataFrame]) -> pd.DataFrame:
+    """Join batch partials of keys split across batches (sorted files: legs between batches added)."""
+    if not parts:
+        return pd.DataFrame()
+    allp = pd.concat(parts, ignore_index=True)
+    dup = allp["key"].duplicated(keep=False)
+    single, multi = allp[~dup], allp[dup]
+    if multi.empty:
+        return single.reset_index(drop=True)
+    rows = []
+    for key, grp in multi.sort_values(["key", "first_seq"]).groupby("key", sort=False):
+        first, last = grp.iloc[0], grp.iloc[-1]
+        overlap = (grp["first_seq"].to_numpy()[1:] <= grp["last_seq"].to_numpy()[:-1]).any()
+        length = np.nan
+        if not overlap:
+            joins = _haversine_km(
+                grp["last_lat"].to_numpy()[:-1], grp["last_lon"].to_numpy()[:-1],
+                grp["first_lat"].to_numpy()[1:], grp["first_lon"].to_numpy()[1:],
+            )
+            length = float(grp["length_km"].sum() + np.nansum(joins))
+        rec = first.to_dict()
+        rec.update({c: last[c] for c in last.index if c.startswith("last_")})
+        rec.update(key=key, n=int(grp["n"].sum()), length_km=length)
+        rows.append(rec)
+    return pd.concat([single, pd.DataFrame(rows)], ignore_index=True)
+
+
+def _sane_coords(lat: np.ndarray, lon: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+    """NaN for any point outside ``COORD_BOX`` (both coordinates, so a leg never uses half a point)."""
+    lat_lo, lat_hi, lon_lo, lon_hi = COORD_BOX
+    ok = (lat >= lat_lo) & (lat <= lat_hi) & (lon >= lon_lo) & (lon <= lon_hi)
+    return np.where(ok, lat, np.nan), np.where(ok, lon, np.nan)
+
+
+def _read_csv_ids(zf: zipfile.ZipFile, member: str, columns: list[str]) -> pd.DataFrame:
+    with zf.open(member) as fh:
+        return pd.read_csv(
+            fh, dtype=str, keep_default_na=False, encoding="utf-8-sig",
+            usecols=lambda c: c in set(columns), low_memory=False,
+        )
+
+
+def _clean_name(value: object) -> str:
+    return re.sub(r"\s+", " ", str(value or "")).strip()
+
+
+def operator_key(name: str) -> str:
+    """Operator identity across feeds: accent/case/punctuation-insensitive agency name."""
+    return _norm(name)
+
+
+# --------------------------------------------------------------------------- one feed
+
+
+def _scan_feed(
+    zip_path: Path, national_dates: Mapping[str, str | None], use_arrow: bool, mode: str = "all",
+) -> dict:
+    t0 = perf_counter()
+    feed = zip_path.stem
+    with zipfile.ZipFile(zip_path) as zf:
+        names = {Path(n).name.lower(): n for n in zf.namelist()}
+        # stops.txt is optional here: without it routes keep their stop counts but have no
+        # coordinates (length null, no geography), they are not dropped.
+        need = {"routes.txt", "trips.txt", "stop_times.txt"}
+        if not need.issubset(names):
+            return {"feed": feed, "status": "missing-" + "+".join(sorted(need - set(names)))}
+        routes = _read_csv_ids(
+            zf, names["routes.txt"],
+            ["route_id", "route_type", "route_short_name", "route_long_name", "agency_id"],
+        )
+        routes["route_type"] = pd.to_numeric(routes.get("route_type"), errors="coerce")
+        routes = routes[routes["route_type"].isin(route_types_for(mode))].drop_duplicates("route_id")
+        agencies = pd.DataFrame(columns=["agency_id", "agency_name"])
+        if "agency.txt" in names:
+            agencies = _read_csv_ids(zf, names["agency.txt"], ["agency_id", "agency_name"])
+        if "agency_name" not in agencies:
+            agencies["agency_name"] = agencies.get("agency_id", "")
+        if "agency_id" not in agencies:
+            agencies["agency_id"] = ""
+        if "agency_id" not in routes:
+            routes["agency_id"] = ""
+        if len(agencies) == 1:  # GTFS: agency_id may be omitted when there is one agency
+            routes.loc[routes["agency_id"].eq(""), "agency_id"] = agencies["agency_id"].iloc[0]
+        routes = routes.merge(agencies[["agency_id", "agency_name"]].drop_duplicates("agency_id"),
+                              on="agency_id", how="left")
+        for col in ("route_short_name", "route_long_name", "agency_name"):
+            if col not in routes:
+                routes[col] = ""
+            routes[col] = routes[col].fillna("").map(_clean_name)
+
+        trips = _read_csv_ids(zf, names["trips.txt"], ["trip_id", "route_id", "service_id", "shape_id"])
+        trips = trips[trips["route_id"].isin(routes["route_id"])].drop_duplicates("trip_id")
+        if "shape_id" not in trips:
+            trips["shape_id"] = ""
+        has_service = "service_id" in trips
+        if not has_service:
+            trips["service_id"] = ""
+        with calendar_view(zf) as (cal, ignored):
+            usable = {Path(n).name.lower() for n in cal.namelist()} & set(_CALENDAR_COLUMNS)
+            # No calendar at all: the routes and stops exist, but no day can be chosen.
+            undated = not usable or not has_service
+            if undated:
+                flags = pd.DataFrame(False, index=pd.Index(trips["trip_id"]), columns=list(DAY_TYPES))
+                flags.attrs[REFERENCE_DATES] = {zip_path.name: dict.fromkeys(DAY_TYPES)}
+                flags.attrs[REFERENCE_DATE_REASONS] = {zip_path.name: dict.fromkeys(DAY_TYPES, "no_calendar")}
+                frequencies = {}
+            else:
+                flags = load_trip_flags(
+                    cal, trips[["trip_id", "route_id", "service_id"]], country="france",
+                    reference_dates=reference_date_overrides(zip_path.name), national_dates=national_dates,
                 )
-                stops_per_route.extend(feed_stops)
-                if feed_lengths is not None:
-                    saw_shapes = True
-                    route_length_km.extend(feed_lengths)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("network skip {}: {}", zp.name, exc)
-    if not n_routes:
-        return {
-            "hhi": None,
-            "n_agencies": 0,
-            "n_routes": 0,
-            "agencies": [],
-            "stops_per_route": [],
-            "route_length_km": None,
-            "mean_stops_per_route": None,
-            "mode": mode,
-            "n_feeds": n_feeds,
+                frequencies = read_frequencies(cal)
+        weights = trip_departure_counts(flags.index, frequencies)
+        trips = trips.set_index("trip_id").join(flags[list(DAY_TYPES)]).join(weights.rename("weight"))
+        trips[list(DAY_TYPES)] = trips[list(DAY_TYPES)].fillna(False).astype(bool)
+        # Undated feed: trips stay (structure only); their departures per day are unknown, not 0.
+        trips["undated"] = undated
+        trips = trips[trips[list(DAY_TYPES)].any(axis=1) | undated]
+        meta = {
+            REFERENCE_DATES: flags.attrs.get(REFERENCE_DATES, {}),
+            REFERENCE_DATE_REASONS: flags.attrs.get(REFERENCE_DATE_REASONS, {}),
+            "calendar_tables_ignored": ignored,
         }
-    series = pd.Series(n_routes)
-    total = float(series.sum()) or 1.0
-    hhi = float(((series / total) ** 2).sum() * 10_000.0)
-    ranking = [
-        {
-            "name": agency_name.get(str(aid), str(aid)),
-            "agency_id": str(aid),
-            "n_routes": int(n),
-            "share": float(n / total),
-        }
-        for aid, n in series.sort_values(ascending=False).items()
-    ]
-    logger.info("NAP network ({}): {} agencies, HHI {:.0f}, {} routes, {} feeds", mode, len(series), hhi, int(total), n_feeds)
+        if trips.empty:
+            return {"feed": feed, "status": "no-active-trips", "meta": meta,
+                    "routes": routes.iloc[0:0], "trips": pd.DataFrame(), "route_stops": pd.DataFrame()}
+
+        stops = (
+            _read_csv_ids(zf, names["stops.txt"], ["stop_id", "stop_lat", "stop_lon"])
+            if "stops.txt" in names else pd.DataFrame()
+        )
+        for col in ("stop_id", "stop_lat", "stop_lon"):
+            if col not in stops:
+                stops[col] = ""
+        stops = stops.drop_duplicates("stop_id").set_index("stop_id")
+        slat, slon = _sane_coords(
+            pd.to_numeric(stops["stop_lat"], errors="coerce").to_numpy(dtype=float),
+            pd.to_numeric(stops["stop_lon"], errors="coerce").to_numpy(dtype=float),
+        )
+        slat, slon = pd.Series(slat, index=stops.index), pd.Series(slon, index=stops.index)
+        trip_route = trips["route_id"]
+
+        parts: list[pd.DataFrame] = []
+        pairs: list[pd.DataFrame] = []
+        active = set(trips.index)
+        row_offset = 0
+        for df in _iter_frames(
+            zf, names["stop_times.txt"],
+            ["trip_id", "stop_id", "stop_sequence", "departure_time", "arrival_time"],
+            keep_trips=active, use_arrow=use_arrow,
+        ):
+            if "stop_id" not in df:
+                # GTFS-Flex / demand-responsive zones (location_id instead of stop_id): no fixed stops to map.
+                return {"feed": feed, "status": "no-fixed-stops", "meta": meta,
+                        "routes": routes.iloc[0:0], "trips": pd.DataFrame(), "route_stops": pd.DataFrame()}
+            if "stop_sequence" in df:
+                seq = pd.to_numeric(df["stop_sequence"], errors="coerce").to_numpy(dtype=float)
+            else:
+                # stop_sequence is required by GTFS but some publishers omit it: file order is the order.
+                seq = np.arange(row_offset, row_offset + len(df), dtype=float)
+            row_offset += len(df)
+            df = df[np.isfinite(seq)]
+            seq = seq[np.isfinite(seq)]
+            if df.empty:
+                continue
+            lat = df["stop_id"].map(slat).to_numpy(dtype=float)
+            lon = df["stop_id"].map(slon).to_numpy(dtype=float)
+            dep = df["departure_time"] if "departure_time" in df else df.get("arrival_time", pd.Series("", index=df.index))
+            parts.append(_partials(
+                df["trip_id"], seq, lat, lon,
+                {"stop_id": df["stop_id"], "dep": dep.where(dep.ne(""), df.get("arrival_time", dep))},
+            ))
+            pr = pd.DataFrame({"route_id": df["trip_id"].map(trip_route).to_numpy(), "stop_id": df["stop_id"].to_numpy()})
+            pairs.append(pr.drop_duplicates())
+        tt = _combine_partials(parts)
+        if tt.empty:
+            return {"feed": feed, "status": "no-stop-times", "meta": meta,
+                    "routes": routes.iloc[0:0], "trips": pd.DataFrame(), "route_stops": pd.DataFrame()}
+        tt = tt.rename(columns={"key": "trip_id", "n": "n_stops", "length_km": "seq_length_km"})
+        tt["first_dep_min"] = departure_minutes(tt["first_dep"].astype(str)).to_numpy()
+        # Time at the last stop: with n_stops it tells two services that share a terminus and a first
+        # departure apart (express vs local) in the cross-feed dedup fingerprint.
+        tt["last_dep_min"] = departure_minutes(tt["last_dep"].astype(str)).to_numpy()
+        trips = trips.join(tt.set_index("trip_id")[
+            ["n_stops", "seq_length_km", "first_lat", "first_lon", "last_lat", "last_lon", "first_dep_min",
+             "last_dep_min"]
+        ]).dropna(subset=["n_stops"])
+        trips["shape_km"] = np.nan
+
+        rs = pd.concat(pairs, ignore_index=True).drop_duplicates()
+        rs["lat"] = rs["stop_id"].map(slat).to_numpy(dtype=float)
+        rs["lon"] = rs["stop_id"].map(slon).to_numpy(dtype=float)
+
+        shape_ids = set(trips["shape_id"].loc[trips["shape_id"].ne("")])
+        if "shapes.txt" in names and shape_ids:
+            sparts = []
+            for df in _iter_frames(
+                zf, names["shapes.txt"],
+                ["shape_id", "shape_pt_lat", "shape_pt_lon", "shape_pt_sequence"], use_arrow=use_arrow,
+            ):
+                df = df[df["shape_id"].isin(shape_ids)]
+                if df.empty:
+                    continue
+                sq = pd.to_numeric(df["shape_pt_sequence"], errors="coerce").to_numpy(dtype=float)
+                keep = np.isfinite(sq)
+                df, sq = df[keep], sq[keep]
+                plat, plon = _sane_coords(
+                    pd.to_numeric(df["shape_pt_lat"], errors="coerce").to_numpy(dtype=float),
+                    pd.to_numeric(df["shape_pt_lon"], errors="coerce").to_numpy(dtype=float),
+                )
+                sparts.append(_partials(df["shape_id"], sq, plat, plon))
+            sh = _combine_partials(sparts)
+            if not sh.empty:
+                trips["shape_km"] = trips["shape_id"].map(sh.set_index("key")["length_km"])
+        # A shape is trusted only if it is physically consistent with the trip's own stops:
+        # the polyline passes through them, so it cannot be much shorter than their chord
+        # sum nor several times longer (corrupt or concatenated shapes).
+        seq_km = trips["seq_length_km"]
+        implausible = trips["shape_km"].notna() & seq_km.gt(0) & (
+            trips["shape_km"].gt(SHAPE_MAX_RATIO * seq_km) | trips["shape_km"].lt(SHAPE_MIN_RATIO * seq_km)
+        )
+        trips["shape_rejected"] = implausible
+        trips.loc[implausible, "shape_km"] = np.nan
+
+    trips = trips.reset_index().rename(columns={"index": "trip_id"})
+    trips.insert(0, "feed", feed)
+    routes.insert(0, "feed", feed)
+    rs.insert(0, "feed", feed)
     return {
-        "hhi": hhi,
-        "n_agencies": int(len(series)),
-        "n_routes": int(total),
-        "agencies": ranking,
-        "stops_per_route": stops_per_route,
-        "route_length_km": route_length_km if saw_shapes else None,
-        "mean_stops_per_route": float(np.mean(stops_per_route)) if stops_per_route else None,
-        "mode": mode,
-        "n_feeds": n_feeds,
+        "feed": feed, "status": "ok", "meta": meta, "routes": routes, "trips": trips,
+        "route_stops": rs, "seconds": round(perf_counter() - t0, 1),
     }
+
+
+def _cache_path(
+    cache_dir: Path, zip_path: Path, national_dates: Mapping[str, str | None], mode: str = "all",
+) -> Path:
+    st = zip_path.stat()
+    token = json.dumps([SCAN_VERSION, mode, st.st_size, st.st_mtime_ns, sorted(national_dates.items())])
+    return cache_dir / "scan" / f"{zip_path.stem}_{hashlib.sha1(token.encode()).hexdigest()[:12]}"
+
+
+def scan_feed(
+    zip_path: Path, national_dates: Mapping[str, str | None], cache_dir: Path | None, mode: str = "all",
+) -> dict:
+    """Scan one GTFS zip into compact route / trip / route-stop frames (disk-cached, per mode set)."""
+    folder = _cache_path(cache_dir, zip_path, national_dates, mode) if cache_dir else None
+    if folder is not None and (folder / "meta.json").exists():
+        meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+        out = {"feed": zip_path.stem, "status": meta["status"], "meta": meta["meta"], "cached": True}
+        for name in ("routes", "trips", "route_stops"):
+            f = folder / f"{name}.parquet"
+            out[name] = pd.read_parquet(f) if f.exists() else pd.DataFrame()
+        return out
+    try:
+        out = _scan_feed(zip_path, national_dates, True, mode)
+    except Exception as exc:  # noqa: BLE001 - retry once on the slower, more tolerant reader
+        logger.warning("scan {} arrow failed ({}); retrying with pandas", zip_path.name, exc)
+        try:
+            out = _scan_feed(zip_path, national_dates, False, mode)
+        except Exception as exc2:  # noqa: BLE001
+            logger.warning("scan {} failed: {}", zip_path.name, exc2)
+            return {"feed": zip_path.stem, "status": f"error:{type(exc2).__name__}"}
+    if folder is not None and out["status"] in {"ok", "no-active-trips", "no-stop-times", "no-fixed-stops"}:
+        folder.mkdir(parents=True, exist_ok=True)
+        for name in ("routes", "trips", "route_stops"):
+            frame = out.get(name)
+            if frame is not None and len(frame):
+                frame.to_parquet(folder / f"{name}.parquet", index=False)
+        (folder / "meta.json").write_text(
+            json.dumps({"status": out["status"], "meta": out.get("meta", {})}), encoding="utf-8")
+    return out
+
+
+def _scan_job(args: tuple) -> dict:
+    return scan_feed(*args)
+
+
+def scan_network(
+    zips: list[Path], national_dates: Mapping[str, str | None], cache_dir: Path | None,
+    *, workers: int = 1, mode: str = "all",
+) -> dict[str, dict]:
+    """Scan every feed (parallel across feeds when ``workers`` > 1)."""
+    jobs = [(z, dict(national_dates), cache_dir, mode) for z in zips]
+    if workers > 1 and len(jobs) > 1:
+        with ProcessPoolExecutor(max_workers=workers) as pool:
+            results = list(pool.map(_scan_job, jobs, chunksize=1))
+    else:
+        results = [_scan_job(j) for j in jobs]
+    return {r["feed"]: r for r in results}
+
+
+# --------------------------------------------------------------------------- assembly
+
+
+@dataclass
+class NetworkTables:
+    route_geometries: pd.DataFrame
+    route_trip_frequency: pd.DataFrame
+    route_urban_rural: pd.DataFrame
+    extras: dict
+
+
+def _classify_shares(urban: np.ndarray, rural: np.ndarray, known: np.ndarray) -> np.ndarray:
+    """England ``_classify_route`` on shares of classified stops; unknown if none classified."""
+    with np.errstate(invalid="ignore", divide="ignore"):
+        u, r = urban / known, rural / known
+    cls = np.where(u > URBAN_SHARE_THRESHOLD, "urban", np.where(r > URBAN_SHARE_THRESHOLD, "rural", "mixed"))
+    return np.where(known > 0, cls, None)
+
+
+def hhi_from_counts(counts: pd.Series) -> float:
+    """HHI on 0–10,000 (sum of squared percentage shares); never mixed with a 0–1 Herfindahl."""
+    total = float(counts.sum())
+    return float(((counts / total * 100.0) ** 2).sum()) if total > 0 else float("nan")
+
+
+def _hhi_block(routes: pd.DataFrame) -> dict | None:
+    if routes.empty:
+        return None
+    counts = routes.groupby("operator_key").size().sort_values(ascending=False)
+    names = routes.groupby("operator_key")["agency_name"].agg(lambda s: s.value_counts().index[0])
+    total = int(counts.sum())
+    return {
+        "hhi": round(hhi_from_counts(counts), 1),
+        "n_routes": total,
+        "n_operators": int(len(counts)),
+        "top_operator": str(names[counts.index[0]]),
+        "top_operator_share": round(float(counts.iloc[0]) / total * 100, 1),
+    }
+
+
+def _probe(ok: list[dict]) -> pd.DataFrame:
+    """Empty frame carrying the per-feed reference dates of the scanned feeds (for provenance helpers)."""
+    frame = pd.DataFrame()
+    dates: dict[str, dict] = {}
+    for s in ok:
+        dates.update(s["meta"].get(REFERENCE_DATES, {}))
+    frame.attrs[REFERENCE_DATES] = dates
+    return frame
+
+
+def build_route_tables(
+    scans: Mapping[str, dict], geo: FrGeography | None, *, mode: str = "all",
+    national: Mapping[str, str | None] | None = None,
+) -> NetworkTables:
+    """Assemble route tables from per-feed scans: dedup, geography, classification, HHI."""
+    t0 = perf_counter()
+    ok = [s for s in scans.values() if s.get("status") == "ok" and len(s.get("trips", ()))]
+    if not ok:
+        return NetworkTables(*(pd.DataFrame() for _ in range(3)), extras={"n_routes": 0, "mode": mode})
+    routes = pd.concat([s["routes"] for s in ok], ignore_index=True)
+    trips = pd.concat([s["trips"] for s in ok], ignore_index=True)
+    pairs = pd.concat([s["route_stops"] for s in ok], ignore_index=True)
+    trips = trips.merge(routes[["feed", "route_id", "route_type"]], on=["feed", "route_id"], how="left")
+
+    with_dups, dedup_report = deduplicate_trips(
+        trips, off_date=off_date_feeds(_probe(ok).attrs[REFERENCE_DATES], national),
+    )
+    # Departures per day are NULL (not 0) where the date is unknown: a feed with no calendar,
+    # or a day type no feed has a reference date for.
+    undated = with_dups["undated"].fillna(False).astype(bool) if "undated" in with_dups else pd.Series(
+        False, index=with_dups.index)
+    no_date = unavailable_day_types(_probe(ok))
+    for d in DAY_TYPES:
+        counted = np.where(with_dups[d] & ~with_dups[f"dup_{d}"], with_dups["weight"], 0).astype(float)
+        counted[(undated | (d in no_date)).to_numpy()] = np.nan
+        with_dups[f"n_{d}"] = counted
+    with_dups["alive"] = (with_dups[[f"n_{d}" for d in DAY_TYPES]].sum(axis=1) > 0) | undated
+
+    allowed = BUS_ROUTE_TYPES if mode == "bus" else _PT
+    tt = with_dups[with_dups["alive"] & with_dups["route_type"].isin(allowed)]
+    grp = tt.groupby(["feed", "route_id"])
+
+    def _total(s: pd.Series) -> float:
+        return s.sum(min_count=1)
+
+    agg = grp.agg(
+        n_trips_per_day=("n_weekday", _total), n_trips_saturday=("n_saturday", _total),
+        n_trips_sunday=("n_sunday", _total), n_active_trips=("trip_id", "size"),
+        n_shapes=("shape_id", lambda s: int(s[s.ne("")].nunique())),
+        shape_km=("shape_km", "max"), seq_km=("seq_length_km", "max"),
+        n_shape_trips_rejected=("shape_rejected", "sum"),
+    ).reset_index()
+    pair_counts = pairs.merge(agg[["feed", "route_id"]], on=["feed", "route_id"])
+    stop_count = pair_counts.groupby(["feed", "route_id"]).size().rename("stop_count").reset_index()
+    out = agg.merge(stop_count, on=["feed", "route_id"], how="left").merge(
+        routes[["feed", "route_id", "route_short_name", "route_long_name", "route_type", "agency_id", "agency_name"]],
+        on=["feed", "route_id"], how="left",
+    )
+    use_shape = out["shape_km"].gt(0)
+    out["length_km"] = np.where(use_shape, out["shape_km"], out["seq_km"])
+    out.loc[~out["length_km"].gt(0), "length_km"] = np.nan  # no usable geometry: null, never 0
+    out["length_source"] = np.where(use_shape, "shapes", np.where(out["length_km"].notna(), "stop_sequence", None))
+    out["has_geometry"] = out["length_km"].notna()
+    out["agency_name"] = out["agency_name"].where(out["agency_name"].ne(""), out["agency_id"])
+    out["agency_name"] = out["agency_name"].where(out["agency_name"].ne(""), "unknown (" + out["feed"] + ")")
+    out["operator_key"] = out["agency_name"].map(operator_key)
+    out["route_key"] = out["feed"] + ":" + out["route_id"]
+    out["route_short_name"] = out["route_short_name"].where(out["route_short_name"].ne(""), out["route_long_name"])
+
+    if geo is not None:
+        placed = pair_counts.dropna(subset=["lat", "lon"]).copy()
+        placed = placed.join(geo.assign(placed["lat"].to_numpy(), placed["lon"].to_numpy()).set_axis(placed.index))
+        urban = placed["density_level"].le(URBAN_DENSITY_MAX)
+        known = placed["density_level"].notna()
+        placed["u"], placed["r"], placed["k"] = (urban & known).astype(int), (~urban & known).astype(int), known.astype(int)
+        g = placed.groupby(["feed", "route_id"])
+        geo_agg = g.agg(
+            u=("u", "sum"), r=("r", "sum"), k=("k", "sum"), n_placed=("com", "count"),
+            n_aoms=("aom_id", "nunique"), n_aom_known=("aom_id", "count"),
+            n_communes=("com", "nunique"),
+        )
+        prim = placed.dropna(subset=["region"]).groupby(["feed", "route_id"])["region"].agg(
+            lambda s: s.value_counts().index[0])
+        nreg = placed.dropna(subset=["region"]).groupby(["feed", "route_id"])["region"].nunique()
+        geo_agg["primary_region_slug"] = prim
+        geo_agg["n_regions"] = nreg
+        geo_agg["urban_rural_classification"] = _classify_shares(
+            geo_agg["u"].to_numpy(float), geo_agg["r"].to_numpy(float), geo_agg["k"].to_numpy(float))
+        geo_agg["n_aoms"] = geo_agg["n_aoms"].where(geo_agg["n_aom_known"] > 0)
+        out = out.merge(geo_agg.reset_index().drop(columns=["u", "r", "k", "n_aom_known"]),
+                        on=["feed", "route_id"], how="left")
+        out["cross_aom"] = (out["n_aoms"] > 1).where(out["n_aoms"].notna())
+        out["primary_region"] = out["primary_region_slug"].map(REGION_NAME_BY_SLUG)
+    else:
+        for c in ("n_aoms", "cross_aom", "primary_region", "urban_rural_classification", "primary_region_slug"):
+            out[c] = np.nan
+    out["cross_la"] = out["cross_aom"]  # alias so England's builders read it unchanged
+    scope = {"routes": 0, "weekday_trips": 0}
+    if geo is not None:
+        # France only: a route with no stop in metropolitan France (an Amsterdam–Munich coach,
+        # a Madrid–Barcelona AVE) is not part of the French network.
+        outside = out["n_placed"].fillna(0).eq(0)
+        scope = {"routes": int(outside.sum()), "weekday_trips": int(out.loc[outside, "n_trips_per_day"].sum())}
+        out = out[~outside]
+    out = out.sort_values(["feed", "route_id"]).reset_index(drop=True)
+
+    route_geometries = out.assign(route_id=out["route_key"])[[
+        "route_id", "feed", "route_short_name", "route_long_name", "route_type", "agency_id",
+        "agency_name", "operator_key", "primary_region", "primary_region_slug", "length_km",
+        "length_source", "stop_count", "n_shapes", "n_shape_trips_rejected", "n_aoms", "cross_aom",
+        "cross_la", "n_communes",
+        "n_regions", "n_placed", "has_geometry", "n_active_trips", "n_trips_per_day", "n_trips_saturday",
+        "n_trips_sunday", "urban_rural_classification",
+    ]] if geo is not None else out.assign(route_id=out["route_key"])
+    weekday = out[out["n_trips_per_day"] > 0]
+    route_trip_frequency = weekday.assign(route_id=weekday["route_key"])[
+        ["route_id", "n_trips_per_day", "route_short_name", "agency_name", "primary_region"]
+    ].reset_index(drop=True)
+    classified = out.dropna(subset=["urban_rural_classification"])
+    route_urban_rural = classified.assign(route_id=classified["route_key"])[
+        ["route_id", "urban_rural_classification", "primary_region"]
+    ].reset_index(drop=True)
+
+    extras = _extras(route_geometries, route_trip_frequency, route_urban_rural, dedup_report, ok, scans, mode)
+    extras["out_of_scope"] = scope
+    extras["seconds_assemble"] = round(perf_counter() - t0, 1)
+    return NetworkTables(route_geometries, route_trip_frequency, route_urban_rural, extras)
+
+
+def _total_or_none(col: pd.Series) -> int | None:
+    return int(col.sum()) if col.notna().any() else None
+
+
+def _extras(
+    rg: pd.DataFrame, rtf: pd.DataFrame, rur: pd.DataFrame, dedup_report: dict,
+    ok: list[dict], scans: Mapping[str, dict], mode: str,
+) -> dict:
+    """Section payload: keeps the keys ``sections.py`` already reads, adds the England-depth ones."""
+    counts = rg.groupby("operator_key").size().sort_values(ascending=False)
+    names = rg.groupby("operator_key")["agency_name"].agg(lambda s: s.value_counts().index[0])
+    total = int(counts.sum())
+    agencies = [
+        {"name": str(names[k]), "agency_id": str(k), "n_routes": int(n), "share": float(n / total)}
+        for k, n in counts.items()
+    ]
+    by_region = []
+    for region, sub in rg.dropna(subset=["primary_region"]).groupby("primary_region"):
+        block = _hhi_block(sub)
+        if block:
+            by_region.append({"region": region, **block})
+    by_region.sort(key=lambda r: -r["n_routes"])
+    reasons: dict[str, int] = {}
+    ref_dates: dict[str, dict] = {}
+    for s in ok:
+        ref_dates.update(s["meta"].get(REFERENCE_DATES, {}))
+        for per_feed in s["meta"].get(REFERENCE_DATE_REASONS, {}).values():
+            for r in per_feed.values():
+                reasons[r] = reasons.get(r, 0) + 1
+    cls = rur["urban_rural_classification"].value_counts()
+    n_cls = int(cls.sum())
+    cross = rg[rg["cross_aom"].eq(True)]
+    known_cross = rg["cross_aom"].notna()
+    lengths = rg["length_km"].dropna()
+    ur_counts = {k: int(cls.get(k, 0)) for k in ("urban", "rural", "mixed")}
+    return {
+        "mode": mode,
+        "hhi": round(hhi_from_counts(counts), 1) if total else None,
+        "n_agencies": int(len(counts)),
+        "n_routes": total,
+        "agencies": agencies,
+        "stops_per_route": rg["stop_count"].dropna().astype(int).tolist(),
+        "route_length_km": lengths.round(3).tolist() or None,
+        "mean_stops_per_route": float(rg["stop_count"].mean()) if total else None,
+        "n_feeds": len(ok),
+        "n_feeds_scanned": len(scans),
+        "feeds_failed": {f: s["status"] for f, s in scans.items() if s.get("status") not in {"ok"}},
+        "hhi_by_region": by_region,
+        "urban_rural_routes": {
+            **ur_counts, "n_unclassified": int(len(rg) - n_cls),
+            "pct_urban": round(ur_counts["urban"] / n_cls * 100, 1) if n_cls else None,
+            "pct_rural": round(ur_counts["rural"] / n_cls * 100, 1) if n_cls else None,
+            "pct_mixed": round(ur_counts["mixed"] / n_cls * 100, 1) if n_cls else None,
+        },
+        "n_cross_aom": int(len(cross)),
+        "pct_cross_aom": round(len(cross) / int(known_cross.sum()) * 100, 1) if known_cross.any() else None,
+        "n_routes_aom_known": int(known_cross.sum()),
+        "length_sources": rg["length_source"].value_counts().to_dict(),
+        "n_routes_no_length": int(rg["length_km"].isna().sum()),
+        "n_routes_shape_rejected": int(rg["n_shape_trips_rejected"].gt(0).sum())
+        if "n_shape_trips_rejected" in rg else None,
+        "top_routes": _route_records(rtf.sort_values(["n_trips_per_day", "route_id"], ascending=[False, True]).head(TOP_N)),
+        "bottom_routes": _route_records(
+            rtf.sort_values(["n_trips_per_day", "route_id"], ascending=[False, True]).iloc[TOP_N:]
+            .tail(TOP_N).sort_values(["n_trips_per_day", "route_id"])),
+        # None = no reference date / no calendar for that day type (unknown), never 0.
+        "trips_per_day_national": _total_or_none(rg["n_trips_per_day"]),
+        "trips_per_day_saturday": _total_or_none(rg["n_trips_saturday"]),
+        "trips_per_day_sunday": _total_or_none(rg["n_trips_sunday"]),
+        "n_routes_undated": int(rg["n_trips_per_day"].isna().sum()),
+        "dedup": dedup_report,
+        REFERENCE_DATES: ref_dates,
+        REFERENCE_DATE_REASONS: reasons,
+    }
+
+
+def _route_records(frame: pd.DataFrame) -> list[dict]:
+    """England ``_route_record`` shape."""
+    return [
+        {
+            "route_short_name": str(r.route_short_name), "agency_name": str(r.agency_name),
+            "n_trips_per_day": int(r.n_trips_per_day), "primary_region": str(r.primary_region),
+        }
+        for r in frame.itertuples(index=False)
+    ]
+
+
+# --------------------------------------------------------------------------- section stats
+
+
+def topology_stats(rg: pd.DataFrame, region: str = "all", region_name: str = "France") -> dict:
+    """c7 stats in England's ``_build_network_topology`` shape, cross-AOM instead of cross-LA."""
+    if rg.empty or "cross_aom" not in rg:
+        return {}
+    df = rg[rg["cross_aom"].notna()]
+    if region != "all":
+        df = df[df["primary_region"] == region_name]
+    if df.empty:
+        return {}
+    cross = df[df["cross_aom"].astype(bool)]
+    stats: dict = {"n_cross_aom": int(len(cross)), "pct_cross_aom": round(len(cross) / len(df) * 100, 1)}
+    lengths = df["length_km"].dropna()
+    if not lengths.empty:
+        stats["mean_length"] = round(float(lengths.mean()), 1)
+        stats["median_length"] = round(float(lengths.median()), 1)
+    if region == "all" and not cross.empty:
+        by_region = cross.groupby("primary_region").size()
+        if len(by_region):
+            stats["densest_corridor"] = str(by_region.idxmax())
+            stats["densest_count"] = int(by_region.loc[by_region.idxmax()])
+            stats["cross_aom_by_region"] = {str(k): int(v) for k, v in by_region.sort_values(ascending=False).items()}
+    return stats
+
+
+def section_stats(
+    tables: NetworkTables, *, region: str = "all", region_name: str = "France",
+    urban_rural: str = "all", area_km2_by_region: Mapping[str, float] | None = None,
+) -> dict[str, dict]:
+    """Route-network section stats via England's own stats builders (a1, b4, c1, c2, c4, c5, c7, bsa2).
+
+    The builders filter on ``primary_region == region_name``; "all" is national.
+    b5 is IRIS-level (frequency vs F-EDI): it comes from the IRIS table, not from here.
+    """
+    from aequitas.warehouse.stats_builders.correlation import build_correlation_stats
+    from aequitas.warehouse.stats_builders.market_concentration import (
+        build_market_concentration_stats,
+    )
+    from aequitas.warehouse.stats_builders.misc import _build_distribution_section
+    from aequitas.warehouse.stats_builders.route_frequency import build_route_frequency_stats
+    from aequitas.warehouse.stats_builders.urban_rural_gap import build_urban_rural_gap_stats
+
+    rg, rtf, rur = tables.route_geometries, tables.route_trip_frequency, tables.route_urban_rural
+    scoped = rg if region == "all" else rg[rg["primary_region"] == region_name]
+    if urban_rural != "all":
+        scoped = scoped[scoped["urban_rural_classification"] == urban_rural]
+    out: dict[str, dict] = {
+        "b4_route_frequency": build_route_frequency_stats(rtf, rur, region, region_name, urban_rural),
+        "c1_route_length": _build_distribution_section(rg, region, region_name, "length_km", "route length", "km"),
+        "c2_stops_per_route": _build_distribution_section(rg, region, region_name, "stop_count", "stops per route", "stops"),
+        "c4_urban_rural_routes": build_urban_rural_gap_stats(
+            "c4_urban_rural_routes", pd.DataFrame(), urban_rural, rur, rg, region_name, region),
+        "c5_length_vs_frequency": build_correlation_stats("c5_length_vs_frequency", df=scoped),
+        "c7_network_topology": topology_stats(rg, region, region_name),
+    }
+    c4 = out["c4_urban_rural_routes"]
+    for old, new in (("n_cross_la", "n_cross_aom"), ("pct_cross_la", "pct_cross_aom")):
+        if old in c4:
+            c4[new] = c4.pop(old)
+    hhi_in = scoped.rename(columns={"agency_name": "agency_name"})
+    out["c3_operator_hhi"] = build_market_concentration_stats("c3_operator_hhi", hhi_in, region_name)
+    out["bsa2_operator_concentration"] = build_market_concentration_stats(
+        "bsa2_operator_concentration", hhi_in, region_name)
+    regional = tables.extras.get("hhi_by_region", [])
+    out["bsa2_operator_concentration"]["by_region"] = regional
+    if area_km2_by_region:
+        counts = rg.dropna(subset=["primary_region"]).groupby("primary_region").size()
+        rows = [
+            {"region": r, "n_routes": int(n), "area_km2": float(area_km2_by_region[r]),
+             "routes_per_km2": round(int(n) / float(area_km2_by_region[r]), 4)}
+            for r, n in counts.items() if area_km2_by_region.get(r)
+        ]
+        out["a1_route_density"] = {
+            "regions": sorted(rows, key=lambda r: -r["routes_per_km2"]),
+            "national_routes_per_km2": round(
+                float(counts.sum()) / float(sum(area_km2_by_region.values())), 4),
+            "unit": "routes per km²",
+        }
+    else:
+        counts = rg.dropna(subset=["primary_region"]).groupby("primary_region").size()
+        out["a1_route_density"] = {
+            "regions": [{"region": r, "n_routes": int(n)} for r, n in counts.sort_values(ascending=False).items()],
+            "unit": "routes",
+            "area_km2_pending": "routes_per_km2 needs FR-1 area_km2 per région (joined at FR-6 integration)",
+        }
+    return out
+
+
+# --------------------------------------------------------------------------- public entry
+
+
+def default_cache_dir(gtfs_dir: Path) -> Path:
+    gtfs_dir = Path(gtfs_dir)
+    if gtfs_dir.parent.name == "france" and gtfs_dir.parent.parent.name == "raw":
+        return gtfs_dir.parent.parent.parent / "processed" / "france" / "nap_cache"
+    return gtfs_dir / ".nap_cache"
+
+
+def build_network(
+    gtfs_dir: Path, *, mode: str = "bus", geo: FrGeography | None = None,
+    cache_dir: Path | None = None, workers: int = 1, zips: list[Path] | None = None,
+) -> NetworkTables:
+    cache_dir = cache_dir if cache_dir is not None else default_cache_dir(gtfs_dir)
+    zips = zips if zips is not None else select_feed_zips(gtfs_dir)
+    t0 = perf_counter()
+    national = national_reference_dates(zips, cache_dir=cache_dir, workers=workers, mode=mode)
+    t1 = perf_counter()
+    scans = scan_network(zips, national, cache_dir, workers=workers, mode=mode)
+    t2 = perf_counter()
+    tables = build_route_tables(scans, geo, mode=mode, national=national)
+    tables.extras[NATIONAL_REFERENCE_DATES] = national
+    tables.extras["timings_s"] = {
+        "reference_dates": round(t1 - t0, 1), "scan": round(t2 - t1, 1),
+        "assemble": tables.extras.pop("seconds_assemble", None),
+    }
+    return tables
+
+
+def _auto_geography(gtfs_dir: Path, cache_dir: Path | None) -> tuple[FrGeography | None, Path | None]:
+    """Geography from the standard data/ layout (raw/france/nap_gtfs); None when it is not there."""
+    gtfs_dir = Path(gtfs_dir)
+    if not (gtfs_dir.parent.name == "france" and gtfs_dir.parent.parent.name == "raw"):
+        return None, None
+    raw = gtfs_dir.parent.parent
+    processed = raw.parent / "processed"
+    try:
+        return load_geography(raw, processed, cache_dir), processed
+    except Exception as exc:  # noqa: BLE001 - first run: no IRIS table yet
+        logger.warning("NAP network without geography ({}): regions, urban/rural, cross-AOM stay null", exc)
+        return None, processed
+
+
+def load_nap_network(
+    gtfs_dir: Path, *, mode: str = "bus", geo: FrGeography | None = None,
+    cache_dir: Path | None = None, workers: int = 1, write: bool = True,
+) -> dict:
+    """Section payload for ``sections.py`` (keys kept from the first version, England-depth added).
+
+    Also writes ``route_geometries`` / ``route_trip_frequency`` / ``route_urban_rural``
+    parquet (England's contract) under ``data/processed/france`` and returns their paths in
+    ``route_table_paths``.
+    """
+    cache_dir = cache_dir if cache_dir is not None else default_cache_dir(gtfs_dir)
+    processed = None
+    if geo is None:
+        geo, processed = _auto_geography(gtfs_dir, cache_dir)
+    tables = build_network(gtfs_dir, mode=mode, geo=geo, cache_dir=cache_dir, workers=workers)
+    ex = tables.extras
+    if not ex.get("n_routes"):
+        return {
+            "hhi": None, "n_agencies": 0, "n_routes": 0, "agencies": [], "stops_per_route": [],
+            "route_length_km": None, "mean_stops_per_route": None, "mode": mode,
+            "n_feeds": ex.get("n_feeds", 0),
+        }
+    if write and processed is not None:
+        ex["route_table_paths"] = {k: str(v) for k, v in write_route_tables(tables, processed, mode=mode).items()}
+    logger.info(
+        "NAP network ({}): {} feeds, {} routes, {} operators, HHI {}, {} trips/day",
+        mode, ex["n_feeds"], ex["n_routes"], ex["n_agencies"], ex["hhi"], ex["trips_per_day_national"],
+    )
+    return ex
+
+
+def write_route_tables(tables: NetworkTables, processed_dir: Path, *, mode: str) -> dict[str, Path]:
+    """Persist the three England-contract intermediates beside the IRIS tables."""
+    folder = Path(processed_dir) / "france"
+    folder.mkdir(parents=True, exist_ok=True)
+    paths = {}
+    for name in ("route_geometries", "route_trip_frequency", "route_urban_rural"):
+        path = folder / f"{name}_{mode}.parquet"
+        getattr(tables, name).to_parquet(path, index=False)
+        paths[name] = path
+    return paths
+
+
+def summarise(extras: dict) -> dict:
+    """JSON-safe digest of one network run (what the evidence doc quotes)."""
+    keep = (
+        "mode", "n_feeds", "n_feeds_scanned", "feeds_failed", "n_routes", "n_agencies", "hhi",
+        "hhi_by_region", "urban_rural_routes", "n_cross_aom", "pct_cross_aom", "n_routes_aom_known",
+        "length_sources", "n_routes_no_length", "trips_per_day_national", "trips_per_day_saturday",
+        "trips_per_day_sunday", "out_of_scope", "dedup", "top_routes", "bottom_routes",
+        NATIONAL_REFERENCE_DATES, REFERENCE_DATE_REASONS, "timings_s", "route_table_paths",
+    )
+    out = {k: extras[k] for k in keep if k in extras}
+    out["top_operators"] = extras.get("agencies", [])[:10]
+    return out
+
+
+def main() -> None:
+    import argparse
+
+    ap = argparse.ArgumentParser(description="Build the France NAP route network (route-level, deduplicated).")
+    ap.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
+    ap.add_argument("--mode", choices=("bus", "all", "both"), default="both")
+    ap.add_argument("--workers", type=int, default=6)
+    ap.add_argument("--out", type=Path, default=None, help="write the JSON summary here")
+    args = ap.parse_args()
+    gtfs_dir = args.raw_dir / "france" / "nap_gtfs"
+    result = {}
+    for mode in (("bus", "all") if args.mode == "both" else (args.mode,)):
+        t0 = perf_counter()
+        extras = load_nap_network(gtfs_dir, mode=mode, workers=args.workers)
+        extras["timings_s"] = {**extras.get("timings_s", {}), "total": round(perf_counter() - t0, 1)}
+        result[mode] = summarise(extras)
+    text = json.dumps(result, indent=1, ensure_ascii=False, default=str)
+    if args.out:
+        args.out.write_text(text, encoding="utf-8")
+    print(text)
+
+
+if __name__ == "__main__":
+    main()

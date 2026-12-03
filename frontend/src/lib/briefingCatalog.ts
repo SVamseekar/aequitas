@@ -40,7 +40,7 @@ export const COUNTRY_BRIEFS: CountryBrief[] = [
     areaUnit: "LSOAs",
     policyTitle: "Bus Services Act 2025 · LTA franchising",
     destinations: "NOMIS BRES jobs, NHS ODS hospitals/GPs, GIAS schools",
-    appraisal: "DfT TAG v2.03fc · Green Book NPV / BCR",
+    appraisal: "DfT TAG / Green Book framework · BCR unavailable",
     realtime: "BODS AVL / GTFS-RT TripUpdates (delay when the feed carries it)",
     chat: "FAISS[england] over dated England narratives",
     description:
@@ -133,7 +133,7 @@ export const TOPIC_BRIEFS: TopicBrief[] = [
     ],
     body: [
       "Inequality is measured inside one country. Lorenz curve, Gini, Palma, and a deprivation slope use that country’s official index only.",
-      "England reference warehouse: Gini 0.5741, Palma 5.702×, concentration index +0.1358 (pro-rich), 612 triple-deprived LSOAs.",
+      "The selected country’s evidence shows Gini, Palma and the concentration index when available.",
       "IMD, Pobal HP, SES-WOA, and F-EDI never share an axis. There is no Europe-wide deprivation rank.",
     ],
     perCountry: {
@@ -343,7 +343,7 @@ export const TOPIC_BRIEFS: TopicBrief[] = [
       "There is no EU-wide BCR. England uses TAG / Green Book. Ireland uses CAF / PAG. The Netherlands uses MKBA. France uses French socio-economic appraisal.",
     ],
     perCountry: {
-      england: "TAG v2.03fc, Green Book NPV, BCR bands.",
+      england: "DfT TAG / Green Book framework. Benefit-cost ratio unavailable without a scheme appraisal.",
       ireland: "CAF / PAG — not TAG.",
       netherlands: "MKBA — not TAG.",
       france: "French socio-economic method — not an EU BCR.",

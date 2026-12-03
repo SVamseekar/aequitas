@@ -228,10 +228,13 @@ def run_all() -> None:
         ("rag_index", run_rag_index),
     ]
 
-    for name, fn in stages:
-        logger.info("=== Stage: {} ===", name)
-        fn()
-        logger.info("=== {} complete ===", name)
+    from aequitas.core.timing import run_timings
+
+    with run_timings("england"):
+        for name, fn in stages:
+            logger.info("=== Stage: {} ===", name)
+            fn()
+            logger.info("=== {} complete ===", name)
 
     logger.info("Pipeline complete. Warehouse: data/aequitas.duckdb")
 

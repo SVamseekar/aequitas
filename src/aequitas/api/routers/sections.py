@@ -23,7 +23,7 @@ def get_sections(
     """Return sections for a given dimension."""
     if db is None:
         return SectionsResponse(dimension=dimension, sections=[])
-    rows = query_sections(db, dimension, region, urban_rural, mode=mode)
+    rows = query_sections(db, dimension, region, urban_rural, mode=mode, country=country.strip().lower())
     return SectionsResponse(
         dimension=dimension,
         sections=[SectionItem(**r) for r in rows],

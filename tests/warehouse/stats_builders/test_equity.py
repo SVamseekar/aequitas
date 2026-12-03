@@ -58,9 +58,9 @@ def test_zero_population_does_not_produce_nan():
     df = _equity_df()
     df["population"] = 0
     stats = build_equity_stats("f1_gini", equity_df=df)
-    assert stats["concentration_index"] == 0.0
+    assert stats["concentration_index"] is None
     assert stats["gini"] == 0.0
-    assert stats["palma"] == 0.0
+    assert stats["palma"] is None
     assert not any(isinstance(v, float) and math.isnan(v) for v in stats.values())
 
 
@@ -98,3 +98,48 @@ def test_f1_gini_normal_case_unaffected_by_min_lsoa_guard():
     assert "insufficient_data" not in stats
     assert 0.0 <= stats["gini"] <= 1.0
     assert stats["n_lsoas"] == 30
+
+
+@pytest.mark.parametrize("country", ["england", "ireland", "netherlands", "france"])
+def test_country_decile_orientation(country: str) -> None:
+    """Ten equally populated deciles with service falling from 10 to 1 give CI -0.3."""
+    from aequitas.france.process import fedi_decile_from_score
+    from aequitas.france.sections import precompute_france
+    from aequitas.ireland.process import hp_decile_from_relative
+    from aequitas.ireland.sections import precompute_ireland
+    from aequitas.netherlands.process import ses_decile_from_score
+    from aequitas.netherlands.sections import precompute_netherlands
+
+    service = pd.Series(range(10, 0, -1), dtype=float)
+    areas = pd.DataFrame({
+        "population": 100.0, "trips_per_capita": service,
+        "within_400m": True, "urban_rural": "urban", "sqi": 50.0,
+        "stop_count": 2, "stops_per_1k": 20.0, "area_km2": 1.0,
+        "weekday_trips": service * 100, "evening_isolated": False,
+        "sunday_desert": False, "sunday_trips": 10,
+        "lat": 52.0, "lon": 4.5, "name": [f"test {i}" for i in range(10)],
+    })
+    if country == "england":
+        # load_imd copies the source decile column (1 = most deprived).
+        areas["imd_decile"] = range(1, 11)
+        stats = build_equity_stats("f1_gini", pd.concat([areas] * 3, ignore_index=True))
+    else:
+        rank_col, score_col, score, make_decile, area_col, region, precompute = {
+            "ireland": ("hp_decile", "hp_relative", -service, hp_decile_from_relative,
+                        "sa_code", "dublin", precompute_ireland),
+            "netherlands": ("ses_decile", "ses_score", -service, ses_decile_from_score,
+                            "buurt_code", "noord-holland", precompute_netherlands),
+            "france": ("fedi_decile", "fedi_score", service, fedi_decile_from_score,
+                       "iris_code", "ile-de-france", precompute_france),
+        }[country]
+        areas[score_col] = score
+        areas[rank_col] = make_decile(score)
+        areas[area_col] = areas["name"]
+        areas["region"] = region
+        assert areas[rank_col].tolist() == list(range(1, 11))
+        stats = next(
+            row["stats"] for row in precompute(areas)
+            if (row["section_id"], row["region"], row["urban_rural"]) == ("f1_gini", "all", "all")
+        )
+    assert stats["concentration_index"] == pytest.approx(-0.3)
+    assert stats["palma"] == pytest.approx(round(1 / (10 + 9 + 8 + 7), 3))

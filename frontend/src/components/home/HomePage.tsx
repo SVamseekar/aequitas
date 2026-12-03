@@ -10,6 +10,7 @@ import { BriefingActions } from '@/components/shared/BriefingActions'
 import { coveragePresentation } from '@/lib/coverage'
 import {ResearchExport} from './ResearchExport'
 import {ProvenancePanel} from '@/components/dimension/ProvenancePanel'
+import { serviceObservation } from '@/lib/serviceData'
 import {EvidenceState} from '@/components/shared/EvidenceState'
 
 const ChoroplethMap = lazy(() => import('@/components/charts/ChoroplethMap'))
@@ -67,9 +68,9 @@ export function HomePage() {
           <dl className='app-metric-strip'>
             {[
               [coverageMeaning.shortLabel, coverage == null ? '—' : fixed(coverage * 100, 1, '%')],
-              ['Mean service quality', quality == null ? '—' : `${fixed(quality * 100)} / 100`],
+              ['Mean service quality', serviceObservation(quality == null ? null : quality * 100, 1, ' / 100')],
               ['Service inequality Gini', fixed(gini, 4)],
-              ['Evening isolated', fixed(eveningPct, 1, '%')],
+              ['Evening isolated', serviceObservation(eveningPct, 1, '%')],
             ].map(([label, value]) => <div className='app-panel' key={label}><dt>{label}</dt><dd>{label==='Service inequality Gini'?<button type='button' className='overview-evidence-value' onClick={()=>setProvenance(true)} aria-label='Show Gini evidence and calculation'>{value}</button>:value}</dd></div>)}
           </dl>
           {expanded ? <OverviewScore expanded fallbackScore={overview.data?.score ?? null} /> : (
@@ -89,8 +90,8 @@ export function HomePage() {
           {expanded?<OverviewScore details fallbackScore={overview.data?.score ?? null} />:<>
           <section className='app-panel'>
             <h2>What needs attention</h2>
-            <div className='app-attention-item'><p><strong>{fixed(eveningPct, 1, '%')}</strong> of areas lack evening service</p><p>Service after 19:00 on a typical weekday.</p><Link to={link('service')} className='app-text-link'>View Service</Link></div>
-            <div className='app-attention-item'><p><strong>{fixed(sunday, 1, '%')}</strong> of areas are Sunday deserts</p><p>Areas with no service on a typical Sunday.</p><Link to={link('access')} className='app-text-link'>View Access</Link></div>
+            <div className='app-attention-item'><p><strong>{serviceObservation(eveningPct, 1, '%')}</strong> of areas lack evening service</p><p>Service after 19:00 on a typical weekday.</p><Link to={link('service')} className='app-text-link'>View Service</Link></div>
+            <div className='app-attention-item'><p><strong>{serviceObservation(sunday, 1, '%')}</strong> of areas are Sunday deserts</p><p>Areas with no service on a typical Sunday.</p><Link to={link('access')} className='app-text-link'>View Access</Link></div>
           </section>
           <section className='app-panel'>
             <h2>Explore the evidence</h2>
