@@ -5,16 +5,22 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
-from aequitas.warehouse.stats_builders.economic import apply_country_appraisals
-
 import pandas as pd
 
 from aequitas.analytics.route_distributions import LENGTH_OMIT, STOPS_OMIT, network_charts
-from aequitas.ireland.constants import COUNTY_NAME_BY_SLUG, IRELAND_EVENING_NOTE
-from aequitas.warehouse.stats_builders.equity import (
-    build_deprivation_stats,
-    _population_weighted_gini,
+from aequitas.intelligence.calculators import calculate_correlation
+from aequitas.intelligence.chart_data_builder import (
+    build_horizontal_bar,
+    build_kpi_tiles,
+    build_scatter_regression,
 )
+from aequitas.ireland.constants import COUNTY_NAME_BY_SLUG, IRELAND_EVENING_NOTE
+from aequitas.warehouse.stats_builders.economic import apply_country_appraisals
+from aequitas.warehouse.stats_builders.equity import (
+    _population_weighted_gini,
+    build_deprivation_stats,
+)
+from aequitas.warehouse.stats_builders.ranking import build_ranking_stats
 
 # Catalogue actions — keep in sync with docs/guidelines/country-sections.md
 SAME = "same"
@@ -43,18 +49,18 @@ CATALOGUE: dict[str, str] = {
     "c6_route_archetypes": SAME,
     "c7_network_topology": SAME,
     "d1_coverage_deprivation": SAME,
-    "d2_coverage_unemployment": SAME,  # CSO SAPS T8_1_ST + T8_1_LTUT / T8_1_TT
+    "d2_coverage_unemployment": SAME,  # CSO SAPS T8_1_STUT + T8_1_LTUT / T8_1_TT
     "d3_coverage_car": SAME,  # CSO SAPS T15_1_NC / T15_1_TC
     "d4_coverage_elderly": SAME,  # CSO SAPS 65+ / T1_1AGETT
-    "d5_coverage_income": OMIT,  # HP is relative affluence, not income
+    "d5_coverage_income": SAME,
     "d6_transport_poverty": SAME,
     "d7_deprivation_urban_rural": SAME,
     "d8_feature_importance": SAME,
-    "d9a_health_access": OMIT,
-    "d9b_employment_access": OMIT,
-    "d9c_crime_access": OMIT,
-    "d9d_environment_access": OMIT,
-    "d9e_barriers_access": OMIT,
+    "d9a_health_access": SAME,
+    "d9b_employment_access": SAME,
+    "d9c_crime_access": SAME,
+    "d9d_environment_access": SAME,
+    "d9e_barriers_access": SAME,
     "f1_gini": SAME,
     "f2_disparity_ratio": SAME,
     "f3_ethnic_access": SAME,  # CSO SAPS T2_2 ethnic/cultural background at Small Area GUID
@@ -108,8 +114,8 @@ TITLES: dict[str, str] = {
     "d6_transport_poverty": "Transport poverty clusters (HP × service)",
     "d7_deprivation_urban_rural": "HP × urban/rural",
     "d8_feature_importance": "Irish feature importance",
-    "d9a_health_access": "Coverage vs health domain",
-    "d9b_employment_access": "Coverage vs employment domain",
+    "d9a_health_access": "Coverage vs poor self-reported health",
+    "d9b_employment_access": "Coverage vs employment exclusion",
     "d9c_crime_access": "Service quality vs crime",
     "d9d_environment_access": "Service quality vs living environment",
     "d9e_barriers_access": "Coverage vs housing/services barriers",
@@ -184,10 +190,6 @@ def _flag_counts(areas: pd.DataFrame, col: str) -> tuple[int | None, int]:
 
 def _pct(num: int | None, den: int) -> float | None:
     return None if num is None or not den else num / den * 100.0
-
-
-def _omit(reason: str) -> dict[str, Any]:
-    return {"omit": True, "reason": reason, "insufficient_data": True}
 
 
 def _county_name(slug: str) -> str:
@@ -331,18 +333,216 @@ def _ethnic_coverage_bars(areas: pd.DataFrame) -> list[dict[str, Any]]:
     bars: list[dict[str, Any]] = []
     if "within_400m" not in areas:
         return bars
-    covered = areas["within_400m"].fillna(False).astype(bool)
+    covered = areas["within_400m"].astype("boolean")
     for col, label in _ETHNIC_LABELS:
         if col not in areas:
             continue
         counts = pd.to_numeric(areas[col], errors="coerce")
-        known = counts.notna()
+        known = counts.notna() & covered.notna()
         total = float(counts[known].sum())
         if total <= 0:
             continue
         inside = float(counts[known & covered].sum())
         bars.append({"label": label, "group": "Within 400 m", "value": round(inside / total * 100.0, 1)})
     return bars
+
+
+_SAPS = "CSO Census 2022 Small Area Population Statistics"
+_TFI = "National Transport Authority / Transport for Ireland GTFS"
+_STOP_LABEL = "TFI stops per 1,000 people"
+_TRIP_LABEL = "Scheduled weekday departures per person"
+_SQI_LABEL = "TFI service quality index"
+# x column, y column, x axis, source / interpretation.
+_IE1_CORRELATIONS = {
+    "d1_coverage_deprivation": (
+        "observed_hp_relative", "stops_per_1k", "Pobal HP relative index",
+        "Pobal HP Deprivation Index 2022. Higher scores indicate greater affluence.",
+    ),
+    "d2_coverage_unemployment": (
+        "unemp_rate", "trips_per_capita", "Unemployed as share of residents aged 15+",
+        f"{_SAPS}, Theme 8. Short- and long-term unemployed divided by all residents in the principal "
+        "economic status table. The denominator includes people outside the labour force.",
+    ),
+    "d3_coverage_car": (
+        "no_car_share", "trips_per_capita", "Share of households without a car",
+        f"{_SAPS}, Theme 15. Households without a car as a share of all households.",
+    ),
+    "d4_coverage_elderly": (
+        "elderly_share", "trips_per_capita", "Share of residents aged 65+",
+        f"{_SAPS}, Theme 1. Residents aged 65 and older as a share of the total census population.",
+    ),
+    "d5_coverage_income": (
+        "median_gross_income_eur", "trips_per_capita", "Median gross household income (€)",
+        "CSO Geographical Profiles of Income in Ireland 2022, GPIIA01. Each Electoral Division's "
+        "median gross household income is shared by its constituent Small Areas.",
+    ),
+    "d9a_health_access": (
+        "bad_health_share", "trips_per_capita", "Share reporting bad or very bad health",
+        f"{_SAPS}, Theme 12. Self-reported bad or very bad health divided by the total in the general health table.",
+    ),
+    "d9b_employment_access": (
+        "unemp_rate", "trips_per_capita", "Unemployed as share of residents aged 15+",
+        f"{_SAPS}, Theme 8. The employment exclusion proxy uses the same unemployment share as d2.",
+    ),
+    "d9c_crime_access": (
+        "crime_per_1k", "sqi", "Allocated recorded incidents per 1,000 residents",
+        "CSO CJA11 (2022, 14 recorded offence groups), An Garda Síochána 2026 sub-district boundaries "
+        f"(Generalised 20 m) and {_SAPS}. The 2022 station counts are joined onto the 2026 polygons "
+        "(leaving 3 districts without 2022 CJA11 rows null) and apportioned onto 2022 Small Areas by "
+        "census population × polygon overlap, keeping Small Areas mostly inside counted districts and "
+        "conserving each counted district's total. Counts describe incidents recorded by Gardaí. "
+        "Adjacent Small Areas can share a catchment rate.",
+    ),
+    "d9d_environment_access": (
+        "environment_score", "sqi", "Living environment stress score (0–100)",
+        "2022 annual mean PM₂.₅ and NO₂ concentrations (µg/m³) and "
+        f"{_SAPS}, Theme 6 central heating. Equal-weight Republic percentile ranks.",
+    ),
+    "d9e_barriers_access": (
+        "barriers_score", "trips_per_capita", "Housing and stop-proximity barriers score (0–100)",
+        f"{_SAPS}, Theme 6, and {_TFI} stops. Equal-weight Republic percentile ranks of renting, "
+        "mean persons per room in dwellings with one to seven rooms and straight-line distance "
+        "to the nearest stop.",
+    ),
+    "f3_ethnic_access": (
+        "non_white_irish_share", "stops_per_1k", "Share reporting a background other than White Irish",
+        f"{_SAPS}, Theme 2. The denominator is residents who stated a background.",
+    ),
+}
+_IE1_Y_LABELS = {"stops_per_1k": _STOP_LABEL, "trips_per_capita": _TRIP_LABEL, "sqi": _SQI_LABEL}
+
+
+def _ie1_values(areas: pd.DataFrame) -> pd.DataFrame:
+    values = areas.reindex(columns=["sa_code", "region", *dict.fromkeys(
+        key for x, y, *_ in _IE1_CORRELATIONS.values() for key in (x, y)
+    )])
+    if "observed_hp_relative" not in areas and "hp_relative" in areas:
+        values["observed_hp_relative"] = areas["hp_relative"]
+        if "hp_equity_decile" in areas:
+            values["observed_hp_relative"] = values["observed_hp_relative"].where(areas["hp_equity_decile"].notna())
+    if "saps_population" in areas:
+        columns = ["stops_per_1k", "trips_per_capita"]
+        values[columns] = values[columns].where(areas["saps_population"].gt(0), axis=0)
+    if "weekday_trips" in areas:
+        columns = ["trips_per_capita", "sqi"]
+        values[columns] = values[columns].where(areas["weekday_trips"].notna(), axis=0)
+    return values.replace([np.inf, -np.inf], np.nan)
+
+
+def _ie1_correlation(
+    values: pd.DataFrame, sid: str, place: str, *, pobal_at_sa: bool, aq_source: str | None = None,
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    x, y, x_label, source = _IE1_CORRELATIONS[sid]
+    y_label = _IE1_Y_LABELS[y]
+    pair = values[["sa_code", x, y]].dropna()
+    n = len(pair)
+    stats = {
+        "r": None, "p_value": None, "n": n, "n_observations": n,
+        "x_label": x_label, "y_label": y_label, "strength": None, "direction": None,
+        "insufficient_data": True,
+    }
+    chart = {}
+    message = f"Pearson correlation in {place} is unavailable (n={n:,} paired Small Areas)."
+    if n >= 3 and pair[x].nunique() > 1 and pair[y].nunique() > 1:
+        result = calculate_correlation(pair[x], pair[y])
+        stats.update(r=result.r, p_value=result.p_value, strength=result.strength,
+                     direction=result.direction, insufficient_data=False)
+        chart = build_scatter_regression(pair, x, y, "sa_code", TITLES[sid], x_label, y_label)
+        message = f"{x_label} and {y_label} in {place} have Pearson r = {result.r:.4f} (n={n:,})."
+    if sid == "d1_coverage_deprivation":
+        source += (
+            " Official Small Area scores joined by published Small Area ID."
+            if pobal_at_sa else " Electoral Division values are shared by constituent Small Areas."
+        )
+    if sid == "d9d_environment_access":
+        if aq_source == "eea_interpolated_grid":
+            aq_desc = (
+                "EEA 1 km annual PM₂.₅ and NO₂ interpolated grids (2022, µg/m³; "
+                "zonal mean per Small Area, null outside grid coverage)"
+            )
+        elif aq_source == "epa_geotiff":
+            aq_desc = (
+                "EPA Ireland 2022 annual PM₂.₅ and NO₂ gridded GeoTIFFs (µg/m³; "
+                "zonal mean per Small Area, null outside coverage)"
+            )
+        elif aq_source == "airquality_ie_stations":
+            aq_desc = (
+                "EPA Ireland / airquality.ie 2022 annual mean PM₂.₅ and NO₂ station "
+                "measurements (µg/m³; inverse-distance weighted, power 2, within 25 km for "
+                "PM₂.₅ and 10 km for NO₂, null outside radius; station type is not published "
+                "on airquality.ie so all qualifying monitors within radius are included; "
+                "EEA 1 km grid unavailable/503)"
+            )
+        else:
+            aq_desc = "2022 annual mean PM₂.₅ and NO₂ concentrations (µg/m³)"
+        source = (
+            f"{aq_desc} and {_SAPS}, Theme 6 central heating. "
+            "Equal-weight Republic percentile ranks."
+        )
+    if sid in {"d5_coverage_income", "d9c_crime_access"} or (
+        sid == "d1_coverage_deprivation" and not pobal_at_sa
+    ):
+        source += " The Pearson p-value is nominal because areas can share the same source value."
+    return stats, chart, (
+        f"**Key finding.** {message}\n\n**Sources and method.** {source} Service data from {_TFI}."
+    )
+
+
+def _add_ie1_exhibits(
+    areas: pd.DataFrame, all_areas: pd.DataFrame, region: str, place: str,
+    stats_map: dict, charts: dict, narratives: dict,
+) -> None:
+    values = _ie1_values(areas)
+    sid = "a2_stop_density"
+    title = TITLES[sid]
+    national = _ie1_values(all_areas)[["region", "stops_per_1k"]].dropna()
+    national["region"] = national["region"].map(_county_name)
+    rank = build_ranking_stats(sid, values, national, region, _county_name(region)) if len(values) else {}
+    county_means = national.groupby("region")["stops_per_1k"].mean()
+    stats_map[sid] = {**rank, "n_observations": int(values["stops_per_1k"].count()), "insufficient_data": not rank}
+    if "best" in rank:
+        chart = build_horizontal_bar(
+            county_means.rename_axis("label").reset_index(name="value"),
+            title, rank["unit"], "County", float(county_means.mean()),
+        )
+        charts[sid] = chart
+        stats_map[sid]["ranking"] = chart["data"]
+        lead = f"{rank['best']['name']} leads at {rank['best']['value']:.2f} stops per 1,000 people. "
+        lead += f"The unweighted county mean for the Republic is {rank['national_avg']:.2f}."
+    elif "value" in rank:
+        charts[sid] = build_kpi_tiles([
+            {"label": rank["region_name"], "value": rank["value"], "unit": rank["unit"]},
+            {"label": "National average", "value": rank["national_avg"], "unit": rank["unit"]},
+            {"label": "vs National", "value": rank["vs_national_pct"], "unit": "%"},
+        ], title)
+        lead = f"{rank['region_name']} averages {rank['value']:.2f} stops per 1,000 people."
+    else:
+        lead = f"County stop density is unavailable in {place}."
+    narratives[sid] = (
+        f"**Key finding.** {lead} Each county mean gives its Small Areas equal weight, "
+        "and the Republic figure is the unweighted mean across counties. "
+        f"Sources include {_TFI} stops within 400 m of each Small Area centroid and {_SAPS} population."
+        if len(areas) else "No Small Areas match this county / urban-rural cut."
+    )
+
+    aq_source = None
+    if "air_quality_source" in all_areas and all_areas["air_quality_source"].notna().any():
+        aq_source = str(all_areas["air_quality_source"].dropna().iloc[0])
+    elif all_areas.attrs.get("air_quality_source"):
+        aq_source = str(all_areas.attrs["air_quality_source"])
+    for sid in _IE1_CORRELATIONS:
+        stats_map[sid], charts[sid], narratives[sid] = _ie1_correlation(
+            values,
+            sid,
+            place,
+            pobal_at_sa=all_areas.attrs.get("ie1_pobal_grain") == "small_area",
+            aq_source=aq_source,
+        )
+    if "eth_total" in areas:
+        observed = int(areas["eth_total"].count())
+        stats_map["f3_ethnic_access"].update(
+            n_with=observed, n_without=len(areas) - observed, groups=_ethnic_coverage_bars(areas),
+        )
 
 
 def _section_bundle(
@@ -477,41 +677,10 @@ def _section_bundle(
     ps3_pop = float(rural_desert["population"].sum()) if len(rural_desert) else 0.0
     ps4_pop = float(areas.loc[~areas["within_400m"], "population"].sum()) if n else 0.0
 
-    has_unemp = n and "unemp_rate" in areas and areas["unemp_rate"].notna().sum() >= 3
-    has_car = n and "no_car_share" in areas and areas["no_car_share"].notna().sum() >= 3
-    has_elderly = n and "elderly_share" in areas and areas["elderly_share"].notna().sum() >= 3
-    has_eth = n and "eth_total" in areas and int(areas["eth_total"].notna().sum()) >= 3
-    n_eth = int(areas["eth_total"].notna().sum()) if has_eth else 0
-    n_eth_miss = int(n - n_eth) if has_eth else n
-    r_unemp = (
-        _corr(pd.to_numeric(areas["unemp_rate"], errors="coerce"), pd.to_numeric(areas["stops_per_1k"], errors="coerce"))
-        if has_unemp and "stops_per_1k" in areas
-        else None
-    )
-    r_car = (
-        _corr(pd.to_numeric(areas["no_car_share"], errors="coerce"), pd.to_numeric(areas["stops_per_1k"], errors="coerce"))
-        if has_car and "stops_per_1k" in areas
-        else None
-    )
-    r_eld = (
-        _corr(pd.to_numeric(areas["elderly_share"], errors="coerce"), pd.to_numeric(areas["stops_per_1k"], errors="coerce"))
-        if has_elderly and "stops_per_1k" in areas
-        else None
-    )
-    omit_unemp = _omit("No free CSO SAPS unemployment column joined at Small Area in this pack.")
-    omit_car = _omit("No free CSO no-car household share at Small Area in this pack.")
-    omit_elderly = _omit("No free CSO elderly share at Small Area in this pack.")
-    omit_income = _omit("Pobal HP is a relative affluence index, not household income. No free SA income.")
-    omit_health = _omit("Pobal HP 2022 file in this pack has no health domain at Small Area.")
-    omit_emp = _omit("Pobal HP 2022 file in this pack has no employment domain at Small Area.")
-    omit_crime = _omit("No free Republic Small Area crime series.")
-    omit_env = _omit("No free HP living-environment domain at Small Area.")
-    omit_barr = _omit("No free HP barriers-to-housing/services domain at Small Area.")
-    omit_eth = _omit("No free CSO ethnicity × Small Area table in this pack.")
-
     empty_note = "No Small Areas match this county / urban-rural cut."
     place = _filter_label(region, urban_rural)
-    vintage = "TFI GTFS_All.zip, Pobal HP 2022 (ED join), CSO Small Areas 2022."
+    hp_grain = "SA" if all_areas.attrs.get("ie1_pobal_grain") == "small_area" else "ED"
+    vintage = f"TFI GTFS_All.zip, Pobal HP 2022 ({hp_grain} join), CSO Small Areas 2022."
     caveat_base = (
         f"{n:,} Small Areas in {place}. {vintage} "
         "Ranks stay inside the Republic (Pobal HP 2022 × TFI)."
@@ -542,11 +711,6 @@ def _section_bundle(
             "unit": "TFI stops per km²",
             "insufficient_data": empty,
             "n_sas": n,
-        },
-        "a2_stop_density": {
-            "national_avg": float(np.mean([r["stops"] / max(r["pop"], 1) * 1000 for r in county_rows])) if county_rows else 0.0,
-            "unit": "stops per 1,000 people",
-            "insufficient_data": empty,
         },
         "a3_walking_distance": {
             "pct_covered": pct_covered,
@@ -673,43 +837,6 @@ def _section_bundle(
             "n_sas": n,
             "insufficient_data": extras.get("n_routes") is None,
         },
-        "d1_coverage_deprivation": {
-            "r": r_hp,
-            "x_label": "Pobal HP relative index 2022",
-            "y_label": "Stops per 1,000 people",
-            "insufficient_data": empty or r_hp is None,
-        },
-        "d2_coverage_unemployment": (
-            omit_unemp
-            if not has_unemp
-            else {
-                "r": r_unemp,
-                "x_label": "CSO SAPS unemployment share (ST+LTU / Theme 8)",
-                "y_label": "Stops per 1,000 people",
-                "insufficient_data": r_unemp is None,
-            }
-        ),
-        "d3_coverage_car": (
-            omit_car
-            if not has_car
-            else {
-                "r": r_car,
-                "x_label": "CSO SAPS no-car household share (T15_1_NC)",
-                "y_label": "Stops per 1,000 people",
-                "insufficient_data": r_car is None,
-            }
-        ),
-        "d4_coverage_elderly": (
-            omit_elderly
-            if not has_elderly
-            else {
-                "r": r_eld,
-                "x_label": "CSO SAPS share aged 65+ (T1)",
-                "y_label": "Stops per 1,000 people",
-                "insufficient_data": r_eld is None,
-            }
-        ),
-        "d5_coverage_income": omit_income,
         "d6_transport_poverty": {
             "method": "HP decile 1–3 and not within 400 m",
             "n_sas": int(((areas["hp_decile"] <= 3) & (~areas["within_400m"])).sum()) if n else 0,
@@ -730,11 +857,6 @@ def _section_bundle(
             ],
             "insufficient_data": r_hp is None,
         },
-        "d9a_health_access": omit_health,
-        "d9b_employment_access": omit_emp,
-        "d9c_crime_access": omit_crime,
-        "d9d_environment_access": omit_env,
-        "d9e_barriers_access": omit_barr,
         "f1_gini": {
             "gini": gini,
             **deprivation,
@@ -752,17 +874,6 @@ def _section_bundle(
             ),
             "insufficient_data": empty,
         },
-        "f3_ethnic_access": (
-            omit_eth
-            if not has_eth
-            else {
-                "n_with": n_eth,
-                "n_without": n_eth_miss,
-                "groups": _ethnic_coverage_bars(areas),
-                "score_r": "unchanged — national r is Pobal HP vs stops per 1,000, not Theme 2",
-                "insufficient_data": False,
-            }
-        ),
         "f5_rural_penalty": {
             "urban": ur_stats.get("urban", {}),
             "rural": ur_stats.get("rural", {}),
@@ -882,7 +993,7 @@ def _section_bundle(
 
     narratives: dict[str, str] = {}
     for sid, action in CATALOGUE.items():
-        if action == OMIT or stats_map[sid].get("omit"):
+        if action == OMIT or stats_map.get(sid, {}).get("omit"):
             narratives[sid] = stats_map[sid].get("reason") or empty_note
         elif empty and sid not in ("j2_bcr",):
             narratives[sid] = empty_note
@@ -901,11 +1012,6 @@ def _section_bundle(
                     f"TFI stop density varies by county in {place}.",
                     "County ranks show where physical stop mass is concentrated, not how many people can walk to a stop.",
                     caveat_base,
-                ),
-                "a2_stop_density": _brief(
-                    f"Stops per 1,000 people in {place} re-ranks counties versus area density.",
-                    "A dense stop field on a map can still leave people behind if it sits away from population.",
-                    f"{caveat_base} Deprivation is Pobal HP 2022.",
                 ),
                 "a3_walking_distance": _brief(
                     f"{pct_covered:.1f}% of people in {place} live within 400 m of a TFI stop "
@@ -1017,50 +1123,6 @@ def _section_bundle(
                     "Agency route mass is the topology exhibit — not a tile of three counts.",
                     caveat_base,
                 ),
-                "d1_coverage_deprivation": _brief(
-                    f"Pobal HP 2022 vs stops per 1,000 in {place}: r = {r_hp_txt}.",
-                    f"A weak HP–stop mass link in {place} means disadvantaged Small Areas are not systematically starved of nearby TFI stops.",
-                    caveat_base,
-                ),
-                **(
-                    {
-                        "d2_coverage_unemployment": _brief(
-                            f"CSO SAPS unemployment (short + long term) vs stops per 1,000 in {place}: r = {r_unemp:.3f}."
-                            if r_unemp is not None
-                            else f"Unemployment share vs stop mass in {place} is not identified.",
-                            f"SAPS Theme 8 in {place} — not an IMD employment domain.",
-                            caveat_base,
-                        )
-                    }
-                    if has_unemp
-                    else {}
-                ),
-                **(
-                    {
-                        "d3_coverage_car": _brief(
-                            f"CSO no-car household share vs stops per 1,000 in {place}: r = {r_car:.3f}."
-                            if r_car is not None
-                            else f"No-car share vs stop mass in {place} is not identified.",
-                            f"T15_1_NC / T15_1_TC in {place}. Households without a car are the demand-side counterpart to 400 m TFI.",
-                            caveat_base,
-                        )
-                    }
-                    if has_car
-                    else {}
-                ),
-                **(
-                    {
-                        "d4_coverage_elderly": _brief(
-                            f"CSO share aged 65+ vs stops per 1,000 in {place}: r = {r_eld:.3f}."
-                            if r_eld is not None
-                            else f"65+ share vs stop mass in {place} is not identified.",
-                            f"Age 65+ from T1 in {place} — not an England older-people domain.",
-                            caveat_base,
-                        )
-                    }
-                    if has_elderly
-                    else {}
-                ),
                 "d6_transport_poverty": _brief(
                     f"{stats_map['d6_transport_poverty']['n_sas']:,} Small Areas in {place} are HP deciles 1–3 and beyond 400 m "
                     f"({int(stats_map['d6_transport_poverty']['population']):,} people).",
@@ -1099,21 +1161,6 @@ def _section_bundle(
                     ),
                     f"People-weighted 400 m coverage by HP decile in {place} is the equity slope — who can walk to TFI.",
                     caveat_base,
-                ),
-                **(
-                    {
-                        "f3_ethnic_access": _brief(
-                            (
-                                f"CSO Theme 2 ethnic group vs TFI 400 m in {place}: "
-                                f"n={n_eth:,} Small Areas with a GUID join"
-                                f" ({n_eth_miss:,} unmatched, not set to 0)."
-                            ),
-                            "Share of each group living in a Small Area that has a stop within 400 m. Not a second HP scatter.",
-                            caveat_base,
-                        )
-                    }
-                    if has_eth
-                    else {}
                 ),
                 "f5_rural_penalty": _brief(
                     f"Rural 400 m coverage in {place} trails urban by {stats_map['f5_rural_penalty']['penalty_pp']:.1f} pp.",
@@ -1218,7 +1265,6 @@ def _section_bundle(
         )
 
     sqi_box = _box_from_values("Weekday SQI", areas["sqi"].astype(float).tolist()) if n and "sqi" in areas else None
-    omit_ids = {sid for sid, action in CATALOGUE.items() if action == OMIT}
 
     charts: dict[str, dict[str, Any]] = {}
     if empty:
@@ -1230,11 +1276,6 @@ def _section_bundle(
                 density_rank("area"),
                 title=f"TFI stops per km² — {place}",
                 x_label="Stops per km²",
-            ),
-            "a2_stop_density": _ranking_chart(
-                density_rank("stops"),
-                title=f"TFI stops per 1,000 people — {place}",
-                x_label="Stops per 1,000 people",
             ),
             "a3_walking_distance": {
                 "type": "stacked_bar",
@@ -1401,56 +1442,6 @@ def _section_bundle(
                 title=f"TFI agencies by route count (topology mass) — {place}",
                 x_label="Routes",
             ),
-            "d1_coverage_deprivation": _sample_scatter(
-                areas,
-                "hp_relative",
-                "stops_per_1k",
-                f"Pobal HP 2022 vs stops per 1,000 — {place}",
-                "Pobal HP relative index 2022",
-                "Stops per 1,000 people",
-            ),
-            **(
-                {
-                    "d2_coverage_unemployment": _sample_scatter(
-                        areas,
-                        "unemp_rate",
-                        "stops_per_1k",
-                        f"CSO unemployment vs TFI stop mass — {place}",
-                        "SAPS unemployment share (ST+LTU)",
-                        "Stops per 1,000 people",
-                    )
-                }
-                if has_unemp
-                else {}
-            ),
-            **(
-                {
-                    "d3_coverage_car": _sample_scatter(
-                        areas,
-                        "no_car_share",
-                        "stops_per_1k",
-                        f"CSO no-car households vs TFI stop mass — {place}",
-                        "SAPS no-car household share",
-                        "Stops per 1,000 people",
-                    )
-                }
-                if has_car
-                else {}
-            ),
-            **(
-                {
-                    "d4_coverage_elderly": _sample_scatter(
-                        areas,
-                        "elderly_share",
-                        "stops_per_1k",
-                        f"CSO 65+ share vs TFI stop mass — {place}",
-                        "SAPS share aged 65+",
-                        "Stops per 1,000 people",
-                    )
-                }
-                if has_elderly
-                else {}
-            ),
             "d6_transport_poverty": {
                 "type": "scatter_clusters",
                 "title": f"Transport-poverty cluster — {place}",
@@ -1491,17 +1482,6 @@ def _section_bundle(
                     for d in by_decile
                 ],
             },
-            **(
-                {
-                    "f3_ethnic_access": _ranking_chart(
-                        stats_map["f3_ethnic_access"]["groups"],
-                        title=f"TFI 400 m by CSO ethnic group — {place} (n={n_eth:,} Small Areas)",
-                        x_label="% of group in a Small Area within 400 m",
-                    )
-                }
-                if has_eth
-                else {}
-            ),
             "f5_rural_penalty": {
                 "type": "grouped_bar",
                 "title": f"Urban vs rural 400 m by county — {place}",
@@ -1664,9 +1644,8 @@ def _section_bundle(
                 ],
             },
         }
-        for sid in omit_ids:
-            charts[sid] = {}
 
+    _add_ie1_exhibits(areas, all_areas, region, place, stats_map, charts, narratives)
     apply_country_appraisals("ireland", region, urban_rural, "bus", place, extras,
                              stats_map, narratives, charts, TITLES)
     out = []

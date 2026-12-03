@@ -1,4 +1,4 @@
-"""Join free CSO SAPS 2022 Small Area columns (unemployment, no-car, 65+)."""
+"""CSO Census 2022 Small Area Population Statistics by Small Area GUID."""
 
 from __future__ import annotations
 
@@ -26,78 +26,89 @@ _ETHNIC = (
     ("T2_2AAI", "eth_asian"),
     ("T2_2OTH", "eth_other"),
 )
-# Census 2022 Theme 8: unemployed split into short-term (ST) and long-term (LTU).
-# T15_1_NC / T15_1_TC = households with no car / all households.
+# The Theme 8 denominator is all persons aged 15+ in the principal-status table.
+_SHARES = {
+    "unemp_rate": (("T8_1_STUT", "T8_1_LTUT"), "T8_1_TT"),
+    "no_car_share": (("T15_1_NC",), "T15_1_TC"),
+    "elderly_share": (_ELDERLY, "T1_1AGETT"),
+    "bad_health_share": (("T12_3_BT", "T12_3_VBT"), "T12_3_TT"),
+    "disability_share": (("T12_1_T",), "T1_1AGETT"),
+    "renter_share": (("T6_3_RLAH", "T6_3_RVCHBH", "T6_3_RPLH"), "T6_3_TH"),
+    "small_dwelling_share": (("T6_4_1RH", "T6_4_2RH"), "T6_4_TH"),
+    "no_central_heat_share": (("T6_5_NCH",), "T6_5_T"),
+}
+_ROOM_HOUSEHOLDS = tuple(f"T6_4_{rooms}RH" for rooms in range(1, 8))
+_ROOM_PEOPLE = tuple(f"T6_4_{rooms}RP" for rooms in range(1, 8))
+_COUNTS = (*_ETHNIC, ("T2_2T", "eth_total"), ("T1_1AGETT", "saps_population"))
+SAPS_FIELDS = {
+    *[col for nums, den in _SHARES.values() for col in (*nums, den)],
+    *[src for src, _ in _COUNTS],
+    "T2_2NS",
+    *_ROOM_HOUSEHOLDS,
+    *_ROOM_PEOPLE,
+}
+SAPS_OUTPUTS = (*_SHARES, *(dst for _, dst in _COUNTS), "non_white_irish_share", "persons_per_room")
 
 
 def default_saps_path(project_root: Path) -> Path:
     return data_dir(project_root) / "raw" / "ireland" / "saps_2022.csv"
 
 
+def _read_saps(path: Path) -> pd.DataFrame:
+    wanted = SAPS_FIELDS | {"GUID", "SA_GUID_2022"}
+    sap = pd.read_csv(path, usecols=lambda col: col.upper() in wanted)
+    sap.columns = sap.columns.str.upper()
+    key = "GUID" if "GUID" in sap else "SA_GUID_2022"
+    if key not in sap:
+        raise ValueError("SAPS is missing its Small Area GUID")
+    sap["key"] = sap.pop(key).astype("string").str.strip().str.lower()
+    return sap.loc[sap["key"].ne("ie0")].drop(columns="SA_GUID_2022", errors="ignore")
+
+
+def validate_saps(path: Path) -> None:
+    sap = _read_saps(path)
+    if (
+        SAPS_FIELDS - set(sap)
+        or len(sap) != 18_919
+        or not sap["key"].is_unique
+        or sap["key"].isna().any()
+    ):
+        raise ValueError("Expected the complete 18,919-area CSO SAPS 2022 schema")
+    if not pd.to_numeric(sap["T1_1AGETT"], errors="coerce").ge(0).all():
+        raise ValueError("Invalid SAPS population counts")
+
+
+def _share(num: pd.Series, den: pd.Series) -> pd.Series:
+    return num.where(num.between(0, den)) / den.where(den.gt(0))
+
+
 def attach_saps_theme_shares(areas: pd.DataFrame, saps_path: Path) -> pd.DataFrame:
-    """Add unemployment, no-car, 65+, and Theme 2 ethnic counts from SAPS if the file exists."""
-    out = areas.copy()
-    if not saps_path.exists():
-        logger.warning("SAPS not on disk at {} — d2/d3/d4/f3 stay omitted", saps_path)
-        return out
-    want = [
-        "GUID",
-        "SA_GUID_2022",
-        "T1_1AGETT",
-        "T8_1_ST",
-        "T8_1_LTUT",
-        "T8_1_TT",
-        "T15_1_NC",
-        "T15_1_TC",
-        *_ELDERLY,
-        *[src for src, _dst in _ETHNIC],
-        "T2_2T",
-    ]
-    try:
-        sap = pd.read_csv(saps_path, usecols=lambda c: str(c) in want or str(c).lower() in {"guid", "sa_guid_2022"})
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("SAPS theme parse failed: {}", exc)
-        return out
-    cols = {c.lower(): c for c in sap.columns}
-    code = cols.get("guid") or cols.get("sa_guid_2022")
-    if code is None:
-        return out
-    pop = cols.get("t1_1agett")
-    st = cols.get("t8_1_st")
-    ltu = cols.get("t8_1_ltut")
-    tot8 = cols.get("t8_1_tt")
-    nc = cols.get("t15_1_nc")
-    tc = cols.get("t15_1_tc")
-    age_cols = [cols[k.lower()] for k in _ELDERLY if k.lower() in cols]
-    sap = sap.copy()
-    sap["sa_code"] = sap[code].astype(str)
-    if st is not None and ltu is not None and tot8 is not None:
-        denom = pd.to_numeric(sap[tot8], errors="coerce")
-        num = pd.to_numeric(sap[st], errors="coerce").fillna(0) + pd.to_numeric(sap[ltu], errors="coerce").fillna(0)
-        sap["unemp_rate"] = (num / denom.where(denom > 0)).clip(0, 1)
-    if nc is not None and tc is not None:
-        denom = pd.to_numeric(sap[tc], errors="coerce")
-        sap["no_car_share"] = (pd.to_numeric(sap[nc], errors="coerce") / denom.where(denom > 0)).clip(0, 1)
-    if pop is not None and age_cols:
-        elder = sum(pd.to_numeric(sap[c], errors="coerce").fillna(0) for c in age_cols)
-        denom = pd.to_numeric(sap[pop], errors="coerce")
-        sap["elderly_share"] = (elder / denom.where(denom > 0)).clip(0, 1)
-    for src, dst in _ETHNIC:
-        orig = cols.get(src.lower())
-        if orig is not None:
-            sap[dst] = pd.to_numeric(sap[orig], errors="coerce")
-    total = cols.get("t2_2t")
-    if total is not None:
-        sap["eth_total"] = pd.to_numeric(sap[total], errors="coerce")
-    theme_cols = ("unemp_rate", "no_car_share", "elderly_share", "eth_total", *[dst for _src, dst in _ETHNIC])
-    keep = ["sa_code"] + [c for c in theme_cols if c in sap.columns]
-    if len(keep) == 1:
-        return out
-    drop = [c for c in theme_cols if c in out.columns]
-    if drop:
-        out = out.drop(columns=drop)
-    merged = out.merge(sap[keep].drop_duplicates("sa_code"), on="sa_code", how="left")
-    for col in ("unemp_rate", "no_car_share", "elderly_share", "eth_total"):
-        if col in merged:
-            logger.info("SAPS {} non-null {:.1%}", col, float(merged[col].notna().mean()))
-    return merged
+    """Attach census measures. Missing GUIDs and incomplete count sets stay null."""
+    if not saps_path.is_file():
+        logger.warning("CSO SAPS unavailable at {}", saps_path)
+        return areas.drop(columns=list(SAPS_OUTPUTS), errors="ignore")
+    sap = _read_saps(saps_path).set_index("key", verify_integrity=True)
+    counts = sap.apply(pd.to_numeric, errors="coerce")
+    counts = counts.where(counts.ge(0))
+    measures = pd.DataFrame(index=counts.index)
+    for target, (numerators, denominator) in _SHARES.items():
+        if set((*numerators, denominator)).issubset(counts):
+            num = counts[list(numerators)].sum(axis=1, min_count=len(numerators))
+            measures[target] = _share(num, counts[denominator])
+    # 8+ rooms is open-ended, so the occupancy ratio uses dwellings with 1–7 rooms.
+    if set((*_ROOM_HOUSEHOLDS, *_ROOM_PEOPLE)).issubset(counts):
+        rooms = counts[list(_ROOM_HOUSEHOLDS)].mul(range(1, 8), axis=1).sum(axis=1, min_count=7)
+        people = counts[list(_ROOM_PEOPLE)].sum(axis=1, min_count=7)
+        measures["persons_per_room"] = people / rooms.where(rooms.gt(0))
+    for source, target in _COUNTS:
+        if source in counts:
+            measures[target] = counts[source]
+    if {"T2_2T", "T2_2WI", "T2_2NS"}.issubset(counts):
+        stated = counts["T2_2T"] - counts["T2_2NS"]
+        measures["non_white_irish_share"] = _share(stated - counts["T2_2WI"], stated)
+
+    out = areas.drop(columns=list(SAPS_OUTPUTS), errors="ignore").copy()
+    keys = out["sa_code"].astype("string").str.strip().str.lower()
+    for col in measures:
+        out[col] = keys.map(measures[col])
+    return out

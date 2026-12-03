@@ -1,8 +1,9 @@
 """Ireland briefing: distinct exhibits, omit has no chart, narratives name the filter."""
 
-from aequitas.ireland.sections import CATALOGUE, OMIT, precompute_ireland
-from aequitas.ireland.process import build_ireland_areas
 import pandas as pd
+
+from aequitas.ireland.process import build_ireland_areas
+from aequitas.ireland.sections import CATALOGUE, OMIT, precompute_ireland
 
 
 def _areas():
@@ -147,6 +148,7 @@ def test_f3_ethnicity_exhibit_names_filter_and_n():
     areas = areas.copy()
     areas["eth_total"] = [100, 80, 120, 90, 40, 30]
     areas["eth_white_irish"] = [70, 60, 40, 50, 30, 20]
+    areas["non_white_irish_share"] = 1 - areas["eth_white_irish"] / areas["eth_total"]
     areas["eth_traveller"] = [2, 1, 5, 1, 1, 1]
     areas["eth_other_white"] = [10, 8, 30, 15, 4, 3]
     areas["eth_black"] = [8, 4, 20, 10, 2, 2]
@@ -154,13 +156,87 @@ def test_f3_ethnicity_exhibit_names_filter_and_n():
     areas["eth_other"] = [4, 3, 10, 6, 1, 2]
     rows = precompute_ireland(areas, {"hhi": 896.0, "n_agencies": 2, "n_routes": 10, "agencies": []})
     f3 = next(r for r in rows if r["section_id"] == "f3_ethnic_access" and r["region"] == "all" and r["urban_rural"] == "all")
-    assert f3["chart_data"]["type"] == "horizontal_bar"
-    assert "n=6" in f3["chart_data"]["title"]
+    assert f3["chart_data"]["type"] == "scatter_regression"
+    assert f3["chart_data"]["sample_size"] == 6
     assert "Republic" in f3["narrative"]
     assert "n=6" in f3["narrative"]
     assert f3["stats"]["n_with"] == 6
     assert f3["stats"]["n_without"] == 0
-    assert "HP" in f3["stats"]["score_r"]
+    assert f3["stats"]["r"] is not None
+    assert f3["stats"]["groups"]
     text = f3["narrative"]
     for word in ("BODS", "IMD", "LSOA", "TAG", "BSA"):
         assert word not in text
+
+
+def test_ie1_uses_england_exhibit_shapes_and_excludes_unknown_pairs():
+    from aequitas.ireland.sections import _IE1_CORRELATIONS
+
+    areas = _areas()
+    areas["weekday_trips"] = [1, 2, 3, None, 8, 0]
+    areas["trips_per_capita"] = [1, 2, 3, 0, 4, 0]
+    areas["sqi"] = [1, 2, 3, 0, 4, 0]
+    for x, _, _, _ in _IE1_CORRELATIONS.values():
+        areas[x] = [1, 3, 2, 6, 4, None]
+    rows = precompute_ireland(areas)
+    national = {r["section_id"]: r for r in rows if r["region"] == r["urban_rural"] == "all"}
+    for sid, (_, y, _, _) in _IE1_CORRELATIONS.items():
+        row = national[sid]
+        stats, chart = row["stats"], row["chart_data"]
+        n = 5 if y == "stops_per_1k" else 4
+        assert stats["n"] == stats["n_observations"] == chart["sample_size"] == n
+        assert stats["r"] == chart["r"] and stats["p_value"] == chart["p_value"]
+        assert chart["type"] == "scatter_regression" and chart["regression_line"]
+        assert {"strength", "direction", "x_label", "y_label"} <= stats.keys()
+        assert "Sources" in row["narrative"]
+    density = national["a2_stop_density"]
+    assert {"best", "worst", "ranking", "national_avg", "unit"} <= density["stats"].keys()
+    assert density["chart_data"]["type"] == "horizontal_bar"
+    assert [row["rank"] for row in density["chart_data"]["data"]] == [1, 2, 3]
+    county = next(r for r in rows if r["section_id"] == "a2_stop_density"
+                  and r["region"] == "cork" and r["urban_rural"] == "all")
+    assert county["chart_data"]["type"] == "kpi_tiles"
+    assert county["stats"]["national_avg"] == density["stats"]["national_avg"]
+
+
+def test_ie1_undefined_pearson_is_null():
+    areas = _areas()
+    areas["median_gross_income_eur"] = 60_000
+    areas["weekday_trips"] = 1
+    areas["trips_per_capita"] = areas["weekday_trips"] / areas["population"]
+    rows = precompute_ireland(areas)
+    income = next(r for r in rows if r["section_id"] == "d5_coverage_income"
+                  and r["region"] == r["urban_rural"] == "all")
+    assert income["stats"]["n"] == 6
+    assert income["stats"]["insufficient_data"]
+    assert income["stats"]["r"] is income["stats"]["p_value"] is None
+    assert income["chart_data"] == {}
+
+
+def test_a2_narrative_states_unweighted_county_mean_and_d9d_cites_source():
+    areas = _areas()
+    areas["weekday_trips"] = [1, 2, 3, 4, 5, 6]
+    areas["trips_per_capita"] = areas["weekday_trips"] / areas["population"]
+    areas["sqi"] = [10, 20, 30, 40, 50, 60]
+    areas["environment_score"] = [20.0, 40.0, 60.0, 80.0, 10.0, 30.0]
+    areas["air_quality_source"] = "airquality_ie_stations"
+    rows = precompute_ireland(areas)
+    national = {r["section_id"]: r for r in rows if r["region"] == r["urban_rural"] == "all"}
+    a2_text = national["a2_stop_density"]["narrative"]
+    assert "unweighted" in a2_text.lower()
+    assert "each county mean gives its small areas equal weight" in a2_text.lower()
+
+    d9d_text = national["d9d_environment_access"]["narrative"]
+    assert "airquality.ie" in d9d_text
+    assert "µg/m³" in d9d_text
+    assert "25 km" in d9d_text
+    assert "10 km" in d9d_text
+    assert "inverse-distance" in d9d_text.lower()
+    assert "station type is not published" in d9d_text.lower()
+
+    areas["air_quality_source"] = "eea_interpolated_grid"
+    rows_eea = precompute_ireland(areas)
+    d9d_eea = next(
+        r for r in rows_eea if r["section_id"] == "d9d_environment_access" and r["region"] == r["urban_rural"] == "all"
+    )
+    assert "EEA 1 km" in d9d_eea["narrative"]

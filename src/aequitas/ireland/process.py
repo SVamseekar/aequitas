@@ -20,7 +20,6 @@ from aequitas.core.gtfs_calendar import (
 )
 from aequitas.core.gtfs_tables import feed_tables
 from aequitas.ireland.constants import (
-    COUNTY_NAME_BY_SLUG,
     EVENING_START_MIN,
     URBAN_DENSITY_PER_KM2,
     in_ireland_bbox,
@@ -64,7 +63,7 @@ def clip_republic_stops(stops: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def load_tfi_stops(gtfs_zip: Path) -> pd.DataFrame:
+def load_tfi_stops(gtfs_zip: Path, *, county_boundaries: Path | None = None) -> pd.DataFrame:
     with ZipFile(gtfs_zip) as zf:
         name = next(n for n in zf.namelist() if n.lower().endswith("stops.txt"))
         df = pd.read_csv(BytesIO(zf.read(name)))
@@ -74,7 +73,26 @@ def load_tfi_stops(gtfs_zip: Path) -> pd.DataFrame:
         raise ValueError(f"TFI stops.txt missing {missing}")
     if "stop_name" not in df.columns:
         df["stop_name"] = df["stop_id"].astype(str)
-    return clip_republic_stops(df)
+    if county_boundaries is None or not county_boundaries.is_file():
+        return clip_republic_stops(df)
+
+    import geopandas as gpd
+    import shapely
+    from pyproj import Transformer
+
+    counties = gpd.read_file(county_boundaries, columns=[])
+    if len(counties) != 26 or counties.crs is None:
+        raise ValueError("Expected 26 georeferenced Republic county polygons")
+    republic = shapely.union_all(shapely.make_valid(counties.geometry.to_numpy()))
+    shapely.prepare(republic)
+    df["stop_lat"] = pd.to_numeric(df["stop_lat"], errors="coerce")
+    df["stop_lon"] = pd.to_numeric(df["stop_lon"], errors="coerce")
+    df = df.loc[np.isfinite(df["stop_lat"]) & np.isfinite(df["stop_lon"])]
+    to_counties = Transformer.from_crs(4326, counties.crs, always_xy=True)
+    xy = to_counties.transform(df["stop_lon"].to_numpy(), df["stop_lat"].to_numpy())
+    keep = shapely.covers(republic, shapely.points(*xy))
+    logger.info("Republic stops within official county polygons: {} / {}", keep.sum(), len(df))
+    return df.loc[keep].copy()
 
 
 def load_tfi_stop_times_sample(gtfs_zip: Path, *, max_rows: int | None = None) -> pd.DataFrame:
@@ -325,13 +343,14 @@ def build_ireland_areas(
     if "name" not in joined.columns:
         joined["name"] = joined["sa_code"].astype(str)
     joined = assign_urban_rural(joined)
-    joined["trips_per_capita"] = joined["weekday_trips"].astype(float) / joined["population"].replace(0, np.nan)
-    # Zero population fills 0, but unavailable weekday trips stay NULL.
-    joined["trips_per_capita"] = joined["trips_per_capita"].where(
-        joined["weekday_trips"].isna(), joined["trips_per_capita"].fillna(0.0),
-    )
-    joined["stops_per_1k"] = joined["stop_count"].astype(float) / joined["population"].replace(0, np.nan) * 1000.0
-    joined["stops_per_1k"] = joined["stops_per_1k"].replace([np.inf, -np.inf], 0).fillna(0.0)
+    pop = pd.to_numeric(joined["population"], errors="coerce")
+    pop_pos = pop.where(pop.gt(0))
+    joined["trips_per_capita"] = joined["weekday_trips"].astype(float) / pop_pos
+    # Zero population fills 0, but unavailable weekday trips or missing population stay NULL.
+    zero_pop_with_trips = pop.eq(0) & joined["weekday_trips"].notna()
+    joined["trips_per_capita"] = joined["trips_per_capita"].where(~zero_pop_with_trips, 0.0)
+    joined["stops_per_1k"] = joined["stop_count"].astype(float) / pop_pos * 1000.0
+    joined["stops_per_1k"] = joined["stops_per_1k"].where(~pop.eq(0), 0.0)
     joined["imd_decile"] = joined["hp_decile"]  # warehouse reuse only — UI says HP
     joined["imd_score"] = joined["hp_relative"]
     joined["lsoa_code"] = joined["sa_code"]

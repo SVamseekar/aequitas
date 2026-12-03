@@ -1,0 +1,196 @@
+"""Ireland IE-1 area inputs and within-Republic indicator construction."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+import numpy as np
+import pandas as pd
+
+_INCOME_CODES = {"GPIIA01C01": "median_gross_income_eur", "GPIIA01C03": "median_net_income_eur"}
+
+
+def read_pobal_sa(path: Path) -> pd.Series:
+    fields = ["small_area_id", "pobal_hp_index_2022"]
+    csv = pd.read_csv(path, usecols=fields, dtype=str)
+    keys = csv["small_area_id"].astype("string").str.strip()
+    if csv.empty or keys.isna().any() or not keys.is_unique:
+        raise ValueError("Invalid Pobal Small Area identifiers")
+    values = pd.to_numeric(csv["pobal_hp_index_2022"], errors="coerce")
+    return values.where(np.isfinite(values)).set_axis(keys)
+
+
+def attach_pobal_sa(areas: pd.DataFrame, scores: pd.Series) -> pd.DataFrame:
+    from aequitas.ireland.process import hp_decile_from_relative
+
+    keys = areas["sa_pub"].astype("string").str.strip()
+    values = keys.map(scores)
+    ranks = hp_decile_from_relative(values) if values.nunique() > 1 else values * np.nan
+    out = areas.assign(
+        observed_hp_relative=values,
+        hp_relative=values,
+        imd_score=values,
+        hp_equity_decile=ranks,
+        hp_decile=ranks,
+        imd_decile=ranks,
+    )
+    out.attrs["ie1_pobal_grain"] = "small_area"
+    return out
+
+
+def read_ed_income(path: Path) -> pd.DataFrame:
+    fields = ["STATISTIC", "TLIST(A1)", "C04167V04938", "UNIT", "VALUE"]
+    csv = pd.read_csv(path, usecols=fields, dtype=str)
+    median = csv.loc[csv["TLIST(A1)"].eq("2022") & csv["STATISTIC"].isin(_INCOME_CODES)].copy()
+    median["ed_guid"] = median["C04167V04938"].str.strip().str.lower()
+    if median.empty or not median["UNIT"].eq("€").all() or median["ed_guid"].isna().any():
+        raise ValueError("Invalid CSO GPIIA01 2022 income data")
+    values = pd.to_numeric(median["VALUE"], errors="coerce")
+    median["income_eur"] = values.where(np.isfinite(values) & values.ge(0))
+    table = median.pivot(index="ed_guid", columns="STATISTIC", values="income_eur")
+    return table.reindex(columns=list(_INCOME_CODES)).rename(columns=_INCOME_CODES)
+
+
+def attach_ed_income(areas: pd.DataFrame, income: pd.DataFrame) -> pd.DataFrame:
+    """Use the publisher's ED GUID, including for multiple Small Areas in an ED."""
+    out = areas.copy()
+    guid = out["ed_guid"].astype("string").str.strip().str.lower()
+    for col in income:
+        out[col] = guid.map(income[col])
+    return out
+
+
+def build_ie1_indices(areas: pd.DataFrame) -> pd.DataFrame:
+    """Equal-weight percentile composites, frozen on all Republic Small Areas."""
+    out = areas.copy()
+    composites = {
+        "environment_score": ("pm25_ugm3", "no2_ugm3", "no_central_heat_share"),
+        "barriers_score": ("renter_share", "persons_per_room", "nearest_stop_m"),
+    }
+    for target, inputs in composites.items():
+        if set(inputs).issubset(out):
+            values = out[list(inputs)].replace([np.inf, -np.inf], np.nan)
+            out[target] = 100 * values.rank(pct=True).mean(axis=1, skipna=False)
+    return out
+
+
+def _verified_air_quality_source(raw: Path) -> tuple[str | None, dict[str, Path]]:
+    from aequitas.ireland.download import verified_ie1_file
+
+    for src_name, prefix in (("eea_interpolated_grid", "eea"), ("epa_geotiff", "epa")):
+        pm = verified_ie1_file(raw / f"{prefix}_pm25_2022.tif")
+        no = verified_ie1_file(raw / f"{prefix}_no2_2022.tif")
+        if pm is not None and no is not None:
+            return src_name, {"pm25": pm, "no2": no}
+    stations = verified_ie1_file(raw / "airquality_ie_2022_stations.csv")
+    if stations is not None:
+        return "airquality_ie_stations", {"stations": stations}
+    return None, {}
+
+
+def load_ie1_areas(areas: pd.DataFrame, raw_dir: Path) -> pd.DataFrame:
+    """Enrich the normal national Small Area frame from validated IE-1 snapshots."""
+    import geopandas as gpd
+
+    from aequitas.ireland.air_quality import (
+        attach_station_zonal_means,
+        read_airquality_stations,
+        zonal_mean_raster,
+    )
+    from aequitas.ireland.crime import (
+        attach_garda_crime,
+        join_station_counts,
+        read_cja11,
+        read_garda_districts,
+    )
+    from aequitas.ireland.download import verified_ie1_file, verified_ie1_or_fallback
+    from aequitas.ireland.process import load_pobal_hp
+    from aequitas.ireland.saps import attach_saps_theme_shares
+
+    raw = raw_dir / "ireland"
+    saps = verified_ie1_or_fallback(raw / "saps_2022_ie1.csv", raw / "saps_2022.csv")
+    out = attach_saps_theme_shares(
+        areas.drop(columns=list(IE1_EXTERNAL_COLUMNS), errors="ignore"), saps
+    )
+
+    if "saps_population" not in out:
+        out["saps_population"] = np.nan
+    out["observed_hp_relative"] = np.nan
+    hp_sa = verified_ie1_file(raw / "pobal_hp_2022_sa.csv")
+    if hp_sa is not None and "sa_pub" in out:
+        out = attach_pobal_sa(out, read_pobal_sa(hp_sa))
+    geo_path = raw / "sa_2022.geojson"
+    if not geo_path.exists() or out.empty:
+        return build_ie1_indices(out)
+
+    income = verified_ie1_file(raw / "gpiia01.csv")
+    cja11 = verified_ie1_file(raw / "cja11.csv")
+    garda = verified_ie1_file(raw / "garda_subdistricts.geojson")
+    aq_source, aq_files = _verified_air_quality_source(raw)
+    pobal = raw / "hp_deprivation_2022.csv"
+    if (
+        hp_sa is None
+        and not pobal.exists()
+        and income is None
+        and (cja11 is None or garda is None)
+        and aq_source is None
+    ):
+        return build_ie1_indices(out)
+
+    has_crime = cja11 is not None and garda is not None and out["saps_population"].notna().any()
+    needs_geometry = has_crime or aq_source is not None
+    boundaries = gpd.read_file(
+        geo_path,
+        columns=["SA_GUID_2022", "SA_PUB2022", "ED_GUID", "ED_ID_STR", "SA_NUTS1"],
+        ignore_geometry=not needs_geometry,
+    ).rename(columns={"SA_GUID_2022": "sa_code", "ED_GUID": "ed_guid"})
+    boundaries = boundaries.loc[boundaries["SA_NUTS1"].eq("IE0")].set_index(
+        "sa_code", verify_integrity=True
+    )
+    out["ed_guid"] = out["sa_code"].map(boundaries["ed_guid"])
+    if hp_sa is not None and "sa_pub" not in out:
+        out["sa_pub"] = out["sa_code"].map(boundaries["SA_PUB2022"])
+        out = attach_pobal_sa(out, read_pobal_sa(hp_sa))
+    elif hp_sa is None and pobal.exists():
+        hp = load_pobal_hp(pobal)
+        if hp["sa_code"].nunique() > 5000:
+            scores = hp.drop_duplicates("sa_code").set_index("sa_code")["hp_relative"]
+            out["observed_hp_relative"] = out["sa_code"].map(scores)
+        elif "ed_code" in hp:
+            codes = out["sa_code"].map(boundaries["ED_ID_STR"]).astype("string").str.zfill(6)
+            scores = hp.drop_duplicates("ed_code").set_index("ed_code")["hp_relative"]
+            out["observed_hp_relative"] = codes.map(scores)
+    if income is not None:
+        out = attach_ed_income(out, read_ed_income(income))
+    boundaries_df = boundaries.reset_index() if needs_geometry else None
+    if has_crime and boundaries_df is not None:
+        districts = join_station_counts(read_garda_districts(garda), read_cja11(cja11))
+        out = attach_garda_crime(out, boundaries_df, districts)
+    if aq_source in {"eea_interpolated_grid", "epa_geotiff"} and boundaries_df is not None:
+        sa_for_aq = boundaries_df.loc[boundaries_df["sa_code"].isin(out["sa_code"])].copy()
+        for pollutant in ("pm25", "no2"):
+            means = zonal_mean_raster(sa_for_aq, aq_files[pollutant])
+            mapped = pd.Series(means.to_numpy(dtype=float), index=sa_for_aq["sa_code"])
+            out[f"{pollutant}_ugm3"] = out["sa_code"].map(mapped)
+        out["air_quality_source"] = aq_source
+        out.attrs["air_quality_source"] = aq_source
+    elif aq_source == "airquality_ie_stations" and boundaries_df is not None:
+        stations = read_airquality_stations(aq_files["stations"])
+        out = attach_station_zonal_means(out, boundaries_df, stations)
+        out["air_quality_source"] = aq_source
+        out.attrs["air_quality_source"] = aq_source
+    return build_ie1_indices(out)
+
+
+IE1_EXTERNAL_COLUMNS = (
+    "ed_guid",
+    "observed_hp_relative",
+    *_INCOME_CODES.values(),
+    "allocated_incidents",
+    "crime_per_1k",
+    "pm25_ugm3",
+    "no2_ugm3",
+    "air_quality_source",
+    "environment_score",
+    "barriers_score",
+)

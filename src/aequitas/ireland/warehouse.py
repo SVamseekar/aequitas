@@ -19,7 +19,8 @@ from aequitas.ireland.constants import (
     IRELAND_EVENING_NOTE,
     URBAN_RURAL_NOTE,
 )
-from aequitas.ireland.saps import attach_saps_theme_shares, default_saps_path
+from aequitas.ireland.demographics import IE1_EXTERNAL_COLUMNS, load_ie1_areas
+from aequitas.ireland.saps import SAPS_OUTPUTS
 from aequitas.ireland.sections import catalogue_counts, precompute_ireland
 
 __all__ = [
@@ -118,6 +119,11 @@ def build_ireland_warehouse(
                 "sfca_score_norm",
                 "area_km2",
                 "nearest_stop_m",
+                "ed_code",
+                "sa_pub",
+                "hp_equity_decile",
+                *SAPS_OUTPUTS,
+                *IE1_EXTERNAL_COLUMNS,
             )
             if c in areas.columns
         ]
@@ -255,14 +261,12 @@ def rewrite_ireland_section_results(dest: Path) -> int:
         extras = _extras_from_section_results(conn)
         areas = conn.execute("SELECT * FROM lsoa_demographics").df()
         root = dest.resolve().parent.parent
-        areas = attach_saps_theme_shares(areas, default_saps_path(root))
-        try:
-            conn.register("_ie_areas_saps", areas)
-            conn.execute("CREATE OR REPLACE TABLE lsoa_demographics AS SELECT * FROM _ie_areas_saps")
-            conn.unregister("_ie_areas_saps")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("Could not persist SAPS theme shares: {}", exc)
+        areas = load_ie1_areas(areas, data_dir(root) / "raw")
         rows = precompute_ireland(areas, extras)
+        conn.execute("BEGIN TRANSACTION")
+        conn.register("_ie_areas_saps", areas)
+        conn.execute("CREATE OR REPLACE TABLE lsoa_demographics AS SELECT * FROM _ie_areas_saps")
+        conn.unregister("_ie_areas_saps")
         conn.execute("DELETE FROM section_results")
         batch: list[tuple[Any, ...]] = []
         for r in rows:
@@ -281,6 +285,7 @@ def rewrite_ireland_section_results(dest: Path) -> int:
                 batch.clear()
         if batch:
             conn.executemany("INSERT INTO section_results VALUES (?, ?, ?, ?, ?, ?)", batch)
+        conn.execute("COMMIT")
         n = len(rows)
         logger.info("Rewrote {} Ireland section rows in {}", n, dest)
         return n

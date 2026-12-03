@@ -9,23 +9,24 @@ import json
 from datetime import datetime, timezone
 from pathlib import Path
 
-from aequitas.analytics.appraisal import load_schemes
-
 import pandas as pd
 from loguru import logger
 
+from aequitas.analytics.appraisal import load_schemes
 from aequitas.core.config import PipelineConfig
 from aequitas.core.gtfs_tables import feed_tables
 from aequitas.core.timing import StageTimer, run_timings
-from aequitas.ireland.constants import IRELAND_EVENING_NOTE
+from aequitas.ireland.constants import IRELAND_EVENING_NOTE, slug_county
+from aequitas.ireland.demographics import load_ie1_areas
 from aequitas.ireland.download import (
     download_cso_sa_geojson,
     download_cso_saps,
+    download_ie1_inputs,
     download_pobal_hp,
     download_tfi_gtfs,
     tfi_gtfs_path,
+    verified_ie1_or_fallback,
 )
-from aequitas.ireland.constants import slug_county
 from aequitas.ireland.process import (
     build_ireland_areas,
     load_pobal_hp,
@@ -139,15 +140,17 @@ def _attach_population(areas: pd.DataFrame, saps_path: Path | None) -> pd.DataFr
     if saps_path is None or not saps_path.exists():
         if "population" not in areas.columns:
             areas = areas.copy()
-            areas["population"] = 120  # typical SA household band midpoint; flagged
-            areas.attrs["pop_note"] = "SAPS missing — placeholder 120 per SA (documented hole)"
+            areas["population"] = float("nan")
+            areas.attrs["pop_note"] = "SAPS missing — population left null"
         return areas
     try:
         sap = pd.read_csv(saps_path, usecols=lambda c: str(c).lower() in {"guid", "sa_guid_2022", "t1_1agett"})
     except Exception as exc:  # noqa: BLE001
         logger.warning("SAPS parse failed: {}", exc)
         areas = areas.copy()
-        areas["population"] = areas.get("population", 120)
+        if "population" not in areas.columns:
+            areas["population"] = float("nan")
+        areas.attrs["pop_note"] = "SAPS unreadable — population left null"
         return areas
     cols = {c.lower(): c for c in sap.columns}
     code = cols.get("guid") or cols.get("sa_guid_2022")
@@ -169,17 +172,19 @@ def _attach_population(areas: pd.DataFrame, saps_path: Path | None) -> pd.DataFr
     if code is None or pop_col is None:
         logger.warning("SAPS columns not recognised: {}", list(sap.columns)[:20])
         areas = areas.copy()
-        areas["population"] = 120
-        areas.attrs["pop_note"] = "SAPS columns unrecognised — placeholder 120 per SA"
+        areas["population"] = float("nan")
+        areas.attrs["pop_note"] = "SAPS columns unrecognised — population left null"
         return areas
     sap = sap[[code, pop_col]].copy()
-    sap.columns = ["sa_code", "population"]
-    sap["sa_code"] = sap["sa_code"].astype(str)
+    sap.columns = ["_sa_key", "population"]
+    sap["_sa_key"] = sap["_sa_key"].astype("string").str.strip().str.lower()
+    sap = sap.loc[sap["_sa_key"].ne("ie0")].drop_duplicates("_sa_key")
     sap["population"] = pd.to_numeric(sap["population"], errors="coerce")
-    merged = areas.merge(sap, on="sa_code", how="left")
+    left = areas.drop(columns=["population"], errors="ignore").copy()
+    left["_sa_key"] = left["sa_code"].astype("string").str.strip().str.lower()
+    merged = left.merge(sap, on="_sa_key", how="left").drop(columns=["_sa_key"])
     hole = merged["population"].isna().mean()
     logger.info("SAPS join missing {:.2%} (GUID ↔ SA_GUID_2022, pop=T1_1AGETT)", hole)
-    merged["population"] = merged["population"].fillna(120)
     return merged
 
 
@@ -266,6 +271,8 @@ def _run_ireland_pack(cfg: PipelineConfig | None = None, *, skip_download: bool 
             logger.warning("Pobal download: {}", exc)
         download_cso_sa_geojson(raw)
         download_cso_saps(raw)
+        if tfi_gtfs_path(raw) is not None:
+            download_ie1_inputs(raw, include_saps=False)
         from aequitas.ireland.download import download_ireland_counties
 
         download_ireland_counties(
@@ -279,14 +286,20 @@ def _run_ireland_pack(cfg: PipelineConfig | None = None, *, skip_download: bool 
     gtfs = tfi_gtfs_path(raw)
     hp_path = raw / "ireland" / "hp_deprivation_2022.csv"
     sa_path = raw / "ireland" / "sa_2022.geojson"
-    saps_path = raw / "ireland" / "saps_2022.csv"
+    saps_path = verified_ie1_or_fallback(
+        raw / "ireland" / "saps_2022_ie1.csv", raw / "ireland" / "saps_2022.csv"
+    )
 
     if gtfs is None:
         raise FileNotFoundError("TFI GTFS missing — run download or place data/raw/tfi/GTFS_All.zip")
 
     with feed_tables(gtfs):
         with StageTimer(_C, "load_gtfs") as t:
-            stops = load_tfi_stops(gtfs)
+            county_boundaries = raw / "ireland" / "counties_2019.geojson"
+            stops = (
+                load_tfi_stops(gtfs, county_boundaries=county_boundaries)
+                if county_boundaries.is_file() else load_tfi_stops(gtfs)
+            )
             t.rows_out = len(stops)
         # Full TFI stop_times (not a row cap).
         logger.info("Reading TFI stop_times (evening / Sunday)…")
@@ -374,6 +387,7 @@ def _run_ireland_pack(cfg: PipelineConfig | None = None, *, skip_download: bool 
 
     with StageTimer(_C, "build_areas", rows_in=len(areas)) as t:
         built = build_ireland_areas(areas=areas, stops=stops, stop_times=stop_times)
+        built = load_ie1_areas(built, raw)
         t.rows_out = len(built)
     with StageTimer(_C, "write_processed", rows_in=len(built)):
         write_processed(built, processed)
