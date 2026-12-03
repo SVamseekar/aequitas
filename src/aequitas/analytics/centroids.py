@@ -179,7 +179,11 @@ def filter_centroids_for_studio(
 
     d = demo.copy()
     code_col = next(
-        (c for c in ("lsoa_cd", "lsoa_code", "lsoa21cd", "lsoa", "sa_code") if c in d.columns),
+        (
+            c
+            for c in ("lsoa_cd", "lsoa_code", "lsoa21cd", "lsoa", "sa_code", "buurt_code", "iris_code")
+            if c in d.columns
+        ),
         None,
     )
     if code_col is None:
@@ -192,10 +196,14 @@ def filter_centroids_for_studio(
     d["area"] = d[code_col].astype(str)
     d["name"] = d[name_col].astype(str) if name_col else d["area"]
     d["pop"] = pd.to_numeric(d[pop_col], errors="coerce").fillna(0)
-    if "imd_decile" in d.columns:
-        d["imd_decile"] = pd.to_numeric(d["imd_decile"], errors="coerce").fillna(0).astype(int)
+    dec_col = next(
+        (c for c in ("imd_decile", "ses_decile", "hp_decile", "fedi_decile") if c in d.columns),
+        None,
+    )
+    if dec_col is not None:
+        d["imd_decile"] = pd.to_numeric(d[dec_col], errors="coerce").astype("Int64")
     else:
-        d["imd_decile"] = 0
+        d["imd_decile"] = pd.Series(pd.NA, index=d.index, dtype="Int64")
 
     label = region_label(region)
     if label and "region" in d.columns:

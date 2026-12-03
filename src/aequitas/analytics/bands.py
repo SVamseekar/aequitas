@@ -368,6 +368,17 @@ def write_access_bands(cfg, reach_df: pd.DataFrame | None = None) -> Path | None
     return out
 
 
+def _decile_series(df: pd.DataFrame) -> pd.Series:
+    """Return nullable Int64 deprivation decile series without coercing nulls to 0."""
+    dec_col = next(
+        (c for c in ("imd_decile", "ses_decile", "hp_decile", "fedi_decile") if c in df.columns),
+        None,
+    )
+    if dec_col is None:
+        return pd.Series(pd.NA, index=df.index, dtype="Int64")
+    return pd.to_numeric(df[dec_col], errors="coerce").astype("Int64")
+
+
 def filter_bands(
     df: pd.DataFrame,
     *,
@@ -440,8 +451,8 @@ def summarise_bands(
     pct_worst = (100.0 * people_worst / people_total) if people_total else None
 
     by = (
-        work.assign(_pop=pop, _dec=pd.to_numeric(work.get("imd_decile", 0), errors="coerce").fillna(0).astype(int))
-        .groupby(["band", "_dec"], dropna=False)
+        work.assign(_pop=pop, _dec=_decile_series(work))
+        .groupby(["band", "_dec"], dropna=True)
         .agg(people=("_pop", "sum"), n_areas=("lsoa", "nunique"))
         .reset_index()
         .rename(columns={"_dec": "imd_decile"})
@@ -586,7 +597,7 @@ def _band_map(work: pd.DataFrame, region: str) -> dict[str, Any]:
         weighted = known.groupby("band")["_pop"].sum()
         band = int(weighted.idxmax())
         why = str(g.loc[g["band"] == band, "why"].mode().iloc[0]) if (g["band"] == band).any() else ""
-        dec = pd.to_numeric(g.get("imd_decile", 0), errors="coerce")
+        dec = _decile_series(g)
         name = str(g[name_col].iloc[0]) if name_col in g.columns else code
         if national:
             hover = (

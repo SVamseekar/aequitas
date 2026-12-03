@@ -222,3 +222,29 @@ def test_country_band_writers_preserve_unknown(tmp_path, country, stem, decile):
     bands = pd.read_parquet(write(SimpleNamespace(processed_dir=tmp_path)))
     assert bands["band"].tolist() == [0, 3]
     assert "Unknown" in bands["band_reason"].iloc[0]
+
+
+def test_summarise_bands_omits_null_decile_from_grouping():
+    df = pd.DataFrame(
+        {
+            "lsoa": ["BU001", "BU002", "BU003"],
+            "band": [2, 2, 5],
+            "scheme": ["service", "service", "service"],
+            "why": ["isolated", "isolated", "good"],
+            "population": [400, 300, 500],
+            "imd_decile": pd.array([pd.NA, 3, pd.NA], dtype="Int64"),
+            "region_code": ["E12000005", "E12000005", "E12000005"],
+            "region": ["West Midlands", "West Midlands", "West Midlands"],
+            "urban_rural_norm": ["urban", "urban", "urban"],
+            "stop_count": [1, 1, 2],
+        }
+    )
+    payload = summarise_bands(df, region="all", urban_rural="all")
+    assert payload["people"] == 1200
+    assert payload["n_areas"] == 3
+    assert payload["people_by_band_decile"] == [
+        {"band": 2, "imd_decile": 3, "people": 300, "n_areas": 1}
+    ]
+    assert all(r["imd_decile"] != 0 for r in payload["people_by_band_decile"])
+    totals = {r["band"]: r["people"] for r in payload["band_totals"]}
+    assert totals == {2: 700, 5: 500}

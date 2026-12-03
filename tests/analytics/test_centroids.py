@@ -46,3 +46,32 @@ def test_write_and_join_tiny_fixture(tmp_path: Path) -> None:
     assert len(rural) == 1
     assert rural.iloc[0]["area"] == "E01000011"
     assert "2021" in CENTROID_VINTAGE
+
+
+def test_filter_centroids_preserves_null_decile_as_na() -> None:
+    pts = pd.DataFrame(
+        [
+            {"lsoa_code": "E01000001", "lat": 52.35, "lon": -2.45},
+            {"lsoa_code": "BU03630001", "lat": 52.37, "lon": 4.90},
+            {"lsoa_code": "267001001", "lat": 53.34, "lon": -6.26},
+            {"lsoa_code": "750560101", "lat": 48.85, "lon": 2.35},
+        ]
+    )
+    en = pd.DataFrame(
+        [{"lsoa_cd": "E01000001", "lsoa_nm": "A", "population": 100, "imd_decile": None}]
+    )
+    nl = pd.DataFrame(
+        [{"buurt_code": "BU03630001", "name": "B", "population": 200, "ses_decile": pd.NA}]
+    )
+    ie = pd.DataFrame(
+        [{"sa_code": "267001001", "name": "C", "population": 150, "hp_decile": float("nan")}]
+    )
+    fr_no_col = pd.DataFrame(
+        [{"iris_code": "750560101", "name": "D", "population": 300}]
+    )
+    for demo in (en, nl, ie, fr_no_col):
+        out = filter_centroids_for_studio(demo, pts, region="all", urban_rural="all")
+        assert len(out) == 1
+        assert str(out["imd_decile"].dtype) == "Int64"
+        assert pd.isna(out["imd_decile"].iloc[0])
+        assert not (out["imd_decile"] == 0).any()
