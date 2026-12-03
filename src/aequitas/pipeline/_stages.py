@@ -15,6 +15,7 @@ from loguru import logger
 
 from aequitas.core.config import PipelineConfig
 from aequitas.core.datastore import data_dir
+from aequitas.core.gtfs_tables import feed_tables
 
 
 @dataclass
@@ -119,6 +120,11 @@ def run_processing(cfg: PipelineConfig | None = None) -> StageReport:
     if cfg is None:
         cfg = PipelineConfig()
 
+    with feed_tables(cfg.raw_dir / "bods" / "bods_gtfs_all.zip"):
+        return _run_processing(cfg)
+
+
+def _run_processing(cfg: PipelineConfig) -> StageReport:
     cfg.processed_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
     logger.info("Stage 2: Processing — spatial joins, geometry, service quality")

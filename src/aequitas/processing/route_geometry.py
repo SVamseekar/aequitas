@@ -7,7 +7,6 @@ Cross-LA analysis: spatial join BODS stops → LSOA boundaries, extract LA name
 from LSOA21NM (format: "<LA Name> NNN<letter>"), count unique LAs per route.
 """
 
-import re
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -17,6 +16,7 @@ import pandas as pd
 from loguru import logger
 
 from aequitas.core.config import PipelineConfig
+from aequitas.core.gtfs_tables import feed_tables
 from aequitas.ingestion.bods import load_bods_routes, load_bods_trips
 
 
@@ -37,18 +37,18 @@ def _compute_shape_lengths(zip_path: Path, chunk_size: int = 500_000) -> pd.Data
     logger.info("Streaming shapes.txt to compute Haversine lengths")
     shape_lengths: dict[str, float] = {}
 
-    with ZipFile(zip_path) as zf:
-        with zf.open("shapes.txt") as f:
-            reader = pd.read_csv(
-                f,
-                usecols=["shape_id", "shape_pt_lat", "shape_pt_lon", "shape_pt_sequence"],
-                chunksize=chunk_size,
-                dtype={"shape_id": str},
-            )
+    with ZipFile(zip_path) as zf, feed_tables(zf) as store:
+        with store.csv_rows(zf, "shapes.txt"):
+            reader = store.db.execute("""
+                SELECT shape_id, shape_pt_lat, shape_pt_lon, shape_pt_sequence FROM csv_rows
+            """).to_arrow_reader(chunk_size)
             chunk_num = 0
             # Accumulate points per shape across chunks
             shape_points: dict[str, list[tuple[float, float]]] = {}
-            for chunk in reader:
+            for batch in reader:
+                chunk = batch.to_pandas()
+                for col in ("shape_pt_lat", "shape_pt_lon", "shape_pt_sequence"):
+                    chunk[col] = pd.to_numeric(chunk[col], errors="coerce")
                 chunk_num += 1
                 if chunk_num % 10 == 0:
                     logger.info("  shapes.txt chunk {}, processed {} shapes so far", chunk_num, len(shape_points))
@@ -115,30 +115,18 @@ def compute_route_geometries(cfg: PipelineConfig) -> pd.DataFrame:
 
     # Stop count per route from stop sequences
     logger.info("Computing stop counts per route from stop_times.txt")
-    route_stops: dict[str, set[str]] = {}
-    with ZipFile(zip_path) as zf:
-        with zf.open("stop_times.txt") as f:
-            reader = pd.read_csv(
-                f,
-                usecols=["trip_id", "stop_id"],
-                chunksize=cfg.stop_times_chunk_size,
-                dtype=str,
-            )
-            # trips → route_id mapping
-            trip_to_route = trips.set_index("trip_id")["route_id"].to_dict()
-            for chunk in reader:
-                for trip_id, grp in chunk.groupby("trip_id"):
-                    route_id = trip_to_route.get(trip_id)
-                    if route_id is None:
-                        continue
-                    if route_id not in route_stops:
-                        route_stops[route_id] = set()
-                    route_stops[route_id].update(grp["stop_id"].values)
-
-    stop_count_df = pd.DataFrame({
-        "route_id": list(route_stops.keys()),
-        "stop_count": [len(v) for v in route_stops.values()],
-    })
+    with ZipFile(zip_path) as zf, feed_tables(zf) as store:
+        store.stop_times(zf, "stop_times.txt")
+        trip_routes = trips[["trip_id", "route_id"]].drop_duplicates("trip_id", keep="last")
+        store.db.register("trip_routes", trip_routes)
+        try:
+            route_stops_df = store.db.execute("""
+                SELECT DISTINCT t.route_id, s.stop_id FROM stop_times s
+                JOIN trip_routes t ON s.trip_id = CAST(t.trip_id AS VARCHAR)
+            """).fetchdf()
+        finally:
+            store.db.unregister("trip_routes")
+    stop_count_df = route_stops_df.groupby("route_id").size().reset_index(name="stop_count")
 
     # Cross-LA analysis: spatial join BODS stops → LSOA boundaries → LA name
     # Methodology matches Phase 0 notebook 04a exactly.
@@ -176,13 +164,6 @@ def compute_route_geometries(cfg: PipelineConfig) -> pd.DataFrame:
     # Build stop → LA lookup
     stop_to_la = stops_with_la.dropna(subset=["la_name"]).drop_duplicates()
 
-    # Flatten route_stops to DataFrame for merge
-    route_stop_rows = [
-        {"route_id": r, "stop_id": s}
-        for r, stops_set in route_stops.items()
-        for s in stops_set
-    ]
-    route_stops_df = pd.DataFrame(route_stop_rows)
     route_stops_la = route_stops_df.merge(stop_to_la, on="stop_id", how="left")
 
     route_la_counts = (

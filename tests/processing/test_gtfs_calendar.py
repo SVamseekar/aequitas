@@ -438,3 +438,43 @@ def test_france_national_date_maximises_feeds_then_trips_and_persists_fallbacks(
         "a.zip": "2026-01-08", "b.zip": "2026-01-07", "c.zip": "2026-01-08",
     }
     assert saved["gtfs_reference_date_reasons"]["b.zip"]["weekday"] == "national_date_inactive"
+
+
+def test_nl_pack_shares_large_members_across_both_modes(tmp_path, monkeypatch):
+    from collections import Counter
+
+    from aequitas.netherlands import pipeline
+
+    monkeypatch.setenv("AEQUITAS_DATA_DIR", str(tmp_path))
+    feed = tmp_path / "test.zip"
+    write_feed(feed, {
+        "routes": "route_id,route_type,agency_id\nb,3,a\nr,2,a\n",
+        "agency": "agency_id,agency_name\na,Agency\n",
+        "stops": "stop_id,stop_lat,stop_lon\ns,52,5\nt,52,5\n",
+        "trips": "trip_id,route_id,service_id,shape_id\n01,b,w,x\n1,r,w,x\n",
+        "stop_times": "trip_id,stop_id,departure_time\n01,s,18:59:59\n1,t,19:00:00\n",
+        "shapes": "shape_id,shape_dist_traveled\nx,500\n",
+        "calendar_dates": "service_id,date,exception_type\nw,20260106,1\n",
+    })
+    areas = pd.DataFrame({
+        "buurt_code": ["BU1"], "lat": [52.0], "lon": [5.0], "population": [100],
+        "region": ["utrecht"], "stedelijkheid": [1],
+    })
+    monkeypatch.setattr(pipeline, "ovapi_gtfs_path", lambda raw: feed)
+    monkeypatch.setattr(pipeline, "_load_buurt_geometry", lambda path: areas)
+    opens = Counter()
+    original_open = ZipFile.open
+
+    def counted(zf, member, *args, **kwargs):
+        if zf.filename == str(feed):
+            opens[member] += 1
+        return original_open(zf, member, *args, **kwargs)
+
+    monkeypatch.setattr(ZipFile, "open", counted)
+    with pytest.raises(RuntimeError, match="not census-scale"):
+        pipeline.run_netherlands_pack(skip_download=True)
+    for name in ("trips", "stop_times", "shapes", "calendar_dates"):
+        assert opens[name + ".txt"] == 1
+    for mode, trips in (("bus", 1), ("all", 2)):
+        output = tmp_path / "processed" / "netherlands" / f"buurt_table_{mode}.parquet"
+        assert pd.read_parquet(output).weekday_trips.tolist() == [trips]

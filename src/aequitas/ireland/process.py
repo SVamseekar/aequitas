@@ -18,6 +18,7 @@ from aequitas.core.gtfs_calendar import (
     reference_provenance,
     unavailable_day_types,
 )
+from aequitas.core.gtfs_tables import feed_tables
 from aequitas.ireland.constants import (
     COUNTY_NAME_BY_SLUG,
     EVENING_START_MIN,
@@ -77,18 +78,11 @@ def load_tfi_stops(gtfs_zip: Path) -> pd.DataFrame:
 
 
 def load_tfi_stop_times_sample(gtfs_zip: Path, *, max_rows: int | None = None) -> pd.DataFrame:
-    """Per-stop weekday / evening / Sunday departure counts from TFI stop_times.
-
-    Aggregates in chunks so the 300+ MB stop_times.txt is never fully in RAM.
-    """
-    with ZipFile(gtfs_zip) as zf:
+    """Per-stop weekday, evening and Sunday departure counts from TFI stop_times."""
+    with ZipFile(gtfs_zip) as zf, feed_tables(zf) as store:
         names = {Path(n).name.lower(): n for n in zf.namelist()}
-        trips = pd.read_csv(
-            BytesIO(zf.read(names["trips.txt"])),
-            dtype=str,
-            keep_default_na=False,
-            usecols=["trip_id", "service_id"],
-        )
+        store.text_table(zf, names["trips.txt"])
+        trips = store.db.execute("SELECT trip_id, service_id FROM trips").fetchdf().fillna("")
         flags = load_trip_flags(zf, trips, country="ireland")
         return count_stop_service(
             zf, names["stop_times.txt"], flags, evening_start=EVENING_START_MIN, max_rows=max_rows,

@@ -1,6 +1,5 @@
 """Resolve GTFS service dates and retain the dates used for trip counting."""
 
-from collections import Counter
 from collections.abc import Iterable, Iterator, Mapping
 from contextlib import contextmanager
 from dataclasses import dataclass
@@ -18,6 +17,9 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 from loguru import logger
 from pandas.tseries.offsets import Easter
+
+from aequitas.core.gtfs_tables import CLOCK_PATTERN, feed_tables
+
 
 REFERENCE_DATES = "gtfs_reference_dates"
 REFERENCE_DATE_REASONS = "gtfs_reference_date_reasons"
@@ -131,8 +133,8 @@ def _read_calendars(zf: ZipFile) -> tuple[pd.DataFrame, pd.DataFrame]:
 
     def read(name: str, columns: list[str]) -> pd.DataFrame:
         if name in names:
-            with zf.open(names[name]) as fh:
-                frame = pd.read_csv(fh, dtype=str, keep_default_na=False, usecols=columns)
+            with feed_tables(zf) as store:
+                frame = store.text_table(zf, names[name]).select(*columns).df().fillna("")
         else:
             frame = pd.DataFrame(columns=columns)
         return frame
@@ -221,11 +223,8 @@ class FrequencyWindow:
         return (self.end - self.start + self.headway - 1) // self.headway
 
 
-_CLOCK_PATTERN = r"^\s*(\d+):([0-5]\d):([0-5]\d)\s*$"
-
-
 def _gtfs_seconds(times: pd.Series) -> pd.Series:
-    parts = times.str.extract(_CLOCK_PATTERN).astype(float)
+    parts = times.str.extract(CLOCK_PATTERN).astype(float)
     return parts[0] * 3600 + parts[1] * 60 + parts[2]
 
 
@@ -234,11 +233,10 @@ def read_frequencies(zf: ZipFile) -> dict[str, list[FrequencyWindow]]:
     name = next((n for n in zf.namelist() if Path(n).name.lower() == "frequencies.txt"), None)
     if name is None:
         return {}
-    with zf.open(name) as fh:
-        rows = pd.read_csv(
-            fh, dtype=str, keep_default_na=False,
-            usecols=["trip_id", "start_time", "end_time", "headway_secs"],
-        )
+    with feed_tables(zf) as store:
+        rows = store.text_table(zf, name).select(
+            "trip_id", "start_time", "end_time", "headway_secs",
+        ).df().fillna("")
     rows["start"] = _gtfs_seconds(rows["start_time"])
     rows["end"] = _gtfs_seconds(rows["end_time"])
     rows["headway"] = pd.to_numeric(rows["headway_secs"], errors="coerce")
@@ -412,9 +410,6 @@ def departure_minutes(times: pd.Series) -> pd.Series:
     return pd.to_numeric(parts[0], errors="coerce") * 60 + pd.to_numeric(parts[1], errors="coerce")
 
 
-_STOP_TIME_COLUMNS = {"trip_id", "stop_id", "stop_sequence", "departure_time"}
-_DUCKDB_MEMORY_LIMIT = "4GB"
-
 # One placement rule for every path (scheduled trips, frequency templates,
 # stop_departure_chunks, England service quality). Per trip, rows are ordered
 # by stop_sequence (file order breaks ties) and each untimed stop that lies
@@ -422,16 +417,13 @@ _DUCKDB_MEMORY_LIMIT = "4GB"
 # stops outside those bounds are dropped. Frequency templates shift each
 # visit relative to the first timed stop for each window departure. Both paths
 # retain fractional seconds until flooring the final departure to minutes.
-_STOP_VISITS_VIEW_SQL = f"""
-CREATE VIEW stop_visits AS
+_STOP_VISITS_VIEW_SQL = """
+CREATE OR REPLACE TEMP VIEW stop_visits AS
 WITH timed AS (
     SELECT trip_id, stop_id,
            row_number() OVER (PARTITION BY trip_id ORDER BY seq NULLS LAST, row_id) AS pos,
-           TRY_CAST(regexp_extract(departure_time, '{_CLOCK_PATTERN}', 1) AS BIGINT) * 3600
-           + TRY_CAST(regexp_extract(departure_time, '{_CLOCK_PATTERN}', 2) AS BIGINT) * 60
-           + TRY_CAST(regexp_extract(departure_time, '{_CLOCK_PATTERN}', 3) AS BIGINT)
-           AS sec
-    FROM stop_times
+           sec
+    FROM selected_times
 ), bounded AS (
     SELECT trip_id, stop_id, pos, sec,
            last_value(sec IGNORE NULLS) OVER earlier AS prev_sec,
@@ -466,51 +458,13 @@ FROM repeated
 """
 
 
-def _load_stop_times(
-    con: duckdb.DuckDBPyConnection,
-    zf: ZipFile,
-    name: str,
-    trip_ids: pd.Index,
-    chunk_size: int,
-    max_rows: int | None,
-) -> None:
-    """Copy the given trips' stop rows into DuckDB, tagged with their file order."""
-    con.execute(
-        "CREATE TABLE stop_times (row_id BIGINT, trip_id VARCHAR, stop_id VARCHAR, "
-        "seq DOUBLE, departure_time VARCHAR)"
-    )
-    offset = 0
-    with zf.open(name) as fh:
-        for chunk in pd.read_csv(
-            fh, dtype=str, keep_default_na=False, chunksize=chunk_size,
-            usecols=lambda col: col in _STOP_TIME_COLUMNS,
-        ):
-            if max_rows is not None:
-                chunk = chunk.iloc[: max(max_rows - offset, 0)]
-                if chunk.empty:
-                    break
-            for column in _STOP_TIME_COLUMNS - set(chunk.columns):
-                chunk[column] = ""
-            chunk["row_id"] = np.arange(offset, offset + len(chunk))
-            offset += len(chunk)
-            chunk["seq"] = pd.to_numeric(chunk.pop("stop_sequence"), errors="coerce")
-            chunk = chunk.loc[
-                chunk["trip_id"].isin(trip_ids),
-                ["row_id", "trip_id", "stop_id", "seq", "departure_time"],
-            ]
-            if not chunk.empty:
-                con.register("stop_time_chunk", chunk)
-                con.execute("INSERT INTO stop_times SELECT * FROM stop_time_chunk")
-                con.unregister("stop_time_chunk")
-
-
 def _load_windows(
     con: duckdb.DuckDBPyConnection,
     frequencies: Mapping[str, list[FrequencyWindow]],
     template_trips: Iterable[str],
 ) -> None:
     con.execute(
-        "CREATE TABLE windows (trip_id VARCHAR, start BIGINT, headway BIGINT, departures BIGINT)"
+        "CREATE OR REPLACE TEMP TABLE windows (trip_id VARCHAR, start BIGINT, headway BIGINT, departures BIGINT)"
     )
     records = [
         (trip, window.start, window.headway, window.departures)
@@ -541,18 +495,33 @@ def stop_visit_store(
     the single rule above. Row order and ``chunk_size`` never change the
     result; memory is bounded by the DuckDB limit, the rest spills to disk.
     """
-    with TemporaryDirectory(prefix="aequitas_stop_times_") as scratch:
-        con = duckdb.connect(str(Path(scratch) / "stop_times.duckdb"))
+    with feed_tables(zf) as store:
+        store.stop_times(zf, stop_times_name)
+        con = store.db
+        selected = pd.DataFrame({"trip_id": trip_ids.astype(str)})
+        con.register("selected_trip_ids", selected)
         try:
-            con.execute(f"SET memory_limit = '{_DUCKDB_MEMORY_LIMIT}'")
-            con.execute(f"SET temp_directory = '{Path(scratch) / 'spill'}'")
-            con.execute("SET preserve_insertion_order = false")
-            _load_stop_times(con, zf, stop_times_name, trip_ids, chunk_size, max_rows)
-            _load_windows(con, frequencies, template_trips)
-            con.execute(_STOP_VISITS_VIEW_SQL)
+            limit = "" if max_rows is None else f"WHERE row_id < {int(max_rows)}"
+            con.execute(f"""
+                CREATE OR REPLACE TEMP VIEW selected_times AS
+                SELECT s.* FROM stop_times s SEMI JOIN selected_trip_ids USING (trip_id)
+                {limit}
+            """)
+            templates = list(template_trips)
+            # With complete clocks and no templates, every visit is already placed.
+            if not templates and not con.execute(
+                "SELECT EXISTS (SELECT 1 FROM selected_times WHERE sec IS NULL)"
+            ).fetchone()[0]:
+                con.execute("""
+                    CREATE OR REPLACE TEMP VIEW stop_visits AS
+                    SELECT trip_id, stop_id, sec // 60 AS dep_min FROM selected_times
+                """)
+            else:
+                _load_windows(con, frequencies, templates)
+                con.execute(_STOP_VISITS_VIEW_SQL)
             yield con
         finally:
-            con.close()
+            con.unregister("selected_trip_ids")
 
 
 def stop_departure_chunks(
@@ -596,16 +565,24 @@ def count_stop_service(
     stay 0 (legacy); with ``unavailable_as_null`` they become all-NULL Int64 so
     "no reference date" is distinct from "nothing runs on the reference date".
     """
-    totals: dict[str, Counter[str]] = {col: Counter() for col in ("weekday", "evening", "sunday")}
-    for chunk in stop_departure_chunks(
-        zf, stop_times_name, flags[["weekday", "sunday"]], read_frequencies(zf),
+    frequencies = read_frequencies(zf)
+    dated = flags[["weekday", "sunday"]]
+    templates = dated.index[dated.any(axis=1)].intersection(pd.Index(list(frequencies)))
+    with stop_visit_store(
+        zf, stop_times_name, dated.index, frequencies, templates,
         chunk_size=400_000, max_rows=max_rows,
-    ):
-        chunk["evening"] = chunk["weekday"] & chunk["dep_min"].ge(evening_start)
-        grouped = chunk.groupby("stop_id", sort=False)[list(totals)].sum()
-        for col, total in totals.items():
-            total.update(grouped[col].to_dict())
-    result = pd.DataFrame(totals, dtype="int64").rename_axis("stop_id").reset_index()
+    ) as con:
+        con.register("day_flags", dated.rename_axis("trip_id").reset_index())
+        try:
+            result = con.execute("""
+                SELECT stop_id, count(*) FILTER (WHERE weekday) AS weekday,
+                       count(*) FILTER (WHERE weekday AND dep_min >= ?) AS evening,
+                       count(*) FILTER (WHERE sunday) AS sunday
+                FROM stop_visits JOIN day_flags USING (trip_id)
+                GROUP BY stop_id
+            """, [evening_start]).fetchdf()
+        finally:
+            con.unregister("day_flags")
     result.attrs.update(flags.attrs)
     if unavailable_as_null:
         missing = unavailable_day_types(result)

@@ -25,6 +25,7 @@ from aequitas.core.gtfs_calendar import (
     unavailable_day_types,
     write_cached_counts,
 )
+from aequitas.core.gtfs_tables import feed_tables
 from aequitas.ingestion.boundaries import load_lsoa_boundaries
 
 # Time band thresholds (minutes from midnight) — matches Phase 0 notebook 04b exactly
@@ -109,12 +110,10 @@ def _stream_stop_times(
     stop_day_departures: dict[tuple[str, str], Counter[int]] = {}
     logger.info("Streaming stop_times.txt for headway computation")
 
-    with ZipFile(zip_path) as zf:
+    with ZipFile(zip_path) as zf, feed_tables(zf) as store:
         if trips_df is None:
-            with zf.open("trips.txt") as fh:
-                trips_df = pd.read_csv(
-                    fh, dtype=str, keep_default_na=False, usecols=["trip_id", "service_id"],
-                )
+            store.text_table(zf, "trips.txt")
+            trips_df = store.db.execute("SELECT trip_id, service_id FROM trips").fetchdf().fillna("")
         frequencies = read_frequencies(zf)
         flags = load_trip_flags(
             zf, trips_df, country="england", reference_dates=reference_dates,
@@ -127,7 +126,7 @@ def _stream_stop_times(
             zf, "stop_times.txt", active.index, frequencies, templates, chunk_size=chunk_size,
         ) as con:
             con.register("flag_rows", active.rename_axis("trip_id").reset_index())
-            con.execute("CREATE TABLE flags AS SELECT * FROM flag_rows")
+            con.execute("CREATE OR REPLACE TEMP TABLE flags AS SELECT * FROM flag_rows")
             day_sums = ", ".join(
                 f'sum(CAST(f."{day}" AS INTEGER)) AS "{day}"' for day in day_types
             )

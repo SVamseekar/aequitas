@@ -73,7 +73,10 @@ def _csv_view(db: duckdb.DuckDBPyConnection, folder: Path, member: str, alias: s
             )
         # Bind the file path directly. Each view must keep its own CSV reference.
         query = relation.project(columns).sql_query()
-        db.execute(f"CREATE OR REPLACE TEMP VIEW {alias} AS {query}")
+        # Both count queries consume stop_times. Keep this independent reader's
+        # projection in DuckDB so the second query need not parse the CSV again.
+        kind = "TABLE" if member == "stop_times" else "VIEW"
+        db.execute(f"CREATE OR REPLACE TEMP {kind} {alias} AS {query}")
     elif member in OPTIONAL_MEMBERS or member == "routes":
         columns = ", ".join(
             f"NULL::VARCHAR AS {name.strip()}" for name in CSV_COLUMNS[member].split(",")

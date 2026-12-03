@@ -10,6 +10,8 @@ from zipfile import ZipFile
 import pandas as pd
 from loguru import logger
 
+from aequitas.core.gtfs_tables import feed_tables
+
 
 def _read_from_zip(zip_path: Path, filename: str, **kwargs: object) -> pd.DataFrame:
     """Read a CSV file from inside a zip archive."""
@@ -36,7 +38,15 @@ def load_bods_trips(zip_path: Path) -> pd.DataFrame:
     Ground truth: 1,752,443 trips.
     """
     logger.info("Loading BODS trips from {}", zip_path)
-    df = _read_from_zip(zip_path, "trips.txt", low_memory=False)
+    with ZipFile(zip_path) as zf, feed_tables(zf) as store:
+        store.text_table(zf, "trips.txt")
+        df = store.db.table("trips").df()
+    # Infer numeric columns as pandas did, but keep join identifiers as written.
+    for col in df.columns.difference(["trip_id", "shape_id"]):
+        try:
+            df[col] = pd.to_numeric(df[col])
+        except ValueError:
+            pass
     logger.info("BODS trips loaded: {}", len(df))
     return df
 

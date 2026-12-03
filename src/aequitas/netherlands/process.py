@@ -21,6 +21,7 @@ from aequitas.core.gtfs_calendar import (
     unavailable_day_types,
     write_cached_counts,
 )
+from aequitas.core.gtfs_tables import feed_tables
 from aequitas.netherlands.constants import (
     ALL_PT_ROUTE_TYPES,
     BUS_ROUTE_TYPES,
@@ -71,33 +72,21 @@ def _route_types(gtfs_zip: Path) -> pd.DataFrame:
 
 def load_ovapi_stops(gtfs_zip: Path, *, mode: str = "bus") -> pd.DataFrame:
     """Stops used by `mode` (`bus` or `all`) inside the Netherlands bbox."""
-    with ZipFile(gtfs_zip) as zf:
+    routes = _route_types(gtfs_zip)
+    allowed = BUS_ROUTE_TYPES if mode == "bus" else ALL_PT_ROUTE_TYPES
+    keep_routes = routes.loc[routes["route_type"].isin(allowed), "route_id"].tolist()
+    with ZipFile(gtfs_zip) as zf, feed_tables(zf) as store:
         names = {Path(n).name.lower(): n for n in zf.namelist()}
         stops = pd.read_csv(BytesIO(zf.read(names["stops.txt"])))
-        trips = pd.read_csv(
-            BytesIO(zf.read(names["trips.txt"])),
-            dtype=str,
-            usecols=lambda c: c in {"trip_id", "route_id"},
-        )
-        routes = pd.read_csv(BytesIO(zf.read(names["routes.txt"])), dtype=str)
-    need = {"stop_id", "stop_lat", "stop_lon"}
-    missing = need - set(stops.columns)
-    if missing:
-        raise ValueError(f"OVapi stops.txt missing {missing}")
-    allowed = BUS_ROUTE_TYPES if mode == "bus" else ALL_PT_ROUTE_TYPES
-    routes["route_type"] = pd.to_numeric(routes.get("route_type"), errors="coerce")
-    keep_routes = set(routes.loc[routes["route_type"].isin(allowed), "route_id"].astype(str))
-    trip_ids = set(trips.loc[trips["route_id"].astype(str).isin(keep_routes), "trip_id"].astype(str))
-    # stop_times can be huge — stream just stop_id + trip_id
-    used: set[str] = set()
-    with ZipFile(gtfs_zip) as zf:
-        names = {Path(n).name.lower(): n for n in zf.namelist()}
-        with zf.open(names["stop_times.txt"]) as fh:
-            for chunk in pd.read_csv(
-                fh, dtype=str, usecols=lambda c: c in {"trip_id", "stop_id"}, chunksize=500_000
-            ):
-                hit = chunk["trip_id"].astype(str).isin(trip_ids)
-                used.update(chunk.loc[hit, "stop_id"].astype(str))
+        need = {"stop_id", "stop_lat", "stop_lon"}
+        if missing := need - set(stops.columns):
+            raise ValueError(f"OVapi stops.txt missing {missing}")
+        store.text_table(zf, names["trips.txt"])
+        store.stop_times(zf, names["stop_times.txt"])
+        used = store.db.execute("""
+            SELECT DISTINCT stop_id FROM stop_times
+            SEMI JOIN (SELECT trip_id FROM trips WHERE route_id IN (SELECT unnest(?))) USING (trip_id)
+        """, [keep_routes]).fetchnumpy()["stop_id"]
     stops["stop_id"] = stops["stop_id"].astype(str)
     stops = stops[stops["stop_id"].isin(used)]
     return clip_nl_stops(stops)
@@ -110,14 +99,10 @@ def load_ovapi_stop_times(gtfs_zip: Path, *, mode: str = "bus") -> pd.DataFrame:
     if cached is not None:
         logger.info("Using cached OVapi stop service {}", cache.name)
         return cached
-    with ZipFile(gtfs_zip) as zf:
+    with ZipFile(gtfs_zip) as zf, feed_tables(zf) as store:
         names = {Path(n).name.lower(): n for n in zf.namelist()}
-        trips = pd.read_csv(
-            BytesIO(zf.read(names["trips.txt"])),
-            dtype=str,
-            keep_default_na=False,
-            usecols=["trip_id", "service_id", "route_id"],
-        )
+        store.text_table(zf, names["trips.txt"])
+        trips = store.db.execute("SELECT trip_id, service_id, route_id FROM trips").fetchdf().fillna("")
         routes = pd.read_csv(BytesIO(zf.read(names["routes.txt"])), dtype=str)
         allowed = BUS_ROUTE_TYPES if mode == "bus" else ALL_PT_ROUTE_TYPES
         routes["route_type"] = pd.to_numeric(routes["route_type"], errors="coerce")

@@ -15,6 +15,7 @@ import pandas as pd
 from loguru import logger
 
 from aequitas.core.config import PipelineConfig
+from aequitas.core.gtfs_tables import feed_tables
 from aequitas.core.timing import StageTimer, run_timings
 from aequitas.ireland.constants import IRELAND_EVENING_NOTE
 from aequitas.ireland.download import (
@@ -283,22 +284,23 @@ def _run_ireland_pack(cfg: PipelineConfig | None = None, *, skip_download: bool 
     if gtfs is None:
         raise FileNotFoundError("TFI GTFS missing — run download or place data/raw/tfi/GTFS_All.zip")
 
-    with StageTimer(_C, "load_gtfs") as t:
-        stops = load_tfi_stops(gtfs)
-        t.rows_out = len(stops)
-    # Full TFI stop_times (not a row cap).
-    logger.info("Reading TFI stop_times (evening / Sunday)…")
-    with StageTimer(_C, "load_stop_times") as t:
-        stop_times = load_tfi_stop_times_sample(gtfs)
-        t.rows_out = len(stop_times)
-    extras: dict = {}
-    with StageTimer(_C, "network"):
-        try:
-            from aequitas.ireland.network import load_tfi_network
+    with feed_tables(gtfs):
+        with StageTimer(_C, "load_gtfs") as t:
+            stops = load_tfi_stops(gtfs)
+            t.rows_out = len(stops)
+        # Full TFI stop_times (not a row cap).
+        logger.info("Reading TFI stop_times (evening / Sunday)…")
+        with StageTimer(_C, "load_stop_times") as t:
+            stop_times = load_tfi_stop_times_sample(gtfs)
+            t.rows_out = len(stop_times)
+        extras: dict = {}
+        with StageTimer(_C, "network"):
+            try:
+                from aequitas.ireland.network import load_tfi_network
 
-            extras = load_tfi_network(gtfs)
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("TFI network/HHI: {}", exc)
+                extras = load_tfi_network(gtfs)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("TFI network/HHI: {}", exc)
 
     t_geo = StageTimer(_C, "load_geography_population_deprivation").start()
     if sa_path.exists():

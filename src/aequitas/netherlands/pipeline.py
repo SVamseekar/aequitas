@@ -18,6 +18,7 @@ from loguru import logger
 
 from aequitas.analytics.score import compute_score
 from aequitas.core.config import PipelineConfig
+from aequitas.core.gtfs_tables import feed_tables
 from aequitas.core.timing import StageTimer, run_timings
 from aequitas.netherlands.constants import slug_province
 from aequitas.netherlands.download import (
@@ -323,23 +324,24 @@ def _run_netherlands_pack(cfg: PipelineConfig | None = None, *, skip_download: b
     areas_by_mode: dict[str, pd.DataFrame] = {}
     extras_by_mode: dict[str, dict] = {}
     stops_by_mode: dict[str, pd.DataFrame] = {}
-    for mode in modes:
-        logger.info("Building NL areas for mode={}", mode)
-        with StageTimer(_C, f"load_gtfs[{mode}]") as t:
-            stops = load_ovapi_stops(gtfs, mode=mode)
-            stop_times = load_ovapi_stop_times(gtfs, mode=mode)
-            t.rows_out = len(stop_times)
-        with StageTimer(_C, f"build_areas[{mode}]", rows_in=len(areas)) as t:
-            built = build_nl_areas(areas=areas, stops=stops, stop_times=stop_times)
-            t.rows_out = len(built)
-        with StageTimer(_C, f"write_processed[{mode}]", rows_in=len(built)):
-            write_processed(built, cfg.processed_dir, mode=mode)
-        with StageTimer(_C, f"network[{mode}]"):
-            extras = load_ovapi_network(gtfs, mode=mode)
-        areas_by_mode[mode] = built
-        extras["bus_appraisals"] = load_schemes(cfg.processed_dir, "netherlands")
-        extras_by_mode[mode] = extras
-        stops_by_mode[mode] = stops
+    with feed_tables(gtfs):
+        for mode in modes:
+            logger.info("Building NL areas for mode={}", mode)
+            with StageTimer(_C, f"load_gtfs[{mode}]") as t:
+                stops = load_ovapi_stops(gtfs, mode=mode)
+                stop_times = load_ovapi_stop_times(gtfs, mode=mode)
+                t.rows_out = len(stop_times)
+            with StageTimer(_C, f"build_areas[{mode}]", rows_in=len(areas)) as t:
+                built = build_nl_areas(areas=areas, stops=stops, stop_times=stop_times)
+                t.rows_out = len(built)
+            with StageTimer(_C, f"write_processed[{mode}]", rows_in=len(built)):
+                write_processed(built, cfg.processed_dir, mode=mode)
+            with StageTimer(_C, f"network[{mode}]"):
+                extras = load_ovapi_network(gtfs, mode=mode)
+            areas_by_mode[mode] = built
+            extras["bus_appraisals"] = load_schemes(cfg.processed_dir, "netherlands")
+            extras_by_mode[mode] = extras
+            stops_by_mode[mode] = stops
 
     # PackReady gate: census-scale + two provincies differ
     bus = areas_by_mode["bus"]

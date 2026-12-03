@@ -15,6 +15,7 @@ from loguru import logger
 
 from aequitas.core.config import PipelineConfig
 from aequitas.core.gtfs_calendar import load_trip_flags, read_frequencies, trip_departure_counts
+from aequitas.core.gtfs_tables import feed_tables
 from aequitas.ingestion.bods import load_bods_routes
 
 # GTFS route_type 3 = Bus. BODS includes other modes (rail, tube, DLR, coach,
@@ -40,11 +41,15 @@ def compute_route_trip_frequency(cfg: PipelineConfig) -> pd.DataFrame:
         agency_name, primary_region.
     """
     zip_path = cfg.raw_dir / "bods" / "bods_gtfs_all.zip"
-    with ZipFile(zip_path) as zf, zf.open("trips.txt") as fh:
-        trips = pd.read_csv(
-            fh, dtype={"trip_id": str, "service_id": str}, keep_default_na=False,
-            usecols=["trip_id", "service_id", "route_id"],
-        ).drop_duplicates("trip_id")
+    with ZipFile(zip_path) as zf, feed_tables(zf) as store:
+        store.text_table(zf, "trips.txt")
+        trips = store.db.execute("SELECT trip_id, service_id, route_id FROM trips").fetchdf()
+        trips = trips.fillna("").drop_duplicates("trip_id")
+        # routes.txt uses inferred numeric IDs when the entire column is numeric.
+        try:
+            trips["route_id"] = pd.to_numeric(trips["route_id"])
+        except ValueError:
+            pass
         frequencies = read_frequencies(zf)
         flags = load_trip_flags(zf, trips, country="england", frequencies=frequencies)
     routes = load_bods_routes(zip_path)
