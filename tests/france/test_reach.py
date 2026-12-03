@@ -1,11 +1,15 @@
 """FR-3 known network, catchment arithmetic and interrupted writes."""
 
 import os
+import sys
 from io import BytesIO
+from itertools import pairwise
 from pathlib import Path
+from types import ModuleType, SimpleNamespace
 from urllib.request import Request
 from zipfile import ZipFile
 
+import joblib
 import numpy as np
 import pandas as pd
 import pytest
@@ -102,6 +106,137 @@ def test_checkpoint_resume_after_interruption(tmp_path: Path) -> None:
     assert saved.read_bytes() == before
     cached = reach.route_batches(origins(), points(), DAY, tmp_path, pytest.fail, chunk_size=1)
     pd.testing.assert_frame_equal(cached, result)
+
+
+def test_regional_matrix_counts_are_independent_of_batch_size(tmp_path: Path) -> None:
+    class PreparedTimetable(Timetable):
+        preparations = 0
+
+        def prepare_matrix(self, ends: pd.DataFrame, day: str) -> reach.MinuteMatrix:
+            assert ends.dest_id.tolist() == points().dest_id.tolist() and day == DAY
+            self.preparations += 1
+
+            def matrix(starts: pd.DataFrame) -> np.ndarray:
+                self.calls.extend(starts.iris_code)
+                return np.array([self.minutes[code] for code in starts.iris_code], dtype=float)
+
+            return matrix
+
+        def matrix(self, starts: pd.DataFrame, ends: pd.DataFrame, day: str) -> pd.DataFrame:
+            pytest.fail("prepared routing should reuse its linked destinations")
+
+    def ordered(frame: pd.DataFrame) -> pd.DataFrame:
+        return frame.sort_values(["iris_code", "dest_type"]).reset_index(drop=True)
+
+    areas = origins().sample(frac=1, random_state=7)
+    reference = reach.route_batches(
+        areas, points(), DAY, tmp_path / "reference", Timetable, legacy_matrix=True
+    )
+    for size in (1, 2, len(areas)):
+        router = PreparedTimetable()
+        actual = reach.route_batches(
+            areas,
+            points(),
+            DAY,
+            tmp_path / str(size),
+            lambda router=router: router,
+            chunk_size=size,
+        )
+        pd.testing.assert_frame_equal(ordered(actual), ordered(reference), check_exact=True)
+        assert router.preparations == 1
+        assert router.calls == ["A", "B", "E"]
+
+
+def test_shared_sites_expand_back_to_every_destination() -> None:
+    ends = pd.DataFrame(
+        {
+            "dest_id": ["J", "G", "S", "H", "M"],
+            "lon": [2.4, 2.3, 2.4, 2.3, 2.3],
+            "lat": [48.8, 48.8, 48.8, 48.9, 48.8],
+        }
+    )
+    sites, column = reach.unique_sites(ends)
+    assert sites.dest_id.tolist() == ["J", "G", "H"]
+    pd.testing.assert_frame_equal(
+        sites.iloc[column][["lon", "lat"]].reset_index(drop=True), ends[["lon", "lat"]]
+    )
+
+
+def fake_r5_router(monkeypatch: pytest.MonkeyPatch, minutes: dict[float, int]) -> reach.R5Router:
+    """R5Router with stubbed Java classes. Travel time depends only on destination longitude."""
+
+    class Computer:
+        def __init__(self, task: SimpleNamespace, network: object) -> None:
+            self.sites = task.destinations.geometry
+
+        def computeTravelTimes(self) -> SimpleNamespace:
+            values = [[minutes[site.x] for site in self.sites]]
+            return SimpleNamespace(travelTimes=SimpleNamespace(getValues=lambda: values))
+
+    names = ("com", "com.conveyal", "com.conveyal.r5", "com.conveyal.r5.analyst")
+    modules = [ModuleType(name) for name in names]
+    modules[-1].TravelTimeComputer = Computer
+    for parent, child in pairwise(modules):
+        setattr(parent, child.__name__.rsplit(".", 1)[-1], child)
+    for module in modules:
+        monkeypatch.setitem(sys.modules, module.__name__, module)
+    router = object.__new__(reach.R5Router)
+    router.network = object()
+    router.r5 = SimpleNamespace(
+        RegionalTask=lambda network, **request: SimpleNamespace(**request),
+        TransportMode=SimpleNamespace(TRANSIT="transit", WALK="walk"),
+    )
+    router.routable = lambda frame: pd.Series(True, index=frame.index)
+    return router
+
+
+def test_prepared_matrix_expands_shared_sites_before_counting(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # K is alone at 30 minutes. J1, J2 and G share one site at 15 minutes.
+    ends = pd.DataFrame(
+        {
+            "dest_id": ["K", "J1", "J2", "G"],
+            "dest_type": ["jobs", "jobs", "jobs", "gp"],
+            "lon": [2.4, 2.3, 2.3, 2.3],
+            "lat": 48.8,
+            "weight": [50, 50, 50, 1],
+        }
+    )
+    router = fake_r5_router(monkeypatch, {2.3: 15, 2.4: 30})
+    areas = origins().iloc[:1]
+    prepared = router.prepare_matrix(ends, DAY)
+    fast = reach.route_chunk(areas, ends, router, DAY, minute_matrix=prepared)
+    counts = fast.set_index("dest_type")
+    # One count per row, never per site or weight. A reversed index gives jobs t_15 == 3.
+    assert counts.loc["jobs", reach.COUNT_COLS].tolist() == [2, 3, 3]
+    assert counts.loc["gp", reach.COUNT_COLS].tolist() == [1, 1, 1]
+    pd.testing.assert_frame_equal(fast, reach.route_chunk(areas, ends, router, DAY))
+
+
+@pytest.mark.parametrize("prepared", [True, False])
+def test_duplicate_destination_id_fails_on_both_paths(prepared: bool) -> None:
+    ends = points().assign(dest_id=["J", "J", "G", "S", "H", "M"])
+    areas = origins().iloc[:1]
+    minute_matrix = (lambda starts: np.zeros((len(starts), len(ends)))) if prepared else None
+    with pytest.raises(ValueError, match="duplicate R5 OD results"):
+        reach.route_chunk(areas, ends, Timetable(), DAY, minute_matrix=minute_matrix)
+
+
+def test_prepared_matrix_defaults_to_half_the_cpus(monkeypatch: pytest.MonkeyPatch) -> None:
+    pools = []
+    parallel = joblib.Parallel
+
+    def spy(**options: object) -> joblib.Parallel:
+        pools.append(options["n_jobs"])
+        return parallel(**options)
+
+    monkeypatch.setattr(joblib, "Parallel", spy)
+    monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    router = fake_r5_router(monkeypatch, {2.3: 15})
+    router.prepare_matrix(points(), DAY)(origins().iloc[:1])
+    router.matrix(origins().iloc[:1], points(), DAY)
+    assert pools == [4, 4]
 
 
 def test_missing_od_pair_fails_before_checkpoint(tmp_path: Path) -> None:

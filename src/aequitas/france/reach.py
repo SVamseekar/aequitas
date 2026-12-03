@@ -43,7 +43,6 @@ from scipy.spatial import cKDTree
 from aequitas.analytics.accessibility import compute_2sfca
 from aequitas.analytics.reach import (
     BUFFER_KM,
-    CHUNK_ORIGINS,
     CUTOFFS_MIN,
     JAVA_HINT,
     R5_UNREACHABLE,
@@ -70,6 +69,7 @@ if TYPE_CHECKING:
 
 
 type Bounds = tuple[float, float, float, float]
+type MinuteMatrix = Callable[[pd.DataFrame], np.ndarray]
 
 
 class Router(Protocol):
@@ -83,6 +83,7 @@ COUNT_COLS = [f"t_{minutes}" for minutes in CUTOFFS_MIN]
 GTFS_REQUIRED = {"routes.txt", "trips.txt", "stops.txt", "stop_times.txt"}
 CATCHMENT_M = 400
 MAX_OD_PAIRS = 2_000_000
+REGIONAL_BATCH_SIZE = 256
 OSM_WAY_KEYS = ("highway", "public_transport", "railway")
 ROUTER_VERSION = "fr3-r5-v3"
 GTFS_CLIP_VERSION = 4
@@ -668,8 +669,15 @@ def screen_gtfs(
     return kept, excluded
 
 
+def unique_sites(points: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray]:
+    """One row per distinct coordinate, and each point's position among those rows."""
+    sites = points.drop_duplicates(["lon", "lat"])
+    column = points.groupby(["lon", "lat"], sort=False, dropna=False).ngroup().to_numpy()
+    return sites, column
+
+
 class R5Router:
-    """England's router: one JVM, per-origin TravelTimeComputer on half the CPUs."""
+    """England's request in one JVM: one TravelTimeComputer per origin, on threads."""
 
     def __init__(self, pbf: Path, gtfs: list[Path]) -> None:
         use_java21()
@@ -691,20 +699,34 @@ class R5Router:
         snapped = self.network.snap_to_network(points.geometry)
         return snapped.geom_type.eq("Point") & ~snapped.is_empty
 
-    def matrix(self, origins: pd.DataFrame, destinations: pd.DataFrame, day: str) -> pd.DataFrame:
-        """Median minutes over the 08:00-08:10 local window, as r5py TravelTimeMatrix.
+    def prepare_matrix(
+        self,
+        destinations: pd.DataFrame,
+        day: str,
+        *,
+        threads: int | None = None,
+        shared_sites: bool = True,
+    ) -> MinuteMatrix:
+        """Link the full regional inventory once. Each origin gets its own task clone.
 
-        Same request as England (walk + transit, 45 min cap, r5py defaults otherwise).
-        R5's unreachable sentinel becomes NaN. Destination IDs never equal origin IDs.
+        A new point set makes R5 rebuild its street linkage and egress cost tables,
+        so one prepared request serves every batch of a region. With ``shared_sites``
+        destinations at identical coordinates are routed once and share the result.
+        ``threads`` defaults to half the CPUs, as England runs it. Neither option
+        changes travel times.
         """
         import copy
 
         import com.conveyal.r5.analyst
         import joblib
 
+        sites, column = destinations, np.arange(len(destinations))
+        if shared_sites:
+            sites, column = unique_sites(destinations)
+        workers = threads or max(1, math.ceil((os.cpu_count() or 2) / 2))
         request = self.r5.RegionalTask(
             self.network,
-            destinations=self._points(destinations, "dest_id"),
+            destinations=self._points(sites, "dest_id"),
             departure=datetime.fromisoformat(day + "T08:00"),
             transport_modes=[self.r5.TransportMode.TRANSIT, self.r5.TransportMode.WALK],
             max_time=timedelta(minutes=45),
@@ -720,23 +742,39 @@ class R5Router:
             minutes[(minutes == R5_UNREACHABLE) | (minutes < 0)] = np.nan
             return minutes
 
-        geometry = self._points(origins, "iris_code").geometry
-        rows = joblib.Parallel(
-            prefer="threads", n_jobs=max(1, math.ceil((os.cpu_count() or 2) / 2))
-        )(joblib.delayed(one)(point) for point in geometry)
-        if any(len(row) != len(destinations) for row in rows):
-            raise ValueError("Incomplete R5 OD results")
+        def matrix(origins: pd.DataFrame) -> np.ndarray:
+            geometry = self._points(origins, "iris_code").geometry
+            rows = joblib.Parallel(prefer="threads", n_jobs=workers)(
+                joblib.delayed(one)(point) for point in geometry
+            )
+            if any(len(row) != len(sites) for row in rows):
+                raise ValueError("Incomplete R5 OD results")
+            return np.stack(rows)[:, column] if rows else np.empty((0, len(destinations)))
+
+        return matrix
+
+    def matrix(self, origins: pd.DataFrame, destinations: pd.DataFrame, day: str) -> pd.DataFrame:
+        """Reference path for equivalence tests: fresh request and explicit OD keys for
+        each batch.
+        """
+        prepared = self.prepare_matrix(destinations, day, shared_sites=False)
+        minutes = prepared(origins)
         return pd.DataFrame(
             {
                 "from_id": np.repeat(origins.iris_code.to_numpy(), len(destinations)),
                 "to_id": np.tile(destinations.dest_id.to_numpy(), len(origins)),
-                "travel_time": np.concatenate(rows) if rows else np.array([], dtype="float64"),
+                "travel_time": minutes.ravel(),
             }
         )
 
 
 def route_chunk(
-    origins: pd.DataFrame, points: pd.DataFrame, router: Router | None, day: str
+    origins: pd.DataFrame,
+    points: pd.DataFrame,
+    router: Router | None,
+    day: str,
+    *,
+    minute_matrix: MinuteMatrix | None = None,
 ) -> pd.DataFrame:
     """Require complete R5 output before interpreting an unreachable OD as zero."""
     located = origins.loc[metropolitan(origins)]
@@ -748,8 +786,16 @@ def route_chunk(
         routable = located.loc[router.routable(located)]
         reason.loc[located.iris_code] = "no_walk_link_to_network"
     reason.loc[routable.iris_code] = pd.NA
-    matrix = pd.DataFrame(columns=["from_id", "to_id", "travel_time"])
-    if not routable.empty and not points.empty:
+    minutes = None
+    matrix = pd.DataFrame(columns=["from_id", "to_id", "travel_time", "dest_type"])
+    if not routable.empty and not points.empty and minute_matrix is not None:
+        # The NumPy count has no OD keys, so reject duplicates before it counts both rows.
+        if points.dest_id.duplicated().any():
+            raise ValueError("Incomplete or duplicate R5 OD results")
+        minutes = minute_matrix(routable)
+        if minutes.shape != (len(routable), len(points)):
+            raise ValueError("Incomplete R5 OD results")
+    elif not routable.empty and not points.empty:
         matrix = pd.DataFrame(router.matrix(routable, points, day))
         if (
             len(matrix) != len(routable) * len(points)
@@ -758,18 +804,30 @@ def route_chunk(
             or matrix.duplicated(["from_id", "to_id"]).any()
         ):
             raise ValueError("Incomplete or duplicate R5 OD results")
-    matrix = matrix.merge(
-        points[["dest_id", "dest_type"]],
-        left_on="to_id",
-        right_on="dest_id",
-        how="left",
-        validate="many_to_one",
-    )
+        matrix = matrix.merge(
+            points[["dest_id", "dest_type"]],
+            left_on="to_id",
+            right_on="dest_id",
+            how="left",
+            validate="many_to_one",
+        )
     result = []
     for kind in DEST_TYPES:
-        counts = counts_from_travel_times(
-            matrix.loc[matrix.dest_type.eq(kind)], origins.iris_code.tolist()
-        )
+        if minutes is None:
+            counts = counts_from_travel_times(
+                matrix.loc[matrix.dest_type.eq(kind)], origins.iris_code.tolist()
+            )
+        else:
+            values = minutes[:, points.dest_type.eq(kind).to_numpy(dtype=bool)]
+            counts = (
+                pd.DataFrame(
+                    {f"t_{t}": ((values >= 0) & (values <= t)).sum(axis=1) for t in CUTOFFS_MIN},
+                    index=routable.iris_code,
+                )
+                .reindex(origins.iris_code)
+                .rename_axis("lsoa")
+                .reset_index()
+            )
         counts["reason"] = counts.lsoa.map(reason)
         counts[COUNT_COLS] = counts[COUNT_COLS].astype("Int64").mask(counts.reason.notna(), axis=0)
         result.append(counts.assign(dest_type=kind))
@@ -802,13 +860,13 @@ def _validate_chunk(frame: pd.DataFrame, ids: list[str], day: str) -> None:
 
 
 def batch_plan(
-    origins: pd.DataFrame, n_points: int, folder: Path, chunk_size: int = CHUNK_ORIGINS
+    origins: pd.DataFrame, n_points: int, folder: Path, chunk_size: int = REGIONAL_BATCH_SIZE
 ) -> list[tuple[pd.DataFrame, Path]]:
     """Sorted origin chunks and their checkpoint paths. Names hash the chunk's IRIS codes."""
     if chunk_size < 1:
         raise ValueError("chunk_size must be positive")
     origins = origins.sort_values("iris_code")
-    # Limit the Python OD frame to about 2M pairs per batch.
+    # Bound the numeric OD matrix independently of the regional point-set linkage.
     step = min(chunk_size, max(1, MAX_OD_PAIRS // max(1, n_points)))
     plan = []
     for start in range(0, len(origins), step):
@@ -825,13 +883,15 @@ def route_batches(
     folder: Path,
     make_router: Callable[[], Router | None],
     *,
-    chunk_size: int = CHUNK_ORIGINS,
+    chunk_size: int = REGIONAL_BATCH_SIZE,
+    legacy_matrix: bool = False,
 ) -> pd.DataFrame:
     """Atomically checkpoint only reduced counts. Directory is input-fingerprinted by caller."""
     plan = batch_plan(origins, len(points), folder, chunk_size)
     folder.mkdir(parents=True, exist_ok=True)
     pieces, router, done = [], None, 0
     network_loaded = False
+    minute_matrix = None
     for chunk, path in plan:
         ids = chunk.iris_code.tolist()
         done += len(chunk)
@@ -844,7 +904,11 @@ def route_batches(
                     router = make_router()
                 network_loaded = True
             with StageTimer("france", "fr3.r5_batch", rows_in=len(chunk)) as timer:
-                frame = route_chunk(chunk, points, router, day)
+                if minute_matrix is None and not legacy_matrix and not points.empty:
+                    prepare = getattr(router, "prepare_matrix", None)
+                    if prepare is not None:
+                        minute_matrix = prepare(points, day)
+                frame = route_chunk(chunk, points, router, day, minute_matrix=minute_matrix)
                 _validate_chunk(frame, ids, day)
                 atomic_parquet(frame, path)
                 timer.rows_out = len(frame)
@@ -864,7 +928,7 @@ def run_reach(
     processed: Path,
     origins: pd.DataFrame,
     region: str | None = None,
-    chunk_size: int = CHUNK_ORIGINS,
+    chunk_size: int = REGIONAL_BATCH_SIZE,
 ) -> None:
     pbf = raw / "france-latest.osm.pbf"
     destinations = [processed / f"destinations_{kind}.parquet" for kind in DEST_TYPES]
@@ -1001,7 +1065,7 @@ def main() -> None:
     stages.add_argument(
         "--gtfs-only", action="store_true", help="Prepare the dated GTFS cuts for --region"
     )
-    parser.add_argument("--chunk-size", type=int, default=CHUNK_ORIGINS)
+    parser.add_argument("--chunk-size", type=int, default=REGIONAL_BATCH_SIZE)
     args = parser.parse_args()
     raw, processed = data_dir() / "raw/france", data_dir() / "processed/france"
     origins = load_origins(processed)

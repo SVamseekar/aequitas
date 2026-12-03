@@ -428,10 +428,12 @@ def weighted_iris_origins(
     sums = np.zeros((3, len(areas)))
     cells_below_half = 0
     population_below_half = 0.0
+    grid_population = 0.0
     for cells in cell_batches:
         cells = cells.loc[cells["ind"].gt(0) & np.isfinite(cells["ind"])].to_crs(3035)
         if cells.empty:
             continue
+        grid_population += float(cells["ind"].sum())
         area_index, weights, metric, low_count, low_population = split_cells_by_overlap(
             cells, polygons, tree
         )
@@ -458,12 +460,34 @@ def weighted_iris_origins(
     out.loc[has_weight, "lon"] = wgs84.x.to_numpy()[has_weight]
     out["origin_method"] = np.where(has_weight, "filosofi_200m_2021", "legacy_no_grid_weight")
     diagnostics = {
+        "filosofi_grid_population": grid_population,
+        "filosofi_allocated_population": float(sums[0].sum()),
         "cells_below_half_coverage": cells_below_half,
         "population_below_half_coverage": population_below_half,
     }
     out.attrs.update(diagnostics)
     logger.info("Weighted IRIS origins: {}", diagnostics)
     return out
+
+
+def write_processed_origins(raw: Path, processed: Path) -> None:
+    """Refresh just the origin columns of the existing metropolitan reach input."""
+    from aequitas.france.destinations import atomic_parquet
+
+    path = processed / "iris_table.parquet"
+    table = pd.read_parquet(path)
+    legacy = pd.read_parquet(raw / "iris_centroids_vertex_mean.parquet").set_index(
+        "iris_code", verify_integrity=True
+    )
+    origins = weighted_iris_origins(
+        legacy.loc[table.iris_code].reset_index(),
+        gpd.read_parquet(raw / "fr1_iris_polygons_2154.parquet"),
+        read_filosofi_population_grid(raw / "fr1_filosofi_200m_2021.zip"),
+    ).set_index("iris_code", verify_integrity=True)
+    for column in ("lat", "lon", "origin_shift_m", "origin_method"):
+        table[column] = table.iris_code.map(origins[column])
+    table.attrs.update(origins.attrs)
+    atomic_parquet(table, path)
 
 
 def read_fedi(path: Path) -> pd.DataFrame:
