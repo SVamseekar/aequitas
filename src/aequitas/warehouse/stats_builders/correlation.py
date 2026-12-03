@@ -81,8 +81,60 @@ CORRELATION_CONFIG: dict[str, dict] = {
 }
 
 
-def build_correlation_stats(section_id: str, df: pd.DataFrame) -> dict:
+def _pair(x_col: str, x_label: str, y_col: str = "trips_per_capita") -> dict:
+    y_label = {
+        "trips_per_capita": "Weekday Trips per Capita",
+        "stops_per_1k": "Stops per 1,000 People",
+        "sqi": "Service Quality Index (weekday)",
+    }[y_col]
+    return {"x_col": x_col, "y_col": y_col, "x_label": x_label, "y_label": y_label}
+
+
+# CBS buurt frame (netherlands/sections.py). Sections whose official series is
+# not joined yet (d9c, d9d) have no entry.
+NL_CORRELATION_CONFIG: dict[str, dict] = {
+    "b5_frequency_deprivation": _pair("ses_score", "SES-WOA 2023 Score", "sqi"),
+    "d1_coverage_deprivation": _pair("ses_score", "SES-WOA 2023 Score", "stops_per_1k"),
+    "d2_coverage_unemployment": _pair("unemp_rate", "WW Benefit Recipients per Inhabitant"),
+    "d3_coverage_car": _pair("no_car_share", "Low-Car Share (1 - cars per household)"),
+    "d4_coverage_elderly": _pair("elderly_share", "Share Aged 65+"),
+    "d5_coverage_income": _pair("income", "Average Income per Inhabitant"),
+    "d9a_health_access": _pair("wmo_share", "Wmo Client Share (care use)"),
+    "d9b_employment_access": _pair("non_employment_share", "Not in Paid Work % (100 - net participation)"),
+    "d9e_barriers_access": _pair("huur_share", "Rental Housing Share"),
+    "f3_ethnic_access": _pair("buiten_europa_share", "Origin Outside Europe Share", "stops_per_1k"),
+}
+
+
+def _build_national(cfg: dict, df: pd.DataFrame) -> dict:
+    """Complete-case Pearson r for a non-England frame.
+
+    Rows with a null on either side are excluded, never zero-filled. An
+    unidentified correlation (under 3 rows, or a constant column) is null.
+    """
+    cols = [cfg["x_col"], cfg["y_col"]]
+    if set(cols) <= set(df.columns):
+        pair = df[cols].apply(pd.to_numeric, errors="coerce").astype(float)
+        pair = pair.replace([float("inf"), float("-inf")], float("nan")).dropna()
+    else:
+        pair = pd.DataFrame(columns=cols)
+    labels = {"x_label": cfg["x_label"], "y_label": cfg["y_label"]}
+    n = int(len(pair))
+    if n < 3 or (pair.nunique() < 2).any():
+        return {"r": None, "p_value": None, "n": n, "n_observations": n, **labels,
+                "strength": None, "direction": None, "insufficient_data": True}
+    result = calculate_correlation(pair[cfg["x_col"]], pair[cfg["y_col"]])
+    return {"r": result.r, "p_value": result.p_value, "n": result.n, "n_observations": result.n,
+            **labels, "strength": result.strength, "direction": result.direction}
+
+
+def build_correlation_stats(section_id: str, df: pd.DataFrame, *, country: str = "england") -> dict:
     """Build stats for any correlation.j2-backed section.
+
+    `country="netherlands"` reads NL_CORRELATION_CONFIG (in-country SES-WOA
+    and CBS columns) and returns null statistics, with
+    `insufficient_data: True`, whenever r is unidentified. The notes below
+    describe the default England contract.
 
     Computes a Pearson correlation between the two columns configured for
     `section_id` in CORRELATION_CONFIG, using the shared
@@ -108,6 +160,8 @@ def build_correlation_stats(section_id: str, df: pd.DataFrame) -> dict:
         `{}` if there are 1-2 complete-case rows (too few to correlate but
         not a clean "no data" case).
     """
+    if country == "netherlands":
+        return _build_national(NL_CORRELATION_CONFIG[section_id], df)
     cfg = CORRELATION_CONFIG[section_id]
     x_col, y_col = cfg["x_col"], cfg["y_col"]
 
