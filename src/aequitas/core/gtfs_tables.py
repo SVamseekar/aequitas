@@ -14,6 +14,8 @@ from zipfile import ZipFile
 import duckdb
 
 CLOCK_PATTERN = r"^\s*(\d+):([0-5]\d):([0-5]\d)\s*$"
+# Windows has no /dev/fd, so ZIP members are spilled to a temporary file there.
+SPILL_TO_FILE = os.name == "nt"
 
 
 class FeedTables:
@@ -21,9 +23,30 @@ class FeedTables:
         self.db = db
         self.loaded: set[str] = set()
 
+    def _read_rows(self, path: str, header: list[str]) -> None:
+        self.db.read_csv(
+            path, columns=dict.fromkeys(header, "VARCHAR"),
+            header=False, auto_detect=False, parallel=False, delimiter=",",
+            quotechar='"', escapechar='"',
+            # Pad short rows with NULLs, as pandas does.
+            strict_mode=False, null_padding=True,
+        ).create_view("csv_rows", replace=True)
+
     @contextmanager
     def csv_rows(self, zf: ZipFile, member: str) -> Iterator[set[str]]:
         """Expose the remaining ZIP stream as a single-use DuckDB CSV scan."""
+        if SPILL_TO_FILE:
+            with zf.open(member) as src, TemporaryDirectory() as tmp:
+                header = next(csv.reader([src.readline().decode("utf-8-sig")]))
+                body = Path(tmp) / "rows.csv"
+                with body.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+                try:
+                    self._read_rows(body.as_posix(), header)
+                    yield set(header)
+                finally:
+                    self.db.execute("DROP VIEW IF EXISTS csv_rows")
+            return
         with zf.open(member) as src, ThreadPoolExecutor(max_workers=1) as worker:
             header = next(csv.reader([src.readline().decode("utf-8-sig")]))
             read_fd, write_fd = os.pipe()
@@ -38,13 +61,7 @@ class FeedTables:
 
             writer = worker.submit(inflate)
             try:
-                self.db.read_csv(
-                    f"/dev/fd/{read_fd}", columns=dict.fromkeys(header, "VARCHAR"),
-                    header=False, auto_detect=False, parallel=False, delimiter=",",
-                    quotechar='"', escapechar='"',
-                    # Pad short rows with NULLs, as pandas does.
-                    strict_mode=False, null_padding=True,
-                ).create_view("csv_rows", replace=True)
+                self._read_rows(f"/dev/fd/{read_fd}", header)
                 yield set(header)
             finally:
                 os.close(read_fd)
