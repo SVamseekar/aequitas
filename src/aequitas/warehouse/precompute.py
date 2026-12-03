@@ -118,6 +118,7 @@ class _Sources:
     correlation_df: pd.DataFrame
     rf_r2: float | None
     bus_appraisals: dict | None = None
+    master_lsoa_df: pd.DataFrame | None = None
 
 
 def _read_parquet_or_empty(path) -> pd.DataFrame:
@@ -139,6 +140,15 @@ def _load_service_quality(path) -> pd.DataFrame:
             columns={"sqi": "service_quality_index"}
         )
     return df.rename(columns={"LSOA21CD": "lsoa_cd"})
+
+
+def _trip_shortfall(df: pd.DataFrame, national_median: float) -> pd.Series:
+    """Per-LSOA (national median - trips_per_capita) x population, in trips.
+
+    LSOAs at or above the median contribute 0. A missing service level or
+    population stays NaN.
+    """
+    return (national_median - df["trips_per_capita"]).clip(lower=0) * df["population"]
 
 
 def _build_ranking_df(
@@ -167,10 +177,19 @@ def _build_ranking_df(
 
     Returns:
         Copy of policy_df with route_count, primary_region, stops_per_1k,
-        and franchising_readiness columns added (NaN where unavailable).
+        franchising_readiness and trip_shortfall columns added (NaN where
+        unavailable). trip_shortfall is the region's summed shortfall to the
+        national median, in trips (see _trip_shortfall).
     """
     df = policy_df.copy()
     df["primary_region"] = df["region"]
+
+    if {"trips_per_capita", "population"}.issubset(df.columns):
+        shortfall = _trip_shortfall(df, df["trips_per_capita"].median())
+        by_region = shortfall.groupby(df["region"]).sum(min_count=1)
+        df["trip_shortfall"] = df["region"].map(by_region)
+    else:
+        df["trip_shortfall"] = float("nan")
 
     if not route_geometries_df.empty and "primary_region" in route_geometries_df.columns:
         route_count_by_region = route_geometries_df.groupby("primary_region").size()
@@ -306,6 +325,7 @@ def _load_sources(cfg: PipelineConfig) -> _Sources | None:
         correlation_df=_build_correlation_df(policy_df, audit / "master_lsoa_table.parquet", service_levels_df),
         rf_r2=rf_r2,
         bus_appraisals=load_schemes(cfg.processed_dir, "england"),
+        master_lsoa_df=_read_parquet_or_empty(audit / "master_lsoa_table.parquet"),
     )
 
 
@@ -470,7 +490,7 @@ def _dispatch(
         return build_ml_clusters_stats(section_id, df=cluster_df)
 
     if section_id in _ML_PREDICTION_SECTIONS:
-        return build_ml_prediction_stats(section_id, shap_df=sources.shap_df, r2=sources.rf_r2)
+        return build_ml_prediction_stats(section_id, filtered, features_df=sources.master_lsoa_df)
 
     if section_id in _MARKET_CONCENTRATION_SECTIONS:
         routes = sources.route_geometries_df
@@ -603,9 +623,6 @@ def _build_gap_to_target(filtered: pd.DataFrame, national_median: float) -> dict
     below = filtered[filtered["trips_per_capita"] < national_median]
     n_below = len(below)
     mean_gap = float((national_median - below["trips_per_capita"]).mean()) if n_below > 0 else 0.0
-    # Methodology note in template: £500/LSOA/unit gap/year proxy for route contract cost.
-    total_gap = float((national_median - below["trips_per_capita"]).sum()) if n_below > 0 else 0.0
-    total_annual_cost_m = round(total_gap * 500 / 1_000_000, 1)
 
     return {
         "n_below": int(n_below),
@@ -614,5 +631,5 @@ def _build_gap_to_target(filtered: pd.DataFrame, national_median: float) -> dict
         "target_description": "national median",
         "unit": "trips/capita",
         "mean_gap": round(mean_gap, 2),
-        "total_annual_cost_m": total_annual_cost_m,
+        "total_annual_cost_m": None,  # no sourced unit cost for closing the gap
     }

@@ -324,50 +324,154 @@ def test_lorenz_curve_insufficient_data_stats_returns_empty(section_id: str) -> 
 
 _SHAP_DF = pd.DataFrame(
     {
-        "feature": ["nocar_pct", "imd_score", "elderly_pct"],
-        "mean_abs_shap": [0.3, 0.2, 0.1],
+        "feature": ["national_only_feature"],
+        "mean_abs_shap": [9.9],
     }
 )
 
+_SHAP_SECTION_IDS = ["a8_coverage_prediction", "d8_feature_importance", "g4_shap"]
 
-@pytest.mark.parametrize(
-    "section_id",
-    ["a8_coverage_prediction", "d8_feature_importance", "g4_shap"],
-)
-def test_shap_bar_sections(section_id: str) -> None:
-    sources = _empty_sources(shap_df=_SHAP_DF, rf_r2=0.472)
-    stats = {"r2": 0.472, "top_feature": "nocar_pct", "top_importance": 0.3, "n_features": 3}
-    chart = build_chart_data(
+
+def _chart(
+    section_id: str,
+    stats: dict,
+    *,
+    sources: _Sources | None = None,
+    filtered: pd.DataFrame | None = None,
+    lsoa_cds: pd.Series | None = None,
+) -> dict:
+    """build_chart_data at national scope."""
+    return build_chart_data(
         section_id=section_id,
         stats=stats,
         region="all",
         region_name="England",
         urban_rural="all",
-        filtered=pd.DataFrame(),
+        filtered=pd.DataFrame() if filtered is None else filtered,
         region_df=pd.DataFrame(),
-        sources=sources,
-        lsoa_cds=pd.Series(dtype=str),
+        sources=_empty_sources() if sources is None else sources,
+        lsoa_cds=pd.Series(dtype=str) if lsoa_cds is None else lsoa_cds,
     )
+
+
+@pytest.mark.parametrize("section_id", _SHAP_SECTION_IDS)
+def test_shap_bar_plots_the_filter_features(section_id: str) -> None:
+    stats = {"r2": 0.31, "features": [
+        {"name": "elderly_pct", "importance": 0.1},
+        {"name": "nocar_pct", "importance": 0.3},
+    ]}
+    chart = _chart(section_id, stats, sources=_empty_sources(shap_df=_SHAP_DF, rf_r2=0.472))
     assert chart["type"] == "shap_bar" == SECTION_REGISTRY[section_id].chart_type
     assert chart["title"] == SECTION_REGISTRY[section_id].title
-    assert "features" in chart
-    assert chart["model_r2"] == 0.472
+    assert chart["features"] == [
+        {"name": "nocar_pct", "importance": 0.3},
+        {"name": "elderly_pct", "importance": 0.1},
+    ]
+    assert chart["model_r2"] == 0.31
 
 
-def test_shap_bar_empty_stats_returns_empty() -> None:
-    sources = _empty_sources(shap_df=_SHAP_DF, rf_r2=0.472)
-    chart = build_chart_data(
-        section_id="g4_shap",
-        stats={},
-        region="all",
-        region_name="England",
-        urban_rural="all",
-        filtered=pd.DataFrame(),
-        region_df=pd.DataFrame(),
-        sources=sources,
-        lsoa_cds=pd.Series(dtype=str),
-    )
-    assert chart == {}
+@pytest.mark.parametrize("section_id", _SHAP_SECTION_IDS)
+@pytest.mark.parametrize(
+    "stats",
+    [{}, {"features": None, "r2": None, "insufficient_data": True}, {"r2": 0.472}],
+    ids=["empty", "no-model", "no-features-key"],
+)
+def test_shap_bar_never_falls_back_to_national_shap(section_id: str, stats: dict) -> None:
+    assert _chart(section_id, stats, sources=_empty_sources(shap_df=_SHAP_DF, rf_r2=0.472)) == {}
+
+
+# ---------------------------------------------------------------------------
+# g3_coverage_model
+# ---------------------------------------------------------------------------
+
+
+@pytest.mark.parametrize(
+    ("y_true", "y_pred", "expected"),
+    [
+        ([1.0, 2.0, None, 4.0, 5.0], [1.5, 2.5, 3.5, None, 4.5], [(1.5, 1.0), (2.5, 2.0), (4.5, 5.0)]),
+        ([1.0, 2.0], [1.5, 2.5], [(1.5, 1.0), (2.5, 2.0)]),
+        ([1.0, None], [1.5, 2.5], [(1.5, 1.0)]),
+    ],
+    ids=["three-pairs-with-nulls", "two-pairs", "one-pair"],
+)
+def test_g3_scatter_plots_predicted_against_actual(
+    y_true: list[float | None], y_pred: list[float | None], expected: list[tuple[float, float]]
+) -> None:
+    stats = {"r2": 0.4, "y_true": y_true, "y_pred": y_pred}
+    chart = _chart("g3_coverage_model", stats)
+    assert chart["type"] == "scatter_regression" == SECTION_REGISTRY["g3_coverage_model"].chart_type
+    assert [(p["x"], p["y"]) for p in chart["data"]] == expected
+    assert "Predicted" in chart["x_label"] and "Actual" in chart["y_label"]
+
+
+@pytest.mark.parametrize(
+    "stats",
+    [
+        {},
+        {"y_true": None, "y_pred": None},
+        {"y_true": [1.0, 2.0, 3.0]},
+        {"y_true": [1.0, 2.0, 3.0, 4.0], "y_pred": [1.5, 2.5, 3.5]},
+        {"y_true": [1.0, None, None], "y_pred": [None, 2.0, None]},
+    ],
+    ids=["empty", "null", "one-series", "length-mismatch", "no-pairs"],
+)
+def test_g3_scatter_without_both_series_returns_empty(stats: dict) -> None:
+    assert _chart("g3_coverage_model", stats) == {}
+
+
+# ---------------------------------------------------------------------------
+# a3_walking_distance
+# ---------------------------------------------------------------------------
+
+_A3_FRAME = pd.DataFrame({"lsoa_cd": [f"E0100000{i}" for i in range(4)]})
+
+
+@pytest.mark.parametrize(
+    "extra",
+    [{}, {"pct_zero_access": 12.5}, {"pct_zero_access": 25.0}],
+    ids=["no-zero-share", "population-zero-share", "lsoa-zero-share"],
+)
+def test_a3_stacks_the_population_share(extra: dict) -> None:
+    stats = {"pct_covered": 87.5, "n_zero_access": 1, "pop_zero_access": 900.0, **extra}
+    chart = _chart("a3_walking_distance", stats, filtered=_A3_FRAME)
+    assert chart["type"] == "stacked_bar" == SECTION_REGISTRY["a3_walking_distance"].chart_type
+    assert chart["categories"] == ["Population"]
+    assert [(s["name"], s["values"]) for s in chart["series"]] == [
+        ("Within 400 m of a bus stop", [87.5]),
+        ("Not within 400 m", [12.5]),
+    ]
+
+
+def test_a3_charts_population_share_when_equal_to_lsoa_share() -> None:
+    # 4 equal-population LSOAs, n_zero_access=1 -> true population pct_covered=75.0 equals LSOA share.
+    stats = {"pct_covered": 75.0, "n_zero_access": 1, "pop_zero_access": 900.0}
+    chart = _chart("a3_walking_distance", stats, filtered=_A3_FRAME)
+    assert chart["type"] == "stacked_bar"
+    assert [(s["name"], s["values"]) for s in chart["series"]] == [
+        ("Within 400 m of a bus stop", [75.0]),
+        ("Not within 400 m", [25.0]),
+    ]
+
+
+@pytest.mark.parametrize("n_zero", [0, 1])
+def test_a3_never_labels_the_lsoa_share_as_people(n_zero: int) -> None:
+    lsoa_share = n_zero / len(_A3_FRAME) * 100
+    stats = {"pct_covered": 100 - lsoa_share, "pct_zero_access": lsoa_share, "n_zero_access": n_zero}
+    assert _chart("a3_walking_distance", stats, filtered=_A3_FRAME) == {}
+
+
+@pytest.mark.parametrize(
+    "stats",
+    [
+        {},
+        {"pct_covered": None},
+        {"pct_covered": 87.5, "n_zero_access": 1},
+        {"insufficient_data": True, "n_lsoas": 3},
+    ],
+    ids=["empty", "null", "no-population-marker", "insufficient"],
+)
+def test_a3_without_a_share_returns_empty(stats: dict) -> None:
+    assert _chart("a3_walking_distance", stats, filtered=_A3_FRAME) == {}
 
 
 # ---------------------------------------------------------------------------
@@ -1115,6 +1219,7 @@ _POLICY_DF_A7 = pd.DataFrame(
         "lsoa_cd": [f"E0100000{i}" for i in range(6)],
         "region": ["London", "London", "South East", "South East", "North West", "North West"],
         "trips_per_capita": [2.0, 3.0, 8.0, 9.0, 1.0, 1.5],
+        "population": [100, 200, 300, 400, 500, 600],
     }
 )
 
@@ -1134,10 +1239,13 @@ def test_a7_investment_gap() -> None:
     )
     assert chart["type"] == "horizontal_bar" == SECTION_REGISTRY["a7_investment_gap"].chart_type
     assert chart["title"] == SECTION_REGISTRY["a7_investment_gap"].title
-    labels = {item["label"] for item in chart["data"]}
-    assert "South East" not in labels  # all rows above national median, no gap
-    assert "London" in labels
-    assert "North West" in labels
+    # shortfall = (5 - trips per capita) x population on below-median rows;
+    # South East has none
+    assert {item["label"]: item["value"] for item in chart["data"]} == {
+        "North West": 4.0 * 500 + 3.5 * 600,
+        "London": 3.0 * 100 + 2.0 * 200,
+    }
+    assert chart["x_label"] == "Trip shortfall to national median (trips)"
 
 
 def test_a7_investment_gap_region_not_all_returns_empty() -> None:
@@ -1382,18 +1490,29 @@ def test_j2_bcr_gauge() -> None:
     band_labels = {b["label"] for b in chart["bands"]}
     assert band_labels == {"Poor", "Low", "Medium", "High", "Very High"}
 
-def test_j2_bcr_has_no_gauge_for_unsourced_inputs() -> None:
-    assert build_chart_data(
-        section_id="j2_bcr",
-        stats={"bcr": None},
-        region="all",
-        region_name="England",
-        urban_rural="all",
-        filtered=pd.DataFrame(),
-        region_df=pd.DataFrame(),
+def test_j2_bcr_null_gives_a_reason_and_no_needle() -> None:
+    chart = _chart(
+        "j2_bcr", {"bcr": None, "area_name": "England", "reason": "No scheme."},
         sources=_empty_sources(appraisal_df=_APPRAISAL_DF),
-        lsoa_cds=_APPRAISAL_DF["lsoa_cd"],
-    ) == {}
+    )
+    assert chart["empty_reason"] == "Appraisal unavailable: No scheme."
+    assert "markers" not in chart
+
+
+@pytest.mark.parametrize("section_id", ["j1_economic_value", "j2_bcr"])
+def test_appraisal_chart_carries_the_engine_reason(section_id: str) -> None:
+    stats = build_economic_stats(section_id, None, "England")
+    chart = _chart(section_id, stats)
+    assert chart["empty_reason"] == f'Appraisal unavailable: {stats["reason"]}'
+    assert "tiles" not in chart
+
+
+def test_j1_missing_secondary_figures_stay_null_tiles() -> None:
+    chart = _chart("j1_economic_value", {
+        "region_name": "London", "annual_benefit": 3_000_000.0, "n_trips": None, "vot": None,
+    })
+    assert [tile["value"] for tile in chart["tiles"]] == [3.0, None, None]
+    assert "empty_reason" not in chart
 
 
 
@@ -1533,9 +1652,20 @@ def test_j3_carbon_national_bars_exclude_unobserved_regions(london_saving_kg: fl
         lsoa_cds=appraisal["lsoa_cd"],
     )
     if pd.isna(london_saving_kg):
-        assert chart == {}
+        assert chart["empty_reason"] == "Carbon savings unavailable for this filter."
+        assert "data" not in chart
     else:
         assert chart["data"] == [{"label": "London", "value": 0.0, "rank": 1}]
+
+
+def test_j3_carbon_national_null_stats_suppress_the_bars() -> None:
+    chart = _chart(
+        "j3_carbon", {"co2_saving_tonnes": None},
+        sources=_empty_sources(appraisal_df=_APPRAISAL_DF),
+        lsoa_cds=_APPRAISAL_DF["lsoa_cd"],
+    )
+    assert chart["empty_reason"] == "Carbon savings unavailable for this filter."
+    assert "data" not in chart
 
 
 def test_j3_carbon_region_not_all_empty_stats_returns_empty() -> None:

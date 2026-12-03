@@ -70,6 +70,7 @@ def compute_shap_importance(
     model: RandomForestRegressor,
     X: pd.DataFrame,
     max_samples: int = 1000,
+    random_state: int = 42,
 ) -> pd.DataFrame:
     """Compute SHAP feature importance using TreeExplainer.
 
@@ -77,6 +78,7 @@ def compute_shap_importance(
         model: Fitted RandomForestRegressor.
         X: Feature DataFrame (used to compute SHAP values).
         max_samples: Max rows to use for SHAP computation (for speed).
+        random_state: Random seed for subsampling when ``len(X) > max_samples``.
 
     Returns:
         DataFrame with columns 'feature', 'mean_abs_shap', sorted descending.
@@ -85,7 +87,7 @@ def compute_shap_importance(
 
     # Subsample for speed
     if len(X) > max_samples:
-        X_sample = X.sample(n=max_samples, random_state=42)
+        X_sample = X.sample(n=max_samples, random_state=random_state)
     else:
         X_sample = X
 

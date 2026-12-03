@@ -20,6 +20,7 @@ from aequitas.warehouse.precompute import (
     _filter_by_lsoa,
     _filter_routes_by_urban_rural,
     _Sources,
+    _trip_shortfall,
 )
 from aequitas.warehouse.stats_builders.correlation import CORRELATION_CONFIG
 from aequitas.warehouse.stats_builders.equity import _MIN_DISTINCT_DECILES
@@ -32,6 +33,8 @@ _BCR_VFM_BANDS = [
     {"label": "High", "min": 2.0, "max": 4.0, "color_hint": "green"},
     {"label": "Very High", "min": 4.0, "max": None, "color_hint": "blue"},
 ]
+
+_CARBON_UNAVAILABLE = "Carbon savings unavailable for this filter."
 
 # Standard HHI market-concentration bands (0-10000 scale) for bsa2 gauges.
 _HHI_CONCENTRATION_BANDS = [
@@ -108,7 +111,13 @@ def build_chart_data(
         return _build_lorenz_curve(section_id, stats, sources, lsoa_cds)
 
     if section_id in _SHAP_SECTIONS:
-        return _build_shap_bar(section_id, stats, sources)
+        return _build_shap_bar(section_id, stats)
+
+    if section_id == "a3_walking_distance":
+        return _build_walking_distance_chart(section_id, stats)
+
+    if section_id == "g3_coverage_model":
+        return _build_coverage_model_scatter(section_id, stats)
 
     if section_id in _SCATTER_CLUSTER_SECTIONS:
         return _build_scatter_clusters(section_id, stats, region, region_name, sources, lsoa_cds)
@@ -154,7 +163,7 @@ def build_chart_data(
     if section_id == "j3_carbon":
         if region != "all":
             return _chart_carbon_kpi_tiles(section_id, stats)
-        return _build_carbon(section_id, region, sources, lsoa_cds)
+        return _build_carbon(section_id, region, stats, sources, lsoa_cds)
 
     if section_id == "bsa2_operator_concentration":
         if region != "all":
@@ -293,16 +302,82 @@ def _build_lorenz_curve(
     )
 
 
-def _build_shap_bar(section_id: str, stats: dict, sources: _Sources) -> dict:
-    """SHAP feature-importance bar chart for a8/d8/g4_shap; {} if stats empty."""
-    if not stats:
+def _build_shap_bar(section_id: str, stats: dict) -> dict:
+    """SHAP bar for a8/d8/g4_shap from the filter's own model; {} without one."""
+    if not stats or not stats.get("features"):
         return {}
-    title = SECTION_REGISTRY[section_id].title
-    features = sources.shap_df.rename(columns={"mean_abs_shap": "importance"})
+    features = pd.DataFrame(stats["features"]).rename(columns={"name": "feature"})
     return chart_data_builder.build_shap_bar(
         features=features,
-        title=title,
+        title=SECTION_REGISTRY[section_id].title,
         model_r2=stats.get("r2"),
+    )
+
+
+_A3_POPULATION_MARKERS = (
+    "pop_zero_access",
+    "pop_covered",
+    "covered_pop",
+    "population",
+    "pop_total",
+    "total_pop",
+)
+
+
+def _has_population_marker(stats: dict) -> bool:
+    """True when stats carries a non-null population marker or population_weighted=True."""
+    if stats.get("population_weighted") is True:
+        return True
+    return any(
+        (val := stats.get(key)) is not None and not isinstance(val, bool) and pd.notna(val)
+        for key in _A3_POPULATION_MARKERS
+    )
+
+
+def _build_walking_distance_chart(section_id: str, stats: dict) -> dict:
+    """Stacked bar of the population within 400 m of a bus stop (a3); {} on guard.
+
+    pct_covered is plotted only when stats carries a population marker
+    indicating a population-weighted share; LSOA-only stats return {}.
+    """
+    if not stats or stats.get("insufficient_data"):
+        return {}
+    pct_covered = stats.get("pct_covered")
+    if pct_covered is None or isinstance(pct_covered, bool) or pd.isna(pct_covered):
+        return {}
+    if not _has_population_marker(stats):
+        return {}
+    return chart_data_builder.build_stacked_bar(
+        categories=["Population"],
+        series=[
+            {"name": "Within 400 m of a bus stop", "values": [round(float(pct_covered), 1)]},
+            {"name": "Not within 400 m", "values": [round(100 - float(pct_covered), 1)]},
+        ],
+        title=SECTION_REGISTRY[section_id].title,
+    )
+
+
+def _build_coverage_model_scatter(section_id: str, stats: dict) -> dict:
+    """Out-of-sample predicted vs actual trips per capita (g3); {} on guard."""
+    if not stats:
+        return {}
+    y_true, y_pred = stats.get("y_true"), stats.get("y_pred")
+    if y_true is None or y_pred is None:
+        return {}
+    if len(y_true) == 0 or len(y_true) != len(y_pred):
+        return {}
+    pairs = pd.DataFrame({"predicted": y_pred, "actual": y_true}).dropna()
+    if pairs.empty:
+        return {}
+    pairs["id"] = [f"area {i + 1}" for i in range(len(pairs))]
+    return chart_data_builder.build_scatter_regression(
+        df=pairs,
+        x_col="predicted",
+        y_col="actual",
+        id_col="id",
+        title=SECTION_REGISTRY[section_id].title,
+        x_label="Predicted trips per capita (out-of-sample)",
+        y_label="Actual trips per capita",
     )
 
 
@@ -639,16 +714,12 @@ def _scenario_proportion_chart(section_id: str, stats: dict) -> dict:
 
 
 def _build_investment_gap(section_id: str, region: str, sources: _Sources) -> dict:
-    """Horizontal bar of regional investment gaps (a7); {} on guard, region=='all' only."""
+    """Horizontal bar of regional trip shortfall (a7); {} on guard, region=='all' only."""
     if region != "all":
         return {}
 
     policy_df = sources.policy_df
-    if (
-        policy_df.empty
-        or "region" not in policy_df.columns
-        or "trips_per_capita" not in policy_df.columns
-    ):
+    if policy_df.empty or not {"region", "trips_per_capita", "population"}.issubset(policy_df.columns):
         return {}
 
     national_median = sources.national_median_trips_per_capita
@@ -656,18 +727,16 @@ def _build_investment_gap(section_id: str, region: str, sources: _Sources) -> di
     if below.empty:
         return {}
 
-    by_region = below.groupby("region").apply(
-        lambda g: (national_median - g["trips_per_capita"]).sum() * 500 / 1e6,
-        include_groups=False,
-    )
+    shortfall = _trip_shortfall(below, national_median)
+    by_region = shortfall.groupby(below["region"]).sum(min_count=1).dropna()
     if by_region.empty:
         return {}
 
-    data = pd.DataFrame({"label": by_region.index, "value": by_region.round(2).values})
+    data = pd.DataFrame({"label": by_region.index, "value": by_region.round(1).values})
     return chart_data_builder.build_horizontal_bar(
         data=data,
         title=SECTION_REGISTRY[section_id].title,
-        x_label="Investment gap (£m/yr)",
+        x_label="Trip shortfall to national median (trips)",
         y_label="Region",
     )
 
@@ -757,16 +826,28 @@ def _build_disparity_ratio(
     )
 
 
+def _unavailable_appraisal_chart(chart_type: str, section_id: str, stats: dict) -> dict:
+    """Chart payload that carries the reason an appraisal figure is null."""
+    reason = stats.get("reason") or "no sourced figure for this filter."
+    return {
+        "type": chart_type,
+        "title": SECTION_REGISTRY[section_id].title,
+        "empty_reason": f"Appraisal unavailable: {reason}",
+    }
+
+
 def _chart_economic_value_kpi_tiles(section_id: str, stats: dict) -> dict:
-    """KPI tiles for j1_economic_value single-region fallback (E1); {} on guard.
+    """KPI tiles for j1_economic_value; empty_reason when the benefit is null.
 
-    `stats` is the `_build_economic_value` shape: region_name,
-    annual_benefit (£), n_trips, vot (£/hr).
+    `stats` carries annual_benefit (£), n_trips and vot (£/hr). A null n_trips
+    or vot stays a null tile. {} when stats carry no annual_benefit key.
     """
-    required = {"region_name", "annual_benefit", "n_trips", "vot"}
-    if not required.issubset(stats) or any(stats[k] is None for k in required):
+    if "annual_benefit" not in stats:
         return {}
+    if stats["annual_benefit"] is None:
+        return _unavailable_appraisal_chart("kpi_tiles", section_id, stats)
 
+    n_trips, vot = stats.get("n_trips"), stats.get("vot")
     tiles = [
         {
             "label": "Annual time benefit",
@@ -775,12 +856,12 @@ def _chart_economic_value_kpi_tiles(section_id: str, stats: dict) -> dict:
         },
         {
             "label": "Additional trips",
-            "value": round(stats["n_trips"], 0),
+            "value": None if n_trips is None else round(n_trips, 0),
             "unit": "trips/yr",
         },
         {
             "label": "Value of time",
-            "value": round(stats["vot"], 2),
+            "value": None if vot is None else round(vot, 2),
             "unit": "£/hr",
         },
     ]
@@ -791,14 +872,17 @@ def _chart_economic_value_kpi_tiles(section_id: str, stats: dict) -> dict:
 
 
 def _chart_bcr_gauge_single_region(section_id: str, stats: dict) -> dict:
-    """Single-marker BCR gauge for j2_bcr single-region views (E7 follow-up); {} on guard.
+    """Single-marker BCR gauge for j2_bcr; empty_reason when the BCR is null.
 
-    `stats` is the single-region appraisal shape: bcr, vfm_band, area_name,
-    investment_m, appraisal_years. Reuses the national gauge's VfM bands so
-    the region's BCR is shown against the same HM Treasury thresholds.
+    `stats` is the appraisal shape: bcr, vfm_band, area_name, investment_m,
+    appraisal_years. The BCR is shown against the HM Treasury VfM bands.
+    {} when stats carry no bcr key, or a BCR without an area_name.
     """
-    required = {"bcr", "area_name"}
-    if not required.issubset(stats) or stats["bcr"] is None:
+    if "bcr" not in stats:
+        return {}
+    if stats["bcr"] is None:
+        return _unavailable_appraisal_chart("gauge", section_id, stats)
+    if "area_name" not in stats:
         return {}
 
     markers = [{"label": str(stats["area_name"]), "value": round(float(stats["bcr"]), 2)}]
@@ -846,27 +930,42 @@ def _chart_carbon_kpi_tiles(section_id: str, stats: dict) -> dict:
         title=SECTION_REGISTRY[section_id].title,
     )
     if co2_saving is None or carbon_value is None:
-        chart["empty_reason"] = "Carbon savings unavailable for this filter."
+        chart["empty_reason"] = _CARBON_UNAVAILABLE
     return chart
 
 
-def _build_carbon(section_id: str, region: str, sources: _Sources, lsoa_cds: pd.Series) -> dict:
-    """Horizontal bar of regional net CO2 savings (j3); {} on guard, region=='all' only."""
+def _build_carbon(
+    section_id: str, region: str, stats: dict, sources: _Sources, lsoa_cds: pd.Series
+) -> dict:
+    """Horizontal bar of regional net CO2 savings (j3), region=='all' only.
+
+    empty_reason when the stats tonnage is null or no region has an observed
+    saving; {} when fewer than two regions are in scope.
+    """
     if region != "all":
         return {}
+
+    unavailable = {
+        "type": "horizontal_bar",
+        "title": SECTION_REGISTRY[section_id].title,
+        "empty_reason": _CARBON_UNAVAILABLE,
+    }
+    if "co2_saving_tonnes" in stats and stats["co2_saving_tonnes"] is None:
+        return unavailable
 
     appraisal_df = _filter_by_lsoa(sources.appraisal_df, lsoa_cds)
     if appraisal_df.empty or not {"region", "modal_shift_co2_net_saving_kg"}.issubset(
         appraisal_df.columns
     ):
-        return {}
+        return unavailable
 
     by_region = appraisal_df.groupby("region")["modal_shift_co2_net_saving_kg"].sum(min_count=1) / 1000
+    observed = by_region.dropna()
+    if observed.empty:
+        return unavailable
     if len(by_region) < 2:
         return {}
-    by_region = by_region.dropna()
-    if by_region.empty:
-        return {}
+    by_region = observed
 
     data = pd.DataFrame({"label": by_region.index, "value": by_region.round(1).values})
     return chart_data_builder.build_horizontal_bar(
