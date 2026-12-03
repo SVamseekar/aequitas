@@ -491,6 +491,25 @@ def test_flex_windows_excluded_from_fixed_service_date(tmp_path: Path) -> None:
     assert feeds["2.zip"]["reason"] == "no_fixed_stop_departure_timetable"
 
 
+def test_feed_with_a_missing_calendar_column_is_excluded(tmp_path: Path) -> None:
+    folder = tmp_path / "nap_gtfs"
+    folder.mkdir()
+    tiny_gtfs(folder / "1.zip")
+    with ZipFile(folder / "1.zip") as good, ZipFile(folder / "2.zip", "w") as bad:
+        for name in good.namelist():
+            bad.writestr(name, good.read(name))
+        # A padded header, as one published feed has: the end_date column is not found.
+        bad.writestr(
+            "calendar.txt",
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,"
+            "start_date,end_date   \nw,0,0,1,0,0,0,0,20260801,20260831\n",
+        )
+    (tmp_path / "nap_gtfs_catalog.json").write_text('[{"resource_id":1},{"resource_id":2}]')
+    day, feeds = reach._calendar_index(tmp_path)
+    assert day == DAY
+    assert feeds["2.zip"]["reason"].startswith("invalid_gtfs")
+
+
 def test_regional_osm_cut_keeps_complete_walk_ways(tmp_path: Path) -> None:
     osmium = pytest.importorskip("osmium")
     source = tmp_path / "fr.osm.pbf"
@@ -526,6 +545,49 @@ def test_regional_osm_cut_keeps_complete_walk_ways(tmp_path: Path) -> None:
         source, {"ile-de-france": ((2.0, 48.5, 3.0, 49.0), target)}, tmp_path / "scratch"
     )
     assert target.stat().st_mtime_ns == before
+
+
+@pytest.mark.parametrize(
+    "tags, kept",
+    [
+        ({"highway": "footway"}, True),
+        ({"highway": "trunk"}, True),
+        ({"highway": "trunk", "motorroad": "no"}, True),
+        ({"highway": "trunk", "motorroad": "yes"}, False),
+        ({"highway": "primary", "motorroad": "yes", "foot": "no"}, False),
+        ({"highway": "trunk", "motorroad": "yes", "foot": "yes"}, True),
+        ({"highway": "motorway"}, False),
+        ({"highway": "motorway_link"}, False),
+        ({"highway": "motorway", "foot": "designated"}, True),
+        ({"highway": "motorway_link", "foot": "permissive"}, True),
+        ({"public_transport": "platform"}, True),
+    ],
+)
+def test_walk_cut_bars_motor_only_ways(tags: dict[str, str], kept: bool) -> None:
+    assert reach.walkable_way(tags) is kept
+
+
+def test_regional_osm_cut_drops_motor_only_ways(tmp_path: Path) -> None:
+    osmium = pytest.importorskip("osmium")
+    source = tmp_path / "fr.osm.pbf"
+    with osmium.SimpleWriter(str(source)) as writer:
+        for node_id in range(1, 7):
+            location = (2.30 + node_id / 100, 48.80)
+            writer.add_node(osmium.osm.mutable.Node(id=node_id, location=location, version=1))
+        for way_id, refs, tags in (
+            (10, [1, 2], {"highway": "residential"}),
+            (11, [3, 4], {"highway": "trunk", "motorroad": "yes"}),
+            (12, [5, 6], {"highway": "motorway"}),
+        ):
+            writer.add_way(osmium.osm.mutable.Way(id=way_id, nodes=refs, tags=tags, version=1))
+    target = tmp_path / "region.osm.pbf"
+    reach.extract_osm(
+        source, {"ile-de-france": ((2.0, 48.5, 3.0, 49.0), target)}, tmp_path / "scratch"
+    )
+    kept = {"n": set(), "w": set()}
+    for obj in osmium.FileProcessor(str(target)):
+        kept[obj.type_str()].add(obj.id)
+    assert kept == {"n": {1, 2}, "w": {10}}
 
 
 def test_run_reach_end_to_end_nulls_and_resume(

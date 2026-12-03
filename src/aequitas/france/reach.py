@@ -23,8 +23,6 @@ import importlib
 import json
 import math
 import os
-import shutil
-import subprocess
 from collections.abc import Callable
 from datetime import datetime, timedelta
 from glob import glob
@@ -87,7 +85,9 @@ REGIONAL_BATCH_SIZE = 256
 OSM_WAY_KEYS = ("highway", "public_transport", "railway")
 ROUTER_VERSION = "fr3-r5-v3"
 GTFS_CLIP_VERSION = 4
-OSM_CUT_VERSION = 1
+OSM_CUT_VERSION = 2
+MOTOR_ONLY_HIGHWAYS = frozenset({"motorway", "motorway_link"})
+FOOT_ALLOWED = frozenset({"yes", "designated", "permissive"})
 
 
 def _table(
@@ -126,6 +126,8 @@ def _schedule(feed: ZipFile) -> dict[str, str]:
 
 def _calendar_index(raw: Path) -> tuple[str, dict]:
     """Pin local catalog resources and use the shared national weekday selection."""
+    import duckdb
+
     catalog = json.loads((raw / "nap_gtfs_catalog.json").read_text())
     info = {str(i["resource_id"]): i for i in catalog}
     dates, records, seen = {}, {}, {}
@@ -175,7 +177,13 @@ def _calendar_index(raw: Path) -> tuple[str, dict]:
                     counts = counts.loc[counts.index == pd.Timestamp(overrides["weekday"])]
                 dates[path.name] = counts
                 seen[signature] = path.name
-        except (BadZipFile, ValueError, KeyError, pd.errors.ParserError) as exc:
+        except (
+            BadZipFile,
+            ValueError,
+            KeyError,
+            pd.errors.ParserError,
+            duckdb.BinderException,  # a calendar table lacks a required column
+        ) as exc:
             row["reason"] = f"invalid_gtfs: {exc}"
     day = calendar.choose_national_reference_dates(dates.values())["weekday"]
     if day is None:
@@ -497,13 +505,27 @@ def clip_gtfs(source: Path, bounds: Bounds, target: Path, day: str | None = None
         return True
 
 
+class Tags(Protocol):
+    def get(self, key: str) -> str | None: ...
+
+
+def walkable_way(tags: Tags) -> bool:
+    """Bar motorways and motorroads from the walk cut unless foot access is explicit.
+
+    R5 can otherwise snap an origin onto such a road and find no walk route from it.
+    """
+    motor_only = tags.get("highway") in MOTOR_ONLY_HIGHWAYS or tags.get("motorroad") == "yes"
+    return not motor_only or tags.get("foot") in FOOT_ALLOWED
+
+
 def extract_osm(pbf: Path, jobs: dict[str, tuple[Bounds, Path]], scratch: Path) -> None:
     """Cut every missing regional walk network in one pass over the national PBF.
 
     ``jobs`` maps a region to ``(bounds, target)``. Ways tagged highway,
     public_transport or railway (streets, paths, platforms) whose envelope touches
-    the buffered box are kept with all their nodes (complete ways). Relations are
-    dropped: turn restrictions only affect car routing, which FR-3 does not use.
+    the buffered box are kept with all their nodes (complete ways), except those
+    ``walkable_way`` bars. Relations are dropped: turn restrictions only affect car
+    routing, which FR-3 does not use.
     """
     pending = {slug: job for slug, job in jobs.items() if not job[1].exists()}
     if not pending:
@@ -512,29 +534,8 @@ def extract_osm(pbf: Path, jobs: dict[str, tuple[Bounds, Path]], scratch: Path) 
     try:
         import osmium
     except ImportError:
-        if shutil.which("osmium") is None:
-            raise RuntimeError(
-                "Regional OSM cut needs pyosmium (uv run --with osmium) or the osmium-tool CLI"
-            ) from None
-        for bounds, target in pending.values():
-            target.parent.mkdir(parents=True, exist_ok=True)
-            with TemporaryDirectory(dir=scratch) as temp:
-                staged = Path(temp) / target.name
-                subprocess.run(
-                    [
-                        "osmium",
-                        "extract",
-                        "--strategy=complete_ways",
-                        "--bbox",
-                        ",".join(map(str, bounds)),
-                        "-o",
-                        str(staged),
-                        str(pbf),
-                    ],
-                    check=True,
-                )
-                staged.replace(target)
-        return
+        # The osmium-tool CLI cannot express the walk-access filter, so it is no fallback.
+        raise RuntimeError("Regional OSM cut needs pyosmium (uv run --with osmium)") from None
     with TemporaryDirectory(dir=scratch) as temp:
         staged = {slug: Path(temp) / f"{slug}.osm.pbf" for slug in pending}
         writers = {
@@ -554,6 +555,8 @@ def extract_osm(pbf: Path, jobs: dict[str, tuple[Bounds, Path]], scratch: Path) 
                 .with_filter(osmium.filter.KeyFilter(*OSM_WAY_KEYS))
             )
             for way in ways:
+                if not walkable_way(way.tags):
+                    continue
                 located = [ref.location for ref in way.nodes if ref.location.valid()]
                 if not located:
                     continue

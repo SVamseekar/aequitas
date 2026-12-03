@@ -169,10 +169,11 @@ def test_weighted_iris_origins_use_area_weighted_pieces() -> None:
     ).to_crs(3035)
     # A: 6 from c1's 75% piece (x 3600075), 6 from c3, 2 from c4's half piece (x 3600100).
     # B: 2 from c1's 25% piece (x 3600175), 2 from c2, 2 from c4's half piece (x 3600200).
-    assert points[0].x == pytest.approx((6 * 3600075 + 6 * 3599900 + 2 * 3600100) / 14, abs=0.01)
-    assert points[1].x == pytest.approx((2 * 3600175 + 2 * 3600300 + 2 * 3600200) / 6, abs=0.01)
+    # On one line the weighted medoid is the weighted median piece.
+    assert points[0].x == pytest.approx(3600075, abs=0.01)
+    assert points[1].x == pytest.approx(3600200, abs=0.01)
     assert points[0].y == pytest.approx(2800100, abs=0.01)
-    assert result.origin_method[:2].eq("filosofi_200m_2021").all()
+    assert result.origin_method[:2].eq("filosofi_200m_2021_medoid").all()
     assert result.origin_method[2:].eq("legacy_no_grid_weight").all()
     assert (result.origin_shift_m[:2] > 0).all()
     pd.testing.assert_frame_equal(result.loc[2:, areas.columns], areas.loc[2:])
@@ -180,6 +181,49 @@ def test_weighted_iris_origins_use_area_weighted_pieces() -> None:
     assert result.origin_shift_m[3] == 0
     assert result.attrs["cells_below_half_coverage"] == 1
     assert result.attrs["population_below_half_coverage"] == 50.0
+
+
+def _origin_case(
+    polygon: shapely.Geometry, centres: list[tuple[float, float]], population: list[float]
+) -> tuple[pd.DataFrame, gpd.GeoDataFrame, gpd.GeoDataFrame]:
+    shapes = gpd.GeoDataFrame({"code_iris": ["010010101"]}, geometry=[polygon], crs=3035)
+    legacy = gpd.GeoSeries([polygon.representative_point()], crs=3035).to_crs(4326)
+    areas = pd.DataFrame({"iris_code": ["010010101"], "lat": legacy.y, "lon": legacy.x})
+    cells = gpd.GeoDataFrame({"ind": population}, geometry=[Point(*xy) for xy in centres], crs=3035)
+    return areas, shapes, cells
+
+
+def _origin_xy(result: pd.DataFrame) -> Point:
+    return gpd.GeoSeries(gpd.points_from_xy(result.lon, result.lat), crs=4326).to_crs(3035)[0]
+
+
+@pytest.mark.parametrize("reverse", [False, True])
+def test_two_cluster_iris_origin_is_a_populated_piece_not_the_empty_mean(reverse: bool) -> None:
+    centres = [(3600100, 2800100), (3600300, 2800100), (3603100, 2800100), (3603300, 2800100)]
+    areas, shapes, cells = _origin_case(
+        box(3600000, 2800000, 3603400, 2800200), centres, [30.0, 30.0, 20.0, 20.0]
+    )
+    batches = [cells.iloc[:2], cells.iloc[2:]]
+    result = weighted_iris_origins(areas, shapes, batches[::-1] if reverse else batches)
+    origin = _origin_xy(result)
+    # The weighted mean (x 3601400) is in the empty gap. The medoid is in the larger cluster.
+    assert (origin.x, origin.y) == pytest.approx((3600300, 2800100), abs=0.01)
+    assert result.origin_method.eq("filosofi_200m_2021_medoid").all()
+    assert result.attrs["pop_share_500m_mean_median"] == 0.0
+    assert result.attrs["pop_share_500m_mean_p10"] == 0.0
+    assert result.attrs["pop_share_500m_medoid_median"] == pytest.approx(0.6)
+    assert result.attrs["pop_share_500m_medoid_p10"] == pytest.approx(0.6)
+    assert result.attrs["filosofi_allocated_population"] == pytest.approx(100.0)
+
+
+def test_origin_of_concave_cell_piece_stays_inside_the_iris() -> None:
+    u_shape = box(3600000, 2800000, 3600200, 2800200).difference(
+        box(3600040, 2800040, 3600160, 2800200)
+    )
+    areas, shapes, cells = _origin_case(u_shape, [(3600100, 2800100)], [10.0])
+    result = weighted_iris_origins(areas, shapes, [cells])
+    assert not u_shape.contains(u_shape.centroid)
+    assert u_shape.buffer(0.01).contains(_origin_xy(result))
 
 
 def test_download_iris_wfs_uses_shared_grid_fetch_and_keeps_original(
@@ -214,7 +258,7 @@ def test_download_iris_wfs_uses_shared_grid_fetch_and_keeps_original(
     monkeypatch.setattr(download, "download_iris_polygons_wfs", lambda _: shapes)
     assert download.download_iris_wfs(tmp_path) == target
     first = pd.read_parquet(target)
-    assert first.loc[0, "origin_method"] == "filosofi_200m_2021"
+    assert first.loc[0, "origin_method"] == "filosofi_200m_2021_medoid"
     assert first.loc[0, "origin_shift_m"] > 0
     assert (folder / "iris_centroids_vertex_mean.parquet").read_bytes() == original
     download.download_iris_wfs(tmp_path)

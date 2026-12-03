@@ -13,6 +13,7 @@ import pandas as pd
 import shapely
 from affine import Affine
 from loguru import logger
+from scipy.spatial.distance import cdist
 
 from aequitas.france.constants import FR_REGIONS
 from aequitas.intelligence.calculators import calculate_correlation
@@ -380,9 +381,10 @@ def split_cells_by_overlap(
     on the IRIS-covered land, so treating sea or foreign territory outside coverage as
     populated would discard real residents when assigning counts to IRIS.
 
-    Return the polygon index, population share, and Lambert-93 centroid of each piece, followed
+    Return the polygon index, population share, and Lambert-93 point of each piece, followed
     by the count and total population of cells with less than half of their 40,000 m² covered.
-    This diagnostic includes cells with zero coverage.
+    This diagnostic includes cells with zero coverage. The point is the piece centroid, or a
+    point on the piece when a concave or multipart piece has its centroid outside the IRIS.
     """
     centres = shapely.get_coordinates(cells.to_crs(3035).geometry.array)
     squares = shapely.box(
@@ -401,21 +403,59 @@ def split_cells_by_overlap(
         raise ValueError("IRIS overlap weights do not conserve covered cell population")
 
     below_half = covered < 20_000
-    metric = shapely.get_coordinates(
-        gpd.GeoSeries(shapely.centroid(pieces), crs=3035).to_crs(2154).array
-    )
+    inside = shapely.centroid(pieces)
+    outside = ~shapely.intersects(pieces, inside)
+    inside[outside] = shapely.point_on_surface(pieces[outside])
+    metric = shapely.get_coordinates(gpd.GeoSeries(inside, crs=3035).to_crs(2154).array)
     return area_index, weights, metric, int(below_half.sum()), float(population[below_half].sum())
+
+
+def _medoid(xy: np.ndarray, weights: np.ndarray, block: int = 1_000) -> int:
+    """Index of the point with the smallest weighted sum of distances to all points."""
+    # Blocks bound the memory of the pairwise distances for large rural communes.
+    costs = [cdist(xy[start : start + block], xy) @ weights for start in range(0, len(xy), block)]
+    return int(np.argmin(np.concatenate(costs)))
+
+
+def _medoid_origins(
+    index: np.ndarray, weights: np.ndarray, xy: np.ndarray
+) -> tuple[np.ndarray, np.ndarray, dict[str, float | None]]:
+    """Choose one populated piece per polygon and compare it with the weighted mean.
+
+    Return the polygon indices, their medoid coordinates, and the median and 10th percentile
+    over polygons of the population share within 500 m of each candidate origin.
+    """
+    # A fixed piece order makes ties independent of the cell batch order.
+    order = np.lexsort((xy[:, 1], xy[:, 0], index))
+    index, weights, xy = index[order], weights[order], xy[order]
+    areas, starts = np.unique(index, return_index=True)
+    origins = np.empty((len(areas), 2))
+    shares = np.empty((len(areas), 2))
+    for row, (start, end) in enumerate(zip(starts, [*starts[1:], len(index)], strict=True)):
+        points, population = xy[start:end], weights[start:end]
+        origins[row] = points[_medoid(points, population)]
+        candidates = (np.average(points, axis=0, weights=population), origins[row])
+        for column, origin in enumerate(candidates):
+            near = np.linalg.norm(points - origin, axis=1) <= 500
+            shares[row, column] = population[near].sum() / population.sum()
+    summary: dict[str, float | None] = {}
+    for column, name in enumerate(("mean", "medoid")):
+        for statistic, q in (("median", 50), ("p10", 10)):
+            value = float(np.percentile(shares[:, column], q)) if len(areas) else None
+            summary[f"pop_share_500m_{name}_{statistic}"] = value
+    return areas, origins, summary
 
 
 def weighted_iris_origins(
     legacy: pd.DataFrame, shapes: gpd.GeoDataFrame, cell_batches: Iterable[gpd.GeoDataFrame]
 ) -> pd.DataFrame:
-    """Replace legacy WGS84 origins with population-weighted 200 m cell pieces in Lambert-93.
+    """Replace legacy WGS84 origins with the population-weighted medoid of 200 m cell pieces.
 
     Each cell is the true 200 m square (centre +/- 100 m in EPSG:3035, an equal-area grid). It is
     intersected with the IRIS polygons and its count is split by overlap area, so a cell straddling
-    a boundary is shared between the IRIS and none is dropped. The weighted mean uses the centroid
-    of each intersection piece, taken in EPSG:2154.
+    a boundary is shared between the IRIS and none is dropped. The origin is the piece point with
+    the smallest population-weighted sum of distances to all pieces of the IRIS, in EPSG:2154.
+    Unlike the weighted mean, it cannot fall in empty land between populated places.
     """
     out = legacy.copy()
     codes = _codes(out["iris_code"], 9)
@@ -424,8 +464,9 @@ def weighted_iris_origins(
     polygons = shapely.make_valid(areas.geometry.to_crs(3035).array)
     areas = areas.to_crs(2154)
     tree = shapely.STRtree(polygons)
-    # Each row holds sum(weight), sum(weight * easting), sum(weight * northing).
-    sums = np.zeros((3, len(areas)))
+    indices = [np.empty(0, dtype=int)]
+    populations = [np.empty(0)]
+    locations = [np.empty((0, 2))]
     cells_below_half = 0
     population_below_half = 0.0
     grid_population = 0.0
@@ -439,13 +480,17 @@ def weighted_iris_origins(
         )
         cells_below_half += low_count
         population_below_half += low_population
-        moments = (weights, weights * metric[:, 0], weights * metric[:, 1])
-        for total, values in zip(sums, moments, strict=True):
-            total += np.bincount(area_index, weights=values, minlength=len(areas))
+        indices.append(area_index)
+        populations.append(weights)
+        locations.append(metric)
 
-    weighted = sums[0] > 0
-    x, y = sums[1:, weighted] / sums[0, weighted]
-    points = gpd.GeoSeries(gpd.points_from_xy(x, y), index=areas.index[weighted], crs=2154)
+    weights = np.concatenate(populations)
+    weighted, xy, near_shares = _medoid_origins(
+        np.concatenate(indices), weights, np.concatenate(locations)
+    )
+    points = gpd.GeoSeries(
+        gpd.points_from_xy(xy[:, 0], xy[:, 1]), index=areas.index[weighted], crs=2154
+    )
     metric_points = points.reindex(codes)
     legacy_points = gpd.GeoSeries(
         gpd.points_from_xy(out["lon"], out["lat"]), index=metric_points.index, crs=4326
@@ -458,12 +503,15 @@ def weighted_iris_origins(
     wgs84 = metric_points.to_crs(4326)
     out.loc[has_weight, "lat"] = wgs84.y.to_numpy()[has_weight]
     out.loc[has_weight, "lon"] = wgs84.x.to_numpy()[has_weight]
-    out["origin_method"] = np.where(has_weight, "filosofi_200m_2021", "legacy_no_grid_weight")
+    out["origin_method"] = np.where(
+        has_weight, "filosofi_200m_2021_medoid", "legacy_no_grid_weight"
+    )
     diagnostics = {
         "filosofi_grid_population": grid_population,
-        "filosofi_allocated_population": float(sums[0].sum()),
+        "filosofi_allocated_population": float(weights.sum()),
         "cells_below_half_coverage": cells_below_half,
         "population_below_half_coverage": population_below_half,
+        **near_shares,
     }
     out.attrs.update(diagnostics)
     logger.info("Weighted IRIS origins: {}", diagnostics)
