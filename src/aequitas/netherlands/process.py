@@ -77,7 +77,7 @@ def load_ovapi_stops(gtfs_zip: Path, *, mode: str = "bus") -> pd.DataFrame:
     keep_routes = routes.loc[routes["route_type"].isin(allowed), "route_id"].tolist()
     with ZipFile(gtfs_zip) as zf, feed_tables(zf) as store:
         names = {Path(n).name.lower(): n for n in zf.namelist()}
-        stops = pd.read_csv(BytesIO(zf.read(names["stops.txt"])))
+        stops = pd.read_csv(BytesIO(zf.read(names["stops.txt"])), dtype=str)
         need = {"stop_id", "stop_lat", "stop_lon"}
         if missing := need - set(stops.columns):
             raise ValueError(f"OVapi stops.txt missing {missing}")

@@ -36,7 +36,7 @@ def write_netherlands_bands(cfg: PipelineConfig | None = None) -> Path | None:
                 "region_code": str(row.region),
                 "urban_rural": str(getattr(row, "urban_rural", "all")),
                 "population": float(row.population),
-                "imd_decile": int(decile) if pd.notna(decile) else 0,
+                "imd_decile": int(decile) if pd.notna(decile) else None,
                 "stop_count": int(stop_count) if pd.notna(stop_count) else None,
                 "band": band,
                 "band_reason": why,
@@ -44,6 +44,9 @@ def write_netherlands_bands(cfg: PipelineConfig | None = None) -> Path | None:
             }
         )
     out = pd.DataFrame(rows)
+    if not out.empty:
+        out["imd_decile"] = out["imd_decile"].astype("Int64")
+        out["stop_count"] = out["stop_count"].astype("Int64")
     dest = cfg.processed_dir / "netherlands" / "buurt_access_bands.parquet"
     dest.parent.mkdir(parents=True, exist_ok=True)
     out.to_parquet(dest, index=False)
