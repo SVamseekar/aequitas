@@ -25,7 +25,11 @@ API fetches configured runtime files at startup, then serves from disk.
 
 from __future__ import annotations
 
-import fcntl
+try:
+    import fcntl
+except ImportError:  # Windows
+    fcntl = None
+    import msvcrt
 import fnmatch
 import os
 import shutil
@@ -152,6 +156,19 @@ def _sync_path(root: Path, rel: str) -> Path:
 def _directory_lock(root: Path) -> Iterator[None]:
     """The directory inode is a stable inter-process lock, even after a crash."""
     root.mkdir(parents=True, exist_ok=True)
+    if fcntl is None:
+        # Windows cannot open a directory; lock one byte of a sidecar file instead.
+        fd = os.open(root / ".sync.lock", os.O_RDWR | os.O_CREAT)
+        try:
+            msvcrt.locking(fd, msvcrt.LK_LOCK, 1)
+            try:
+                yield
+            finally:
+                os.lseek(fd, 0, os.SEEK_SET)
+                msvcrt.locking(fd, msvcrt.LK_UNLCK, 1)
+        finally:
+            os.close(fd)
+        return
     fd = os.open(root, os.O_RDONLY | os.O_DIRECTORY)
     try:
         fcntl.flock(fd, fcntl.LOCK_EX)
