@@ -2,6 +2,8 @@
 import pandas as pd
 import pytest
 
+from aequitas.analytics.appraisal import AnnualInputs, Scheme
+from aequitas.intelligence.engine import InsightEngine
 from aequitas.warehouse.stats_builders.economic import build_economic_stats
 
 
@@ -58,42 +60,35 @@ def test_j2_unverified_zero_is_unavailable():
     assert build_economic_stats("j2_bcr", df, "London")["bcr"] is None
 
 
-def test_j3_carbon_uses_tag_2025_carbon_price():
-    stats = build_economic_stats("j3_carbon", appraisal_df=_appraisal_df(), region_name="London")
-    assert stats["co2_saving_tonnes"] == pytest.approx(120.0)
-    assert stats["carbon_price"] == pytest.approx(259.87)
-    assert stats["co2_value_k"] == pytest.approx(120.0 * 259.87 / 1000)
-    assert stats["modal_shift_trips"] == pytest.approx(2_500.0)
-    assert stats["scope"] == "London"
+def test_j3_carbon_rejects_legacy_notebook_totals():
+    stats = build_economic_stats("j3_carbon", _appraisal_df(), "London")
+    assert stats["co2_saving_tonnes"] is stats["co2_value_k"] is stats["modal_shift_trips"] is None
+    narrative = InsightEngine().generate("j3_carbon", stats=stats)["narrative"]
+    assert "unavailable" in narrative
 
 
-@pytest.mark.parametrize(
-    "co2_kg, trips, expected_tonnes, expected_trips",
-    [
-        (float("nan"), float("nan"), None, None),
-        (float("nan"), 0.0, None, 0.0),
-        (0.0, float("nan"), 0.0, None),
-    ],
-)
-def test_j3_carbon_distinguishes_missing_observations_from_zero(
-    co2_kg: float, trips: float, expected_tonnes: float | None, expected_trips: float | None,
-) -> None:
-    df = _appraisal_df().assign(
-        modal_shift_co2_net_saving_kg=co2_kg,
-        modal_shift_car_trips_replaced=trips,
+@pytest.mark.parametrize("tonnes", [0, -2, 2])
+def test_j3_carbon_values_opening_year_scheme_tonnes(tonnes):
+    scheme = Scheme(
+        country="england", scenario="ps1", region="E12000007", urban_rural="all",
+        price_year=2023, opening_year=2026,
+        source_title="Test-only evidence", table_page="Fixture", url="https://example.test",
+        forecasts={2026: AnnualInputs(net_tonnes_saved=tonnes)},
     )
-    stats = build_economic_stats("j3_carbon", df, "London")
+    stats = build_economic_stats("j3_carbon", _appraisal_df(), "London", scheme=scheme)
+    assert stats["co2_saving_tonnes"] == tonnes
+    assert stats["carbon_price"] == pytest.approx(354.62)
+    assert stats["co2_value_k"] == pytest.approx(tonnes * 354.62 / 1000)
+    narrative = InsightEngine().generate("j3_carbon", stats=stats)["narrative"]
+    assert "return flights" not in narrative and "occupancy" not in narrative
+    assert ("added" in narrative) == (tonnes < 0)
 
-    assert stats["co2_saving_tonnes"] == expected_tonnes
-    assert stats["co2_value_k"] == expected_tonnes
-    assert stats["modal_shift_trips"] == expected_trips
 
-
-def test_empty_appraisal_df_returns_empty():
+def test_empty_appraisal_df_leaves_all_economic_metrics_unavailable():
     empty = pd.DataFrame()
     assert build_economic_stats("j1_economic_value", appraisal_df=empty, region_name="London")["annual_benefit"] is None
     assert build_economic_stats("j2_bcr", appraisal_df=empty, region_name="London")["bcr"] is None
-    assert build_economic_stats("j3_carbon", appraisal_df=empty, region_name="London") == {}
+    assert build_economic_stats("j3_carbon", appraisal_df=empty, region_name="London")["co2_saving_tonnes"] is None
 
 
 def test_warehouse_import_clears_legacy_appraisal_columns() -> None:

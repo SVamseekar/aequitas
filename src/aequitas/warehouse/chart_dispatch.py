@@ -13,6 +13,8 @@ section_ids return `{}`.
 
 import pandas as pd
 
+from aequitas.analytics.appraisal import appraise
+from aequitas.analytics.reach import ITL1_NAMES
 from aequitas.core.constants import POPULATION_ENGLAND
 from aequitas.intelligence import chart_data_builder
 from aequitas.intelligence.section_registry import SECTION_REGISTRY
@@ -163,7 +165,7 @@ def build_chart_data(
     if section_id == "j3_carbon":
         if region != "all":
             return _chart_carbon_kpi_tiles(section_id, stats)
-        return _build_carbon(section_id, region, stats, sources, lsoa_cds)
+        return _build_carbon(section_id, urban_rural, stats, sources)
 
     if section_id == "bsa2_operator_concentration":
         if region != "all":
@@ -679,6 +681,17 @@ def _chart_scenario_kpi_tiles(section_id: str, stats: dict) -> dict:
             "unit": "t/yr",
         },
     ]
+    if scenario["estimated_annual_cost_m"] is None:
+        annual_estimate = next((
+            estimate for estimate in stats.get("appraisal", {}).get("benchmark_cost_estimates", [])
+            if estimate["period"] == "year"
+        ), None)
+        if annual_estimate is not None:
+            tiles[1] = {
+                "label": annual_estimate["label"],
+                "value": round(annual_estimate["amount"]),
+                "unit": f"£/yr ({annual_estimate['price_base']})",
+            }
     chart = chart_data_builder.build_kpi_tiles(
         tiles=tiles,
         title=SECTION_REGISTRY[section_id].title,
@@ -935,16 +948,9 @@ def _chart_carbon_kpi_tiles(section_id: str, stats: dict) -> dict:
 
 
 def _build_carbon(
-    section_id: str, region: str, stats: dict, sources: _Sources, lsoa_cds: pd.Series
+    section_id: str, urban_rural: str, stats: dict, sources: _Sources,
 ) -> dict:
-    """Horizontal bar of regional net CO2 savings (j3), region=='all' only.
-
-    empty_reason when the stats tonnage is null or no region has an observed
-    saving; {} when fewer than two regions are in scope.
-    """
-    if region != "all":
-        return {}
-
+    """Plot each region's exact-filter frequency-restoration scheme."""
     unavailable = {
         "type": "horizontal_bar",
         "title": SECTION_REGISTRY[section_id].title,
@@ -953,25 +959,23 @@ def _build_carbon(
     if "co2_saving_tonnes" in stats and stats["co2_saving_tonnes"] is None:
         return unavailable
 
-    appraisal_df = _filter_by_lsoa(sources.appraisal_df, lsoa_cds)
-    if appraisal_df.empty or not {"region", "modal_shift_co2_net_saving_kg"}.issubset(
-        appraisal_df.columns
-    ):
+    studies = sources.bus_appraisals or {}
+    rows = []
+    for region, label in ITL1_NAMES.items():
+        scheme = studies.get((region, urban_rural, "bus", "ps1"))
+        if scheme is None or (stats.get("opening_year") and scheme.opening_year != stats["opening_year"]):
+            continue
+        tonnes = appraise("england", "ps1", scheme)["net_tonnes_saved"]
+        if tonnes is not None:
+            rows.append({"label": label, "value": tonnes})
+    if not rows:
         return unavailable
 
-    by_region = appraisal_df.groupby("region")["modal_shift_co2_net_saving_kg"].sum(min_count=1) / 1000
-    observed = by_region.dropna()
-    if observed.empty:
-        return unavailable
-    if len(by_region) < 2:
-        return {}
-    by_region = observed
-
-    data = pd.DataFrame({"label": by_region.index, "value": by_region.round(1).values})
+    has_increase = any(row["value"] < 0 for row in rows)
     return chart_data_builder.build_horizontal_bar(
-        data=data,
+        data=pd.DataFrame(rows),
         title=SECTION_REGISTRY[section_id].title,
-        x_label="Net CO₂ saved (t/yr)",
+        x_label="Net CO₂e change (t/yr, negative = added)" if has_increase else "Net CO₂e saved (t/yr)",
         y_label="Region",
     )
 
@@ -1114,6 +1118,8 @@ def _build_scenario_comparison(section_id: str, stats: dict) -> dict:
         return {}
 
     scenarios = sorted(stats["scenarios"], key=lambda s: (s["population"] is not None, s["population"] or 0), reverse=True)
+    estimates_column = "Cost estimates from published benchmarks"
+    show_estimates = any(s.get("benchmark_cost_estimates") for s in scenarios)
     rows = []
     for s in scenarios:
         population = s["population"]
@@ -1129,9 +1135,18 @@ def _build_scenario_comparison(section_id: str, stats: dict) -> dict:
             "CO2 t/yr": round(co2_t, 1) if co2_t is not None else None,
             "Cost/beneficiary (£)": cost_per_beneficiary,
         })
+        if show_estimates:
+            estimates = s.get("benchmark_cost_estimates", [])
+            rows[-1][estimates_column] = " / ".join(
+                f"{e['label']} £{e['amount']:,.0f} per {e['period']} ({e['price_base']})"
+                for e in estimates
+            ) or None
 
+    columns = ["Scenario", "Population affected", "Cost £m/yr", "CO2 t/yr", "Cost/beneficiary (£)"]
+    if show_estimates:
+        columns.append(estimates_column)
     return chart_data_builder.build_table(
-        columns=["Scenario", "Population affected", "Cost £m/yr", "CO2 t/yr", "Cost/beneficiary (£)"],
+        columns=columns,
         rows=rows,
         title=SECTION_REGISTRY[section_id].title,
     )

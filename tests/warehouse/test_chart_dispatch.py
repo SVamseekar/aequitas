@@ -3,6 +3,7 @@
 import pandas as pd
 import pytest
 
+from aequitas.analytics.appraisal import AnnualInputs, Scheme
 from aequitas.intelligence.section_registry import SECTION_REGISTRY
 from aequitas.warehouse.chart_dispatch import build_chart_data
 from aequitas.warehouse.precompute import _Sources
@@ -1443,28 +1444,44 @@ _APPRAISAL_DF = pd.DataFrame(
 )
 
 
-@pytest.mark.parametrize(
-    "section_id,x_label",
-    [
-        ("j3_carbon", "Net CO₂ saved (t/yr)"),
-    ],
-)
-def test_appraisal_horizontal_bar_sections(section_id: str, x_label: str) -> None:
-    sources = _empty_sources(appraisal_df=_APPRAISAL_DF)
-    chart = build_chart_data(
-        section_id=section_id,
-        stats={"some": "stats"},
-        region="all",
-        region_name="England",
-        urban_rural="all",
-        filtered=pd.DataFrame(),
-        region_df=pd.DataFrame(),
-        sources=sources,
-        lsoa_cds=_APPRAISAL_DF["lsoa_cd"],
+def _carbon_scheme(
+    region: str, tonnes: float | None, *, area_type: str = "all", trips: float | None = None,
+) -> Scheme:
+    return Scheme(
+        country="england", scenario="ps1", region=region, urban_rural=area_type,
+        opening_year=2026, price_year=2023,
+        forecasts={2026: AnnualInputs(
+            net_tonnes_saved=tonnes, removed_car_passenger_km=None if trips is None else trips * 5,
+            displaced_car_trip_km=5,
+        )},
+        source_title="Test scheme", url="https://example.com/scheme", table_page="Table 1",
     )
-    assert chart["type"] == "horizontal_bar" == SECTION_REGISTRY[section_id].chart_type
-    assert chart["x_label"] == x_label
-    assert len(chart["data"]) == 3
+
+
+def test_j3_carbon_horizontal_bar_uses_regional_scheme_tonnes() -> None:
+    studies = {
+        (region, "all", "bus", "ps1"): _carbon_scheme(region, tonnes)
+        for region, tonnes in [("E12000007", 12.5), ("E12000008", 3.4), ("E12000002", 2.2)]
+    }
+    studies["E12000007", "rural", "bus", "ps1"] = _carbon_scheme(
+        "E12000007", 100, area_type="rural",
+    )
+    old = _carbon_scheme("E12000005", 80)
+    studies["E12000005", "all", "bus", "ps1"] = old.model_copy(
+        update={"opening_year": 2025, "forecasts": {2025: old.forecasts[2026]}},
+    )
+    national = _carbon_scheme("all", 18.1)
+    chart = _chart(
+        "j3_carbon", build_economic_stats("j3_carbon", _APPRAISAL_DF, "England", scheme=national),
+        sources=_empty_sources(appraisal_df=_APPRAISAL_DF, bus_appraisals=studies),
+    )
+    assert chart["type"] == "horizontal_bar" == SECTION_REGISTRY["j3_carbon"].chart_type
+    assert chart["x_label"] == "Net CO₂e saved (t/yr)"
+    assert chart["data"] == [
+        {"label": "London", "value": 12.5, "rank": 1},
+        {"label": "South East", "value": 3.4, "rank": 2},
+        {"label": "North West", "value": 2.2, "rank": 3},
+    ]
 
 
 def test_j2_bcr_gauge() -> None:
@@ -1599,31 +1616,29 @@ def test_j3_carbon_region_not_all_returns_kpi_tiles() -> None:
 
 
 @pytest.mark.parametrize(
-    "saving_kg,trips,expected_tiles,unavailable",
+    "tonnes,trips,expected_tiles,unavailable",
     [
-        (float("nan"), float("nan"), [None, None, None], True),
-        (float("nan"), 12.0, [None, None, 24.0], True),
-        (0.0, float("nan"), [0.0, 0.0, None], False),
+        (None, None, [None, None, None], True),
+        (None, 24.0, [None, None, 24.0], True),
+        (0.0, None, [0.0, 0.0, None], False),
         (0.0, 0.0, [0.0, 0.0, 0.0], False),
+        (-2.0, 24.0, [-2.0, -0.7, 24.0], False),
     ],
 )
 def test_j3_carbon_regional_tiles_preserve_missing_values_and_zero(
-    saving_kg: float, trips: float, expected_tiles: list[float | None], unavailable: bool,
+    tonnes: float | None, trips: float | None, expected_tiles: list[float | None], unavailable: bool,
 ) -> None:
-    appraisal = _APPRAISAL_DF.loc[_APPRAISAL_DF["region"] == "London"].assign(
-        modal_shift_co2_net_saving_kg=saving_kg,
-        modal_shift_car_trips_replaced=trips,
-    )
+    scheme = _carbon_scheme("E12000007", tonnes, trips=trips)
     chart = build_chart_data(
         section_id="j3_carbon",
-        stats=build_economic_stats("j3_carbon", appraisal, "London"),
+        stats=build_economic_stats("j3_carbon", _APPRAISAL_DF, "London", scheme=scheme),
         region="E12000007",
         region_name="London",
         urban_rural="all",
         filtered=pd.DataFrame(),
         region_df=pd.DataFrame(),
-        sources=_empty_sources(appraisal_df=appraisal),
-        lsoa_cds=appraisal["lsoa_cd"],
+        sources=_empty_sources(appraisal_df=_APPRAISAL_DF),
+        lsoa_cds=_APPRAISAL_DF["lsoa_cd"],
     )
     assert chart["type"] == "kpi_tiles"
     assert [tile["value"] for tile in chart["tiles"]] == expected_tiles
@@ -1633,35 +1648,32 @@ def test_j3_carbon_regional_tiles_preserve_missing_values_and_zero(
         assert "empty_reason" not in chart
 
 
-@pytest.mark.parametrize("london_saving_kg", [0.0, float("nan")], ids=["zero", "all-missing"])
-def test_j3_carbon_national_bars_exclude_unobserved_regions(london_saving_kg: float) -> None:
-    appraisal = _APPRAISAL_DF.assign(
-        modal_shift_co2_net_saving_kg=[
-            london_saving_kg, float("nan"), float("nan"), float("nan"), float("nan"), float("nan"),
-        ],
+@pytest.mark.parametrize("london_tonnes", [0.0, None, -5.0], ids=["zero", "all-missing", "increase"])
+def test_j3_carbon_national_bars_exclude_unobserved_regions(london_tonnes: float | None) -> None:
+    studies = {
+        ("E12000007", "all", "bus", "ps1"): _carbon_scheme("E12000007", london_tonnes),
+        ("E12000008", "all", "bus", "ps1"): _carbon_scheme("E12000008", None),
+    }
+    chart = _chart(
+        "j3_carbon", {},
+        sources=_empty_sources(appraisal_df=_APPRAISAL_DF, bus_appraisals=studies),
+        lsoa_cds=_APPRAISAL_DF["lsoa_cd"],
     )
-    chart = build_chart_data(
-        section_id="j3_carbon",
-        stats={},
-        region="all",
-        region_name="England",
-        urban_rural="all",
-        filtered=pd.DataFrame(),
-        region_df=pd.DataFrame(),
-        sources=_empty_sources(appraisal_df=appraisal),
-        lsoa_cds=appraisal["lsoa_cd"],
-    )
-    if pd.isna(london_saving_kg):
+    if london_tonnes is None:
         assert chart["empty_reason"] == "Carbon savings unavailable for this filter."
         assert "data" not in chart
     else:
-        assert chart["data"] == [{"label": "London", "value": 0.0, "rank": 1}]
+        assert chart["data"] == [{"label": "London", "value": london_tonnes, "rank": 1}]
+        if london_tonnes < 0:
+            assert chart["x_label"] == "Net CO₂e change (t/yr, negative = added)"
 
 
 def test_j3_carbon_national_null_stats_suppress_the_bars() -> None:
     chart = _chart(
         "j3_carbon", {"co2_saving_tonnes": None},
-        sources=_empty_sources(appraisal_df=_APPRAISAL_DF),
+        sources=_empty_sources(appraisal_df=_APPRAISAL_DF, bus_appraisals={
+            ("E12000007", "all", "bus", "ps1"): _carbon_scheme("E12000007", 12.5),
+        }),
         lsoa_cds=_APPRAISAL_DF["lsoa_cd"],
     )
     assert chart["empty_reason"] == "Carbon savings unavailable for this filter."
@@ -1856,6 +1868,31 @@ def test_ps5_scenario_comparison_empty_stats_returns_empty() -> None:
         lsoa_cds=pd.Series(dtype=str),
     )
     assert chart == {}
+
+
+def test_ps5_chart_keeps_benchmark_estimates_out_of_appraisal_cost_columns() -> None:
+    stats = {
+        "scenarios": [
+            {**row, "benchmark_cost_estimates": [
+                {"label": "Administration estimate", "amount": 1581280,
+                 "period": "year", "price_base": "2016/17"},
+                {"label": "Transition estimate", "amount": 24264008,
+                 "period": "3 years", "price_base": "2020/21"},
+            ]} if row["name"] == "D" else row
+            for row in _PS5_STATS["scenarios"]
+        ],
+    }
+    chart = _chart("ps5_scenario_comparison", stats)
+    column = "Cost estimates from published benchmarks"
+    assert chart["columns"][-1] == column
+    assert chart["data"][0][column] is None
+    franchise = chart["data"][2]
+    assert franchise["Cost £m/yr"] is None
+    assert franchise["Cost/beneficiary (£)"] is None
+    assert franchise[column] == (
+        "Administration estimate £1,581,280 per year (2016/17) / "
+        "Transition estimate £24,264,008 per 3 years (2020/21)"
+    )
 
 
 # ---------------------------------------------------------------------------

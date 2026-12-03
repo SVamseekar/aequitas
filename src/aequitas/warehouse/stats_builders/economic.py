@@ -1,26 +1,11 @@
-"""Scoped bus appraisal section payloads and the existing j3 carbon exhibit."""
+"""Scoped bus appraisal and opening-year carbon section payloads."""
 
 from functools import lru_cache
 
 import pandas as pd
 
 from aequitas.analytics.appraisal import SCENARIOS, Country, Scheme, appraise
-from aequitas.core.constants import TAG
 from aequitas.intelligence.engine import InsightEngine
-
-def _build_carbon(appraisal_df: pd.DataFrame, region_name: str) -> dict:
-    carbon_price = TAG().carbon_value_central_2025
-    co2_saving_kg = appraisal_df["modal_shift_co2_net_saving_kg"].sum(min_count=1)
-    co2_saving_tonnes = None if pd.isna(co2_saving_kg) else float(co2_saving_kg) / 1000
-    trips = appraisal_df["modal_shift_car_trips_replaced"].sum(min_count=1)
-
-    return {
-        "co2_saving_tonnes": None if co2_saving_tonnes is None else round(co2_saving_tonnes, 1),
-        "co2_value_k": None if co2_saving_tonnes is None else co2_saving_tonnes * carbon_price / 1000,
-        "scope": region_name,
-        "carbon_price": carbon_price,
-        "modal_shift_trips": None if pd.isna(trips) else float(trips),
-    }
 
 
 def _displaced_car_trips(scheme: Scheme, additional_trips: float | None) -> float | None:
@@ -47,16 +32,21 @@ def _unit_carbon_price(country: Country, scheme: Scheme) -> float | None:
 
 
 def _build_appraised_carbon(country: Country, region_name: str, scheme: Scheme | None) -> dict:
-    """Opening-year frequency-restoration carbon outside England, in national parameters.
+    """Opening-year frequency-restoration carbon, in national parameters.
 
     Tonnes and money come only from a scheme appraisal. Without one both stay
     null; the cited factors are still listed in `parameter_sources`.
     """
     result = appraise(country, "ps1", scheme)
     tonnes, value = result["net_tonnes_saved"], result["carbon_benefit"]
+    annual = None if scheme is None else scheme.forecasts.get(scheme.opening_year, scheme.annual)
     unavailable = {}
     if tonnes is None:
         unavailable["co2_saving_tonnes"] = result["unavailable"]["net_tonnes_saved"]
+        if country == "england":
+            unavailable["co2_saving_tonnes"] += (
+                " Frequency restoration needs scoped passenger demand and trip distance."
+            )
     if value is None:
         unavailable["co2_value_k"] = result["unavailable"]["carbon_benefit"]
     trips = None if scheme is None else _displaced_car_trips(scheme, result["additional_trips"])
@@ -73,6 +63,7 @@ def _build_appraised_carbon(country: Country, region_name: str, scheme: Scheme |
         "co2_value_k": None if value is None else value / 1000,
         "carbon_price": price,
         "modal_shift_trips": trips,
+        "car_vehicle_km_avoided": None if annual is None else annual.removed_car_km,
         "scope": region_name,
         "unavailable": unavailable,
         "reason": unavailable.get("co2_saving_tonnes"),
@@ -88,17 +79,9 @@ def build_economic_stats(
     section_id: str, appraisal_df: pd.DataFrame | None, region_name: str, *,
     country: Country = "england", scheme: Scheme | None = None,
 ) -> dict:
-    """j1 and j2 headline the ps1 intervention; the four alternatives overlap.
-
-    England j3 reads the stored LSOA frame. Other countries ignore
-    `appraisal_df` for j3 and appraise `scheme` instead.
-    """
+    """j1, j2 and j3 headline ps1. Retain the historical frame argument for callers."""
     if section_id == "j3_carbon":
-        if country != "england":
-            return _build_appraised_carbon(country, region_name, scheme)
-        if appraisal_df is None or appraisal_df.empty:
-            return {}
-        return _build_carbon(appraisal_df, region_name)
+        return _build_appraised_carbon(country, region_name, scheme)
     if section_id not in {*SCENARIOS, "j1_economic_value", "j2_bcr", "g5_scenario_model"}:
         return {}
     scenario = SCENARIOS.get(section_id, "ps1")
