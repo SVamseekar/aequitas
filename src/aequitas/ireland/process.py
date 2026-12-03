@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -18,7 +17,7 @@ from aequitas.core.gtfs_calendar import (
     reference_provenance,
     unavailable_day_types,
 )
-from aequitas.core.gtfs_tables import feed_tables
+from aequitas.core.gtfs_tables import FeedTables, feed_tables
 from aequitas.ireland.constants import (
     EVENING_START_MIN,
     URBAN_DENSITY_PER_KM2,
@@ -26,6 +25,7 @@ from aequitas.ireland.constants import (
     in_northern_ireland,
     slug_county,
 )
+from aequitas.netherlands.process import on_demand_trip_ids
 
 # Same 400 m walk as England.
 WALK_M = 400.0
@@ -64,15 +64,9 @@ def clip_republic_stops(stops: pd.DataFrame) -> pd.DataFrame:
 
 
 def load_tfi_stops(gtfs_zip: Path, *, county_boundaries: Path | None = None) -> pd.DataFrame:
-    with ZipFile(gtfs_zip) as zf:
-        name = next(n for n in zf.namelist() if n.lower().endswith("stops.txt"))
-        df = pd.read_csv(BytesIO(zf.read(name)))
-    need = {"stop_id", "stop_lat", "stop_lon"}
-    missing = need - set(df.columns)
-    if missing:
-        raise ValueError(f"TFI stops.txt missing {missing}")
-    if "stop_name" not in df.columns:
-        df["stop_name"] = df["stop_id"].astype(str)
+    with ZipFile(gtfs_zip) as zf, feed_tables(zf) as store:
+        name = next(n for n in zf.namelist() if Path(n).name.lower() == "stops.txt")
+        df = _read_tfi_stops(zf, name, store)
     if county_boundaries is None or not county_boundaries.is_file():
         return clip_republic_stops(df)
 
@@ -85,9 +79,6 @@ def load_tfi_stops(gtfs_zip: Path, *, county_boundaries: Path | None = None) -> 
         raise ValueError("Expected 26 georeferenced Republic county polygons")
     republic = shapely.union_all(shapely.make_valid(counties.geometry.to_numpy()))
     shapely.prepare(republic)
-    df["stop_lat"] = pd.to_numeric(df["stop_lat"], errors="coerce")
-    df["stop_lon"] = pd.to_numeric(df["stop_lon"], errors="coerce")
-    df = df.loc[np.isfinite(df["stop_lat"]) & np.isfinite(df["stop_lon"])]
     to_counties = Transformer.from_crs(4326, counties.crs, always_xy=True)
     xy = to_counties.transform(df["stop_lon"].to_numpy(), df["stop_lat"].to_numpy())
     keep = shapely.covers(republic, shapely.points(*xy))
@@ -95,17 +86,78 @@ def load_tfi_stops(gtfs_zip: Path, *, county_boundaries: Path | None = None) -> 
     return df.loc[keep].copy()
 
 
+def _read_tfi_stops(zf: ZipFile, member: str, store: FeedTables) -> pd.DataFrame:
+    df = store.text_table(zf, member).df()
+    need = {"stop_id", "stop_lat", "stop_lon"}
+    missing = need - set(df.columns)
+    if missing:
+        raise ValueError(f"TFI stops.txt missing {missing}")
+    if "stop_name" not in df.columns:
+        df["stop_name"] = df["stop_id"].astype(str)
+    df["stop_lat"] = pd.to_numeric(df["stop_lat"], errors="coerce")
+    df["stop_lon"] = pd.to_numeric(df["stop_lon"], errors="coerce")
+    return df.loc[
+        df["stop_id"].notna() & np.isfinite(df["stop_lat"]) & np.isfinite(df["stop_lon"])
+    ].drop_duplicates("stop_id")
+
+
+def _tfi_geography_path(gtfs_zip: Path, filename: str) -> Path | None:
+    """Find inputs next to a feed or in the corresponding raw Ireland directory."""
+    for directory in (gtfs_zip.parent, *(p / "ireland" for p in gtfs_zip.parents)):
+        path = directory / filename
+        if path.is_file():
+            return path
+    return None
+
+
+def _scheduled_tfi_trips(
+    zf: ZipFile, names: dict[str, str], store: FeedTables, stop_ids: pd.Series | None,
+) -> pd.DataFrame:
+    trip_table = store.text_table(zf, names["trips.txt"])
+    on_demand_trip_ids(zf, names["stop_times.txt"])
+    columns = ["trip_id", "service_id", "route_id", "shape_id"]
+    select = ", ".join(col if col in trip_table.columns else f"NULL AS {col}" for col in columns)
+    calls = ""
+    crossing = "false"
+    if stop_ids is not None:
+        store.db.register("tfi_republic_stops", stop_ids.to_frame(name="stop_id"))
+        calls = """
+            JOIN (
+                SELECT t.trip_id, bool_or(r.stop_id IS NULL) AS has_outside_calls
+                FROM stop_times t LEFT JOIN tfi_republic_stops r USING (stop_id)
+                WHERE t.stop_id IS NOT NULL AND t.stop_id <> ''
+                GROUP BY t.trip_id HAVING count(r.stop_id) > 0
+            ) USING (trip_id)
+        """
+        crossing = "has_outside_calls"
+    try:
+        return store.db.execute(f"""
+            SELECT {select}, {crossing} AS has_outside_calls FROM trips
+            ANTI JOIN on_demand_trips USING (trip_id)
+            {calls}
+            WHERE trip_id IS NOT NULL AND trip_id <> ''
+        """).df().drop_duplicates("trip_id")
+    finally:
+        if stop_ids is not None:
+            store.db.unregister("tfi_republic_stops")
+
+
 def load_tfi_stop_times_sample(gtfs_zip: Path, *, max_rows: int | None = None) -> pd.DataFrame:
-    """Per-stop weekday, evening and Sunday departure counts from TFI stop_times."""
+    """Scheduled stop departures on the shared TFI weekday and Sunday dates."""
+    counties = _tfi_geography_path(gtfs_zip, "counties_2019.geojson")
     with ZipFile(gtfs_zip) as zf, feed_tables(zf) as store:
         names = {Path(n).name.lower(): n for n in zf.namelist()}
-        store.text_table(zf, names["trips.txt"])
-        trips = store.db.execute("SELECT trip_id, service_id FROM trips").fetchdf().fillna("")
+        stop_ids = (
+            load_tfi_stops(gtfs_zip, county_boundaries=counties)["stop_id"]
+            if counties is not None and "stops.txt" in names else None
+        )
+        trips = _scheduled_tfi_trips(zf, names, store, stop_ids)
         flags = load_trip_flags(zf, trips, country="ireland")
-        return count_stop_service(
+        counts = count_stop_service(
             zf, names["stop_times.txt"], flags, evening_start=EVENING_START_MIN, max_rows=max_rows,
             unavailable_as_null=True,
         )
+    return counts.loc[counts["stop_id"].isin(stop_ids)] if stop_ids is not None else counts
 
 
 def load_pobal_hp(path: Path) -> pd.DataFrame:
