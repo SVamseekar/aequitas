@@ -184,6 +184,9 @@ SHARE_COLUMNS = {
     "hlm_share",
 }
 STOP_LABEL = "Stops per 1,000 residents"
+ORIGINS_FILE = "iris_origins.parquet"
+MAX_ORIGINS = 3
+ORIGIN_SPACING_M = 200
 
 
 def _codes(values: pd.Series, width: int) -> pd.Series:
@@ -417,13 +420,26 @@ def _medoid(xy: np.ndarray, weights: np.ndarray, block: int = 1_000) -> int:
     return int(np.argmin(np.concatenate(costs)))
 
 
+def _origin_pieces(xy: np.ndarray, weights: np.ndarray) -> np.ndarray:
+    """Indices of the medoid, then the most populated pieces at least 200 m from every choice."""
+    chosen = [_medoid(xy, weights)]
+    for candidate in np.argsort(-weights, kind="stable"):
+        if len(chosen) == MAX_ORIGINS:
+            break
+        if np.linalg.norm(xy[chosen] - xy[candidate], axis=1).min() >= ORIGIN_SPACING_M:
+            chosen.append(int(candidate))
+    return np.array(chosen)
+
+
 def _medoid_origins(
     index: np.ndarray, weights: np.ndarray, xy: np.ndarray
-) -> tuple[np.ndarray, np.ndarray, dict[str, float | None]]:
-    """Choose one populated piece per polygon and compare it with the weighted mean.
+) -> tuple[np.ndarray, np.ndarray, dict[str, float | None], pd.DataFrame]:
+    """Choose the origin pieces per polygon and compare the medoid with the weighted mean.
 
-    Return the polygon indices, their medoid coordinates, and the median and 10th percentile
-    over polygons of the population share within 500 m of each candidate origin.
+    Return the polygon indices, their medoid coordinates, the median and 10th percentile
+    over polygons of the population share within 500 m of each candidate origin, and one
+    row per chosen piece (polygon index, rank with the medoid first, x, y, population).
+    The population of a chosen piece includes every unchosen piece nearest to it.
     """
     # A fixed piece order makes ties independent of the cell batch order.
     order = np.lexsort((xy[:, 1], xy[:, 0], index))
@@ -431,9 +447,17 @@ def _medoid_origins(
     areas, starts = np.unique(index, return_index=True)
     origins = np.empty((len(areas), 2))
     shares = np.empty((len(areas), 2))
-    for row, (start, end) in enumerate(zip(starts, [*starts[1:], len(index)], strict=True)):
+    picks, ranks = [np.empty(0, dtype=int)], [np.empty(0, dtype=int)]
+    assigned = [np.empty(0)]
+    ends = np.append(starts[1:], len(index))[: len(starts)]
+    for row, (start, end) in enumerate(zip(starts, ends, strict=True)):
         points, population = xy[start:end], weights[start:end]
-        origins[row] = points[_medoid(points, population)]
+        chosen = _origin_pieces(points, population)
+        picks.append(start + chosen)
+        ranks.append(np.arange(len(chosen)))
+        nearest = cdist(points, points[chosen]).argmin(axis=1)
+        assigned.append(np.bincount(nearest, weights=population, minlength=len(chosen)))
+        origins[row] = points[chosen[0]]
         candidates = (np.average(points, axis=0, weights=population), origins[row])
         for column, origin in enumerate(candidates):
             near = np.linalg.norm(points - origin, axis=1) <= 500
@@ -443,12 +467,47 @@ def _medoid_origins(
         for statistic, q in (("median", 50), ("p10", 10)):
             value = float(np.percentile(shares[:, column], q)) if len(areas) else None
             summary[f"pop_share_500m_{name}_{statistic}"] = value
-    return areas, origins, summary
+    pick = np.concatenate(picks)
+    pieces = pd.DataFrame(
+        {
+            "area": index[pick],
+            "origin_rank": np.concatenate(ranks),
+            "x": xy[pick, 0],
+            "y": xy[pick, 1],
+            "population": np.concatenate(assigned),
+        }
+    )
+    return areas, origins, summary, pieces
 
 
 def weighted_iris_origins(
     legacy: pd.DataFrame, shapes: gpd.GeoDataFrame, cell_batches: Iterable[gpd.GeoDataFrame]
 ) -> pd.DataFrame:
+    """One origin per IRIS: the first element of ``weighted_iris_origin_pieces``."""
+    return weighted_iris_origin_pieces(legacy, shapes, cell_batches)[0]
+
+
+def _origin_list(
+    iris: pd.DataFrame, codes: pd.Series, area_codes: pd.Index, chosen: pd.DataFrame
+) -> pd.DataFrame:
+    """Long table of routing origins. An IRIS without grid weight keeps its legacy point."""
+    columns = ["iris_code", "lat", "lon", "origin_shift_m", "origin_method"]
+    base = iris[columns].assign(code=codes.to_numpy())
+    chosen = chosen.assign(code=area_codes.to_numpy()[chosen.area.to_numpy()])
+    out = base.merge(chosen.drop(columns="area"), on="code", how="left", validate="one_to_many")
+    found = out.x.notna()
+    wgs84 = gpd.GeoSeries(gpd.points_from_xy(out.x[found], out.y[found]), crs=2154).to_crs(4326)
+    out.loc[found, "lat"] = wgs84.y.to_numpy()
+    out.loc[found, "lon"] = wgs84.x.to_numpy()
+    out["origin_rank"] = out.origin_rank.fillna(0).astype(int)
+    total = out.groupby("iris_code").population.transform("sum")
+    out["weight"] = (out.population / total).where(found, 1.0)
+    return out[[*columns, "origin_rank", "population", "weight"]].reset_index(drop=True)
+
+
+def weighted_iris_origin_pieces(
+    legacy: pd.DataFrame, shapes: gpd.GeoDataFrame, cell_batches: Iterable[gpd.GeoDataFrame]
+) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Replace legacy WGS84 origins with the population-weighted medoid of 200 m cell pieces.
 
     Each cell is the true 200 m square (centre +/- 100 m in EPSG:3035, an equal-area grid). It is
@@ -456,6 +515,10 @@ def weighted_iris_origins(
     a boundary is shared between the IRIS and none is dropped. The origin is the piece point with
     the smallest population-weighted sum of distances to all pieces of the IRIS, in EPSG:2154.
     Unlike the weighted mean, it cannot fall in empty land between populated places.
+
+    Return the IRIS table and the routing origin list: up to three pieces per IRIS (the medoid,
+    then the most populated pieces at least 200 m apart). Each is weighted by the share of the
+    IRIS population that is nearer to it than to the other chosen pieces.
     """
     out = legacy.copy()
     codes = _codes(out["iris_code"], 9)
@@ -485,7 +548,7 @@ def weighted_iris_origins(
         locations.append(metric)
 
     weights = np.concatenate(populations)
-    weighted, xy, near_shares = _medoid_origins(
+    weighted, xy, near_shares, chosen = _medoid_origins(
         np.concatenate(indices), weights, np.concatenate(locations)
     )
     points = gpd.GeoSeries(
@@ -514,12 +577,31 @@ def weighted_iris_origins(
         **near_shares,
     }
     out.attrs.update(diagnostics)
-    logger.info("Weighted IRIS origins: {}", diagnostics)
+    pieces = _origin_list(out, codes, areas.index, chosen)
+    logger.info("Weighted IRIS origins: {}; routing origins: {}", diagnostics, len(pieces))
+    return out, pieces
+
+
+def apply_processed_origins(areas: pd.DataFrame, processed: Path) -> pd.DataFrame:
+    """Override origin columns with the processed medoid list, so a rebuild keeps them."""
+    path = processed / ORIGINS_FILE
+    if not path.is_file():
+        logger.warning("No {}: keeping the input table origins", path)
+        return areas
+    medoid = pd.read_parquet(path)
+    medoid = medoid.loc[medoid.origin_rank.eq(0)].set_index("iris_code", verify_integrity=True)
+    absent = int((~areas.iris_code.isin(medoid.index)).sum())
+    if absent:
+        raise ValueError(f"{absent} IRIS missing from {path}. Refresh with reach --supply-only.")
+    out = areas.copy()
+    for column in ("lat", "lon", "origin_shift_m", "origin_method"):
+        if column in medoid:
+            out[column] = out.iris_code.map(medoid[column])
     return out
 
 
 def write_processed_origins(raw: Path, processed: Path) -> None:
-    """Refresh just the origin columns of the existing metropolitan reach input."""
+    """Write the routing origin list and refresh the origin columns of the reach input."""
     from aequitas.france.destinations import atomic_parquet
 
     path = processed / "iris_table.parquet"
@@ -527,14 +609,16 @@ def write_processed_origins(raw: Path, processed: Path) -> None:
     legacy = pd.read_parquet(raw / "iris_centroids_vertex_mean.parquet").set_index(
         "iris_code", verify_integrity=True
     )
-    origins = weighted_iris_origins(
+    iris, pieces = weighted_iris_origin_pieces(
         legacy.loc[table.iris_code].reset_index(),
         gpd.read_parquet(raw / "fr1_iris_polygons_2154.parquet"),
         read_filosofi_population_grid(raw / "fr1_filosofi_200m_2021.zip"),
-    ).set_index("iris_code", verify_integrity=True)
+    )
+    origins = iris.set_index("iris_code", verify_integrity=True)
     for column in ("lat", "lon", "origin_shift_m", "origin_method"):
         table[column] = table.iris_code.map(origins[column])
     table.attrs.update(origins.attrs)
+    atomic_parquet(pieces, processed / ORIGINS_FILE)
     atomic_parquet(table, path)
 
 

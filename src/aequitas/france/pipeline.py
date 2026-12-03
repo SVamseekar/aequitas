@@ -27,6 +27,7 @@ from aequitas.france.constants import (
     slug_region,
     iris_text,
 )
+from aequitas.france.demographics import apply_processed_origins
 from aequitas.france.download import (
     download_fedi_iris,
     download_filosofi_iris,
@@ -276,13 +277,15 @@ def _rebuild_from_processed(cfg: PipelineConfig, dest: Path) -> Path | None:
     all_p = cfg.processed_dir / "france" / "iris_table_all.parquet"
     if not bus_p.exists():
         return None
-    bus = pd.read_parquet(bus_p)
+    bus = apply_processed_origins(pd.read_parquet(bus_p), cfg.processed_dir / "france")
     areas_by_mode = {"bus": bus}
     extras_by_mode: dict[str, dict] = {}
     gtfs_dir = cfg.raw_dir / "france" / "nap_gtfs"
     extras_by_mode["bus"] = load_nap_network(gtfs_dir, mode="bus")
     if all_p.exists():
-        areas_by_mode["all"] = pd.read_parquet(all_p)
+        areas_by_mode["all"] = apply_processed_origins(
+            pd.read_parquet(all_p), cfg.processed_dir / "france"
+        )
         extras_by_mode["all"] = load_nap_network(gtfs_dir, mode="all")
     terms_idf = _score_terms(bus[bus["region"] == "ile-de-france"])
     terms_occ = _score_terms(bus[bus["region"] == "occitanie"])
@@ -363,6 +366,7 @@ def _run_france_pack(cfg: PipelineConfig | None = None, *, skip_download: bool =
     # drop DOM
     areas = areas[~areas["com"].astype(str).str.startswith("97")].copy()
     areas = areas[~areas["iris_code"].astype(str).str.startswith("97")].copy()
+    areas = apply_processed_origins(areas, cfg.processed_dir / "france")
     fedi = _load_fedi(fedi_path)
     areas = areas.merge(fedi, on="iris_code", how="left", suffixes=("", "_fedi"))
     if "com_fedi" in areas.columns:

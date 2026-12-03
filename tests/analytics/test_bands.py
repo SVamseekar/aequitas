@@ -44,6 +44,23 @@ def test_travel_band_from_counts_not_hansen():
     assert assign_travel_band(t_15=30, t_30=80, t_45=100)[0] == 6
 
 
+def test_travel_band_compares_fractional_counts():
+    assert assign_travel_band(t_15=0, t_30=0, t_45=0.25)[0] == 2
+    assert assign_travel_band(t_15=0, t_30=0.25, t_45=0.5)[0] == 3
+    assert assign_travel_band(t_15=0, t_30=9.75, t_45=20)[0] == 3
+    assert assign_travel_band(t_15=19.5, t_30=50.0, t_45=60)[0] == 5
+    assert "0.25 destinations" in assign_travel_band(t_15=0, t_30=0.25, t_45=1)[1]
+    assert "12 destinations" in assign_travel_band(t_15=0, t_30=12.0, t_45=20)[1]
+
+
+def test_travel_band_null_counts_are_unknown_not_zero():
+    for t_15, t_30, t_45 in [(0, 0, None), (0, pd.NA, 4), (float("nan"), 80, 100)]:
+        band, why = assign_travel_band(t_15=t_15, t_30=t_30, t_45=t_45)
+        assert band == 0 and "unknown" in why.lower()
+    # An earlier rule that is already decisive still wins.
+    assert assign_travel_band(t_15=None, t_30=None, t_45=0)[0] == 1
+
+
 def test_service_band_na_flags_are_unknown_not_false():
     for kw in (
         {"sunday_desert": pd.NA},

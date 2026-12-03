@@ -8,6 +8,8 @@ Reach mirrors England's r5py request: walk + transit, departure 08:00 local on t
 shared national reference weekday, r5py's 10-minute window and median, 45-minute
 cap, destinations clipped to the origin bbox plus 40 km. Origins with no walk link
 within R5's 1,600 m link radius get null counts and a ``reason``, never zeros.
+Each IRIS routes from up to three populated cell pieces (``iris_origins.parquet``);
+its counts are the population-weighted mean over the routed ones.
 
 Run: ``uv run --with osmium python -m aequitas.france.reach --supply-only`` then
 ``... --region ile-de-france`` per region, then once without ``--region`` to
@@ -53,6 +55,7 @@ from aequitas.core import gtfs_calendar as calendar
 from aequitas.core.datastore import data_dir
 from aequitas.core.timing import StageTimer, run_timings
 from aequitas.france.constants import ALL_PT_ROUTE_TYPES, REGION_NAME_BY_SLUG
+from aequitas.france.demographics import ORIGINS_FILE, write_processed_origins
 from aequitas.france.destinations import (
     DEST_TYPES,
     atomic_json,
@@ -85,8 +88,9 @@ REGIONAL_BATCH_SIZE = 256
 OSM_WAY_KEYS = ("highway", "public_transport", "railway")
 ROUTER_VERSION = "fr3-r5-v3"
 GTFS_CLIP_VERSION = 4
-OSM_CUT_VERSION = 2
+OSM_CUT_VERSION = 3
 MOTOR_ONLY_HIGHWAYS = frozenset({"motorway", "motorway_link"})
+CLOSED_ACCESS = frozenset({"private", "no"})
 FOOT_ALLOWED = frozenset({"yes", "designated", "permissive"})
 
 
@@ -348,6 +352,7 @@ def prepare_supply(raw: Path, processed: Path, origins: pd.DataFrame) -> dict:
         snapshot = {
             "weekday": day,
             "origins_sha256": sha256(processed / "iris_table.parquet"),
+            "origin_points_sha256": _origin_points_sha(processed),
             "feeds": records,
         }
         scores.attrs["snapshot"] = hashlib.sha256(
@@ -373,6 +378,83 @@ def load_origins(processed: Path) -> pd.DataFrame:
         missing = ~origins.region.isin(REGION_NAME_BY_SLUG)
         origins.loc[missing, "region"] = dep.loc[missing].map(lookup)
     return origins
+
+
+def _origin_points_sha(processed: Path) -> str | None:
+    path = processed / ORIGINS_FILE
+    return sha256(path) if path.is_file() else None
+
+
+def load_origin_points(processed: Path, origins: pd.DataFrame) -> pd.DataFrame:
+    """One routing row per IRIS origin, keyed ``<iris_code>#<rank>`` in ``iris_code``.
+
+    ``parent_iris`` holds the IRIS code and ``weight`` the piece's population share among
+    the chosen pieces. Rank 0 must equal the IRIS origin, so a stale list cannot route.
+    Without the processed list each IRIS routes from its single origin.
+    """
+    path = processed / ORIGINS_FILE
+    if not path.is_file():
+        logger.warning("No {}: routing one origin per IRIS", path)
+        table = origins[["iris_code", "lat", "lon"]].assign(origin_rank=0, weight=1.0)
+    else:
+        table = pd.read_parquet(path, columns=["iris_code", "origin_rank", "lat", "lon", "weight"])
+        table = table.loc[table.iris_code.isin(origins.iris_code)]
+        absent = int((~origins.iris_code.isin(table.iris_code)).sum())
+        if absent:
+            raise ValueError(f"{absent} IRIS missing from {path.name}. Re-run --supply-only.")
+        totals = table.groupby("iris_code").weight.sum()
+        if (
+            table.duplicated(["iris_code", "origin_rank"]).any()
+            or not table.weight.gt(0).all()
+            or not np.allclose(totals, 1)
+        ):
+            raise ValueError(f"Invalid origin ranks or weights in {path.name}")
+        first = table.loc[table.origin_rank.eq(0)].set_index("iris_code")
+        if not np.allclose(
+            first.reindex(origins.iris_code)[["lat", "lon"]].to_numpy(dtype=float),
+            origins[["lat", "lon"]].to_numpy(dtype=float),
+            rtol=0,
+            atol=1e-7,
+            equal_nan=True,
+        ):
+            raise ValueError(f"{path.name} and iris_table origins disagree. Re-run --supply-only.")
+    table = table.merge(origins[["iris_code", "region"]], on="iris_code", validate="many_to_one")
+    table = table.sort_values(["iris_code", "origin_rank"]).reset_index(drop=True)
+    return table.assign(
+        parent_iris=table.iris_code,
+        iris_code=table.iris_code + "#" + table.origin_rank.astype(int).astype(str),
+    )
+
+
+def combine_origins(counts: pd.DataFrame, starts: pd.DataFrame) -> pd.DataFrame:
+    """Reduce per-origin counts to the population-weighted mean per IRIS and destination type.
+
+    Unrouted origins are unknown, not zero: weights renormalise over the routed ones.
+    An IRIS with no routed origin keeps null counts and its first origin's reason.
+    """
+    meta = starts[["iris_code", "parent_iris", "origin_rank", "weight"]]
+    rows = counts.drop(columns="iris_code").merge(
+        meta.rename(columns={"iris_code": "lsoa"}), on="lsoa", validate="many_to_one"
+    )
+    rows = rows.sort_values(["parent_iris", "dest_type", "origin_rank"])
+    rows["routed"] = rows.reason.isna()
+    rows["used"] = rows.weight.where(rows.routed, 0.0)
+    for column in COUNT_COLS:
+        rows[column] = rows[column].astype("Float64").fillna(0) * rows.used
+    group = rows.groupby(["parent_iris", "dest_type"], sort=False)
+    out = group[[*COUNT_COLS, "used"]].sum()
+    routed = group.routed.sum()
+    # Rounding removes float noise from renormalised weights.
+    out[COUNT_COLS] = out[COUNT_COLS].div(out.used.where(out.used > 0), axis=0).round(9)
+    out[COUNT_COLS] = out[COUNT_COLS].astype("Float64").mask(routed.eq(0), axis=0)
+    out["reason"] = group.reason.first().where(routed.eq(0)).astype("string")
+    out["region"] = group.region.first()
+    out["reference_date"] = group.reference_date.first()
+    out["n_origins"] = group.size()
+    out["n_origins_routed"] = routed.astype(int)
+    out = out.drop(columns="used").reset_index().rename(columns={"parent_iris": "lsoa"})
+    out["iris_code"] = out.lsoa
+    return out
 
 
 def routing_bounds(origins: pd.DataFrame) -> Bounds:
@@ -510,12 +592,16 @@ class Tags(Protocol):
 
 
 def walkable_way(tags: Tags) -> bool:
-    """Bar motorways and motorroads from the walk cut unless foot access is explicit.
+    """Bar ways closed to walkers from the walk cut unless foot access is explicit.
 
-    R5 can otherwise snap an origin onto such a road and find no walk route from it.
+    Motorways, motorroads, ``access=private|no`` and ``foot=no`` are closed. R5 can
+    otherwise snap an origin onto such a way and find no walk route from it.
     """
+    foot = tags.get("foot")
+    if foot in FOOT_ALLOWED:
+        return True
     motor_only = tags.get("highway") in MOTOR_ONLY_HIGHWAYS or tags.get("motorroad") == "yes"
-    return not motor_only or tags.get("foot") in FOOT_ALLOWED
+    return not (motor_only or foot == "no" or tags.get("access") in CLOSED_ACCESS)
 
 
 def extract_osm(pbf: Path, jobs: dict[str, tuple[Bounds, Path]], scratch: Path) -> None:
@@ -947,6 +1033,7 @@ def run_reach(
     if (
         scores.attrs.get("snapshot") != schedule_id
         or sha256(processed / "iris_table.parquet") != schedule["origins_sha256"]
+        or _origin_points_sha(processed) != schedule.get("origin_points_sha256")
     ):
         raise ValueError("Origin or schedule snapshot changed. Re-run --supply-only.")
     digests = [sha256(p) for p in required]
@@ -977,9 +1064,12 @@ def run_reach(
     regions = [region] if region else sorted(origins.region.dropna().unique())
     if origins.region.isna().any() and not region:
         raise ValueError("Some metropolitan origins have unresolved region codes")
+    all_starts = load_origin_points(processed, origins)
     jobs, extracts = {}, {}
     for slug in regions:
         subset = origins.loc[origins.region.eq(slug)]
+        starts = all_starts.loc[all_starts.parent_iris.isin(subset.iris_code)]
+        # Boxes and destination clips follow the IRIS origins; extra origins lie in the same IRIS.
         located = subset.loc[metropolitan(subset)]
         bounds = routing_bounds(located) if not located.empty else None
         # England's clip: origin bbox plus BUFFER_KM, inclusive edges.
@@ -991,17 +1081,17 @@ def run_reach(
             json.dumps([digests[0], bounds, OSM_WAY_KEYS, OSM_CUT_VERSION]).encode()
         ).hexdigest()
         extract = cache / "osm" / f"fr3-{slug}-{cut_key}.osm.pbf"
-        jobs[slug] = (subset, bounds, candidates, folder, extract)
+        jobs[slug] = (starts, bounds, candidates, folder, extract)
         if bounds is not None and not all(
             path.exists()
-            for _, path in batch_plan(subset, len(candidates), folder / "counts", chunk_size)
+            for _, path in batch_plan(starts, len(candidates), folder / "counts", chunk_size)
         ):
             extracts[slug] = (bounds, extract)
     if extracts:
         with StageTimer("france", "fr3.osm_extract", rows_in=len(extracts)):
             extract_osm(pbf, extracts, cache / "scratch")
     results = []
-    for slug, (subset, bounds, candidates, folder, extract) in jobs.items():
+    for slug, (starts, bounds, candidates, folder, extract) in jobs.items():
 
         def make_router(
             extract: Path = extract, bounds: Bounds | None = bounds, folder: Path = folder
@@ -1016,8 +1106,9 @@ def run_reach(
             return R5Router(extract, gtfs) if gtfs else None
 
         counts = route_batches(
-            subset, candidates, day, folder / "counts", make_router, chunk_size=chunk_size
+            starts, candidates, day, folder / "counts", make_router, chunk_size=chunk_size
         )
+        counts = combine_origins(counts, starts)
         result = counts.merge(
             scores, on=["iris_code", "region", "reference_date"], validate="many_to_one"
         )
@@ -1063,7 +1154,9 @@ def main() -> None:
     parser.add_argument("--region", choices=list(REGION_NAME_BY_SLUG))
     stages = parser.add_mutually_exclusive_group()
     stages.add_argument(
-        "--supply-only", action="store_true", help="Prepare service date and national 2SFCA"
+        "--supply-only",
+        action="store_true",
+        help="Refresh IRIS origins, then prepare service date and national 2SFCA",
     )
     stages.add_argument(
         "--gtfs-only", action="store_true", help="Prepare the dated GTFS cuts for --region"
@@ -1071,8 +1164,11 @@ def main() -> None:
     parser.add_argument("--chunk-size", type=int, default=REGIONAL_BATCH_SIZE)
     args = parser.parse_args()
     raw, processed = data_dir() / "raw/france", data_dir() / "processed/france"
-    origins = load_origins(processed)
     with run_timings("france"):
+        if args.supply_only:
+            with StageTimer("france", "fr3.origins"):
+                write_processed_origins(raw, processed)
+        origins = load_origins(processed)
         if args.supply_only:
             prepare_supply(raw, processed, origins)
         elif args.gtfs_only:

@@ -53,6 +53,7 @@ BAND_LABELS: dict[int, str] = {
 }
 
 TRAVEL_BAND_LABELS: dict[int, str] = {
+    UNKNOWN_BAND: "Unavailable — destination counts unknown",
     1: "1 — no destinations in 45 minutes",
     2: "2 — destinations only beyond 30 minutes",
     3: "3 — few destinations in 30 minutes",
@@ -124,27 +125,40 @@ def assign_service_band(
     return 6, f"Weekday service quality index {score:.0f} (high)."
 
 
+def _count_text(count: float) -> str:
+    return str(int(count)) if count.is_integer() else f"{count:.2f}"
+
+
 def assign_travel_band(
     *,
     t_15: float | int | None,
     t_30: float | int | None,
     t_45: float | int | None,
 ) -> tuple[int, str]:
-    """Band from destination *counts* at 15/30/45. Not Hansen."""
-    a = 0 if t_15 is None or pd.isna(t_15) else int(t_15)
-    b = 0 if t_30 is None or pd.isna(t_30) else int(t_30)
-    c = 0 if t_45 is None or pd.isna(t_45) else int(t_45)
+    """Band from destination *counts* at 15/30/45. Not Hansen.
+
+    Counts may be fractional (weighted means over origins). A null count is
+    unknown: band 0 unless an earlier rule already decides the band.
+    """
+    a, b, c = (None if pd.isna(t) else float(t) for t in (t_15, t_30, t_45))
+    unknown = (UNKNOWN_BAND, "Unknown — required destination counts unavailable.")
+    if c is None:
+        return unknown
     if c <= 0:
         return 1, "No jobs (or chosen destinations) reachable in 45 minutes."
+    if b is None:
+        return unknown
     if b <= 0:
         return 2, "Destinations reachable only between 30 and 45 minutes."
     if b < 10:
-        return 3, f"{b} destinations in 30 minutes (few)."
+        return 3, f"{_count_text(b)} destinations in 30 minutes (few)."
     if b < 50:
-        return 4, f"{b} destinations in 30 minutes (moderate)."
+        return 4, f"{_count_text(b)} destinations in 30 minutes (moderate)."
+    if a is None:
+        return unknown
     if a < 20:
-        return 5, f"{a} destinations in 15 minutes; {b} in 30."
-    return 6, f"{a} destinations in 15 minutes (many)."
+        return 5, f"{_count_text(a)} destinations in 15 minutes; {_count_text(b)} in 30."
+    return 6, f"{_count_text(a)} destinations in 15 minutes (many)."
 
 
 def hansen_from_minutes(minutes: pd.Series, weights: pd.Series | None = None, *, beta: float = HANSEN_BETA) -> float:

@@ -52,7 +52,7 @@ class Timetable:
         self.calls = []
 
     def routable(self, frame: pd.DataFrame) -> pd.Series:
-        return frame.iris_code.ne("C")
+        return ~frame.iris_code.str.startswith("C")
 
     def matrix(self, starts: pd.DataFrame, ends: pd.DataFrame, day: str) -> pd.DataFrame:
         assert day == DAY
@@ -61,7 +61,8 @@ class Timetable:
             [
                 (code, dest_id, time)
                 for code in starts.iris_code
-                for dest_id, time in zip(ends.dest_id, self.minutes[code], strict=True)
+                # run_reach keys origins "<iris>#<rank>".
+                for dest_id, time in zip(ends.dest_id, self.minutes[code.split("#", 1)[0]], strict=True)
             ],
             columns=["from_id", "to_id", "travel_time"],
         )
@@ -561,6 +562,15 @@ def test_regional_osm_cut_keeps_complete_walk_ways(tmp_path: Path) -> None:
         ({"highway": "motorway", "foot": "designated"}, True),
         ({"highway": "motorway_link", "foot": "permissive"}, True),
         ({"public_transport": "platform"}, True),
+        ({"highway": "footway", "access": "private"}, False),
+        ({"highway": "service", "access": "no"}, False),
+        ({"highway": "residential", "foot": "no"}, False),
+        ({"highway": "footway", "access": "private", "foot": "yes"}, True),
+        ({"highway": "service", "access": "no", "foot": "designated"}, True),
+        ({"highway": "path", "access": "private", "foot": "permissive"}, True),
+        ({"highway": "service", "access": "private", "foot": "private"}, False),
+        ({"highway": "service", "access": "destination"}, True),
+        ({"highway": "residential", "access": "yes"}, True),
     ],
 )
 def test_walk_cut_bars_motor_only_ways(tags: dict[str, str], kept: bool) -> None:
