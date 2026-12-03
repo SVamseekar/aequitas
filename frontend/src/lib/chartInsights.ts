@@ -154,7 +154,9 @@ export function chartInsights(section:SectionItem,country='england'):string[] {
  if(id==='j2_bcr')add(true,finite(s.bcr)?`The stored BCR is ${bold(s.bcr,2)}${text(s.vfm_band)?` (${text(s.vfm_band)} value-for-money band)`:''}.`:'Benefit-cost ratio unavailable.')
  if(id==='j3_carbon'){
   add(finite(s.co2_saving_tonnes),`Modelled CO₂ saving: ${bold(s.co2_saving_tonnes,1)} tonnes per year.`)
-  add(finite(s.co2_value_k),`Annual carbon value is **£${number(s.co2_value_k,2)} thousand**, not millions.`)
+  add(finite(s.co2_value_k),country==='france'
+   ? `Annual carbon value is **€${number(s.co2_value_k,2)} thousand**.`
+   : `Annual carbon value is **£${number(s.co2_value_k,2)} thousand**, not millions.`)
  }
  if(id==='bsa3_tier_distribution'){
   add(finite(s.n_total),`The source classifies ${bold(s.n_total)} local-authority districts.`)
@@ -183,6 +185,7 @@ export function chartInsights(section:SectionItem,country='england'):string[] {
 }
 
 export function chartMethod(section:SectionItem,country:string):string {
+ if(country==='france'&&['d9d_environment_access','j3_carbon'].includes(section.section_id)&&!section.stats.omit&&section.narrative)return section.narrative
  const presentation=sectionPresentation(section,country)
  if(presentation.interpretation)return presentation.interpretation
  const type=section.chart_data.type

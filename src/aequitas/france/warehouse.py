@@ -146,6 +146,8 @@ def build_france_warehouse(
                 "immig_share",
                 "activity_rate",
                 "hlm_share",
+                "pm25_ug_m3",
+                "pm25_coverage",
             )
             if c in default_areas.columns
         ]

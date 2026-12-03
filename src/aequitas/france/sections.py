@@ -5,13 +5,16 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
-from aequitas.warehouse.stats_builders.economic import apply_country_appraisals
-
 import pandas as pd
 from loguru import logger
 
 from aequitas.analytics.route_distributions import LENGTH_OMIT, STOPS_OMIT, network_charts
 from aequitas.france.constants import FR_EVENING_NOTE, REGION_NAME_BY_SLUG
+from aequitas.france.environment import PM25_SECTION, environment_result
+from aequitas.france.environment_download import ADEME_BUS_ID, ADEME_CAR_ID
+from aequitas.france.policy import PolicyParameters, build_j3_stats, policy_chart
+from aequitas.intelligence.chart_data_builder import build_kpi_tiles
+from aequitas.warehouse.stats_builders.economic import apply_country_appraisals
 from aequitas.warehouse.stats_builders.equity import (
     build_deprivation_stats,
     _population_weighted_gini,
@@ -54,7 +57,7 @@ CATALOGUE: dict[str, str] = {
     "d9a_health_access": OMIT,  # no free IRIS health-domain score
     "d9b_employment_access": OMIT,  # activity/emploi IRIS table not on the files that 200'd
     "d9c_crime_access": OMIT,  # no free IRIS crime series
-    "d9d_environment_access": OMIT,  # no free IRIS living-environment domain
+    PM25_SECTION: REPLACE,
     "d9e_barriers_access": OMIT,  # no HLM/logement column in structure-pop 2018
     "f1_gini": SAME,
     "f2_disparity_ratio": SAME,
@@ -68,7 +71,7 @@ CATALOGUE: dict[str, str] = {
     "g5_scenario_model": REPLACE,
     "j1_economic_value": REPLACE,
     "j2_bcr": REPLACE,
-    "j3_carbon": REPLACE,
+    "j3_carbon": SAME,
     "j4_investment_priority": REPLACE,
     "bsa1_franchising_readiness": REPLACE,
     "bsa2_operator_concentration": SAME,
@@ -112,7 +115,7 @@ TITLES: dict[str, str] = {
     "d9a_health_access": "Coverage vs health domain (none at IRIS)",
     "d9b_employment_access": "Coverage vs labour participation",
     "d9c_crime_access": "Service quality vs crime",
-    "d9d_environment_access": "Service quality vs living environment",
+    PM25_SECTION: "Service quality vs PM₂.₅",
     "d9e_barriers_access": "Coverage vs social-rental share",
     "f1_gini": "Gini of NAP weekday trips per capita",
     "f2_disparity_ratio": "Disparity by F-EDI decile",
@@ -126,7 +129,7 @@ TITLES: dict[str, str] = {
     "g5_scenario_model": "SPC / rural holes intervention KPIs",
     "j1_economic_value": "Frequency restoration — annual user time benefit",
     "j2_bcr": "Frequency restoration — benefit-cost appraisal",
-    "j3_carbon": "No published ADEME Base Carbone factor",
+    "j3_carbon": "Carbon reduction from modal shift",
     "j4_investment_priority": "Région × F-EDI coverage gap",
     "bsa1_franchising_readiness": "LOM / AOM / SPC",
     "bsa2_operator_concentration": "NAP operator concentration",
@@ -137,9 +140,6 @@ TITLES: dict[str, str] = {
     "ps4_franchise": "Combined SPC package",
     "ps5_scenario_comparison": "French intervention comparison",
 }
-
-_CARBON_NOTE = "No published ADEME Base Carbone table returned 200. Factor omitted."
-
 
 def catalogue_counts() -> dict[str, int]:
     from collections import Counter
@@ -282,6 +282,89 @@ def _box_from_values(label: str, values: list[float]) -> dict[str, Any] | None:
         "q3": float(np.percentile(arr, 75)),
         "max": float(np.max(arr)),
     }
+
+
+def _carbon_exhibit(
+    areas: pd.DataFrame, region: str, urban_rural: str, mode: str, place: str, extras: dict[str, Any],
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    params = extras.get("carbon_parameters") or PolicyParameters()
+    source = extras.get("carbon_source")
+    studies = extras.get("bus_appraisals", {})
+    scheme = studies.get((region, urban_rural, mode, "ps1"))
+    stats = build_j3_stats(areas if scheme else areas.iloc[:0], params, place, scheme=scheme)
+    if scheme is None:
+        reason = "No France frequency-restoration appraisal supplies displaced car trips for this filter."
+        stats["unavailable"] = dict.fromkeys(("co2_saving_tonnes", "co2_value_k", "modal_shift_trips"), reason)
+    stats["reason"] = stats["unavailable"].get("co2_saving_tonnes")
+    stats["source"] = source
+    if source:
+        stats["provenance"] = [
+            item for item in stats["provenance"] if item["url"] != params.ademe_source_url
+        ] + [source]
+    if region == "all":
+        for slug in REGION_NAME_BY_SLUG:
+            regional = studies.get((slug, urban_rural, mode, "ps1"))
+            if regional is not None:
+                value = build_j3_stats(areas, params, _reg_name(slug), scheme=regional)["co2_saving_tonnes"]
+                if value is not None:
+                    stats["by_region"].append({"name": _reg_name(slug), "value": value})
+
+    annual = stats["co2_saving_tonnes"]
+    chart = policy_chart("j3_carbon", stats)
+    if not chart and annual is not None:
+        chart = build_kpi_tiles([
+            {"label": "Net CO₂e saved", "value": annual, "unit": "t/yr"},
+            {"label": "Carbon value", "value": stats["co2_value_k"], "unit": "€k/yr"},
+            {"label": "Car passenger trips replaced", "value": stats["modal_shift_trips"], "unit": "trips/yr"},
+        ], TITLES["j3_carbon"])
+    if not chart and stats["reason"]:
+        chart = {"type": "kpi_tiles", "title": TITLES["j3_carbon"], "empty_reason": stats["reason"]}
+    finding = (
+        stats["reason"] if annual is None
+        else f"Appraised annual net CO₂e savings from frequency restoration in {place}: {annual:,.2f} tonnes."
+    )
+    factors = stats["factors_g_per_pkm"]
+    labels = source.get("factor_labels", {}) if source else {}
+    source_note = (
+        f"ADEME Base Carbone / Base Empreinte: {labels[ADEME_BUS_ID]} ({factors['bus']:g}) and "
+        f"{labels[ADEME_CAR_ID]} ({factors['car']:g}) gCO₂e per passenger-km."
+        if ADEME_BUS_ID in labels and ADEME_CAR_ID in labels
+        and factors["bus"] is not None and factors["car"] is not None
+        else "Validated ADEME Base Carbone factors are unavailable."
+    )
+    value_note = (
+        " Monetary values use the Quinet 2025 value in 2023 euros, "
+        "grown to the scheme opening year."
+        if scheme and stats["carbon_price"] is not None
+        else " The Quinet anchor is the 2025 value in 2023 euros."
+    )
+    narrative = _brief(
+        finding,
+        "Carbon compares avoided car emissions with bus emissions for displaced passengers.",
+        source_note + value_note,
+    )
+    return stats, chart, narrative
+
+
+def _environment_exhibit(
+    areas: pd.DataFrame, source: dict[str, Any] | None, place: str,
+) -> tuple[dict[str, Any], dict[str, Any], str]:
+    stats, chart = environment_result(areas, source, place)
+    source_note = (
+        f"Source: {source['name']} {source['year']} annual mean PM₂.₅ "
+        f"({source['resolution']}{', interim' if source.get('interim') else ''}). "
+        if source else ""
+    )
+    finding = (
+        f"Weekday SQI and PM₂.₅ in {place} have Pearson r = {stats['r']:.3f} "
+        f"across {stats['n_communes']:,} matched communes."
+        if stats["r"] is not None
+        else f"{stats['n_communes']:,} matched communes in {place}. {stats['reason']}"
+    )
+    return stats, chart, _brief(
+        finding, "Air quality and scheduled service are compared at commune level.",
+        source_note + stats["caveat"],
+    )
 
 
 def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[str, Any]]:
@@ -433,7 +516,6 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
     r_eth = _corr(pd.to_numeric(areas["immig_share"], errors="coerce"), areas["stops_per_1k"]) if has_col("immig_share") else None
 
     omit_crime = _omit("No free IRIS crime series on INSEE / data.gouv hits.")
-    omit_env = _omit("No free IRIS living-environment domain on INSEE hits.")
     omit_health = _omit("No free IRIS health-domain score; F-EDI is a composite, not a health cousin.")
     omit_unemp = _omit("INSEE base-ic-evol-struct-pop-2018 has no chômage series (activity table not downloaded; Filosofi IRIS 500/404).")
     omit_car = _omit("INSEE structure-pop 2018 has no ménage voiture column.")
@@ -502,7 +584,7 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
         "d9a_health_access": omit_health,
         "d9b_employment_access": omit_labour,
         "d9c_crime_access": omit_crime,
-        "d9d_environment_access": omit_env,
+        PM25_SECTION: {},
         "d9e_barriers_access": omit_hlm,
         "f1_gini": {"gini": gini, **deprivation, "n_sas": n, "n_IRIS": n, "insufficient_data": gini is None, "metric": "trips_per_capita (NAP weekday)"},
         "f2_disparity_ratio": {"by_decile": by_decile, "index": "F-EDI 2021", "n_with_fedi": n_fedi, "n_without_fedi": n_no_fedi, "ratio": (by_decile[-1]["pct_covered"] / by_decile[0]["pct_covered"]) if len(by_decile) >= 2 and by_decile[0]["pct_covered"] else None, "insufficient_data": empty or len(by_decile) < 2},
@@ -516,7 +598,7 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
         "g5_scenario_model": {"points_at": ["ps1_freq_restoration", "ps2_evening_extension", "ps3_drt_rural", "ps4_franchise"], "insufficient_data": empty},
         "j1_economic_value": {"by_county": [{"name": r["name"], "value": r["pop_desert"]} for r in region_rows], "national": pop_zero},
         "j2_bcr": {"people_gap": pop_zero},
-        "j3_carbon": {"co2_saving_tonnes": None, "factor_g_per_km": None, "omit": True, "reason": _CARBON_NOTE, "note": _CARBON_NOTE, "insufficient_data": True},
+        "j3_carbon": {},
         "j4_investment_priority": {"ranking": sorted(region_rows, key=lambda r: (r["pop_desert"], -r["mean_fedi"]), reverse=True)[:12], "insufficient_data": not region_rows},
         "bsa1_franchising_readiness": {"national_avg": pct_covered, "unit": "% people within 400 m", "programme": "LOM / AOM / SPC", "insufficient_data": empty},
         "bsa2_operator_concentration": {"hhi": hhi, "scale": "0-10000", "same_as": "c3_operator_hhi", "insufficient_data": hhi is None},
@@ -600,7 +682,6 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
                 "g3_coverage_model": _brief(f"Coverage association in {place}: r = {r_ses_txt}.", "Same features as a8.", caveat_base),
                 "g4_shap": _brief("F-EDI + INSEE density.", "French features only.", caveat_base),
                 "g5_scenario_model": _brief(f"KPIs for {place} point at the SPC / rural holes list.", "People only.", caveat_base),
-                "j3_carbon": _brief(_CARBON_NOTE, f"Carbon stays omitted for {place}.", caveat_base),
                 "j4_investment_priority": _brief(f"Régions ranked by people beyond 400 m and SES disadvantage ({place}).", "Priority is a people-gap.", caveat_base),
                 "bsa1_franchising_readiness": _brief(f"LOM / AOM / SPC in {place}: {pct_covered:.1f}% of people within 400 m.", "EU TEN-T / CEF is funding context, not this gap.", caveat_base),
                 "bsa2_operator_concentration": _brief(f"Same NAP HHI as Network: {hhi:.0f} / 10,000." if hhi is not None else "HHI unavailable.", "Hidden so HHI is not shown twice.", caveat_base),
@@ -757,7 +838,6 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
             "f2_disparity_ratio": {"type": "line", "title": f"F-EDI decile slope of 400 m — {place}", "x_label": "F-EDI decile (1 = lowest SES)", "y_label": "% within 400 m", "data": [{"x": r["decile"], "y": r["pct_covered"]} for r in by_decile]},
             "f5_rural_penalty": {"type": "scatter_regression", "title": f"Urban vs rural 400 m by région — {place}", "data": [{"x": float(r.get("urban") or 0), "y": float(r.get("rural") or 0), "id": r["name"]} for r in paired_rows]},
             "f6_equitable_regions": _ranking_chart([{"label": r["name"], "value": r["pct_covered"]} for r in sorted(region_rows, key=lambda x: -x["pct_covered"])], title=f"400 m coverage by région — {place}", x_label="% within 400 m"),
-            "j3_carbon": {},
             "j4_investment_priority": _ranking_chart([{"label": r["name"], "value": r["pop_desert"]} for r in sorted(region_rows, key=lambda x: -x["pop_desert"])], title=f"Priority people-gap — {place}", x_label="People"),
             "bsa1_franchising_readiness": {"type": "choropleth", "geography": "france_region", "title": f"LOM / AOM / SPC — {place}", "data": [{"area_code": r["code"], "area_name": r["name"], "value": r["pct_covered"]} for r in region_rows]},
             "bsa3_tier_distribution": {"type": "horizontal_bar", "title": f"Concession tiers — {place}", "data": [{"label": k, "value": v} for k, v in tiers.items()]},
@@ -785,6 +865,12 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
 
     apply_country_appraisals("france", region, urban_rural, mode, place, extras,
                              stats_map, narratives, charts, TITLES)
+    stats_map[PM25_SECTION], charts[PM25_SECTION], narratives[PM25_SECTION] = _environment_exhibit(
+        areas, extras.get("pm25_source"), place,
+    )
+    stats_map["j3_carbon"], charts["j3_carbon"], narratives["j3_carbon"] = _carbon_exhibit(
+        areas, region, urban_rural, mode, place, extras,
+    )
     rows = []
     for sid in CATALOGUE:
         rows.append(
@@ -809,5 +895,5 @@ def precompute_france(areas: pd.DataFrame, extras: dict[str, Any] | None = None)
         for ur in ("all", "urban", "rural"):
             sl = _filter_areas(areas, region, ur)
             rows.extend(_section_bundle(sl, areas, region, ur, extras))
-    logger.info("NL sections: {} rows ({} regions × 3 INSEE density × {})", len(rows), len(regions), len(CATALOGUE))
+    logger.info("France sections: {} rows ({} regions × 3 INSEE density × {})", len(rows), len(regions), len(CATALOGUE))
     return rows

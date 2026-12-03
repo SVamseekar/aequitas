@@ -1,6 +1,6 @@
 import {describe,expect,it} from 'vitest'
 import type {SectionItem} from '@/api/types'
-import {chartInsights} from '../chartInsights'
+import {chartInsights,chartMethod} from '../chartInsights'
 const base:SectionItem={section_id:'a3_walking_distance',dimension:'accessibility',stats:{},chart_data:{},narrative:'Unverified claim: policy causes the unexplained variance.',suppressed:false}
 describe('Source-backed chart findings',()=>{
  it('uses England area coverage, separate population counts and preserves observed zero',()=>{
@@ -39,6 +39,15 @@ describe('Source-backed chart findings',()=>{
 })
 
 describe('Country-native insight contracts',()=>{
+ it.each(['d9d_environment_access','j3_carbon'])('shows the France source narrative for %s',section_id=>{
+  const section={...base,section_id,narrative:'Source and limits for this France filter.'}
+  expect(chartMethod(section,'france')).toBe(section.narrative)
+  expect(chartMethod({...section,stats:{omit:true}},'france')).not.toBe(section.narrative)
+ })
+ it('uses euros for the France modal-shift valuation',()=>{
+  const section={...base,section_id:'j3_carbon',stats:{co2_saving_tonnes:0,co2_value_k:0}}
+  expect(chartInsights(section,'france').join(' ')).toContain('€0.00 thousand')
+ })
  it('does not turn a foreign people gap into an English currency estimate',()=>{
   const lines=chartInsights({...base,section_id:'a7_investment_gap',stats:{people_gap:0,local_pct_covered:55,national_pct_covered:55,currency:null}},'ireland').join(' ')
   expect(lines).toContain('**0** residents')

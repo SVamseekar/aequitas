@@ -37,7 +37,16 @@ from aequitas.france.download import (
     download_region_geojson,
     write_download_manifest,
 )
+from aequitas.france.environment import load_pm25_by_iris
+from aequitas.france.environment_download import (
+    ADEME_BUS_ID,
+    ADEME_CAR_ID,
+    load_snapshot,
+    parse_ademe,
+    refresh_environment_sources,
+)
 from aequitas.france.network import load_nap_network
+from aequitas.france.policy import PolicyParameters
 from aequitas.france.process import (
     build_fr_areas,
     fedi_decile_from_score,
@@ -230,6 +239,37 @@ def _missing_deps(stops: pd.DataFrame, areas: pd.DataFrame) -> list[str]:
     return [d for d in MAINLAND_DEPS if d not in have]
 
 
+def _attach_environment_sources(
+    raw: Path, areas_by_mode: dict[str, pd.DataFrame], extras_by_mode: dict[str, dict],
+) -> None:
+    """Load verified snapshots once and attach them to both network modes."""
+    pm25 = load_snapshot(raw, "pm25")
+    if pm25 is not None:
+        path, source = pm25
+        codes = pd.concat([frame["iris_code"] for frame in areas_by_mode.values()], ignore_index=True)
+        concentrations = load_pm25_by_iris(
+            path, source, codes.drop_duplicates(), raw / "france" / "fr1_iris_polygons_2154.parquet",
+        )
+        for mode, frame in areas_by_mode.items():
+            areas_by_mode[mode] = frame.drop(columns=["pm25_ug_m3", "pm25_coverage"], errors="ignore").merge(
+                concentrations, on="iris_code", how="left", validate="one_to_one",
+            )
+            extras_by_mode[mode]["pm25_source"] = source
+    ademe = load_snapshot(raw, "ademe")
+    if ademe is not None:
+        path, source = ademe
+        factors = parse_ademe(path.read_bytes())
+        params = PolicyParameters(
+            bus_gco2e_per_pkm=factors[ADEME_BUS_ID]["kg_co2e"] * 1000,
+            car_gco2e_per_pkm=factors[ADEME_CAR_ID]["kg_co2e"] * 1000,
+            ademe_year=source["year"],
+            ademe_source_url=source["url"],
+        )
+        selected_ids = {"bus": ADEME_BUS_ID, "car": ADEME_CAR_ID}
+        for extras in extras_by_mode.values():
+            extras.update(carbon_parameters=params, carbon_source={**source, "selected_factor_ids": selected_ids})
+
+
 def _rebuild_from_processed(cfg: PipelineConfig, dest: Path) -> Path | None:
     """Write warehouse from processed IRIS tables without re-reading 441 GTFS zips."""
     bus_p = cfg.processed_dir / "france" / "iris_table_bus.parquet"
@@ -269,6 +309,7 @@ def _rebuild_from_processed(cfg: PipelineConfig, dest: Path) -> Path | None:
     }
     for extra in extras_by_mode.values():
         extra["bus_appraisals"] = load_schemes(cfg.processed_dir, "france")
+    _attach_environment_sources(cfg.raw_dir, areas_by_mode, extras_by_mode)
     return build_france_warehouse(areas_by_mode, dest, extras_by_mode=extras_by_mode, vintages=vintages, stops_by_mode=None)
 
 
@@ -304,6 +345,7 @@ def _run_france_pack(cfg: PipelineConfig | None = None, *, skip_download: bool =
                 public_boundaries=cfg.project_root / "frontend" / "public" / "boundaries" / "france_regions.geojson",
             )
             download_nap_gtfs(raw, limit=nap_limit)
+            refresh_environment_sources(raw)
 
     fedi_path = raw / "france" / "EDI2021_IRIS_FM.xlsx"
     # also accept data/france/raw copy
@@ -442,6 +484,7 @@ def _run_france_pack(cfg: PipelineConfig | None = None, *, skip_download: bool =
             "density": DENSITY_NOTE,
         },
     )
+    _attach_environment_sources(raw, areas_by_mode, extras_by_mode)
     with StageTimer(_C, "warehouse", rows_in=n):
         written = build_france_warehouse(
             areas_by_mode,

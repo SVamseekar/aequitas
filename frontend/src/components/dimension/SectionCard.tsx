@@ -24,6 +24,9 @@ function formatValue(key: string, v: unknown, country: string, unavailable = "â€
     if (key === 'p_value') return v < 0.0001 ? '< 0.0001' : v.toFixed(4)
     if (key === 'r') return `${v > 0 ? '+' : ''}${v.toFixed(4)}`
     if (key === "gini") return v.toFixed(4)
+    if (country === "france" && key === "co2_value_k") {
+      return `â‚¬${v.toLocaleString("en-GB", { maximumFractionDigits: 2 })}k / year`
+    }
     if (v === 0) return key.includes("pct") ? "0.0%" : "0.0"
     if (key === "hhi" || key.includes("hhi")) return `${v.toLocaleString("en-GB", { maximumFractionDigits: 1 })} / 10,000`
     if (key.includes("pct")) return `${v.toFixed(1)}%`
