@@ -20,7 +20,7 @@ CODE = "aequitas-code.tar.gz.bin"
 REGIONS_FILE = "REGIONS.json"
 MANIFEST = "MANIFEST.sha256"
 MAX_DATASET_FILES = 50
-RERUN_COMMIT = "6c5c98651dd81e5b8b4c6986a8ef3fbb8ee24b64"
+RERUN_COMMIT: str | None = None  # pin a commit; None = current HEAD
 
 
 def large_input(name: str) -> bool:
@@ -105,9 +105,9 @@ def build_bundle(repo: Path, data: Path, regions: list[str], out: Path, dry_run:
         raise ValueError("--include-missing requires --rerun")
     if rerun:
         head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
-        if head != RERUN_COMMIT:
+        if RERUN_COMMIT is not None and head != RERUN_COMMIT:
             raise ValueError(f"France rerun requires HEAD at {RERUN_COMMIT}; found {head}")
-    revision = RERUN_COMMIT if rerun else "HEAD"
+    revision = (RERUN_COMMIT or head) if rerun else "HEAD"
     inputs = select_inputs(data, regions)
     if rerun and reach.ORIGINS_FILE not in inputs:
         raise FileNotFoundError(f"France rerun requires current {reach.ORIGINS_FILE}")

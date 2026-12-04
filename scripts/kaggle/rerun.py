@@ -274,7 +274,7 @@ def main() -> int:
     start.add_argument("stage", type=Path)
     start.add_argument("dataset", help="new, ready dataset in OWNER/SLUG form")
     start.add_argument("audit", type=Path)
-    start.add_argument("--kernel-prefix", default="fr-rerun-6c5c986")
+    start.add_argument("--kernel-prefix", required=True)
     start.add_argument("--watch", action="append", default=[], help="count an existing session")
     start.add_argument("--verify-on-kaggle", action="store_true", help="hash listed files on mount")
     args = parser.parse_args()
