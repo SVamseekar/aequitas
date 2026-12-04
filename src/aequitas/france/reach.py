@@ -28,8 +28,8 @@ import os
 import shutil
 import sqlite3
 import zlib
-from collections.abc import Callable
-from contextlib import closing
+from collections.abc import Callable, Mapping
+from contextlib import closing, suppress
 from datetime import datetime, timedelta
 from glob import glob
 from importlib.metadata import version
@@ -68,6 +68,7 @@ from aequitas.france.destinations import (
     metropolitan,
     sha256,
 )
+from aequitas.france.gtfs_repair import Audit, ScheduleFeed, catalogue_agency_url
 
 if TYPE_CHECKING:
     import geopandas as gpd
@@ -100,18 +101,13 @@ WALK_SPEED_KPH = 3.6
 MAX_TRAVEL_MINUTES = 45
 CACHED_UNREACHABLE = 255
 SITE_COORDS = ["lon", "lat"]
-GTFS_CLIP_VERSION = 8
+# Bump when GTFS repair or event extraction changes feed admission or departures.
+GTFS_EVENT_VERSION = 3
+GTFS_CLIP_VERSION = 10
 OSM_CUT_VERSION = 3
 MOTOR_ONLY_HIGHWAYS = frozenset({"motorway", "motorway_link"})
 CLOSED_ACCESS = frozenset({"private", "no"})
 FOOT_ALLOWED = frozenset({"yes", "designated", "permissive"})
-
-
-def _table(
-    feed: ZipFile, members: dict[str, str], name: str, columns: list[str] | Callable[[str], bool]
-) -> pd.DataFrame:
-    with feed.open(members[name]) as stream:
-        return pd.read_csv(stream, usecols=columns, dtype=str, keep_default_na=False)
 
 
 def _keyed(frame: pd.DataFrame, key: str, name: str) -> pd.DataFrame:
@@ -122,35 +118,34 @@ def _keyed(frame: pd.DataFrame, key: str, name: str) -> pd.DataFrame:
     return frame
 
 
-def _services(feed: ZipFile, members: dict[str, str]) -> pd.DataFrame:
-    routes = _table(
-        feed,
-        members,
-        "routes.txt",
-        lambda c: c in {"route_id", "route_type", "route_short_name", "route_long_name"},
+def _services(feed: ScheduleFeed) -> pd.DataFrame:
+    routes = feed.table("routes.txt").filter(
+        items=["route_id", "route_type", "route_short_name", "route_long_name"]
     )
     routes = routes.loc[pd.to_numeric(routes.route_type, errors="coerce").isin(ALL_PT_ROUTE_TYPES)]
-    trips = _table(feed, members, "trips.txt", ["trip_id", "route_id", "service_id"])
+    trips = feed.table("trips.txt")[["trip_id", "route_id", "service_id"]]
     trips = _keyed(trips, "trip_id", "trips.txt")
     return trips.merge(
         _keyed(routes, "route_id", "routes.txt"), on="route_id", validate="many_to_one"
     )
 
 
-def _schedule(feed: ZipFile) -> dict[str, str]:
-    return {Path(n).name.lower(): n for n in feed.namelist() if not n.startswith("__MACOSX/")}
+def _nap_catalogue(raw: Path) -> dict[str, dict]:
+    catalog = json.loads((raw / "nap_gtfs_catalog.json").read_text(encoding="utf-8"))
+    return {str(entry["resource_id"]): entry for entry in catalog}
 
 
 def _calendar_index(raw: Path) -> tuple[str, dict]:
     """Pin local catalog resources and use the shared national weekday selection."""
     import duckdb
 
-    catalog = json.loads((raw / "nap_gtfs_catalog.json").read_text(encoding="utf-8"))
-    info = {str(i["resource_id"]): i for i in catalog}
+    info = _nap_catalogue(raw)
     dates, records, seen = {}, {}, {}
     for path in sorted((raw / "nap_gtfs").glob("*.zip")):
         detail = info.get(path.stem, {})
         row = records[path.name] = {"url": detail.get("url"), "sha256": sha256(path)}
+        if detail.get("page_url"):
+            row["page_url"] = detail["page_url"]
         if not detail or detail.get("is_available") is False:
             row["reason"] = "outside_current_available_catalog"
             continue
@@ -158,9 +153,10 @@ def _calendar_index(raw: Path) -> tuple[str, dict]:
         if path.stem in {"84305", "84306", "81943"}:
             row["reason"] = "modified_copy_of_publisher_timetable"
             continue
+        repairs: Audit = {}
         try:
-            with ZipFile(path) as feed:
-                members = _schedule(feed)
+            with ScheduleFeed(path) as feed:
+                members = feed.members
                 if not members.keys() >= GTFS_REQUIRED:
                     row["reason"] = "incomplete_gtfs"
                     continue
@@ -182,9 +178,10 @@ def _calendar_index(raw: Path) -> tuple[str, dict]:
                 if signature in seen:
                     row["reason"] = "same_timetable_as_" + seen[signature]
                     continue
-                trips = _services(feed, members)
+                feed.repair(repairs, agency_url=catalogue_agency_url(detail))
+                trips = _services(feed)
                 _keyed(
-                    _table(feed, members, "stops.txt", ["stop_lat", "stop_lon", "stop_id"]),
+                    feed.table("stops.txt")[["stop_lat", "stop_lon", "stop_id"]],
                     "stop_id",
                     "stops.txt",
                 )
@@ -202,6 +199,8 @@ def _calendar_index(raw: Path) -> tuple[str, dict]:
             duckdb.BinderException,  # a calendar table lacks a required column
         ) as exc:
             row["reason"] = f"invalid_gtfs: {exc}"
+        if repairs:
+            row["repairs"] = repairs
     day = calendar.choose_national_reference_dates(dates.values())["weekday"]
     if day is None:
         raise ValueError("No active French reference weekday in NAP feeds")
@@ -213,9 +212,9 @@ def _calendar_index(raw: Path) -> tuple[str, dict]:
 
 def _events(path: Path, day: str, target: Path) -> None:
     """Bound memory by aggregating each chunk before merging within a feed."""
-    with ZipFile(path) as feed:
-        members = _schedule(feed)
-        trips = _services(feed, members)
+    with ScheduleFeed(path) as feed:
+        feed.repair()
+        trips = _services(feed)
         flags = calendar.load_trip_flags(
             feed, trips, country="france", national_dates={"weekday": day}
         )
@@ -229,7 +228,7 @@ def _events(path: Path, day: str, target: Path) -> None:
         )
         trips = trips.assign(line=trips.route_type + "/" + route.str.strip().str.casefold())
         stops = _keyed(
-            _table(feed, members, "stops.txt", ["stop_lat", "stop_lon", "stop_id"]),
+            feed.table("stops.txt")[["stop_lat", "stop_lon", "stop_id"]],
             "stop_id",
             "stops.txt",
         )
@@ -241,7 +240,7 @@ def _events(path: Path, day: str, target: Path) -> None:
         parts = []
         for chunk in calendar.stop_departure_chunks(
             feed,
-            members["stop_times.txt"],
+            feed.members["stop_times.txt"],
             flags[["weekday"]],
             calendar.read_frequencies(feed),
             chunk_size=150_000,
@@ -320,7 +319,7 @@ def prepare_supply(raw: Path, processed: Path, origins: pd.DataFrame) -> dict:
             if "reason" in row:
                 continue
             path = raw / "nap_gtfs" / name
-            target = cache / "events-v1" / day / (row["sha256"] + ".parquet")
+            target = cache / f"events-v{GTFS_EVENT_VERSION}" / day / (row["sha256"] + ".parquet")
             if not target.exists():
                 _events(path, day, target)
                 if sha256(path) != row["sha256"]:
@@ -363,6 +362,7 @@ def prepare_supply(raw: Path, processed: Path, origins: pd.DataFrame) -> dict:
         scores = sfca_scores(origins, supply)
         scores["reference_date"] = day
         snapshot = {
+            "event_version": GTFS_EVENT_VERSION,
             "weekday": day,
             "origins_sha256": sha256(processed / "iris_table.parquet"),
             "origin_geometry_sha256": _origin_geometry_sha(load_origin_points(processed, origins)),
@@ -374,6 +374,13 @@ def prepare_supply(raw: Path, processed: Path, origins: pd.DataFrame) -> dict:
         atomic_parquet(scores, processed / "iris_2sfca.parquet")
         atomic_json(snapshot, cache / "schedule.json")
     return snapshot
+
+
+def _load_supply_schedule(cache: Path) -> dict:
+    schedule = json.loads((cache / "schedule.json").read_text(encoding="utf-8"))
+    if schedule.get("event_version") != GTFS_EVENT_VERSION:
+        raise ValueError("Stale GTFS supply snapshot. Re-run --supply-only.")
+    return schedule
 
 
 def load_origins(processed: Path) -> pd.DataFrame:
@@ -592,21 +599,41 @@ def _expand_frequency_times(
     return expanded
 
 
+def _regional_quarantined_trips(
+    feed: ScheduleFeed, trip_ids: set[str], routes: pd.Series, day: str | None,
+) -> list[str]:
+    rows = feed.quarantined_trip_rows
+    rows = rows.loc[rows.trip_id.isin(trip_ids) & rows.route_id.isin(routes)]
+    if day is not None and not rows.empty:
+        # A conflicting ID can name multiple services, so test every service once.
+        services = rows[["service_id"]].drop_duplicates().assign(trip_id=lambda r: r.service_id)
+        flags = calendar.load_trip_flags(
+            feed, services, country="france", national_dates={"weekday": day}, frequencies={},
+        )
+        if flags.attrs[calendar.REFERENCE_DATES][Path(str(feed.filename)).name]["weekday"] != day:
+            return []
+        rows = rows.loc[rows.service_id.isin(flags.index[flags.weekday])]
+    return sorted(rows.trip_id.unique())
+
+
 def clip_gtfs(
     source: Path, bounds: Bounds, target: Path, day: str | None = None, *,
     excluded: list[str] | None = None,
     repairs: dict[str, int] | None = None,
+    catalog_entry: Mapping[str, object] | None = None,
 ) -> bool:
     """Clip the timetable to the buffered box and turn frequencies into scheduled trips."""
     from zipfile import ZIP_DEFLATED
 
     excluded = excluded if excluded is not None else []
-    with ZipFile(source) as feed, TemporaryDirectory(dir=target.parent) as temp:
-        members = _schedule(feed)
-
-        def read(name: str) -> pd.DataFrame:
-            with feed.open(members[name]) as stream:
-                return pd.read_csv(stream, dtype=str, keep_default_na=False)
+    if catalog_entry is None and source.parent.name == "nap_gtfs":
+        with suppress(FileNotFoundError):
+            catalog_entry = _nap_catalogue(source.parent.parent).get(source.stem)
+    agency_url = catalogue_agency_url(catalog_entry or {})
+    with ScheduleFeed(source) as feed, TemporaryDirectory(dir=target.parent) as temp:
+        feed.repair(agency_url=agency_url)
+        members = feed.members
+        read = feed.table
 
         stops = read("stops.txt").drop_duplicates("stop_id")
         coords = stops[["stop_lon", "stop_lat"]].apply(pd.to_numeric, errors="coerce")
@@ -619,7 +646,7 @@ def clip_gtfs(
             pd.to_numeric(routes.route_type, errors="coerce").isin(ALL_PT_ROUTE_TYPES)
         ]
         trips = read("trips.txt")
-        source_trip_ids = set(trips.trip_id)
+        source_trip_ids = set(trips.trip_id) | feed.quarantined_trips
         trips = trips.loc[trips.route_id.isin(routes.route_id)].drop(
             columns=["shape_id"], errors="ignore"
         )
@@ -632,9 +659,21 @@ def clip_gtfs(
                 frequencies={trip_id: periods for trip_id, periods in windows.items() if periods},
             )
             if flags.attrs[calendar.REFERENCE_DATES][source.name]["weekday"] != day:
-                return False
-            trips = trips.loc[trips.trip_id.isin(flags.index[flags.weekday])]
+                if not feed.quarantined_trips:
+                    return False
+                trips = trips.iloc[:0]
+            else:
+                trips = trips.loc[trips.trip_id.isin(flags.index[flags.weekday])]
+        elif feed.quarantined_services:
+            unsupported = feed.quarantined_services
+            if "calendar_dates.txt" in members:
+                dates = read("calendar_dates.txt")
+                unsupported = unsupported.difference(
+                    dates.loc[dates.exception_type.eq("1"), "service_id"]
+                )
+            trips = trips.loc[~trips.service_id.isin(unsupported)]
         trip_ids, stop_ids = set(trips.trip_id), set(stops_inside.stop_id)
+        candidates = trip_ids | feed.quarantined_trips
         counts = pd.Series(dtype="int64")
         with feed.open(members["stop_times.txt"]) as stream:
             for chunk in pd.read_csv(
@@ -644,10 +683,19 @@ def clip_gtfs(
                 keep_default_na=False,
                 chunksize=150_000,
             ):
-                inside = chunk.loc[chunk.stop_id.isin(stop_ids) & chunk.trip_id.isin(trip_ids)]
+                inside = chunk.loc[chunk.stop_id.isin(stop_ids) & chunk.trip_id.isin(candidates)]
                 counts = counts.add(inside.trip_id.value_counts(), fill_value=0)
-        trips = trips.loc[trips.trip_id.isin(counts.index[counts >= 2])]
+        regional_ids = set(counts.index[counts >= 2])
+        trips = trips.loc[trips.trip_id.isin(regional_ids)]
         if trips.empty:
+            quarantined = regional_ids & feed.quarantined_trips
+            if quarantined:
+                lost = _regional_quarantined_trips(feed, quarantined, routes.route_id, day)
+                if lost:
+                    excluded.append(
+                        "No regional trips remain after quarantining conflicting trip IDs: "
+                        + ", ".join(lost)
+                    )
             return False
         agency = read("agency.txt").drop_duplicates()
         trip_ids = set(trips.trip_id)
@@ -715,11 +763,13 @@ def clip_gtfs(
                     first_agency = agency.iloc[0]
                     synthetic = {
                         key: first_agency[key]
-                        for key in ("agency_url", "agency_timezone", "agency_lang")
+                        for key in ("agency_timezone", "agency_lang")
                         if key in first_agency
                     }
                     synthetic.update(
-                        agency_id=synthetic_id, agency_name="Unassigned (blank agency_id in source)"
+                        agency_id=synthetic_id,
+                        agency_name="Unassigned (blank agency_id in source)",
+                        agency_url=agency_url[1] if agency_url else "",
                     )
                     # Preserve any source agency already using the reserved ID.
                     source_agency_ids = set(agency.get("agency_id", ()))
@@ -924,9 +974,11 @@ def regional_feed_keys(
         name, digest = regional_feed_keys_for_clip(path, checked)
         if digest != row["sha256"]:
             raise ValueError(f"Changed GTFS {name}. Re-run --supply-only.")
-        clip_key = hashlib.sha256(
-            json.dumps([digest, schedule["weekday"], bounds, GTFS_CLIP_VERSION]).encode()
-        ).hexdigest()
+        recipe = [
+            digest, schedule["weekday"], bounds, GTFS_EVENT_VERSION, GTFS_CLIP_VERSION,
+            catalogue_agency_url(row),
+        ]
+        clip_key = hashlib.sha256(json.dumps(recipe).encode()).hexdigest()
         # r5py's working-copy cache keys files by basename across all networks.
         keys.append((path, f"fr3-{path.stem}-{clip_key}.zip"))
     return keys
@@ -946,7 +998,8 @@ def regional_gtfs(
                 reasons: list[str] = []
                 repairs: dict[str, int] = {}
                 clipped = clip_gtfs(
-                    path, bounds, staged, schedule["weekday"], excluded=reasons, repairs=repairs
+                    path, bounds, staged, schedule["weekday"], excluded=reasons, repairs=repairs,
+                    catalog_entry=schedule["feeds"][path.name],
                 )
                 if sha256(path) != checked[path]:
                     raise ValueError(
@@ -1464,7 +1517,7 @@ def run_reach(
     if missing:
         raise FileNotFoundError("Missing French routing inputs: " + ", ".join(missing))
     cache = processed / "fr3_cache"
-    schedule = json.loads((cache / "schedule.json").read_text(encoding="utf-8"))
+    schedule = _load_supply_schedule(cache)
     day = schedule["weekday"]
     scores = pd.read_parquet(processed / "iris_2sfca.parquet")
     schedule_id = hashlib.sha256(json.dumps(schedule, sort_keys=True).encode()).hexdigest()
@@ -1799,7 +1852,7 @@ def main() -> None:
             if not args.region:
                 parser.error("--gtfs-only requires --region")
             cache = processed / "fr3_cache"
-            schedule = json.loads((cache / "schedule.json").read_text(encoding="utf-8"))
+            schedule = _load_supply_schedule(cache)
             bounds = routing_bounds(origins.loc[origins.region.eq(args.region)])
             with StageTimer("france", "fr3.gtfs_clip") as timer:
                 timer.rows_out = len(regional_gtfs(raw, cache / "gtfs", bounds, schedule))

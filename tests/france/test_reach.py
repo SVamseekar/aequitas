@@ -245,6 +245,53 @@ def test_full_cache_hit_rechecks_gtfs_before_publishing(
     assert output.read_bytes() == published
 
 
+def test_stale_supply_snapshot_requires_rebuild_and_readmits_feeds(
+    tmp_path: Path, fake_router: FakeRouter,
+) -> None:
+    run_small_reach(tmp_path, fake_router)
+    raw, processed = tmp_path / "raw", tmp_path / "processed"
+    schedule_path = processed / "fr3_cache/schedule.json"
+    scores_path = processed / "iris_2sfca.parquet"
+    stale = json.loads(schedule_path.read_text())
+    retained = stale["feeds"]["1.zip"]
+    new_feed = raw / "nap_gtfs/84267.zip"
+    make_feed(new_feed, trips=3)
+    (raw / "nap_gtfs_catalog.json").write_text(
+        '[{"resource_id":1,"url":"fixture"},{"resource_id":84267,"url":"fixture"}]'
+    )
+    stale["feeds"][new_feed.name] = {
+        "reason": "invalid_gtfs: conflicting duplicate trip_id", "sha256": dest.sha256(new_feed),
+    }
+    day = stale["weekday"]
+    for event_version in (1, 2):
+        cache = processed / "fr3_cache" / f"events-v{event_version}" / day
+        cache.mkdir(parents=True, exist_ok=True)
+        for record in (retained, stale["feeds"][new_feed.name]):
+            (cache / f"{record['sha256']}.parquet").write_bytes(b"obsolete event cache")
+    retained["events"] = f"fr3_cache/events-v1/{day}/{retained['sha256']}.parquet"
+    scores = pd.read_parquet(scores_path)
+    for version in (None, 2):
+        stale.pop("event_version", None)
+        if version is not None:
+            stale["event_version"] = version
+        reach.atomic_json(stale, schedule_path)
+        scores.attrs["snapshot"] = hashlib.sha256(
+            json.dumps(stale, sort_keys=True).encode()
+        ).hexdigest()
+        reach.atomic_parquet(scores, scores_path)
+        with pytest.raises(ValueError, match="snapshot.*--supply-only"):
+            run_small_reach(tmp_path, fake_router)
+
+    refreshed = reach.prepare_supply(raw, processed, reach.load_origins(processed))
+    assert refreshed == json.loads(schedule_path.read_text())
+    for name in ("1.zip", new_feed.name):
+        record = refreshed["feeds"][name]
+        assert "reason" not in record
+        assert Path(record["events"]).parts[1] == f"events-v{refreshed['event_version']}"
+        assert not pd.read_parquet(processed / record["events"]).empty
+    run_small_reach(tmp_path, fake_router)
+
+
 def test_empty_regional_destination_clip_is_unrouted(
     tmp_path: Path, fake_router: FakeRouter
 ) -> None:
@@ -717,9 +764,9 @@ def test_clip_repairs_routes_without_an_agency_in_multi_agency_feeds(
         transfers="from_stop_id,to_stop_id,from_route_id,to_route_id,transfer_type\na,b,s,r,0\n",
     )
     bounds = (2, 48, 3, 49)
-    schedule = {
-        "weekday": DAY, "feeds": {source.name: {"bounds": bounds, "sha256": dest.sha256(source)}}
-    }
+    schedule = {"weekday": DAY, "feeds": {source.name: {
+        "bounds": bounds, "sha256": dest.sha256(source), "url": "https://feed.example/resource",
+    }}}
     cache = tmp_path / "clips"
     (clipped,) = reach.regional_gtfs(tmp_path, cache, bounds, schedule)
     assert reach.regional_gtfs(tmp_path, cache, bounds, schedule) == [clipped]
@@ -733,7 +780,7 @@ def test_clip_repairs_routes_without_an_agency_in_multi_agency_feeds(
         assert agencies.index.tolist() == [source_id, "b", "aequitas_unassigned"]
         assert agencies.loc["aequitas_unassigned"].to_dict() == {
             "agency_name": "Unassigned (blank agency_id in source)",
-            "agency_url": "https://example.test",
+            "agency_url": "https://feed.example/resource",
             "agency_timezone": "Europe/Paris",
             "agency_lang": "fr",
         }
@@ -927,6 +974,37 @@ def test_regional_clip_rebuilds_pre_re_review_cache(tmp_path: Path) -> None:
         assert pd.read_csv(feed.open("trips.txt")).trip_id.tolist() == ["t__f29460"]
 
 
+def test_regional_clip_reports_last_quarantined_regional_trip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    source = _repair_fixture(
+        tmp_path,
+        trips="route_id,service_id,trip_id\nr,w,t\nr,other,t\nr,w,u\n",
+    )
+    areas = origins()
+    areas.to_parquet(tmp_path / "iris_table.parquet")
+    schedule = reach.prepare_supply(tmp_path, tmp_path, areas)
+    assert "bounds" in schedule["feeds"][source.name]
+
+    cache = tmp_path / "clips"
+    assert reach.regional_gtfs(tmp_path, cache, (4, 45, 5, 46), schedule) == []
+    regional_bounds = (2, 45, 5, 49)
+    assert reach.regional_gtfs(tmp_path, cache, regional_bounds, schedule) == []
+    (report,) = cache.glob("*.excluded.json")
+    reasons = ["No regional trips remain after quarantining conflicting trip IDs: t"]
+    assert json.loads(report.read_text())["reasons"] == reasons
+
+    (tmp_path / "france-latest.osm.pbf").write_bytes(b"fixture")
+    for kind, frame in points().groupby("dest_type"):
+        frame.to_parquet(tmp_path / f"destinations_{kind}.parquet")
+    monkeypatch.setattr(reach, "routing_bounds", lambda *args: regional_bounds)
+    monkeypatch.setattr(reach, "r5_jar_fingerprint", lambda: "fixture-jar")
+    monkeypatch.setattr(reach, "extract_osm", lambda *args, **kwargs: None)
+    reach.run_reach(tmp_path, tmp_path, areas, "ile-de-france")
+    (regional_report,) = (tmp_path / "fr3_cache").glob("*/ile-de-france/gtfs_excluded.json")
+    assert json.loads(regional_report.read_text()) == {source.name: reasons}
+
+
 def test_real_calendar_and_gtfs_clip(tmp_path: Path) -> None:
     (tmp_path / "nap_gtfs").mkdir()
     source = tmp_path / "nap_gtfs/1.zip"
@@ -987,9 +1065,12 @@ def test_clip_rehashes_feed_bytes(
 
     def replace_during_clip(
         source: Path, box: reach.Bounds, target: Path, day: str, *,
-        excluded: list[str], repairs: dict[str, int],
+        excluded: list[str], repairs: dict[str, int], catalog_entry: dict,
     ) -> bool:
-        result = clip_gtfs(source, box, target, day, excluded=excluded, repairs=repairs)
+        result = clip_gtfs(
+            source, box, target, day, excluded=excluded, repairs=repairs,
+            catalog_entry=catalog_entry,
+        )
         assert result
         make_feed(source, trips=3)
         return result
@@ -1417,3 +1498,271 @@ def test_live_r5_transit_beats_walk_and_preserves_unlinked_origin(
     assert gp.loc["A", reach.COUNT_COLS].tolist() == [0, 1, 1]
     assert gp.loc["island", reach.COUNT_COLS].isna().all()
     assert gp.loc["island", "reason"] == "no_walk_link_to_network"
+
+
+def _repair_fixture(tmp_path: Path, **tables: str) -> Path:
+    folder = tmp_path / "nap_gtfs"
+    folder.mkdir()
+    path = folder / "1.zip"
+    tiny_gtfs(path, **tables)
+    (tmp_path / "nap_gtfs_catalog.json").write_text('[{"resource_id":1,"url":"fixture"}]')
+    return path
+
+
+def _repair_clip(source: Path, day: str = DAY) -> ZipFile:
+    target = source.parent.parent / "clip.zip"
+    assert reach.clip_gtfs(source, (2, 48, 3, 49), target, day)
+    return ZipFile(target)
+
+
+def test_ingestion_fills_required_agency_timezone_from_unique_peer(tmp_path: Path) -> None:
+    url, timezone = "https://example.test", "Europe/Paris"
+    source = _repair_fixture(
+        tmp_path,
+        agency="agency_id,agency_name,agency_url,agency_timezone\n"
+        f"a,First,{url},{timezone}\nb,Second,{url}, \n",
+        routes="route_id,agency_id,route_type,route_short_name\nr,b,3,12\n",
+    )
+
+    with _repair_clip(source) as clip:
+        agency = pd.read_csv(clip.open("agency.txt")).set_index("agency_id")
+        assert agency.loc["b", "agency_timezone"] == agency.loc["a", "agency_timezone"]
+    _, records = reach._calendar_index(tmp_path)
+    assert records[source.name]["repairs"]["fill_agency_timezone"] == {"agency.txt": 1}
+
+
+@pytest.mark.parametrize("has_url_column", [True, False])
+@pytest.mark.parametrize("has_page", [True, False])
+def test_missing_agency_url_uses_own_catalogue_entry(
+    tmp_path: Path, has_url_column: bool, has_page: bool,
+) -> None:
+    if has_url_column:
+        agency = (
+            "agency_id,agency_name,agency_timezone,agency_url\n"
+            "a,First,Europe/Paris, \n"
+            "b,Second,Europe/Paris,https://operator.example\n"
+        )
+    else:
+        agency = "agency_name,agency_timezone\nFirst,Europe/Paris\n"
+    source = _repair_fixture(tmp_path, agency=agency)
+    page = "https://transport.data.gouv.fr/resources/1"
+    resource = "https://transport.data.gouv.fr/resources/1/download"
+    expected = page if has_page else resource
+    field = "page_url" if has_page else "url"
+    catalogue = tmp_path / "nap_gtfs_catalog.json"
+    catalogue.write_text(json.dumps([
+        {"resource_id": 2, "page_url": "https://transport.data.gouv.fr/resources/2"},
+        {"resource_id": 1, "url": resource, **({"page_url": page} if has_page else {})},
+    ]))
+    areas = origins()
+    areas.to_parquet(tmp_path / "iris_table.parquet")
+
+    schedule = reach.prepare_supply(tmp_path, tmp_path, areas)
+    persisted = json.loads((tmp_path / "fr3_cache/schedule.json").read_text())
+    expected_audit = {
+        "agency.txt": 1, "source": f"nap_gtfs_catalog.json:{field}", "value": expected,
+    }
+    with _repair_clip(source) as clip:
+        assert pd.read_csv(clip.open("agency.txt")).agency_url.iat[0] == expected
+    assert persisted["feeds"][source.name]["repairs"]["fill_agency_url"] == expected_audit
+
+    catalogue.write_text("[]")
+    (clipped,) = reach.regional_gtfs(tmp_path, tmp_path / "clips", (2, 48, 3, 49), schedule)
+    with ZipFile(clipped) as clip:
+        urls = pd.read_csv(clip.open("agency.txt")).set_index("agency_name").agency_url
+        assert urls["First"] == expected
+        if has_url_column:
+            assert urls["Second"] == "https://operator.example"
+
+
+def test_bare_agency_hostname_gets_https_and_preserves_other_urls(tmp_path: Path) -> None:
+    source = _repair_fixture(
+        tmp_path,
+        agency="agency_id,agency_name,agency_url,agency_timezone\n"
+        "a,First,www.caprovenceverte.fr,Europe/Paris\n"
+        "b,Second,http://operator.example,Europe/Paris\n"
+        "c,Third,ftp://operator.example,Europe/Paris\n"
+        "d,Fourth,not a URL,Europe/Paris\n",
+        routes="route_id,agency_id,route_type,route_short_name\nr,a,3,12\n",
+    )
+    with _repair_clip(source) as clip:
+        assert pd.read_csv(clip.open("agency.txt")).agency_url.tolist() == [
+            "https://www.caprovenceverte.fr", "http://operator.example",
+            "ftp://operator.example", "not a URL",
+        ]
+    _, records = reach._calendar_index(tmp_path)
+    assert records[source.name]["repairs"]["prefix_agency_url_https"] == {
+        "agency.txt": 1,
+        "source": "agency.txt:agency_url",
+        "values": [["www.caprovenceverte.fr", "https://www.caprovenceverte.fr"]],
+    }
+
+
+def test_ingestion_normalizes_whitespace_in_optional_metadata(tmp_path: Path) -> None:
+    source = _repair_fixture(
+        tmp_path,
+        agency="agency_name,agency_url,agency_timezone,agency_fare_url\n"
+        "Test,https://example.test,Europe/Paris,   \n",
+    )
+
+    with _repair_clip(source) as clip:
+        row = pd.read_csv(clip.open("agency.txt"), keep_default_na=False).iloc[0]
+        assert row.agency_fare_url == ""
+    _, records = reach._calendar_index(tmp_path)
+    assert records[source.name]["repairs"]["blank_optional_metadata"] == {"agency.txt": 1}
+
+
+def test_ingestion_removes_surplus_empty_agency_fields_without_shifting_columns(
+    tmp_path: Path,
+) -> None:
+    source = _repair_fixture(
+        tmp_path,
+        agency="agency_id,agency_name,agency_url,agency_timezone,agency_fare_url\n"
+        "operator,Test,https://example.test,Europe/Paris,,\n",
+        routes="route_id,agency_id,route_type,route_short_name\nr,operator,3,12\n",
+    )
+
+    with _repair_clip(source) as clip:
+        agency = pd.read_csv(clip.open("agency.txt")).iloc[0]
+        assert (agency.agency_id, agency.agency_url) == ("operator", "https://example.test")
+    _, records = reach._calendar_index(tmp_path)
+    assert records[source.name]["repairs"]["surplus_empty_fields"] == {"agency.txt": 1}
+
+
+@pytest.mark.parametrize("table", ["calendar", "calendar_dates"])
+def test_ingestion_coalesces_identical_calendar_rows(tmp_path: Path, table: str) -> None:
+    tables = {
+        "calendar": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,"
+        "start_date,end_date\nw,0,0,1,0,0,0,0,20260819,20260819\n",
+        "calendar_dates": "service_id,date,exception_type\nw,20260819,1\n",
+    }
+    header, row = tables[table].splitlines()
+    source = _repair_fixture(tmp_path, **{table: f"{header}\n{row}\n{row}\n"})
+
+    day, records = reach._calendar_index(tmp_path)
+    assert day == DAY
+    assert records[source.name]["repairs"]["identical_calendar_rows"] == {f"{table}.txt": 1}
+    with _repair_clip(source) as clip:
+        assert len(pd.read_csv(clip.open(f"{table}.txt"))) == 1
+
+
+def test_ingestion_quarantines_only_the_conflicting_exception_date(tmp_path: Path) -> None:
+    source = _repair_fixture(
+        tmp_path,
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,"
+        "start_date,end_date\nw,0,0,1,1,0,0,0,20260819,20260820\n",
+        calendar_dates="service_id,date,exception_type\nw,20260819,1\nw,20260819,2\n",
+    )
+
+    day, records = reach._calendar_index(tmp_path)
+    assert day == "2026-08-20"
+    audit = records[source.name]["repairs"]["conflicting_calendar_dates"]
+    assert audit == {"calendar_dates.txt": 2, "keys": [["w", "20260819"]]}
+    assert not reach.clip_gtfs(source, (2, 48, 3, 49), tmp_path / "ambiguous.zip", DAY)
+    with _repair_clip(source, day) as clip:
+        assert pd.read_csv(clip.open("trips.txt")).trip_id.tolist() == ["t"]
+
+
+def test_ingestion_quarantines_unusable_nonboarding_stations(tmp_path: Path) -> None:
+    source = _repair_fixture(
+        tmp_path,
+        stops="stop_id,stop_name,stop_lat,stop_lon,location_type,parent_station\n"
+        "a,A,48.8,2.3,0,p\nb,B,48.8,2.31,0,q\nc,C,45.5,4.2,0,\n"
+        "p,P,,,1,\nq,Q,48.8,-357.69,1,\n",
+    )
+
+    _, records = reach._calendar_index(tmp_path)
+    assert records[source.name]["repairs"]["unusable_nonboarding_stations"] == {
+        "stops.txt": 2, "parent_station": 2,
+    }
+    with _repair_clip(source) as clip:
+        stops = pd.read_csv(clip.open("stops.txt"), keep_default_na=False)
+        assert stops.stop_id.tolist() == ["a", "b"]
+        assert stops.parent_station.tolist() == ["", ""]
+
+
+def test_pirajoux_shape_keeps_unambiguous_trips_in_supply_and_clip(tmp_path: Path) -> None:
+    source = _repair_fixture(
+        tmp_path,
+        trips="route_id,service_id,trip_id,trip_headsign\n"
+        "r,w,67561,Gomet\nr,w,67561,Alternate label\nr,w,61254,Lotissement\n"
+        "r,w,61151,First\nr,other,61151,Second\n",
+        stop_times="trip_id,stop_id,arrival_time,departure_time,stop_sequence\n"
+        "67561,a,08:07:00,08:07:00,1\n67561,b,08:10:00,08:10:00,2\n"
+        "61254,b,08:02:00,08:02:00,1\n61254,a,08:04:00,08:04:00,2\n"
+        "61151,a,08:00:00,08:00:00,1\n61151,b,08:01:00,08:01:00,2\n",
+        frequencies="trip_id,start_time,end_time,headway_secs\n61151,08:00:00,08:30:00,600\n",
+    )
+    areas = origins()
+    areas.to_parquet(tmp_path / "iris_table.parquet")
+
+    result = reach.prepare_supply(tmp_path, tmp_path, areas)
+    assert result["weekday"] == DAY
+    record = result["feeds"][source.name]
+    events = pd.read_parquet(tmp_path / record["events"])
+    assert sorted(events.dep_min.tolist()) == [482, 484, 487, 490]
+    persisted = json.loads((tmp_path / "fr3_cache/schedule.json").read_text())
+    assert persisted["feeds"][source.name]["repairs"]["conflicting_trip_id"] == {
+        "trips.txt": 2, "stop_times.txt": 2, "frequencies.txt": 1, "trip_ids": ["61151"],
+    }
+    assert persisted["feeds"][source.name]["repairs"]["trip_metadata_duplicates"] == {
+        "trips.txt": 1, "trip_ids": ["67561"],
+    }
+    with _repair_clip(source) as clip:
+        assert pd.read_csv(clip.open("trips.txt")).trip_id.tolist() == [67561, 61254]
+        assert "frequencies.txt" not in clip.namelist()
+        times = pd.read_csv(clip.open("stop_times.txt")).set_index(["trip_id", "stop_id"])
+        assert times.loc[(67561, "a"), "departure_time"] == "08:07:00"
+        assert times.loc[(67561, "b"), "departure_time"] == "08:10:00"
+
+
+def test_ingestion_keeps_explicit_additions_for_conflicting_base_calendar(tmp_path: Path) -> None:
+    source = _repair_fixture(
+        tmp_path,
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,"
+        "start_date,end_date\nw,0,0,1,0,0,0,0,20260819,20260820\n"
+        "w,0,0,0,1,0,0,0,20260819,20260820\n",
+        calendar_dates="service_id,date,exception_type\nw,20260820,1\n",
+    )
+
+    day, records = reach._calendar_index(tmp_path)
+    assert day == "2026-08-20"
+    assert records[source.name]["repairs"]["conflicting_calendar"] == {
+        "calendar.txt": 2, "service_ids": ["w"], "keys": [["w", "20260819"], ["w", "20260820"]],
+    }
+    with _repair_clip(source, day) as clip:
+        assert "calendar.txt" not in clip.namelist()
+        assert pd.read_csv(clip.open("trips.txt")).trip_id.tolist() == ["t"]
+
+
+def test_ingestion_audits_identical_trip_rows_without_dropping_the_trip(tmp_path: Path) -> None:
+    source = _repair_fixture(
+        tmp_path,
+        trips="route_id,service_id,trip_id\nr,w,t\nr,w,t\nr,w,u\n",
+    )
+
+    _, records = reach._calendar_index(tmp_path)
+    assert records[source.name]["repairs"]["identical_trip_rows"] == {"trips.txt": 1}
+    with _repair_clip(source) as clip:
+        assert pd.read_csv(clip.open("trips.txt")).trip_id.tolist() == ["t"]
+
+
+def test_ingestion_quarantines_an_out_of_range_base_calendar_row(tmp_path: Path) -> None:
+    source = _repair_fixture(
+        tmp_path,
+        trips="route_id,service_id,trip_id\nr,w,t\nr,bad,u\n",
+        calendar="service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,"
+        "start_date,end_date\nw,0,0,1,0,0,0,0,20260819,20260819\n"
+        "bad,0,0,1,0,0,0,0,20260819,52020430\n",
+        stop_times="trip_id,stop_id,arrival_time,departure_time,stop_sequence\n"
+        "t,a,08:00:00,08:00:00,1\nt,b,08:15:00,08:15:00,2\n"
+        "u,a,09:00:00,09:00:00,1\nu,b,09:15:00,09:15:00,2\n",
+    )
+
+    day, records = reach._calendar_index(tmp_path)
+    assert day == DAY
+    with _repair_clip(source) as clip:
+        assert pd.read_csv(clip.open("trips.txt")).trip_id.tolist() == ["t"]
+    assert records[source.name]["repairs"]["invalid_base_calendar_dates"] == {
+        "calendar.txt": 1, "service_ids": ["bad"],
+    }
