@@ -1268,6 +1268,73 @@ def test_missing_inputs_never_publish_counts(tmp_path: Path) -> None:
     assert not list(tmp_path.rglob("*.parquet"))
 
 
+@pytest.fixture
+def regional_reach(tmp_path: Path) -> dict[str, Path]:
+    paths = {}
+    for index, slug in enumerate(sorted(reach.REGION_NAME_BY_SLUG)):
+        iris = f"{index:09d}"
+        frame = pd.DataFrame(
+            {
+                "iris_code": iris,
+                "lsoa": iris,
+                "dest_type": ["jobs", "gp", "supermarket"],
+                "region": slug,
+                "reason": pd.Series([None, "no_walk_link_to_network", None], dtype="string"),
+                "reference_date": DAY,
+                **{col: pd.Series([0, None, 1], dtype="Float64") for col in reach.COUNT_COLS},
+            }
+        )
+        frame.attrs["input_fingerprint"] = hashlib.sha256(slug.encode()).hexdigest()
+        path = tmp_path / "processed/france/reach" / slug / "reach_france.parquet"
+        dest.atomic_parquet(frame, path)
+        paths[slug] = path
+    return paths
+
+
+
+
+@pytest.mark.parametrize(
+    ("change", "error", "message"),
+    [
+        ("missing", FileNotFoundError, "Missing.*bretagne"),
+        ("duplicate", ValueError, "iris_code.*two regions"),
+        ("columns", ValueError, "columns"),
+        ("dtype", ValueError, "dtypes"),
+        ("date", ValueError, "reference_date"),
+        ("missing_date", ValueError, "reference_date"),
+        ("missing_fingerprint", ValueError, "input_fingerprint"),
+    ],
+)
+def test_assemble_rejects_invalid_region_before_publication(
+    tmp_path: Path, regional_reach: dict[str, Path], change: str, error: type, message: str
+) -> None:
+    processed = tmp_path / "processed/france"
+    path = regional_reach["bretagne"]
+    frame = pd.read_parquet(path)
+    if change == "missing":
+        path.unlink()
+    else:
+        if change == "duplicate":
+            frame["iris_code"] = pd.read_parquet(regional_reach["corse"]).iris_code.iloc[0]
+        elif change == "columns":
+            frame = frame.drop(columns="reason")
+        elif change == "dtype":
+            frame["t_15"] = frame["t_15"].astype("Int64")
+        elif change == "date":
+            frame["reference_date"] = "2026-08-20"
+        elif change == "missing_date":
+            frame.loc[0, "reference_date"] = None
+        elif change == "missing_fingerprint":
+            frame.attrs.clear()
+        dest.atomic_parquet(frame, path)
+    with pytest.raises(error, match=message):
+        reach.assemble_reach(processed)
+    assert not (processed / "reach_france.parquet").exists()
+    assert not (processed / "access_times.parquet").exists()
+
+
+
+
 @pytest.mark.skipif(os.getenv("AEQUITAS_TEST_R5") != "1", reason="requires a local R5 jar and JDK")
 @pytest.mark.parametrize("frequency", [False, True], ids=["scheduled", "frequency"])
 def test_live_r5_transit_beats_walk_and_preserves_unlinked_origin(

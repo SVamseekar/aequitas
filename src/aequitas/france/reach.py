@@ -12,9 +12,9 @@ Each IRIS routes from up to three populated cell pieces (``iris_origins.parquet`
 its counts are the population-weighted mean over the routed ones.
 
 Run: ``uv run --with osmium python -m aequitas.france.reach --supply-only`` then
-``... --region ile-de-france`` per region, then once without ``--region`` to
-assemble ``reach_france.parquet`` (all five destination types) and England's
-``france/access_times.parquet`` contract (jobs, gp, school) from cached origin minutes.
+``... --region ile-de-france`` per region. Use ``... --assemble`` with all 13
+regional parquets to write national ``reach_france.parquet`` and England's
+``france/access_times.parquet`` contract (jobs, gp, school).
 """
 
 from __future__ import annotations
@@ -1627,14 +1627,61 @@ def run_reach(
     if not region:
         national = pd.concat(results, ignore_index=True)
         national.attrs["input_fingerprint"] = run_id
-        atomic_parquet(national, processed / "reach_france.parquet")
-        # England's reach contract (columns, dest types, path) for shared consumers.
-        # Unlike England, unroutable origins keep null counts with a reason.
-        shared = national.loc[
-            national.dest_type.isin(ENGLAND_DEST_TYPES),
-            ["lsoa", "dest_type", *COUNT_COLS, "region", "reason", "reference_date"],
-        ].reset_index(drop=True)
-        atomic_parquet(shared, reach_output_path(processed.parent, "france"))
+        _write_national_reach(processed, national)
+
+
+def _write_national_reach(processed: Path, national: pd.DataFrame) -> None:
+    # England's reach contract for shared consumers. France keeps routing nulls and reasons.
+    shared = national.loc[
+        national.dest_type.isin(ENGLAND_DEST_TYPES),
+        ["lsoa", "dest_type", *COUNT_COLS, "region", "reason", "reference_date"],
+    ].reset_index(drop=True)
+    atomic_parquet(national, processed / "reach_france.parquet")
+    atomic_parquet(shared, reach_output_path(processed.parent, "france"))
+
+
+def assemble_reach(processed: Path) -> None:
+    """Publish national reach from all metropolitan regional results."""
+    paths = {
+        slug: processed / "reach" / slug / "reach_france.parquet"
+        for slug in sorted(REGION_NAME_BY_SLUG)
+    }
+    missing = [slug for slug, path in paths.items() if not path.is_file()]
+    if missing:
+        raise FileNotFoundError(f"Missing regional reach parquets: {', '.join(missing)}")
+
+    frames = []
+    regional_fingerprints = {}
+    seen_irises = set()
+    reference_date = None
+    for slug, path in paths.items():
+        frame = pd.read_parquet(path)
+        if frames and not frame.columns.equals(frames[0].columns):
+            raise ValueError(f"Reach columns differ for {slug}")
+        if frames and not frame.dtypes.equals(frames[0].dtypes):
+            raise ValueError(f"Reach dtypes differ for {slug}")
+        dates = frame["reference_date"].unique()
+        if len(dates) != 1 or pd.isna(dates[0]) or (frames and dates[0] != reference_date):
+            raise ValueError(f"Invalid or differing reference_date for {slug}: {dates}")
+        reference_date = dates[0]
+        irises = set(frame["iris_code"])
+        overlapping = seen_irises & irises
+        if overlapping:
+            raise ValueError(f"iris_code appears in two regions: {min(overlapping)} (in {slug})")
+        seen_irises.update(irises)
+        fingerprint = frame.attrs.get("input_fingerprint")
+        if not isinstance(fingerprint, str) or not fingerprint:
+            raise ValueError(f"Missing or invalid input_fingerprint for {slug}")
+        regional_fingerprints[slug] = fingerprint
+        frames.append(frame)
+
+    national = pd.concat(frames, ignore_index=True)
+    national.attrs["input_fingerprint"] = hashlib.sha256(
+        "".join(sorted(regional_fingerprints.values())).encode()
+    ).hexdigest()
+    national.attrs["regional_fingerprints"] = json.dumps(regional_fingerprints, sort_keys=True)
+    logger.info("FR-3 national assembly null counts: {}", national.isna().sum().to_dict())
+    _write_national_reach(processed, national)
 
 
 def summarise_coverage(result: pd.DataFrame) -> dict:
@@ -1664,10 +1711,18 @@ def main() -> None:
     stages.add_argument(
         "--gtfs-only", action="store_true", help="Prepare the dated GTFS cuts for --region"
     )
+    stages.add_argument(
+        "--assemble", action="store_true", help="Assemble national reach from 13 regional parquets"
+    )
     parser.add_argument("--chunk-size", type=int, default=REGIONAL_BATCH_SIZE)
     parser.add_argument("-r", "--r5-classpath", help="R5 JAR path or URL, resolved by r5py")
     args = parser.parse_args()
     raw, processed = data_dir() / "raw/france", data_dir() / "processed/france"
+    if args.assemble:
+        if args.region:
+            parser.error("--assemble cannot be used with --region")
+        assemble_reach(processed)
+        return
     with run_timings("france"):
         if args.supply_only:
             with StageTimer("france", "fr3.origins"):
