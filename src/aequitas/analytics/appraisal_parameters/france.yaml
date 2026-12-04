@@ -4,7 +4,7 @@ vot:
   price_base: 2022
   source_title: "IGEDD Approfondissement des méthodes d’appréciation de la valeur du temps"
   url: "https://igedd.documentation.developpement-durable.gouv.fr/documents/Affaires-0012727/014363-01_rapport-publie.pdf"
-  table_page: "Tableau 5 p. 40, EMP 2019 reweighted"
+  table_page: "igedd_valeur_du_temps_2023.pdf p. 40, Tableau 5, EMP 2019 reweighted"
 
 wait_weight:
   value: 1.5
@@ -44,7 +44,27 @@ opex_bounds:
   price_base: 2015
   source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
   url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
-  table_page: "p. 127, standard bus excl. taxes and depreciation"
+  table_page: "cerema_guide_eval_socio_eco_tc_2021.pdf p. 127, standard bus excl. taxes and depreciation"
+
+opex_mode_bounds:
+  value: {bus: [2, 6], bhns: [4.5, 6], tram: [6.5, 9.5], metro: [7, 14]}
+  unit: "EUR/vehicle-km"
+  price_base: 2015
+  source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
+  url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
+  table_page: "cerema_guide_eval_socio_eco_tc_2021.pdf p. 127, production costs in €2015 HT"
+
+scheduled_frequency_effect:
+  value:
+    high_frequency_max_min: 20
+    low_frequency_min_min: 120
+    low_frequency_interval_share: 0.25
+    low_frequency_allowance_min: 20
+  unit: generalised minutes from the scheduled interval, with interpolation between thresholds
+  price_base: not monetary
+  source_title: "IGEDD Approfondissement des méthodes d’appréciation de la valeur du temps"
+  url: "https://igedd.documentation.developpement-durable.gouv.fr/documents/Affaires-0012727/014363-01_rapport-publie.pdf"
+  table_page: "igedd_valeur_du_temps_2023.pdf printed pp. 45–46, §3.2.1 illustrative frequency effect"
 
 opex_growth:
   value: 0.013
@@ -52,7 +72,7 @@ opex_growth:
   price_base: "not monetary"
   source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
   url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
-  table_page: "p. 128, without dedicated right-of-way"
+  table_page: "cerema_guide_eval_socio_eco_tc_2021.pdf p. 128, observed real growth on networks without TCSP, used as a screening assumption"
 
 air:
   value: {"very_dense":[11.6,83.7],"dense":[3.2,16.9],"urban":[1.3,8.3],"diffuse":[1.1,4.5],"interurban":[0.8,3.1]}
@@ -77,7 +97,7 @@ capital_ob:
   source_title: "France Stratégie, Guide de l’évaluation socioéconomique des investissements publics (2023)"
   url: "https://www.strategie-plan.gouv.fr/files/files/Publications/Rapport/fs-2023-guide-evaluation-investissements-publics-septembre.pdf"
   table_page: >-
-    Complément I, pp. 165–166. The discount rate incorporates systematic risk
+    Complément I, france_strategie_guide_eval_invest_2023.pdf printed pp. 165–166 (PDF pp. 167–168). The discount rate incorporates systematic risk
     (1.2% + 2% × β). The model adds 0% for that risk to capital estimates
     already including project-specific allowances.
 
@@ -87,7 +107,7 @@ discount:
   price_base: "not monetary"
   source_title: "France Stratégie Guide de l’évaluation socioéconomique des investissements publics"
   url: "https://www.strategie-plan.gouv.fr/files/files/Publications/Rapport/fs-2023-guide-evaluation-investissements-publics-septembre.pdf"
-  table_page: "pp. 165–166, 2021–2070 rate 1.2% + 2% × β, urban passenger β = 1.1"
+  table_page: "france_strategie_guide_eval_invest_2023.pdf printed pp. 165–166 (PDF pp. 167–168), 2021–2070 rate 1.2% + 2% × β, urban passenger β = 1.1"
 
 rural_discount:
   value: {"1":0.036}
@@ -95,7 +115,7 @@ rural_discount:
   price_base: "not monetary"
   source_title: "France Stratégie Guide de l’évaluation socioéconomique des investissements publics"
   url: "https://www.strategie-plan.gouv.fr/files/files/Publications/Rapport/fs-2023-guide-evaluation-investissements-publics-septembre.pdf"
-  table_page: "pp. 165–166, 2021–2070 rate 1.2% + 2% × β, regional passenger β = 1.2"
+  table_page: "france_strategie_guide_eval_invest_2023.pdf printed pp. 165–166 (PDF pp. 167–168), 2021–2070 rate 1.2% + 2% × β, regional passenger β = 1.2"
 
 mcpf:
   value: 1.2
@@ -161,6 +181,11 @@ carbon:
   source_title: "France Stratégie La valeur de l’action pour le climat"
   url: "https://www.strategie-plan.gouv.fr/publications/la-valeur-de-laction-pour-le-climat-une-reference-pour-evaluer-et-agir"
   table_page: "Graphique 31 p. 108, base value 2025"
+  local_file: null
+  download_status: >-
+    Source not stored locally. The 2025 Quinet report PDF could not be
+    downloaded from the build machine (bot wall or refused connection):
+    https://www.strategie-plan.gouv.fr/files/files/Publications/2025/2025-03-20%20-%20Valeur%20de%20l%27action%20pour%20le%20climat/FS-2025-RAPPORT%20QUINET_19mars20h-COUV-vdef.pdf
 
 carbon_growth:
   value: 0.032
@@ -169,6 +194,11 @@ carbon_growth:
   source_title: "France Stratégie La valeur de l’action pour le climat"
   url: "https://www.strategie-plan.gouv.fr/publications/la-valeur-de-laction-pour-le-climat-une-reference-pour-evaluer-et-agir"
   table_page: "p. 108, annual Hotelling growth"
+  local_file: null
+  download_status: >-
+    Source not stored locally. The 2025 Quinet report PDF could not be
+    downloaded from the build machine (bot wall or refused connection):
+    https://www.strategie-plan.gouv.fr/files/files/Publications/2025/2025-03-20%20-%20Valeur%20de%20l%27action%20pour%20le%20climat/FS-2025-RAPPORT%20QUINET_19mars20h-COUV-vdef.pdf
 
 car_factor:
   value: 0.256
@@ -209,6 +239,11 @@ tad_cost_benchmark:
   source_title: Cour des comptes, Bilan de la loi d’orientation des mobilités
   url: https://www.ccomptes.fr/sites/default/files/2026-03/20260402-Bilan-de-la-LOM.pdf
   table_page: p. 85, observed operating-cost range for transport à la demande
+  local_file: null
+  download_status: >-
+    Source not stored locally. The Cour des comptes PDF could not be
+    downloaded from the build machine (bot wall or refused connection):
+    https://www.ccomptes.fr/sites/default/files/2026-03/20260402-Bilan-de-la-LOM.pdf
 
 scheme_cost_evidence:
   value:
@@ -217,13 +252,11 @@ scheme_cost_evidence:
       Cerema supplies standard-bus operating bounds. No reviewed matching capital,
       residual value, fare, tax or complete benefit stream is available for this scheme.
     a7: >-
-      Searched Cerema/DGITM guidance and SDES TCU accounts. The gap counts
-      weekday scheduled departures, while the available benchmarks price
-      vehicle-km or passenger trips. No compatible scoped cost was found.
+      Needs reference-weekday boardable bus patterns and representative commercial
+      vehicle-km per added run for each pattern serving a positive departure gap.
     ps4: >-
-      Searched published French delegation reviews, including the CRC Occitanie
-      Montpellier transport review. No incremental transition, governance and
-      operating cost was found for the selected AOM package.
+      No published change in operating costs for the selected AOMs. Searched
+      the IGF IDFM review and the CRC Occitanie Montpellier concession review.
   unit: evidence note
   price_base: not monetary
   source_title: Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif
@@ -231,3 +264,46 @@ scheme_cost_evidence:
   table_page: >-
     pp. 123–130. Also reviewed the Montpellier delegated-service accounts at
     https://www.ccomptes.fr/sites/default/files/2023-10/OCR2023-06.pdf.
+
+car_diversion:
+  value: {tram: [0.02, 0.10], metro: [0.049, 0.072], bhns: [0.024, 0.038], bus: [0.024, 0.038]}
+  unit: share of new public transport trips transferred from cars (screening assumption)
+  price_base: not monetary
+  source_title: IGEDD ex-post Bilan LOTI, observed in Île-de-France
+  url: https://igedd.documentation.developpement-durable.gouv.fr/documents/Affaires-0013583/015448-01_rapport_publi%C3%A9.pdf
+  table_page: >-
+    PDF pages: loti/loti_t3sud_2016.pdf p. 8 and loti/loti_t7_2025.pdf p. 19
+    (tram). loti/loti_m8_tcsp393_2025.pdf p. 21 (rapport n° 015448-01, page
+    21/42): the Métro 8 extension's realised car transfer is 4.9–7.2%
+    (metro); §4.2.2 gives the TCSP 393 BHNS realised modal transfer as
+    2.4–3.8% (bhns), without naming the previous mode. The regular-bus
+    screen transfers the TCSP 393 BHNS range as a sensitivity convention.
+
+car_travel_emp:
+  value: {distance_km: 11.696385248935172, occupancy: 1.284699716153873}
+  unit: km per local car person-trip and persons per car, respectively
+  price_base: not monetary
+  source_title: SDES Enquête mobilité des personnes 2018–2019 (EMP 2019)
+  url: https://www.statistiques.developpement-durable.gouv.fr/resultats-detailles-de-lenquete-mobilite-des-personnes-de-2019
+  table_page: >-
+    emp-2019.zip, k_deploc_public_V2.csv, POND_JOUR-weighted local
+    single-mode automobile driver and passenger trips, weighted MDISTTOT_fin
+    and passenger-km / driver-km. Mode codes 3.1 and 3.2 in the SDES
+    Dictionnaire des modalités des variables catégorielles, printed p. 1.
+
+procurement_compensation:
+  value: [200000, 250000]
+  unit: published EUR per unsuccessful bidder per lot
+  price_base: as published (quote price years unspecified)
+  source_title: Sénat rapport d’information 633 (2025–2026), bidder compensation
+  url: https://www.senat.fr/rap/r25-633/r25-6338.html
+  table_page: >-
+    ps4/senat_r25-6338.html, §5 "Pour stimuler l'intensité concurrentielle,
+    les autorités organisatrices sont amenées à indemniser les candidats
+    malheureux des appels d'offres", in the chapter on opening conventioned
+    rail services to competition: for their first procedures, the Pays de la
+    Loire region and IDFM planned €200,000 and €250,000 respectively for
+    unsuccessful candidates. Both are rail tenders; the upper quote is
+    Île-de-France.
+    ps4/igf_idfm_2023.pdf p. 18 addresses IDFM bus competition in its
+    projections. Neither gives the operating-cost impact for the selected AOMs.

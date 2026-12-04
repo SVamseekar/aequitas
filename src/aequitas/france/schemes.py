@@ -1,0 +1,2116 @@
+"""Build France bus scheme screens from the local NAP snapshot and reviewed outturn."""
+
+from __future__ import annotations
+
+import argparse
+import csv
+import hashlib
+import json
+import shutil
+from dataclasses import dataclass
+from pathlib import Path
+from tempfile import TemporaryDirectory
+from zipfile import BadZipFile, ZipFile
+
+import duckdb
+import numpy as np
+import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
+import shapely
+from loguru import logger
+from scipy.spatial import cKDTree
+
+from aequitas.analytics.appraisal import (
+    AnnualInputs,
+    Evidence,
+    Scheme,
+    SchemeKey,
+    appraise,
+    load_schemes,
+    parameters,
+)
+from aequitas.core.gtfs_calendar import (
+    _active_service_ids,
+    _read_calendars,
+    public_holidays,
+    read_frequencies,
+)
+from aequitas.core.gtfs_tables import CLOCK_PATTERN, FeedTables, feed_tables
+from aequitas.france.environment_download import load_snapshot, parse_ademe
+from aequitas.france.network import (
+    AOM_FILE_URL,
+    SHAPE_MAX_RATIO,
+    SHAPE_MIN_RATIO,
+    _l93_xy,
+    _sane_coords,
+    load_commune_aom,
+)
+from aequitas.france.policy import (
+    elderly_q3_threshold,
+    population_weighted_median_tpc,
+    ps1_scope,
+    ps2_scope,
+    ps3_scope,
+    top_underserved_aoms,
+)
+from aequitas.france.process import (
+    ARRONDISSEMENT_PARENT,
+    WALK_M,
+    calendar_view,
+    deduplicate_trips,
+    route_types_for,
+    select_feed_zips,
+)
+
+NAP_URL = "https://transport.data.gouv.fr/"
+MIN_FREE_BYTES = 5 * 1024**3
+DAY_START = 6 * 3600
+EVENING_START = 19 * 3600
+DAY_END = 24 * 3600
+OUTTURN_SCOPE = "urban_regular_bus_commercial"
+# Outturn scopes written by scripts/fr_aom_outturn.py.
+BUS_DEADHEAD_SCOPE = "historical_bus_km_including_deadhead"
+NETWORK_DEADHEAD_SCOPE = "historical_operator_network_including_deadhead"
+NETWORK_CONTEXT_SCOPE = "published_network_context"
+# Whether each scope's vehicle-km include deadhead running. None: not stated.
+DEADHEAD_BY_SCOPE = {
+    OUTTURN_SCOPE: False,
+    BUS_DEADHEAD_SCOPE: True,
+    NETWORK_DEADHEAD_SCOPE: True,
+}
+# Bus-only boardings and vehicle-km. A multimodal or mixed-service total
+# enters only after a published bus split is extracted as OUTTURN_SCOPE
+# (as for Tisséo).
+DEADHEAD_REASON = (
+    "Reported bus-km include deadheading. Commercial bus-km or a sourced deadhead adjustment "
+    "is needed for comparison with scheduled commercial bus-km."
+)
+MIXED_OUTTURN_SCOPES = {NETWORK_DEADHEAD_SCOPE, NETWORK_CONTEXT_SCOPE}
+MIXED_OUTTURN_REASON = (
+    "Reported total covers more than regular bus (multimodal, school or demand-responsive "
+    "services) and the source publishes no bus split. Needs bus-only boardings and bus-km."
+)
+A7_PATTERN_KEYS = ["feed", "route_id", "pattern"]
+A7_TARGET_METHOD = (
+    "National population-weighted median of bus trips per capita over IRIS with population > 0"
+)
+SOURCE_NOT_STORED = "source not stored locally"
+# The in-memory supply join expands every stop list. Cap it and let it spill.
+FEED_SUPPLY_MEMORY = "2GB"
+FEED_SUPPLY_THREADS = 2
+STOP_VISIT_BATCH_ROWS = 100_000
+MILEAGE_COLUMNS = [
+    "scheduled_km",
+    "straight_line_km",
+    "untraced_run_share",
+    "run_share",
+    "reference_km",
+    "reference_run_share",
+    "reference_untraced_share",
+    "reference_route_parquet_km",
+    "reference_straight_line_km",
+]
+GEO_COLUMNS = ["iris_code", "aom_id"]
+# Independent coverage check, following the England review's 25% mismatch flag.
+MIN_COVERAGE, MAX_COVERAGE = 0.75, 1.25
+OUTTURN_REASON = (
+    "Needs regular-bus boardings (journeys/year) and commercial bus vehicle-km/year "
+    "for the same operating scope of each contributing AOM, aligned with the reference timetable."
+)
+UNSCOPED_ROUTE = "No reviewed regular urban bus route-to-AOM match."
+ScreenKey = tuple[str, str, str, str]
+_ANNUAL_MONEY = (
+    "local_operating_cost",
+    "local_fare_per_trip",
+    "public_operating_subsidy",
+    "public_tax_loss",
+    "net_other_external_benefits",
+    "carbon_price",
+    "carbon_tax_per_tonne",
+    "later_capital_cost",
+    "adjusted_congestion_noise_per_car_km",
+)
+
+_HAVERSINE = """
+    12742.0176 * asin(sqrt(least(1, greatest(0,
+        sin(radians(lat - prev_lat) / 2)^2
+        + cos(radians(lat)) * cos(radians(prev_lat)) * sin(radians(lon - prev_lon) / 2)^2))))
+"""
+
+
+def price_year() -> int:
+    return int(parameters("france")["price_year"].value)
+
+
+def rebase_euros(value: float | None, source_year: int | str) -> float | None:
+    if value is None or value == 0 or str(source_year) == str(price_year()):
+        return value
+    indices = parameters("france")["indices"].value
+    source_index = indices.get(str(source_year))
+    return None if source_index is None else value * indices[str(price_year())] / source_index
+
+
+def _common_price_scheme(study: Scheme) -> Scheme:
+    if study.price_year == price_year():
+        return study
+
+    def normalize(value: float | None) -> float | None:
+        result = rebase_euros(value, study.price_year)
+        if value is not None and result is None:
+            raise ValueError(f"No INSEE price index for reviewed appraisal year {study.price_year}")
+        return result
+
+    def annual(inputs: AnnualInputs) -> AnnualInputs:
+        return inputs.model_copy(
+            update={field: normalize(getattr(inputs, field)) for field in _ANNUAL_MONEY}
+        )
+
+    return study.model_copy(
+        update={
+            "price_year": price_year(),
+            "capital_cost": normalize(study.capital_cost),
+            "residual_value": normalize(study.residual_value),
+            "wider_benefit": normalize(study.wider_benefit),
+            "annual": None if study.annual is None else annual(study.annual),
+            "forecasts": {year: annual(inputs) for year, inputs in study.forecasts.items()},
+        }
+    )
+
+
+def load_france_scheme_data(directory: Path) -> dict:
+    """Read exact-scope screens and reviewed Scheme records for France precompute."""
+    path = directory / "france" / "schemes.parquet"
+    studies: dict[SchemeKey, Scheme] = {}
+    screens: dict[ScreenKey, dict] = {}
+    if path.is_file():
+        rows = pd.read_parquet(
+            path, filters=[("record_type", "in", ["section", "appraisal_input"])]
+        )
+        for row in rows.itertuples(index=False):
+            key = (row.region, row.urban_rural, row.mode, row.section_id)
+            if row.record_type == "appraisal_input":
+                study = Scheme.model_validate_json(row.stats_json)
+                if (
+                    study.country != "france"
+                    or key != (study.region, study.urban_rural, study.mode, study.scenario)
+                    or key in studies
+                ):
+                    raise ValueError(f"Wrong country, scope or duplicate France appraisal: {key}")
+                studies[key] = _common_price_scheme(study)
+            else:
+                if key in screens or row.price_year != price_year():
+                    raise ValueError(f"Wrong price year or duplicate France scheme screen: {key}")
+                screens[key] = {
+                    **json.loads(row.stats_json),
+                    "value": None if pd.isna(row.value) else float(row.value),
+                    "reason": None if pd.isna(row.reason) else row.reason,
+                    "price_year": int(row.price_year),
+                    "opening_year": int(row.opening_year),
+                }
+    studies.update(
+        (key, _common_price_scheme(study))
+        for key, study in load_schemes(directory, "france").items()
+    )
+    return {"bus_appraisals": studies, "scheme_screens": screens}
+
+
+def sample_week(reference_date: str) -> pd.DatetimeIndex:
+    """Use one common non-holiday Monday–Sunday week for every feed."""
+    reference = pd.Timestamp(reference_date)
+    if reference.dayofweek >= 5:
+        raise ValueError("The GTFS reference date must be a weekday")
+    week = pd.date_range(reference - pd.Timedelta(days=reference.dayofweek), periods=7)
+    if any(day.date() in public_holidays("france", day.year) for day in week):
+        raise ValueError("The representative week contains a French public holiday")
+    return week
+
+
+def _shape_lengths(db: duckdb.DuckDBPyConnection, table: str) -> pd.DataFrame:
+    return (
+        db.execute(f"""
+        WITH points AS (
+            SELECT shape_id, try_cast(shape_pt_sequence AS DOUBLE) seq,
+                   try_cast(shape_pt_lat AS DOUBLE) lat, try_cast(shape_pt_lon AS DOUBLE) lon
+            FROM {table} SEMI JOIN bus_trips USING (shape_id)
+        ), legs AS (
+            SELECT *, lag(lat) OVER w prev_lat, lag(lon) OVER w prev_lon
+            FROM points WINDOW w AS (PARTITION BY shape_id ORDER BY seq)
+        )
+        SELECT shape_id, sum(CASE WHEN prev_lat IS NOT NULL THEN {_HAVERSINE} END) AS shape_km
+        FROM legs GROUP BY shape_id
+        HAVING count(*) = count(DISTINCT CASE WHEN isfinite(seq) THEN seq END)
+           AND count(*) = count(CASE
+               WHEN lat BETWEEN 35 AND 72 AND lon BETWEEN -25 AND 45 THEN 1 END)
+    """)
+        .df()
+        .set_index("shape_id")
+    )
+
+
+def _stop_visits(
+    source: ZipFile,
+    member: str,
+    store: FeedTables,
+    stops: pd.DataFrame,
+) -> pd.DataFrame:
+    db = store.db
+    db.register("located_stops", stops.reset_index().astype({"stop_id": "string"}))
+    with store.csv_rows(source, member) as fields:
+        if not {"stop_id", "trip_id", "stop_sequence"} <= fields:
+            return pd.DataFrame()
+        clocks = [col for col in ("departure_time", "arrival_time") if col in fields]
+        clock = (
+            "coalesce(nullif(departure_time, ''), arrival_time)"
+            if len(clocks) == 2
+            else clocks[0]
+            if clocks
+            else "NULL::VARCHAR"
+        )
+        pickup = (
+            "coalesce(nullif(v.pickup_type, ''), '0') = '0'" if "pickup_type" in fields else "true"
+        )
+        pickup_col = "pickup_type" if "pickup_type" in fields else "NULL::VARCHAR AS pickup_type"
+        db.execute("SET preserve_insertion_order = false")
+        db.execute("DROP TABLE IF EXISTS visit_raw")
+        db.execute("DROP TABLE IF EXISTS visit_rows")
+        db.execute(f"""
+            CREATE TABLE visit_raw AS
+            SELECT trip_id, stop_id, try_cast(stop_sequence AS DOUBLE) AS seq,
+                   {pickup.replace("v.pickup_type", "pickup_type")} AS boardable,
+                   try_cast(t.h AS INTEGER) * 3600 + try_cast(t.m AS INTEGER) * 60
+                       + try_cast(t.s AS INTEGER) AS seconds
+            FROM (
+                SELECT trip_id, stop_id, stop_sequence, {pickup_col},
+                       regexp_extract({clock}, '{CLOCK_PATTERN}', ['h', 'm', 's']) AS t
+                FROM csv_rows SEMI JOIN bus_trips USING (trip_id)
+            )
+        """)
+    # Ordered aggregates buffer input outside the external sort. Bound that
+    # input by visit count, keeping all rows for each trip in the same batch.
+    db.execute("""
+        CREATE TABLE visit_rows AS
+        WITH sizes AS (
+            SELECT trip_id, count(*) AS n FROM visit_raw GROUP BY trip_id
+        ), batches AS (
+            SELECT trip_id, (sum(n) OVER (ORDER BY trip_id) - n) // ? AS batch
+            FROM sizes
+        )
+        SELECT v.trip_id, v.stop_id, v.seq, s.lat, s.lon, v.boardable, v.seconds, b.batch
+        FROM visit_raw v
+        JOIN batches b USING (trip_id)
+        LEFT JOIN located_stops s USING (stop_id)
+        ORDER BY b.batch
+    """, [STOP_VISIT_BATCH_ROWS])
+    db.execute("DROP TABLE visit_raw")
+    query = f"""
+        WITH legs AS (
+            SELECT *, lag(lat) OVER w AS prev_lat, lag(lon) OVER w AS prev_lon
+            FROM visit_rows WHERE batch = ?
+            WINDOW w AS (PARTITION BY trip_id ORDER BY seq, stop_id, seconds, boardable)
+        )
+        SELECT trip_id, count(*) AS n_stops,
+               list(stop_id ORDER BY seq, stop_id, seconds, boardable) AS stops,
+               list(seconds ORDER BY seq, stop_id, seconds, boardable) AS seconds,
+               list(boardable ORDER BY seq, stop_id, seconds, boardable) AS boardable,
+               first(lat ORDER BY seq, stop_id, seconds, boardable) AS first_lat,
+               first(lon ORDER BY seq, stop_id, seconds, boardable) AS first_lon,
+               last(lat ORDER BY seq, stop_id, seconds, boardable) AS last_lat,
+               last(lon ORDER BY seq, stop_id, seconds, boardable) AS last_lon,
+               first(seconds ORDER BY seq, stop_id, seconds, boardable) FILTER (WHERE seconds IS NOT NULL)
+                   AS anchor,
+               last(seconds ORDER BY seq, stop_id, seconds, boardable) FILTER (WHERE seconds IS NOT NULL)
+                   AS last_clock,
+               CASE WHEN count(*) = count(lat) AND count(*) = count(lon)
+                     AND count(*) = count(DISTINCT CASE WHEN isfinite(seq) THEN seq END)
+                    THEN sum(CASE WHEN prev_lat IS NOT NULL THEN {_HAVERSINE} END)
+               END AS chord_km
+        FROM legs GROUP BY trip_id ORDER BY trip_id
+    """
+    batches = db.execute("SELECT DISTINCT batch FROM visit_rows ORDER BY batch").fetchall()
+    visits = [db.execute(query, batch).to_arrow_table() for batch in batches]
+    db.execute("DROP TABLE visit_rows")
+    db.execute("SET preserve_insertion_order = true")
+    if not visits:
+        return pd.DataFrame()
+    # Keep list columns as compact Arrow buffers. Converting to object dtype
+    # would allocate a Python object for every GTFS visit across the feed.
+    return pa.concat_tables(visits).to_pandas(
+        types_mapper=lambda dtype: pd.ArrowDtype(dtype) if pa.types.is_list(dtype) else None
+    )
+
+
+def read_feed(
+    path: Path,
+    week: pd.DatetimeIndex,
+    *,
+    reference_day: int | None = None,
+    route_lengths: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Read fixed-stop bus schedules, retaining an unknown distance when geometry is absent."""
+    with ZipFile(path) as source, feed_tables(source) as store:
+        names = {Path(name).name.lower(): name for name in source.namelist()}
+        if not {"trips.txt", "routes.txt", "stop_times.txt"} <= names.keys():
+            raise ValueError("missing routes, trips or stop times")
+        calendar_names = {"calendar.txt", "calendar_dates.txt"}
+        with calendar_view(source) as (calendar_source, unusable):
+            calendar, exceptions = _read_calendars(calendar_source)
+            active: dict[str, int] = {}
+            for index, day in enumerate(week):
+                for service in _active_service_ids(calendar, exceptions, day):
+                    active[service] = active.get(service, 0) | (1 << index)
+            frequencies = read_frequencies(calendar_source)
+        exclusion = (
+            "no calendar tables"
+            if not calendar_names.intersection(names)
+            else "no usable calendar tables"
+            if not calendar_names.intersection(set(names) - set(unusable))
+            else None
+        )
+        db = store.db
+        db.execute("SET threads = 1")
+        store.text_table(source, names["routes.txt"])
+        db.register(
+            "service_masks",
+            pd.DataFrame(active.items(), columns=["service_id", "days"]).astype(
+                {"service_id": "string", "days": "int64"}
+            ),
+        )
+        with store.csv_rows(source, names["trips.txt"]) as fields:
+            shape = "shape_id" if "shape_id" in fields else "NULL::VARCHAR AS shape_id"
+            types = ", ".join(map(str, sorted(route_types_for("bus"))))
+            db.execute(f"""
+                CREATE TABLE bus_trips AS
+                SELECT t.trip_id, t.route_id, {shape}, m.days,
+                       try_cast(r.route_type AS INTEGER) AS route_type
+                FROM csv_rows t
+                LEFT JOIN service_masks m USING (service_id) JOIN routes r USING (route_id)
+                WHERE try_cast(r.route_type AS INTEGER) IN ({types})
+            """)
+        trips = db.table("bus_trips").df()
+        route_ids = sorted(trips["route_id"].dropna().unique())
+        if trips.empty:
+            trips.attrs["route_ids"] = route_ids
+            return trips, pd.DataFrame()
+        if trips["trip_id"].isna().any() or trips["trip_id"].duplicated().any():
+            raise ValueError("non-unique or missing bus trip identifier")
+        stops = pd.DataFrame(columns=["stop_id", "lat", "lon"])
+        if "stops.txt" in names:
+            store.text_table(source, names["stops.txt"])
+            stops = (
+                db.execute("""
+                SELECT stop_id, try_cast(stop_lat AS DOUBLE) AS lat,
+                       try_cast(stop_lon AS DOUBLE) AS lon
+                FROM stops
+            """)
+                .df()
+                .drop_duplicates("stop_id")
+            )
+        stops = stops.set_index("stop_id")
+        stops["lat"], stops["lon"] = _sane_coords(
+            stops["lat"].to_numpy(float), stops["lon"].to_numpy(float)
+        )
+        active_trips = trips["days"].notna()
+        if reference_day is not None:
+            observed = (trips["days"].fillna(0).astype(int) & (1 << reference_day)).ne(0)
+            if not observed.any():
+                exclusion = exclusion or "no bus service on reference date"
+        elif not active_trips.any():
+            exclusion = exclusion or "no bus service in representative week"
+        if exclusion is None:
+            db.execute("DELETE FROM bus_trips WHERE days IS NULL")
+        visits = _stop_visits(source, names["stop_times.txt"], store, stops)
+        if exclusion or visits.empty:
+            if not visits.empty:
+                stops = stops.loc[stops.index.isin(visits["stops"].explode())]
+            empty = pd.DataFrame()
+            empty.attrs.update(
+                route_ids=route_ids, excluded_reason=exclusion or "no usable bus stop times"
+            )
+            return empty, stops
+        trips = trips.loc[active_trips].astype({"days": "int64"})
+        trips = trips.merge(visits, on="trip_id", how="left", validate="one_to_one")
+        lengths = pd.Series(np.nan, index=trips.index)
+        if "shapes.txt" in names and trips["shape_id"].notna().any():
+            with store.csv_rows(source, names["shapes.txt"]) as fields:
+                if {"shape_id", "shape_pt_sequence", "shape_pt_lat", "shape_pt_lon"} <= fields:
+                    lengths = trips["shape_id"].map(_shape_lengths(db, "csv_rows")["shape_km"])
+        chord = trips["chord_km"].where(trips["chord_km"].gt(0))
+        trace_ok = lengths.gt(0) & (
+            chord.isna()
+            | (lengths.ge(SHAPE_MIN_RATIO * chord) & lengths.le(SHAPE_MAX_RATIO * chord))
+        )
+        trips["length_km"] = lengths.where(trace_ok, chord)
+        trips["length_source"] = np.select(
+            [trace_ok, chord.notna()], ["shape", "straight_line"], default=None
+        )
+        if route_lengths is not None:
+            # A route-level representative distance is a fallback for a run
+            # with neither a usable trip trace nor a complete stop sequence.
+            fallback = trips["route_id"].map(route_lengths["length_km"])
+            missing = trips["length_km"].isna() & fallback.notna()
+            trips.loc[missing, "length_km"] = fallback[missing]
+            trips.loc[missing, "length_source"] = trips.loc[missing, "route_id"].map(
+                route_lengths["length_source"]
+            )
+        trips["shifts"] = [
+            [
+                start - int(anchor) if pd.notna(anchor) else None
+                for window in frequencies[trip]
+                for start in range(window.start, window.end, window.headway)
+            ]
+            if trip in frequencies
+            else [0]
+            for trip, anchor in zip(trips["trip_id"], trips["anchor"], strict=True)
+        ]
+        result = trips.sort_values("trip_id").reset_index(drop=True)
+        result.attrs["route_ids"] = route_ids
+        return result, stops
+
+
+@dataclass
+class IrisLocator:
+    """IGN IRIS polygons in Lambert-93. Deterministic tie-break for points on borders."""
+
+    codes: np.ndarray
+    tree: shapely.STRtree
+
+    @classmethod
+    def load(cls, path: Path) -> IrisLocator:
+        polygons = pd.read_parquet(path, columns=["code_iris", "geometry"]).sort_values("code_iris")
+        return cls(
+            polygons["code_iris"].to_numpy(),
+            shapely.STRtree(shapely.from_wkb(polygons["geometry"])),
+        )
+
+    def locate(self, stops: pd.DataFrame) -> pd.Series:
+        placed = stops.dropna(subset=["lat", "lon"])
+        points = shapely.points(_l93_xy(placed["lat"].to_numpy(), placed["lon"].to_numpy()))
+        point, area = self.tree.query(points, predicate="intersects")
+        matched = pd.Series(self.codes[area], index=placed.index[point]).sort_values()
+        return matched[~matched.index.duplicated()].reindex(stops.index)
+
+
+def _runs(trips: pd.DataFrame, feed: str) -> pd.DataFrame:
+    fields = [
+        "trip_id",
+        "days",
+        "route_type",
+        "n_stops",
+        "first_lat",
+        "first_lon",
+        "last_lat",
+        "last_lon",
+        "anchor",
+        "last_clock",
+        "shifts",
+    ]
+    dims = trips[fields].explode("shifts", ignore_index=False)
+    dims.index.name = "trip_row"
+    dims = dims.reset_index()
+    dims["feed"] = feed
+    # Retain separately expanded trips with the same source identifier during deduplication.
+    dims["trip_id"] = dims["trip_id"] + ":" + dims.groupby("trip_row").cumcount().astype(str)
+    seconds = pd.to_numeric(dims.pop("shifts"), errors="coerce")
+    dims["first_dep_min"] = (dims.pop("anchor") + seconds) // 60
+    dims["last_dep_min"] = (dims.pop("last_clock") + seconds) // 60
+    return dims.assign(weight=1)
+
+
+def _deduplicated_weights(runs: pd.DataFrame, year: int, reference_day: int) -> pd.DataFrame:
+    days = pd.date_range(f"{year}-01-01", f"{year}-12-31")
+    counts = days.dayofweek.value_counts()
+    # GTFS calendars frequently share activation sets across several weekdays.
+    groups: dict[bytes, tuple[np.ndarray, int, bool]] = {}
+    for day in range(7):
+        mask = (runs["days"].to_numpy() & (1 << day)) != 0
+        key = mask.tobytes()
+        _, weight, ref = groups.get(key, (mask, 0, False))
+        groups[key] = (mask, weight + int(counts[day]), ref or day == reference_day)
+    annual = np.zeros(len(runs), dtype=np.int64)
+    reference = np.zeros(len(runs), dtype=bool)
+    for mask, weight, ref in groups.values():
+        active = runs.loc[mask].assign(weekday=True, saturday=False, sunday=False)
+        if active.empty:
+            continue
+        marked, _ = deduplicate_trips(active)
+        kept = marked.index[~marked["dup_weekday"]]
+        annual[kept] += weight
+        if ref:
+            reference[kept] = True
+    result = runs[["feed", "trip_row"]].copy()
+    result["annual"] = annual
+    result["reference"] = reference
+    return result
+
+
+def _feed_supply(
+    trips: pd.DataFrame | Path,
+    stop_iris: pd.DataFrame,
+    weights: pd.DataFrame,
+    routes: pd.DataFrame,
+    *,
+    scratch: Path | None = None,
+    catchments: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
+    """Measure mileage, headways and reference-day boarding patterns."""
+    config: dict[str, str | int] = {
+        "memory_limit": FEED_SUPPLY_MEMORY,
+        "threads": FEED_SUPPLY_THREADS,
+    }
+    if scratch is not None:
+        spill = scratch / "duckdb_feed_supply"
+        spill.mkdir(parents=True, exist_ok=True)
+        config["temp_directory"] = str(spill)
+    with duckdb.connect(config=config) as db:
+        if isinstance(trips, Path):
+            db.from_parquet(str(trips)).create_view("feed_trips")
+        else:
+            db.register("feed_trips", trips.rename_axis("trip_row").reset_index())
+        db.register("run_weights", weights)
+        db.register("scoped_routes", routes.astype({"route_id": "string", "aom_id": "string"}))
+        db.register("locations", stop_iris.astype({"stop_id": "string", "iris_code": "string"}))
+        db.execute("""
+            CREATE TEMP VIEW trip_rows AS
+            SELECT t.*, w.annual, w.reference, r.aom_id
+            FROM feed_trips t
+            JOIN (
+                SELECT trip_row, sum(annual) AS annual, sum(reference::INT) AS reference
+                FROM run_weights GROUP BY trip_row
+            ) w USING (trip_row)
+            LEFT JOIN scoped_routes r USING (route_id)
+        """)
+        supply = db.execute("""
+            WITH shares AS (
+                SELECT route_id, aom_id, length_km, length_source,
+                       unnest(coalesce(stops::VARCHAR[], [NULL])) AS stop_id,
+                       annual / greatest(coalesce(len(stops), 1), 1) AS run_share,
+                       reference / greatest(coalesce(len(stops), 1), 1) AS ref_share
+                FROM trip_rows WHERE annual > 0
+            )
+            SELECT iris_code, aom_id, sum(run_share * length_km) AS scheduled_km,
+                   sum(CASE WHEN length_source IN ('straight_line', 'route_stop_sequence')
+                            THEN run_share * length_km
+                            WHEN length_km IS NOT NULL THEN 0 END) AS straight_line_km,
+                   sum(CASE WHEN length_km IS NULL THEN run_share ELSE 0 END) AS untraced_run_share,
+                   sum(run_share) AS run_share,
+                   sum(ref_share * length_km) AS reference_km,
+                   sum(ref_share) AS reference_run_share,
+                   sum(CASE WHEN length_km IS NULL THEN ref_share ELSE 0 END)
+                       AS reference_untraced_share,
+                   sum(CASE WHEN length_source IN ('route_shapes', 'route_stop_sequence')
+                            THEN ref_share * length_km ELSE 0 END) AS reference_route_parquet_km,
+                   sum(CASE WHEN length_source IN ('straight_line', 'route_stop_sequence')
+                            THEN ref_share * length_km ELSE 0 END) AS reference_straight_line_km
+            FROM shares LEFT JOIN locations USING (stop_id)
+            GROUP BY iris_code, aom_id
+        """).df()
+        ref = weights.loc[weights["reference"], ["trip_row"]].copy()
+        # Recover the ordinal before filtering so frequency departures retain their clock offset.
+        order = weights.groupby("trip_row").cumcount()
+        ref["shift_index"] = order.loc[ref.index] + 1
+        db.register("reference_runs", ref)
+        gaps = db.execute(f"""
+            WITH times AS (
+                SELECT route_id, list_extract(stops, -1) AS destination,
+                       unnest(stops::VARCHAR[]) AS stop_id, unnest(boardable) AS boardable,
+                       unnest(seconds) + list_extract(shifts, shift_index) AS clock,
+                       generate_subscripts(stops, 1) < len(stops) AS has_onward_stop
+                FROM trip_rows JOIN reference_runs USING (trip_row)
+            ), periods AS (
+                SELECT DISTINCT route_id, destination, stop_id, clock,
+                                clock >= {EVENING_START} AS evening
+                FROM times WHERE clock >= {DAY_START} AND clock < {DAY_END}
+                             AND boardable AND has_onward_stop
+            ), gaps AS (
+                SELECT *, (clock - lag(clock) OVER (
+                    PARTITION BY route_id, destination, stop_id, evening ORDER BY clock
+                )) / 60 AS gap
+                FROM periods
+            )
+            SELECT l.iris_code, g.stop_id, g.evening, avg(gap) AS headway,
+                   count(gap) AS intervals
+            FROM gaps g JOIN locations l USING (stop_id)
+            WHERE l.iris_code IS NOT NULL
+            GROUP BY l.iris_code, g.route_id, g.destination, g.stop_id, g.evening
+        """).df()
+        patterns = pd.DataFrame()
+        if catchments is not None and not catchments.empty:
+            db.register("catchments", catchments)
+            patterns = db.execute("""
+                WITH patterns AS (
+                    SELECT route_id, stops, boardable,
+                           sum(reference)::BIGINT AS weekday_runs,
+                           CASE WHEN count(length_km) = count(*) THEN
+                               sum(reference * length_km) / sum(reference)
+                           END AS length_km,
+                           bool_or(length_source IN ('route_shapes', 'route_stop_sequence'))
+                               AS uses_route_parquet,
+                           bool_or(length_source IN ('straight_line', 'route_stop_sequence'))
+                               AS uses_stop_distances
+                    FROM trip_rows
+                    WHERE reference > 0 AND len(stops) > 1
+                    GROUP BY route_id, stops, boardable
+                ), calls AS (
+                    SELECT route_id, pattern, weekday_runs, length_km,
+                           uses_route_parquet, uses_stop_distances,
+                           unnest(list_filter(stops, (stop, i) ->
+                               stop IS NOT NULL AND boardable[i] AND i < len(stops))) AS stop_id
+                    FROM (
+                        SELECT *, row_number() OVER (ORDER BY route_id, stops, boardable) AS pattern
+                        FROM patterns
+                    )
+                )
+                SELECT iris_code, route_id, pattern, weekday_runs, length_km,
+                       uses_route_parquet, uses_stop_distances, count(*) AS boardable_stops
+                FROM calls JOIN catchments USING (stop_id)
+                GROUP BY ALL
+            """).df()
+    return supply, gaps, patterns
+
+
+def _sum_supply(frame: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
+    return frame.groupby(keys, dropna=False, as_index=False)[MILEAGE_COLUMNS].sum(min_count=1)
+
+
+def read_route_lengths(path: Path) -> dict[str, pd.DataFrame]:
+    """Read unique, positive route lengths keyed by feed and raw GTFS route ID."""
+    if not path.is_file():
+        return {}
+    lengths = pd.read_parquet(path, columns=["feed", "route_id", "length_km", "length_source"])
+    # The route builder prefixes each raw ID with the feed identifier.
+    lengths["route_id"] = [
+        route.removeprefix(f"{feed}:")
+        for feed, route in zip(lengths["feed"], lengths["route_id"], strict=True)
+    ]
+    known = lengths["length_source"].map(
+        {"shapes": "route_shapes", "stop_sequence": "route_stop_sequence"}
+    )
+    km = pd.to_numeric(lengths["length_km"], errors="coerce")
+    valid = (
+        known.notna()
+        & km.between(0, np.inf, inclusive="neither")
+        & ~lengths.duplicated(["feed", "route_id"], keep=False)
+    )
+    return {
+        feed: frame.set_index("route_id")[["length_km", "length_source"]]
+        for feed, frame in lengths.assign(length_km=km, length_source=known)[valid].groupby("feed")
+    }
+
+
+def collect_supply(
+    paths: list[Path],
+    locator: IrisLocator,
+    route_scope: pd.DataFrame,
+    week: pd.DatetimeIndex,
+    year: int,
+    reference_day: int,
+    scratch: Path,
+    *,
+    route_lengths: dict[str, pd.DataFrame] | None = None,
+    access_areas: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
+    dimensions, failures, excluded_feeds, excluded_mileage, route_inventory = [], {}, {}, [], []
+    inactive = 0
+    centroid_tree = None
+    if access_areas is not None and {"lat", "lon"} <= set(access_areas):
+        centroids = access_areas.dropna(subset=["lat", "lon"])
+        centroid_codes = centroids["iris_code"].to_numpy()
+        centroid_tree = cKDTree(_l93_xy(centroids["lat"].to_numpy(), centroids["lon"].to_numpy()))
+    scoped_routes = route_scope[route_scope["aom_id"].fillna("").ne("")]
+    if "feed_sha256" in scoped_routes:
+        feed_hash = scoped_routes.groupby("feed")["feed_sha256"].agg(set).to_dict()
+        for path in paths:
+            expected = feed_hash.get(path.stem)
+            if expected and expected != {_sha256(path)}:
+                raise ValueError(
+                    f"{path.name} changed since the reviewed route crosswalk was built"
+                )
+    aom_by_route = scoped_routes.set_index(["feed", "route_id"])["aom_id"].to_dict()
+    reasons = (
+        route_scope.set_index(["feed", "route_id"])["scope_reason"].to_dict()
+        if "scope_reason" in route_scope
+        else {}
+    )
+    for index, path in enumerate(paths, 1):
+        if shutil.disk_usage(scratch).free < MIN_FREE_BYTES:
+            raise OSError("France schemes require at least 5 GiB of free disk space")
+        try:
+            trips, stops = read_feed(
+                path,
+                week,
+                reference_day=reference_day,
+                route_lengths=(route_lengths or {}).get(path.stem),
+            )
+        except (duckdb.OutOfMemoryException, duckdb.IOException):
+            raise
+        except (
+            BadZipFile,
+            ValueError,
+            duckdb.Error,
+            pd.errors.ParserError,
+            UnicodeError,
+        ) as exc:
+            failures[path.name] = str(exc).splitlines()[0]
+            continue
+        for route in trips.attrs["route_ids"]:
+            aom = aom_by_route.get((path.stem, route))
+            route_inventory.append(
+                {
+                    "feed": path.stem,
+                    "route_id": route,
+                    "aom_id": aom,
+                    "scope": "unscoped" if aom is None else OUTTURN_SCOPE,
+                    "scope_reason": reasons.get((path.stem, route), UNSCOPED_ROUTE)
+                    if aom is None
+                    else None,
+                }
+            )
+        if trips.empty:
+            reason = trips.attrs.get("excluded_reason")
+            if reason:
+                excluded_feeds[path.name] = reason
+                iris_codes = locator.locate(stops).dropna().unique() if not stops.empty else []
+                excluded_mileage.extend(
+                    {
+                        "iris_code": iris,
+                        "aom_id": None,
+                        "excluded_feed": path.name,
+                        "mileage_reason": reason,
+                    }
+                    for iris in iris_codes
+                )
+            else:
+                inactive += 1
+            continue
+        located = locator.locate(stops).rename("iris_code").reset_index()
+        trips.assign(trip_row=trips.index).to_parquet(scratch / f"{path.stem}.parquet", index=False)
+        located.to_parquet(scratch / f"{path.stem}_stops.parquet", index=False)
+        dimensions.append(_runs(trips, path.stem))
+        if centroid_tree is not None:
+            placed = stops.dropna(subset=["lat", "lon"])
+            nearby = centroid_tree.query_ball_point(
+                _l93_xy(placed["lat"].to_numpy(), placed["lon"].to_numpy()), r=WALK_M
+            )
+            catchments = pd.DataFrame(
+                ((stop, centroid_codes[i]) for stop, indices in
+                 zip(placed.index, nearby, strict=True) for i in indices),
+                columns=["stop_id", "iris_code"],
+            )
+            catchments.to_parquet(scratch / f"{path.stem}_catchments.parquet", index=False)
+        if index % 50 == 0:
+            logger.info("Scanned {}/{} NAP archives", index, len(paths))
+    weights = (
+        _deduplicated_weights(pd.concat(dimensions, ignore_index=True), year, reference_day)
+        if dimensions
+        else pd.DataFrame(columns=["feed", "annual"])
+    )
+    del dimensions
+    supply, gaps, boarding_patterns = [], [], []
+    for index, (feed, rows) in enumerate(weights.groupby("feed", sort=False), 1):
+        routes = scoped_routes.loc[scoped_routes["feed"].eq(feed), ["route_id", "aom_id"]]
+        mileage, headways, patterns = _feed_supply(
+            scratch / f"{feed}.parquet",
+            pd.read_parquet(scratch / f"{feed}_stops.parquet"),
+            rows,
+            routes,
+            scratch=scratch,
+            catchments=pd.read_parquet(scratch / f"{feed}_catchments.parquet")
+            if centroid_tree is not None else None,
+        )
+        supply.append(mileage)
+        gaps.append(headways)
+        if not patterns.empty:
+            boarding_patterns.append(patterns.assign(feed=feed))
+        if index % 50 == 0:
+            logger.info("Measured supply for {}/{} active NAP archives", index, weights["feed"].nunique())
+    measured = (
+        _sum_supply(pd.concat(supply), GEO_COLUMNS)
+        if supply
+        else pd.DataFrame(columns=[*GEO_COLUMNS, *MILEAGE_COLUMNS], dtype=float)
+    )
+    if excluded_mileage:
+        excluded = pd.DataFrame(excluded_mileage).reindex(
+            columns=[*measured.columns, "excluded_feed", "mileage_reason"]
+        )
+        measured = (
+            excluded if measured.empty else pd.concat([measured, excluded], ignore_index=True)
+        )
+    return (
+        measured,
+        pd.concat(gaps, ignore_index=True)
+        if gaps
+        else pd.DataFrame(
+            {
+                "iris_code": pd.Series(dtype=str),
+                "evening": pd.Series(dtype=bool),
+                "headway": pd.Series(dtype=float),
+                "intervals": pd.Series(dtype=int),
+            }
+        ),
+        pd.concat(boarding_patterns, ignore_index=True) if boarding_patterns else pd.DataFrame(),
+        {
+            "feed_count": len(paths),
+            "active_feeds": int(weights["feed"].nunique()),
+            "inactive_or_no_bus": inactive,
+            "feeds_failed": failures,
+            "excluded_feeds": excluded_feeds,
+            "route_scope": route_inventory,
+            "annual_scheduled_runs": int(weights["annual"].sum()),
+        },
+    )
+
+
+def calibrate_outturn(
+    supply: pd.DataFrame, outturn: pd.DataFrame
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Apply comparable AOM rates to scheduled shares only after the coverage check.
+
+    Each AOM's newest row is retained, including rejected rows for provenance.
+    Only regular-bus journeys paired with commercial bus-km can calibrate.
+    """
+    columns = ["vehicle_km", "boardings"]
+    official = outturn.set_index("aom_id")
+    if not official.index.is_unique:
+        raise ValueError("Outturn calibration requires one reporting row per AOM")
+    for field in columns:
+        values = pd.to_numeric(official[field], errors="coerce").astype(float)
+        official[field] = values.where(np.isfinite(values) & values.ge(0))
+    timed = supply.dropna(subset=["aom_id"]).groupby("aom_id")["scheduled_km"].sum(min_count=1)
+    report = official.join(timed, how="outer")
+    if "scope" in report:
+        scope = report["scope"].where(report["scope"].notna() & report["scope"].ne(""))
+        scope = scope.fillna(OUTTURN_SCOPE)
+    else:
+        scope = pd.Series(OUTTURN_SCOPE, index=report.index)
+    compatible = scope.eq(OUTTURN_SCOPE)
+    mixed = scope.isin(MIXED_OUTTURN_SCOPES)
+    historical_bus = scope.eq(BUS_DEADHEAD_SCOPE)
+    scope_reason = report.get("scope_reason", pd.Series(None, index=report.index, dtype=object))
+    scope_reason = scope_reason.replace("", None).fillna(MIXED_OUTTURN_REASON)
+    km = report["vehicle_km"].where(report["vehicle_km"].gt(0) & compatible)
+    report["coverage_ratio"] = report["scheduled_km"] / km
+    report["raw_implied_boardings"] = report["scheduled_km"] * report["boardings"] / km
+    report["boardings_per_vehicle_km"] = report["boardings"] / km
+    eligible = report["coverage_ratio"].between(MIN_COVERAGE, MAX_COVERAGE)
+    untraced = (
+        supply.groupby("aom_id")["untraced_run_share"].sum().reindex(report.index).fillna(0).gt(0)
+        if "untraced_run_share" in supply
+        else pd.Series(False, index=report.index)
+    )
+    eligible &= ~untraced
+    factor = (km / report["scheduled_km"]).where(eligible & report["boardings"].notna())
+    report["calibration_factor"] = factor
+    report["calibration_reason"] = np.select(
+        [
+            mixed & report["vehicle_km"].notna(),
+            historical_bus & report["vehicle_km"].notna(),
+            ~compatible & report["vehicle_km"].notna(),
+            km.isna(),
+            report["scheduled_km"].isna(),
+            untraced,
+            ~eligible,
+            report["boardings"].isna(),
+        ],
+        [
+            scope_reason,
+            DEADHEAD_REASON,
+            "Unrecognised outturn scope. Needs bus-only boardings and bus-km.",
+            "No reviewed commercial bus-km outturn.",
+            "No observed scheduled bus-km.",
+            "Some scheduled bus runs have no route geometry.",
+            "Scheduled-to-outturn bus-km ratio is outside 75–125%.",
+            "No reviewed annual bus boarding outturn.",
+        ],
+        default=None,
+    )
+    allocated = supply.copy()
+    allocated["calibrated_km"] = allocated["scheduled_km"] * allocated["aom_id"].map(factor)
+    allocated["baseline_boardings"] = allocated["calibrated_km"] * allocated["aom_id"].map(
+        report["boardings_per_vehicle_km"],
+    )
+    return allocated, report.reset_index()
+
+
+def outturn_provenance(validation: pd.DataFrame) -> dict[str, dict]:
+    """Per-AOM outturn source, year, scope, deadhead flag and calibration outcome."""
+
+    def text(value: object) -> str | None:
+        return value if isinstance(value, str) and value else None
+
+    provenance = {}
+    for record in validation.to_dict("records"):
+        if pd.isna(record.get("year")):
+            continue
+        scope = text(record.get("scope")) or OUTTURN_SCOPE
+        provenance[record["aom_id"]] = {
+            "aom_id": record["aom_id"],
+            "year": int(record["year"]),
+            "source_file": text(record.get("source_file")),
+            "page": text(record.get("page")),
+            "method": text(record.get("method")),
+            "scope": scope,
+            "includes_deadhead": DEADHEAD_BY_SCOPE.get(scope),
+            "url": text(record.get("source_url")),
+            "calibration_reason": text(record.get("calibration_reason")),
+        }
+    return provenance
+
+
+def outturn_reason(outturn: list[dict], iris_without_outturn: int) -> str:
+    """Name each contributing AOM whose reported outturn could not calibrate demand."""
+    reasons = [
+        f"AOM {item['aom_id']} ({item.get('year')}, {item.get('scope')}): "
+        f"{item['calibration_reason']}"
+        for item in outturn
+        if item.get("calibration_reason")
+    ]
+    if iris_without_outturn or not reasons:
+        reasons.append(OUTTURN_REASON)
+    return " ".join(reasons)
+
+
+def unstored_sources(*names: str) -> list[dict]:
+    """Cited France parameters whose source file is not stored under data/raw."""
+    profile = parameters("france")
+    return [
+        {
+            "parameter": name,
+            "status": SOURCE_NOT_STORED,
+            "url": profile[name].url,
+            "table_page": profile[name].table_page,
+            "download_status": profile[name].download_status,
+        }
+        for name in names
+        if "local_file" in profile[name].model_fields_set and profile[name].local_file is None
+    ]
+
+
+def source_receipts(directory: Path) -> dict[str, dict]:
+    receipt = directory / "SOURCES.txt"
+    if not receipt.is_file():
+        return {}
+    rows = {}
+    for line in receipt.read_text().splitlines():
+        parts = line.split(maxsplit=4)
+        if len(parts) == 5 and len(parts[1]) == 64 and parts[2].isdigit():
+            date, sha256, size, filename, url = parts
+            rows[filename] = {
+                "source_date": date,
+                "sha256": sha256,
+                "size": int(size),
+                "source_url": url,
+            }
+    return rows
+
+
+def verify_source(directory: Path, name: str, receipt: dict) -> None:
+    path = directory / name
+    if not path.resolve().is_relative_to(directory.resolve()) or not receipt[
+        "source_url"
+    ].startswith("https://"):
+        raise ValueError(f"Invalid source reference: {name}")
+    if path.stat().st_size != receipt["size"] or _sha256(path) != receipt["sha256"]:
+        raise ValueError(f"Source receipt mismatch: {name}")
+
+
+def read_outturn(directory: Path, processed: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
+    outturn_path = processed / "aom_outturn.csv"
+    route_path = processed / "bus_route_scope.csv"
+    fields = ["aom", "year", "voyages", "veh_km", "source_file", "page"]
+    route_fields = ["feed", "route_id", "aom_id", "scope", "scope_reason"]
+    official = pd.DataFrame(columns=fields)
+    if outturn_path.is_file():
+        with outturn_path.open(newline="", encoding="utf-8-sig") as source:
+            reader = csv.reader(source, strict=True)
+            try:
+                header = next(reader, [])
+                if len(header) != len(set(header)) or not set(fields) <= set(header):
+                    raise ValueError(f"{outturn_path.name} lacks unique required provenance fields")
+                records = []
+                for row in reader:
+                    if not row:
+                        continue
+                    if len(row) != len(header):
+                        raise ValueError(
+                            f"{outturn_path.name}: malformed outturn CSV at line {reader.line_num}"
+                        )
+                    records.append(row)
+            except csv.Error as exc:
+                raise ValueError(
+                    f"{outturn_path.name}: malformed outturn CSV at line {reader.line_num}"
+                ) from exc
+        official = pd.DataFrame(records, columns=header)
+        if (
+            "method" in official
+            and not official["method"].str.contains(r"[^\W\d_]", regex=True).all()
+        ):
+            raise ValueError(f"{outturn_path.name}: malformed outturn CSV method field")
+    receipts = source_receipts(directory)
+    for name in official["source_file"].unique():
+        if name not in receipts:
+            raise ValueError(f"Missing source receipt: {name}")
+        verify_source(directory, name, receipts[name])
+    if not official["page"].str.strip().ne("").all():
+        raise ValueError("An outturn row lacks its source locator")
+    official = official.rename(
+        columns={"aom": "aom_id", "voyages": "boardings", "veh_km": "vehicle_km"}
+    )
+    official["source_url"] = official["source_file"].map(
+        {k: v["source_url"] for k, v in receipts.items()}
+    )
+    routes = (
+        pd.read_csv(route_path, dtype=str, keep_default_na=False)
+        if route_path.is_file()
+        else pd.DataFrame(columns=route_fields)
+    )
+    if not set(route_fields) <= set(routes):
+        raise ValueError(f"{route_path.name} lacks required route scope fields")
+    scoped = routes["scope"].eq(OUTTURN_SCOPE)
+    valid = (scoped & routes["aom_id"].str.fullmatch(r"\d{9}")) | (
+        routes["scope"].eq("unscoped")
+        & routes["aom_id"].eq("")
+        & routes["scope_reason"].str.strip().ne("")
+    )
+    if not valid.all():
+        raise ValueError(f"{route_path.name} has an invalid route scope")
+    if not official.empty:
+        official = official.assign(year=pd.to_numeric(official["year"], errors="raise").astype(int))
+        if official.duplicated(["aom_id", "year"]).any():
+            raise ValueError("Outturn must have one row per AOM and year")
+        official = official.sort_values("year").drop_duplicates("aom_id", keep="last")
+    if routes.duplicated(["feed", "route_id"]).any():
+        raise ValueError("Each GTFS bus route can belong to only one reporting AOM")
+    return official, routes
+
+
+def _complete_sum(values: pd.Series) -> float | None:
+    return float(values.sum()) if len(values) and values.notna().all() else None
+
+
+def operating_cost_band(km: float | None, year: int, mode: str = "bus") -> dict:
+    """Price vehicle-km at the published mode-specific Cerema endpoints."""
+    profile = parameters("france")
+    bounds = profile["opex_mode_bounds"]
+    growth = profile["opex_growth"]
+    rates = [
+        rebase_euros(rate * (1 + growth.value) ** (year - bounds.price_base), bounds.price_base)
+        for rate in bounds.value[mode]
+    ]
+    low, high = [None if km is None else km * rate for rate in rates]
+    return {
+        "opex_low_eur": low,
+        "opex_high_eur": high,
+        "unit_rate_low_eur_per_vehicle_km": rates[0],
+        "unit_rate_high_eur_per_vehicle_km": rates[1],
+        "cost_sources": [item.model_dump(exclude={"value"}) for item in (bounds, growth)],
+    }
+
+
+def a7_cost_screen(
+    runs: int | None, route_km: float | None, year: int, *, departure_gap: float | None = None,
+) -> dict:
+    km = None if runs is None or route_km is None else runs * route_km
+    return {
+        "weekday_departure_gap": departure_gap,
+        "additional_vehicle_runs": runs,
+        "route_km": route_km,
+        "additional_vehicle_km": km,
+        "unit": "EUR per reference weekday",
+        **operating_cost_band(km, year),
+    }
+
+
+def procurement_screen(lots: int | None) -> dict:
+    evidence = parameters("france")["procurement_compensation"]
+    low, high = [None if lots is None else rate * lots for rate in evidence.value]
+    return {
+        "lots": lots,
+        "procurement_low_eur": rebase_euros(low, evidence.price_base),
+        "procurement_high_eur": rebase_euros(high, evidence.price_base),
+        "published_procurement_low_eur": low,
+        "published_procurement_high_eur": high,
+        "published_price_base": evidence.price_base,
+        "procurement_source": evidence.model_dump(),
+        "evidence_label": "upper quote observed in Île-de-France",
+        "evidence_caveat": (
+            "The Senate report quotes first-procedure compensation for unsuccessful "
+            "candidates in conventioned rail tenders: Pays de la Loire €200,000 and "
+            "IDFM €250,000. The bus package excludes Île-de-France Mobilités, so the "
+            "Île-de-France rail quote is transferred to non-IDF AOMs, and rail "
+            "compensation is transferred to bus tenders."
+        ),
+        "basis": (
+            "One compensated bidder per lot, using Pays de la Loire and IDFM "
+            "first-procedure rail tender evidence."
+        ),
+        "operating_cost_change_eur": None,
+    }
+
+
+def carbon_screen(
+    trips: float | None, mode: str, year: int, *, gross_tonnes: float | None = None
+) -> dict:
+    profile = parameters("france")
+    shares = profile["car_diversion"]
+    travel = profile["car_travel_emp"]
+    carbon = profile["carbon"]
+    price = rebase_euros(
+        carbon.value * (1 + profile["carbon_growth"].value) ** (year - 2025)
+        if year >= 2025
+        else None,
+        carbon.price_base,
+    )
+    caveats = {
+        "bus": (
+            "Regular-bus sensitivity transferred from the TCSP 393 BHNS, whose realised "
+            "modal transfer was 2.4–3.8% (Bilan LOTI Métro 8 / TCSP 393, p. 21). The "
+            "source does not name the previous mode; the screen treats it as car."
+        ),
+        "bhns": (
+            "TCSP 393 BHNS realised modal transfer of 2.4–3.8% (Bilan LOTI Métro 8 / "
+            "TCSP 393, p. 21). The source does not name the previous mode."
+        ),
+        "metro": "Métro 8 extension realised car transfer of 4.9–7.2% (Bilan LOTI, p. 21).",
+    }
+    out = {
+        "diversion_label": "observed in Île-de-France",
+        "diversion_caveat": caveats.get(mode, "Sensitivity based on Île-de-France projects."),
+        "car_diversion_share": shares.value[mode],
+        "car_diversion_sources": [
+            item.model_dump()
+            for item in (
+                shares,
+                travel,
+                profile["car_factor"],
+                carbon,
+                profile["carbon_growth"],
+            )
+        ],
+        "unstored_sources": unstored_sources("carbon", "carbon_growth"),
+        "gross_bus_tonnes": gross_tonnes,
+    }
+    for endpoint, share in zip(("low", "high"), shares.value[mode], strict=True):
+        displaced = None if trips is None else trips * share
+        km = (
+            None
+            if displaced is None
+            else displaced * travel.value["distance_km"] / travel.value["occupancy"]
+        )
+        tonnes = None if km is None else km * profile["car_factor"].value / 1000
+        net = None if tonnes is None or gross_tonnes is None else tonnes - gross_tonnes
+        out.update(
+            {
+                f"car_trips_replaced_{endpoint}": displaced,
+                f"avoided_car_km_{endpoint}": km,
+                f"avoided_car_tonnes_{endpoint}": tonnes,
+                f"avoided_car_value_{endpoint}_eur": None
+                if tonnes is None or price is None
+                else tonnes * price,
+                f"net_tonnes_saved_{endpoint}": net,
+                f"net_carbon_value_{endpoint}_eur": None
+                if net is None or price is None
+                else net * price,
+            }
+        )
+    return out
+
+
+def ademe_carbon_evidence(raw: Path) -> dict | None:
+    """Read the verified ADEME snapshot and retain the unit of each relevant factor."""
+    snapshot = load_snapshot(raw.parent, "ademe") if raw.name == "france" else None
+    if snapshot is None:
+        return None
+    path, source = snapshot
+    factors = parse_ademe(path.read_bytes())
+    car = factors["43791"]
+    profile = parameters("france")
+    if car["unit"] != "kgCO2e/km" or car["kg_co2e"] != profile["car_factor"].value:
+        raise ValueError("ADEME average-car vehicle-km factor differs from france.yaml")
+    return {
+        "file": path.name,
+        "sha256": source["sha256"],
+        "url": source["url"],
+        "factors": {key: factors[key] for key in ("43791", "43739", "27998", "27999", "28000")},
+    }
+
+
+def scheduled_frequency_penalty(headway_min: pd.Series) -> pd.Series:
+    """IGEDD's illustrative scheduled frequency effect, in generalised minutes."""
+    model = parameters("france")["scheduled_frequency_effect"].value
+    short, long = model["high_frequency_max_min"], model["low_frequency_min_min"]
+    high_ratio = parameters("france")["wait_weight"].value / 2
+    low_ratio, allowance = (
+        model["low_frequency_interval_share"],
+        model["low_frequency_allowance_min"],
+    )
+    short_effect = short * high_ratio
+    long_effect = allowance + long * low_ratio
+    interpolated = short_effect + (headway_min - short) * (long_effect - short_effect) / (
+        long - short
+    )
+    return interpolated.where(headway_min.gt(short), headway_min * high_ratio).where(
+        headway_min.lt(long), allowance + headway_min * low_ratio
+    )
+
+
+def _schedule_time_hours(areas: pd.DataFrame, uplift: float) -> pd.Series:
+    headway = areas["headway_min"]
+    # A representative GTFS interval supports schedule-based valuation. A
+    # separate cited assessment can support actual random-arrival waiting.
+    observed = areas.get("gtfs_wait_intervals", pd.Series(0, index=areas.index)).gt(0)
+    random_arrivals = areas.get(
+        "random_arrivals_supported", pd.Series(False, index=areas.index)
+    ).eq(True)
+    after = headway / (1 + uplift)
+    modeled = (scheduled_frequency_penalty(headway) - scheduled_frequency_penalty(after)) / 60
+    half_headway = (headway - after) * parameters("france")["wait_weight"].value / 120
+    return modeled.where(observed).mask(random_arrivals, half_headway)
+
+
+def frequency_screen(
+    scope: pd.DataFrame,
+    benchmark: float | None,
+    year: int,
+    *,
+    bus_factor: float | None = None,
+    avoided_car_km: float | None = None,
+    avoided_car_evidence: Evidence | None = None,
+) -> dict:
+    """Opening-year ps1 screening components with separate availability."""
+    slow = (
+        scope.iloc[:0]
+        if benchmark is None or benchmark <= 0
+        else scope[scope["headway_min"].gt(benchmark)]
+    )
+    # Only the traced share enters the operating-cost screen. Report the
+    # size of the full headway cohort so its coverage is visible.
+    cohort = slow[slow["scheduled_km"].gt(0)]
+    headway = float(cohort["headway_min"].median()) if len(cohort) else None
+    uplift = headway / benchmark - 1 if headway is not None else None
+    supply = _complete_sum(cohort["scheduled_km"])
+    untraced = cohort.get("untraced_run_share", pd.Series(0.0, index=cohort.index)).gt(0)
+    untraced |= cohort.get("excluded_schedule", pd.Series(False, index=cohort.index)).eq(True)
+    complete_cost_scope = headway is not None and len(cohort) == len(slow) and not untraced.any()
+    boardings = _complete_sum(cohort["baseline_boardings"])
+    km = supply * uplift if supply is not None else None
+    gross = km * bus_factor / 1000 if km is not None and bus_factor is not None else None
+    profile = parameters("france")
+    cost_band = operating_cost_band(km, year)
+    wait_hours = (
+        _schedule_time_hours(cohort, uplift) if uplift is not None else pd.Series(dtype=float)
+    )
+    avoided_car_km = avoided_car_km if avoided_car_evidence is not None else None
+    net = (
+        avoided_car_km * profile["car_factor"].value / 1000 - gross
+        if gross is not None and avoided_car_km is not None
+        else None
+    )
+
+    # Value the France and Île-de-France pieces with their distinct published VoT.
+    appraisal_rows, covered_rows = [], []
+    for idf, part in cohort.groupby(cohort["region"].eq("ile-de-france")):
+        baseline = _complete_sum(part["baseline_boardings"])
+        times = wait_hours.loc[part.index]
+        part_km = _complete_sum(part["scheduled_km"])
+        # All parts use the same service multiplier and demand elasticity,
+        # so baseline boarding weights also weight the rule-of-half benefits.
+        time_and_demand = times.notna() & part["baseline_boardings"].notna()
+        observed_boardings = part.loc[time_and_demand, "baseline_boardings"]
+        hours = None
+        if time_and_demand.all():
+            hours = (
+                float((times * observed_boardings).sum() / baseline)
+                if baseline
+                else float(times.mean())
+            )
+        scheme = Scheme(
+            country="france",
+            scenario="ps1",
+            region="all",
+            urban_rural="all",
+            opening_year=year,
+            price_year=price_year(),
+            years=1,
+            ile_de_france=bool(idf),
+            source_title="France NAP GTFS / AOM outturn",
+            url=NAP_URL,
+            table_page="Representative week and AOM coverage checks",
+            annual=AnnualInputs(
+                baseline_passengers=baseline,
+                frequency_before=60 / headway,
+                frequency_after=60 / benchmark,
+                frequency_scales_service_km=True,
+                time_saved_hours=hours,
+                additional_vehicle_km=None if part_km is None else part_km * uplift,
+            ),
+        )
+        appraisal_rows.append(appraise("france", "ps1", scheme))
+        if time_and_demand.any():
+            n = float(observed_boardings.sum())
+            selected_times = times[time_and_demand]
+            hours = (
+                float((selected_times * observed_boardings).sum() / n)
+                if n
+                else float(selected_times.mean())
+            )
+            annual = scheme.annual.model_copy(
+                update={"baseline_passengers": n, "time_saved_hours": hours}
+            )
+            covered_rows.append(
+                appraise("france", "ps1", scheme.model_copy(update={"annual": annual}))
+            )
+
+    def appraisal_total(field: str, rows: list[dict] = appraisal_rows) -> float | None:
+        return _complete_sum(pd.Series([row[field] for row in rows], dtype=float))
+
+    result = {
+        "screened_iris": len(cohort),
+        "below_target_iris": len(slow),
+        "scoped_iris": len(scope),
+        "headway_before_min": headway,
+        "headway_after_min": benchmark if headway is not None else None,
+        "baseline_scheduled_km": supply,
+        "baseline_boardings": boardings,
+        "added_bus_km": km,
+        "additional_trips": appraisal_total("additional_trips") if complete_cost_scope else None,
+        "annual_time_benefit_eur": appraisal_total("time_benefit") if complete_cost_scope else None,
+        "covered_annual_time_benefit_eur": appraisal_total("time_benefit", covered_rows),
+        "covered_additional_trips": appraisal_total("additional_trips", covered_rows),
+        "annual_operating_cost_eur": appraisal_total("operating_cost"),
+        **cost_band,
+        "complete_cost_scope": bool(complete_cost_scope),
+        "schedule_wait_iris": int(wait_hours.notna().sum()),
+        "generalised_time_change_min": float(wait_hours.mean() * 60)
+        if wait_hours.notna().any()
+        else None,
+        "time_method": (
+            profile["scheduled_frequency_effect"].model_dump()
+            if "gtfs_wait_intervals" in cohort
+            else None
+        ),
+        "gross_bus_tonnes": gross if complete_cost_scope else None,
+        "covered_gross_bus_tonnes": gross,
+        "avoided_car_km": avoided_car_km,
+        "net_tonnes_saved": net,
+        "avoided_car_evidence": (
+            avoided_car_evidence.model_dump() if avoided_car_km is not None else None
+        ),
+        "annual_carbon_benefit_eur": None,
+        "unstored_sources": unstored_sources("carbon", "carbon_growth"),
+        "aom_outturn": _scope_outturn(cohort),
+        "iris_without_outturn": _iris_without_outturn(cohort),
+    }
+    if net is not None:
+        carbon_scheme = scheme.model_copy(update={"annual": AnnualInputs(net_tonnes_saved=net)})
+        result["annual_carbon_benefit_eur"] = appraise("france", "ps1", carbon_scheme)[
+            "carbon_benefit"
+        ]
+    return result
+
+
+def _iris_without_outturn(areas: pd.DataFrame) -> int:
+    if "aom_outturn" not in areas:
+        return len(areas)
+    return int(
+        sum(
+            not isinstance(records, (list, tuple, np.ndarray)) or len(records) == 0
+            for records in areas["aom_outturn"]
+        )
+    )
+
+
+def _scope_outturn(areas: pd.DataFrame) -> list[dict]:
+    sources = {}
+    if "aom_outturn" in areas:
+        for records in areas["aom_outturn"].dropna():
+            sources.update((item["aom_id"], item) for item in records)
+    return [sources[aom] for aom in sorted(sources)]
+
+
+def _a7_gap(
+    areas: pd.DataFrame, target: float, year: int, patterns: pd.DataFrame | None = None,
+) -> dict:
+    if not {"trips_per_capita", "population"} <= set(areas) or pd.isna(target):
+        return a7_cost_screen(None, None, year)
+    observed = areas.dropna(subset=["trips_per_capita", "population"])
+    if observed.empty:
+        return a7_cost_screen(None, None, year)
+    deficit = (target - observed["trips_per_capita"]).clip(lower=0) * observed["population"]
+    deficit = deficit[deficit.gt(0)]
+    if deficit.empty:
+        return a7_cost_screen(0, 0.0, year, departure_gap=0.0)
+    by_iris = pd.Series(deficit.to_numpy(), index=observed.loc[deficit.index, "iris_code"])
+    departures = float(deficit.sum())
+    if patterns is None or patterns.empty:
+        return {
+            **a7_cost_screen(None, None, year, departure_gap=departures),
+            "missing_route_length_iris_count": len(by_iris),
+            "missing_route_length_iris": sorted(by_iris.index),
+        }
+
+    serving = patterns.loc[patterns["iris_code"].isin(by_iris.index)].copy()
+    serving["scheduled_departures"] = serving["weekday_runs"] * serving["boardable_stops"]
+    local_departures = serving.groupby("iris_code")["scheduled_departures"].transform("sum")
+    departure_gaps = serving["iris_code"].map(by_iris) * serving["scheduled_departures"] / local_departures
+    # Each additional run delivers a call at every boardable stop on the
+    # pattern. The largest assigned requirement sets the pattern's uplift.
+    serving["runs_needed"] = departure_gaps / serving["boardable_stops"]
+    runs = serving.groupby(A7_PATTERN_KEYS, as_index=False).agg(
+        runs=("runs_needed", "max"), length_km=("length_km", "first")
+    )
+    runs["runs"] = np.ceil(runs["runs"])
+    priced = serving["length_km"].notna()
+    covered_departures = float(departure_gaps[priced].sum())
+    no_pattern = by_iris.index.difference(serving["iris_code"])
+    missing = sorted(no_pattern.union(serving.loc[~priced, "iris_code"]))
+    covered_runs = int(runs.loc[runs["length_km"].notna(), "runs"].sum())
+    covered_km = (runs["runs"] * runs["length_km"]).sum(min_count=1)
+    covered_km = None if pd.isna(covered_km) else float(covered_km)
+    covered_cost = operating_cost_band(covered_km, year)
+    complete = not missing and covered_km is not None and covered_runs > 0
+    return {
+        **a7_cost_screen(
+            covered_runs if complete else None,
+            covered_km / covered_runs if complete else None,
+            year,
+            departure_gap=departures,
+        ),
+        "covered_additional_vehicle_runs": covered_runs,
+        "covered_weekday_departure_gap": covered_departures,
+        "covered_additional_vehicle_km": covered_km,
+        "covered_opex_low_eur": covered_cost["opex_low_eur"],
+        "covered_opex_high_eur": covered_cost["opex_high_eur"],
+        "missing_route_length_iris_count": len(missing),
+        "missing_route_length_iris": missing,
+        "no_boarding_pattern_iris_count": len(no_pattern),
+        "priced_iris_using_route_parquet": int(
+            serving.loc[priced & serving["uses_route_parquet"].eq(True), "iris_code"].nunique()
+        ),
+        "priced_iris_using_stop_distances": int(
+            serving.loc[priced & serving["uses_stop_distances"].eq(True), "iris_code"].nunique()
+        ),
+    }
+
+
+def rank_annual_costs(rows: list[dict], year: int) -> list[dict]:
+    """Rank common-year recurring costs by the ordering their bounds support."""
+    eligible = [
+        row
+        for row in rows
+        if row["comparable"]
+        and row["opening_year"] == year
+        and row["low"] is not None
+        and row["high"] is not None
+    ]
+    if len(eligible) < 2:
+        return []
+    ranked = []
+    for row in eligible:
+        other = [candidate for candidate in eligible if candidate is not row]
+        ranked.append(
+            {
+                "section_id": row["section_id"],
+                "rank_low": 1 + sum(candidate["high"] < row["low"] for candidate in other),
+                "rank_high": 1 + sum(candidate["low"] < row["high"] for candidate in other),
+            }
+        )
+    return sorted(ranked, key=lambda row: (row["rank_low"], row["rank_high"], row["section_id"]))
+
+
+def section_rows(
+    areas: pd.DataFrame,
+    year: int,
+    studies: dict[SchemeKey, Scheme] | None = None,
+    *,
+    ademe: dict | None = None,
+    boarding_patterns: pd.DataFrame | None = None,
+) -> list[dict]:
+    """Emit one row per section and bus scope for the downstream section writer."""
+    profile = parameters("france")
+    tad = profile["tad_cost_benchmark"]
+    cost_evidence = profile["scheme_cost_evidence"].value
+    base = price_year()
+    studies = {key: _common_price_scheme(study) for key, study in (studies or {}).items()}
+    reviewed = {key: appraise("france", study.scenario, study) for key, study in studies.items()}
+    elderly = elderly_q3_threshold(areas)
+    # IRIS populations vary widely, so the gap target weights IRIS by residents.
+    target = population_weighted_median_tpc(areas)
+    target_reason = (
+        "Needs observed bus trips per capita and population for IRIS with population > 0."
+        if target is None
+        else "The population-weighted national median of bus trips per capita is zero, "
+        "so no weekday departure gap can be measured."
+        if target <= 0
+        else None
+    )
+    top_aoms: list[str] = []
+    if target_reason is None and {"aom_id", "aom_name"} <= set(areas):
+        top, _ = top_underserved_aoms(areas, areas, national_median_tpc=target)
+        if top is not None and "aom_id" in top:
+            top_aoms = top["aom_id"].astype(str).tolist()
+    rows = []
+    for area_type in ("all", "urban", "rural"):
+        peers = areas if area_type == "all" else areas[areas["urban_rural"].eq(area_type)]
+        median = peers["headway_min"].median()
+        benchmark = None if pd.isna(median) else float(median)
+        for region in ["all", *sorted(areas["region"].dropna().unique())]:
+            region_areas = peers if region == "all" else peers[peers["region"].eq(region)]
+            ps1, ps1_scope_reason = ps1_scope(region_areas)
+            ps2, ps2_scope_reason = ps2_scope(region_areas)
+            ps3, ps3_scope_reason = ps3_scope(region_areas, elderly)
+            factor = profile.get("incremental_bus_factor")
+            screen = frequency_screen(
+                region_areas.iloc[:0] if ps1 is None else ps1,
+                benchmark,
+                year,
+                bus_factor=factor.value if factor is not None else None,
+            )
+            carbon = carbon_screen(
+                screen["additional_trips"], "bus", year, gross_tonnes=screen["gross_bus_tonnes"]
+            )
+            scope_outturn = _scope_outturn(region_areas)
+            exhibit_outturn = {
+                item["aom_id"]: item for item in scope_outturn if item.get("calibration_reason")
+            }
+            exhibit_outturn.update((item["aom_id"], item) for item in screen["aom_outturn"])
+            exhibit_sources = [exhibit_outturn[aom] for aom in sorted(exhibit_outturn)]
+            carbon["aom_outturn"] = exhibit_sources
+            if ademe is not None:
+                carbon["ademe_snapshot"] = ademe
+            if factor is not None:
+                carbon["incremental_bus_factor"] = factor.model_dump()
+            if (
+                screen["covered_additional_trips"] is not None
+                and screen["additional_trips"] is None
+            ):
+                carbon["covered_avoided_car"] = carbon_screen(
+                    screen["covered_additional_trips"], "bus", year
+                )
+            gap = (
+                a7_cost_screen(None, None, year)
+                if target_reason
+                else _a7_gap(region_areas, target, year, boarding_patterns)
+            )
+            gap["target_trips_per_capita"] = target
+            gap["target_method"] = A7_TARGET_METHOD
+            gap["aom_outturn"] = scope_outturn
+            package_aoms = top_aoms if (region, area_type) == ("all", "all") else []
+            procurement = procurement_screen(len(package_aoms) or None)
+            if not package_aoms:
+                procurement_reason = (
+                    "The national tender package requires identified AOMs and a lot count."
+                )
+            else:
+                procurement_reason = (
+                    "The published bidder-compensation quotes have unspecified price years."
+                )
+            procurement["aom_outturn"] = (
+                _scope_outturn(areas[areas["aom_id"].astype(str).isin(package_aoms)])
+                if package_aoms
+                else []
+            )
+            demand_reason = outturn_reason(screen["aom_outturn"], screen["iris_without_outturn"])
+            j1_reason = (
+                demand_reason
+                if screen["schedule_wait_iris"] and screen["baseline_boardings"] is None
+                else "Needs boarding-eligible scheduled intervals (minutes) or a local waiting "
+                "study in the selected IRIS, plus annual bus boardings for the opening year."
+            )
+            ps1_reason = (
+                "Cerema publishes a range of EUR per bus vehicle-km."
+                if screen["opex_low_eur"] is not None
+                else "Needs timed weekday headways in minutes and annual bus vehicle-km "
+                "in below-target F-EDI decile-1 IRIS."
+            )
+            ps2_reason = (
+                "The after-19:00 cohort needs annual incremental vehicle-km by bus mode "
+                "from an opening-year timetable serving the selected IRIS."
+            )
+            ps3_reason = (
+                "Needs incremental TAD passenger trips/year and the contract operating cost "
+                "in EUR per trip or EUR per year, with its price year, for the opening-year "
+                "rural service."
+            )
+            ps4_reason = cost_evidence["ps4"]
+            procurement["unavailable"] = {
+                field: ps4_reason if field == "operating_cost_change_eur" else procurement_reason
+                for field, amount in procurement.items()
+                if amount is None
+            }
+            j3_reason = (
+                "Needs ADEME kgCO2e per vehicle-km for the added opening-year bus fleet "
+                "and annual avoided car vehicle-km in the selected IRIS."
+            )
+            ps5_reason = "A ranking needs at least two comparable scoped annual costs."
+            ps2_count = None if ps2 is None else len(ps2)
+            ps3_count = None if ps3 is None else len(ps3)
+            results = {
+                "a7": (
+                    gap["opex_low_eur"] if gap["opex_low_eur"] == gap["opex_high_eur"] else None,
+                    gap["unit"],
+                    target_reason
+                    or (
+                        cost_evidence["a7"]
+                        if gap["opex_low_eur"] is None
+                        else "Cerema publishes a range of costs per vehicle-km."
+                    ),
+                    gap,
+                ),
+                "j1": (
+                    screen["annual_time_benefit_eur"],
+                    "EUR/year",
+                    j1_reason,
+                    {
+                        "aom_outturn": exhibit_sources,
+                        "schedule_wait_iris": screen["schedule_wait_iris"],
+                        "covered_annual_time_benefit_eur": screen[
+                            "covered_annual_time_benefit_eur"
+                        ],
+                        "generalised_time_change_min": screen["generalised_time_change_min"],
+                        "time_method": screen["time_method"],
+                    },
+                ),
+                "j2": (
+                    None,
+                    "ratio",
+                    cost_evidence["j2"],
+                    {
+                        "aom_outturn": screen["aom_outturn"],
+                        "unstored_sources": unstored_sources("carbon", "carbon_growth"),
+                    },
+                ),
+                "j3": (
+                    screen["net_tonnes_saved"],
+                    "tCO2e/year",
+                    j3_reason,
+                    carbon,
+                ),
+                "ps1": (screen["annual_operating_cost_eur"], "EUR/year", ps1_reason, screen),
+                "ps2": (
+                    None,
+                    "EUR/year",
+                    ps2_reason,
+                    {
+                        "scoped_iris": ps2_count,
+                        "aom_outturn": _scope_outturn(ps2) if ps2 is not None else [],
+                    },
+                ),
+                "ps3": (
+                    None,
+                    "EUR/year",
+                    ps3_reason,
+                    {
+                        "scoped_iris": ps3_count,
+                        "aom_outturn": _scope_outturn(ps3) if ps3 is not None else [],
+                        "benchmark_low": rebase_euros(tad.value[0], tad.price_base),
+                        "benchmark_high": rebase_euros(tad.value[1], tad.price_base),
+                        "benchmark": {
+                            "published_low": tad.value[0],
+                            "published_high": tad.value[1],
+                            "unit": tad.unit,
+                            "source": tad.url,
+                            "published_range": f"€{tad.value[0]}–{tad.value[1]} per TAD trip",
+                            "published_price_base": tad.price_base,
+                            "basis": "published TAD unit benchmark",
+                        },
+                        "unstored_sources": unstored_sources("tad_cost_benchmark"),
+                    },
+                ),
+                "ps4": (
+                    None,
+                    "EUR one-off",
+                    procurement_reason,
+                    {**procurement, "aom_ids": package_aoms},
+                ),
+            }
+            annual_costs = []
+            for scenario in ("ps1", "ps2", "ps3"):
+                study = studies.get((region, area_type, "bus", scenario))
+                value, unit, reason, stats = results[scenario]
+                if study is None:
+                    low, high = stats.get("opex_low_eur"), stats.get("opex_high_eur")
+                    comparable = stats.get("complete_cost_scope", False)
+                    opening_year = year
+                else:
+                    result = reviewed[(region, area_type, "bus", scenario)]
+                    value = result["operating_cost"]
+                    costs = [case["operating_cost"] for case in result["sensitivity"].values()]
+                    endpoints = [cost for cost in costs if cost is not None]
+                    low, high = (min(endpoints), max(endpoints)) if endpoints else (None, None)
+                    if low is not None:
+                        reason = (
+                            "The source reports an operating-cost range."
+                            if value is None
+                            else reason
+                        )
+                    comparable = low is not None
+                    opening_year = study.opening_year
+                    stats.update(opex_low_eur=low, opex_high_eur=high, appraisal_source=study.url)
+                    if scenario in {"ps2", "ps3"}:
+                        stats["annual_additional_trips"] = result["additional_trips"]
+                        annual = study.forecasts.get(study.opening_year, study.annual)
+                        if annual is not None:
+                            km = annual.additional_vehicle_km
+                            if km is None and None not in (
+                                annual.service_km_before,
+                                annual.service_km_after,
+                            ):
+                                km = annual.service_km_after - annual.service_km_before
+                            stats["added_vehicle_km"] = km
+                    results[scenario] = value, unit, reason, stats
+                annual_costs.append(
+                    {
+                        "section_id": scenario,
+                        "low": low,
+                        "high": high,
+                        "unit": "EUR/year",
+                        "price_year": base,
+                        "opening_year": opening_year,
+                        "comparable": comparable,
+                        "basis": "annual incremental operating cost",
+                        "aom_outturn": stats["aom_outturn"],
+                        "reason": reason if low is None else None,
+                    }
+                )
+            ranking = rank_annual_costs(annual_costs, year)
+            ranked_ids = {row["section_id"] for row in ranking}
+            ranked_costs = [row for row in annual_costs if row["section_id"] in ranked_ids]
+            cheapest_low = min((row["low"] for row in ranked_costs), default=None)
+            cheapest_high = min((row["high"] for row in ranked_costs), default=None)
+            results["ps5"] = (
+                cheapest_low if cheapest_low == cheapest_high else None,
+                "EUR/year",
+                (
+                    "Annual costs are reported as scenario-specific intervals."
+                    if ranking
+                    else ps5_reason
+                ),
+                {
+                    "aom_outturn": _scope_outturn(region_areas),
+                    "rows": [
+                        *annual_costs,
+                        {"section_id": "ps4", "reason": ps4_reason, **procurement},
+                    ],
+                    "ranking": ranking,
+                    "lowest_annual_cost_low_eur": cheapest_low,
+                    "lowest_annual_cost_high_eur": cheapest_high,
+                },
+            )
+            for section, (value, unit, reason, stats) in results.items():
+                scenario = "ps1" if section.startswith("j") else section
+                study = studies.get((region, area_type, "bus", scenario))
+                opening_year = year
+                if study is not None and section in {"ps1", "ps2", "ps3"}:
+                    opening_year = study.opening_year
+                if study is not None and section in {"j1", "j2", "j3", "ps4"}:
+                    result = reviewed[(region, area_type, "bus", scenario)]
+                    field = {
+                        "j1": "time_benefit",
+                        "j2": "bcr",
+                        "j3": "net_tonnes_saved",
+                        "ps4": "operating_cost",
+                    }[section]
+                    # Partial reviewed evidence can contribute without
+                    # erasing a component already supported by local schedules.
+                    if result[field] is not None:
+                        if section == "ps4":
+                            stats["operating_cost_change_eur"] = result[field]
+                            stats["operating_cost_opening_year"] = study.opening_year
+                            stats["unavailable"].pop("operating_cost_change_eur", None)
+                        else:
+                            value = result[field]
+                            opening_year = study.opening_year
+                        stats["appraisal_source"] = study.url
+                    if section == "j2":
+                        stats["pv_benefits"] = result["pv_benefits"]
+                        stats["pv_costs"] = result["pv_costs"]
+                        stats["pv_net_public_expenditure"] = result["pv_net_public_expenditure"]
+                        cases = [result["sensitivity"][case]["bcr"] for case in ("low", "high")]
+                        if all(case is not None for case in cases):
+                            stats["bcr_low"], stats["bcr_high"] = min(cases), max(cases)
+                            stats["appraisal_source"] = study.url
+                            opening_year = study.opening_year
+                            if value is None:
+                                reason = "The complete appraisal has sensitivity endpoints."
+                    if section == "j3" and result["carbon_benefit"] is not None:
+                        stats["annual_carbon_benefit_eur"] = result["carbon_benefit"]
+                missing = {field: reason for field, amount in stats.items() if amount is None}
+                if section == "ps1" and ps1_scope_reason:
+                    missing.update(dict.fromkeys(missing, ps1_scope_reason))
+                if section == "ps2" and ps2_scope_reason:
+                    missing["scoped_iris"] = ps2_scope_reason
+                if section == "ps3" and ps3_scope_reason:
+                    missing["scoped_iris"] = ps3_scope_reason
+                if section == "ps4":
+                    missing.update(procurement["unavailable"])
+                if section == "j3" and screen["additional_trips"] is None:
+                    trips_reason = (
+                        demand_reason
+                        if screen["baseline_boardings"] is None
+                        else "Some below-target IRIS have untraced, excluded or zero "
+                        "scheduled bus-km, so the full cohort cannot be priced."
+                    )
+                    for field in missing:
+                        if field.startswith(("avoided_car_", "car_trips_replaced_")):
+                            missing[field] = trips_reason
+                if section == "ps3":
+                    missing.update(
+                        {
+                            field: "The published TAD range has no common source price year."
+                            for field in ("benchmark_low", "benchmark_high")
+                            if stats[field] is None
+                        }
+                    )
+                if value is None:
+                    missing["value"] = reason
+                stats["unavailable"] = missing
+                rows.append(
+                    {
+                        "section_id": section,
+                        "region": region,
+                        "urban_rural": area_type,
+                        "mode": "bus",
+                        "opening_year": opening_year,
+                        "price_year": base,
+                        "unit": unit,
+                        "value": value,
+                        "reason": reason if value is None else None,
+                        "benchmark_low": stats.get("benchmark_low"),
+                        "benchmark_high": stats.get("benchmark_high"),
+                        "stats_json": json.dumps(stats, allow_nan=False),
+                    }
+                )
+    return rows
+
+
+def _sha256(path: Path) -> str:
+    with path.open("rb") as source:
+        return hashlib.file_digest(source, "sha256").hexdigest()
+
+
+def build(
+    raw: Path,
+    processed: Path,
+    output: Path,
+    *,
+    reference_date: str,
+    year: int,
+    scratch: Path,
+) -> None:
+    week = sample_week(reference_date)
+    sources = raw / "schemes"
+    outturn, routes = read_outturn(sources, processed)
+    paths = select_feed_zips(raw / "nap_gtfs")
+    polygons = raw / "fr1_iris_polygons_2154.parquet"
+    aom_path = raw / "cerema_aom_2026" / "base-rt-2026.ods"
+    areas_path = processed / "iris_table_bus.parquet"
+    manifest = raw / "nap_gtfs_manifest.json"
+    routes_path = processed / "route_geometries_bus.parquet"
+    if not routes_path.is_file():
+        routes_path = processed / "route_geometries_all.parquet"
+    locator = IrisLocator.load(polygons)
+    area_data = pd.read_parquet(areas_path)
+    supply, gaps, boarding_patterns, coverage = collect_supply(
+        paths,
+        locator,
+        routes,
+        week,
+        year,
+        pd.Timestamp(reference_date).dayofweek,
+        scratch,
+        route_lengths=read_route_lengths(routes_path),
+        access_areas=area_data,
+    )
+    allocated, validation = calibrate_outturn(supply, outturn)
+    mapped = allocated.dropna(subset=["iris_code"])
+    measures = mapped.groupby("iris_code")[MILEAGE_COLUMNS].sum(min_count=1)
+    # Missing authority evidence on a positive-distance contribution makes the
+    # whole IRIS boarding baseline unavailable.
+    boardings = (
+        mapped.loc[mapped["run_share"].gt(0)]
+        .groupby("iris_code")["baseline_boardings"]
+        .agg(_complete_sum)
+    )
+    provenance = outturn_provenance(validation)
+    day_gaps = gaps.loc[~gaps["evening"]]
+    headways = day_gaps.groupby("iris_code")["headway"].median()
+    wait_intervals = day_gaps.groupby("iris_code")["intervals"].sum().rename("gtfs_wait_intervals")
+    areas = (
+        area_data.join(measures, on="iris_code")
+        .join(
+            boardings.rename("baseline_boardings"),
+            on="iris_code",
+        )
+        .join(headways.rename("headway_min"), on="iris_code")
+        .join(wait_intervals, on="iris_code")
+    )
+    if "excluded_feed" in mapped:
+        areas["excluded_schedule"] = areas["iris_code"].isin(
+            mapped.loc[mapped["excluded_feed"].notna(), "iris_code"]
+        )
+    if "density_level" in areas:
+        areas["density"] = areas["density_level"]
+    if aom_path.exists():
+        aoms = load_commune_aom(aom_path).set_index("com")
+        commune = areas["com"]
+        for key in ("aom_id", "aom_name"):
+            areas[key] = commune.map(aoms[key]).fillna(
+                commune.map(ARRONDISSEMENT_PARENT).map(aoms[key])
+            )
+    matched = mapped.dropna(subset=["aom_id"])[["iris_code", "aom_id"]].drop_duplicates()
+    # Retain rejected local outturn as provenance even where no route belongs
+    # to the reporting scope. Only the route crosswalk can allocate boardings.
+    if "aom_id" in areas:
+        rejected = {aom for aom, item in provenance.items() if item["calibration_reason"]}
+        local = areas.loc[areas["aom_id"].isin(rejected), ["iris_code", "aom_id"]]
+        matched = pd.concat([matched, local]).drop_duplicates()
+    references = (
+        matched.assign(aom_outturn=lambda frame: frame["aom_id"].map(provenance))
+        .dropna(subset=["aom_outturn"])
+        .groupby("iris_code")["aom_outturn"].agg(list)
+    )
+    areas = areas.join(references, on="iris_code")
+    # Use the current reference-day observation for isolation. IRIS with no
+    # timed daytime evidence retain unknown status, including when feeds are absent.
+    daytime = gaps.loc[~gaps["evening"], "iris_code"]
+    evening = gaps.loc[gaps["evening"], "iris_code"]
+    areas["evening_isolated"] = (~areas["iris_code"].isin(evening)).where(
+        areas["iris_code"].isin(daytime)
+    )
+    studies = (
+        {
+            key: _common_price_scheme(study)
+            for key, study in load_schemes(processed.parent, "france").items()
+        }
+        if processed.name == "france"
+        else {}
+    )
+    rows = section_rows(
+        areas, year, studies, ademe=ademe_carbon_evidence(raw), boarding_patterns=boarding_patterns
+    )
+    for key, study in studies.items():
+        section_rows_key = dict(
+            zip(("region", "urban_rural", "mode", "section_id"), key, strict=True)
+        )
+        rows.append(
+            {
+                **section_rows_key,
+                "record_type": "appraisal_input",
+                "opening_year": study.opening_year,
+                "price_year": study.price_year,
+                "stats_json": study.model_dump_json(),
+            }
+        )
+    fields = [
+        *GEO_COLUMNS,
+        *MILEAGE_COLUMNS,
+        "calibrated_km",
+        "baseline_boardings",
+        "headway_min",
+    ]
+    fields.extend(c for c in ("excluded_feed", "mileage_reason") if c in allocated)
+    area_km = allocated.join(headways.rename("headway_min"), on="iris_code")[fields]
+    sections = pd.DataFrame(rows)
+    if "record_type" not in sections:
+        sections["record_type"] = "section"
+    else:
+        sections["record_type"] = sections["record_type"].fillna("section")
+    combined = pd.concat(
+        [
+            sections,
+            area_km.assign(record_type="iris_mileage", mode="bus", opening_year=year),
+            validation.assign(record_type="aom_validation", mode="bus", opening_year=year),
+        ],
+        ignore_index=True,
+    )
+    numeric = [
+        "value",
+        "benchmark_low",
+        "benchmark_high",
+        *MILEAGE_COLUMNS,
+        "calibrated_km",
+        "baseline_boardings",
+        "headway_min",
+        "coverage_ratio",
+        "vehicle_km",
+        "boardings",
+        "boardings_per_vehicle_km",
+        "raw_implied_boardings",
+    ]
+    for column in numeric:
+        combined[column] = pd.to_numeric(combined[column], errors="raise").astype(float)
+    metadata = {
+        **coverage,
+        "reference_date": reference_date,
+        "sample_week": week.strftime("%Y-%m-%d").tolist(),
+        "outturn_scope": OUTTURN_SCOPE,
+        "outturn_rows": len(outturn),
+        "calibrated_aoms": sorted(validation.loc[
+            validation["calibration_factor"].notna(), "aom_id"
+        ]),
+        "aom_coverage_band": [MIN_COVERAGE, MAX_COVERAGE],
+        "mileage_all_traces_km": float(supply["scheduled_km"].sum()),
+        "mileage_allocated_iris_km": float(mapped["scheduled_km"].sum()),
+        "mileage_straight_line_iris_km": float(mapped["straight_line_km"].sum()),
+        "annual_untraced_runs": float(supply["untraced_run_share"].sum()),
+        "source_files": {
+            p.name: _sha256(p)
+            for p in (
+                manifest,
+                polygons,
+                areas_path,
+                routes_path,
+                aom_path,
+                sources / "SOURCES.txt",
+                processed / "aom_outturn.csv",
+                processed / "bus_route_scope.csv",
+            )
+            if p.exists()
+        },
+        "source_urls": {"nap": NAP_URL, "aom": AOM_FILE_URL},
+    }
+    table = pa.Table.from_pandas(combined, preserve_index=False)
+    table = table.replace_schema_metadata(
+        {
+            **(table.schema.metadata or {}),
+            b"aequitas_france_schemes": json.dumps(metadata).encode(),
+        },
+    )
+    if shutil.disk_usage(output.parent).free < MIN_FREE_BYTES:
+        raise OSError("France schemes require at least 5 GiB of free disk space")
+    with TemporaryDirectory(dir=output.parent) as folder:
+        candidate = Path(folder) / output.name
+        pq.write_table(table, candidate)
+        candidate.replace(output)
+    logger.info(
+        "France schemes wrote {} rows to {} across {} active feeds. "
+        "Feed failures: {}. Calibrated AOMs: {}.",
+        len(combined), output, coverage["active_feeds"], coverage["feeds_failed"],
+        metadata["calibrated_aoms"],
+    )
+
+
+def main() -> None:
+    parser = argparse.ArgumentParser(description=__doc__)
+    parser.add_argument("--raw", type=Path, default=Path("data/raw/france"))
+    parser.add_argument("--processed", type=Path, default=Path("data/processed/france"))
+    parser.add_argument(
+        "--output", type=Path, default=Path("data/processed/france/schemes.parquet")
+    )
+    parser.add_argument("--reference-date", required=True)
+    parser.add_argument("--opening-year", type=int, required=True)
+    args = parser.parse_args()
+    with TemporaryDirectory(prefix="france-schemes-") as temp:
+        build(
+            args.raw,
+            args.processed,
+            args.output,
+            reference_date=args.reference_date,
+            year=args.opening_year,
+            scratch=Path(temp),
+        )
+
+
+if __name__ == "__main__":
+    main()

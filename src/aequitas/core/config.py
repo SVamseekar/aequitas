@@ -4,6 +4,8 @@ import os
 from dataclasses import dataclass, field
 from pathlib import Path
 
+from pydantic import SecretStr
+
 from aequitas.core.datastore import data_dir
 from aequitas.core.types import RegionCode
 
@@ -38,7 +40,9 @@ class PipelineConfig:
     # RAG / API
     faiss_index_path: Path = field(default_factory=lambda: data_dir(Path(".")) / "faiss_index.bin")
     faiss_metadata_path: Path = field(default_factory=lambda: data_dir(Path(".")) / "faiss_metadata.json")
-    gemini_api_key: str = field(default_factory=lambda: os.environ.get("GEMINI_API_KEY", ""))
+    gemini_api_key: SecretStr = field(
+        default_factory=lambda: SecretStr(os.environ.get("GEMINI_API_KEY", "")), repr=False
+    )
     api_cors_origins: list[str] = field(default_factory=lambda: ["http://localhost:5173"])
 
     def filter_combinations(self) -> list[tuple[str, str]]:

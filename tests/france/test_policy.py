@@ -117,11 +117,15 @@ def test_scope_missing_column_is_none_not_zero():
 
 
 def test_top_underserved_aoms_excludes_idfm():
-    """national median tpc = median(0,1,1,2,2,3,4,8) = 2.0. Deficit = sum(pop*max(0,2-tpc)):
-    A1 0; A2 500*1=500; A3 800*2=1600; IDFM 1200*1=1200 (excluded). -> [A3, A2]."""
+    """Population-weighted national median tpc over IRIS with population > 0.
+    Sorted tpc (pop): 0 (800), 1 (500), 1 (1200), 2 (1000), 2 (700), 3 (1500), 4, 8.
+    Cumulative population passes 10,700 / 2 = 5,350 at tpc 3.0.
+    Deficit = sum(pop*max(0,3-tpc)): A1 1000*1=1000; A2 500*2=1000; A3 800*3=2400;
+    IDFM excluded. Ties break on aom_id -> [A3, A1, A2]."""
+    assert P.population_weighted_median_tpc(AREAS) == 3.0
     top, _ = P.top_underserved_aoms(AREAS, AOM, n=5)
-    assert list(top["aom_id"]) == ["A3", "A2"]
-    assert list(top["deficit_trips"]) == [1600.0, 500.0]
+    assert list(top["aom_id"]) == ["A3", "A1", "A2"]
+    assert list(top["deficit_trips"]) == [2400.0, 1000.0, 1000.0]
     top1, _ = P.top_underserved_aoms(AREAS, AOM, n=1)
     assert list(top1["aom_id"]) == ["A3"]
     none, reason = P.top_underserved_aoms(AREAS, None)
@@ -135,7 +139,7 @@ def test_ps_scenarios_numbers():
     """ps1: pop 3,800 -> new trips 38,000; shift 9,500; vkm 95,000; CO2 95,000*100/1e6 = 9.5 t;
     value 9.5*256 = 2,432 EUR; time benefit 38,000*0.5*10 = 190,000 EUR; cost 38,000*3 = 0.114 mEUR.
     ps2: pop 3,000 -> 30,000 trips, cost 0.09 m. ps3: 4,200 -> 42,000, CO2 10.5 t.
-    ps4: A3+A2 = 3,800+2,000 = 5,800 -> 58,000 trips."""
+    ps4: A3+A1+A2 = 3,800+3,000+2,000 = 8,800 -> 88,000 trips."""
     sc = P.build_ps_scenarios(AREAS, AREAS, AOM, PARAMS, elderly_threshold=25.0)
     ps1 = sc["ps1"]
     assert ps1["population_affected"] == 3800 and ps1["n_iris"] == 3
@@ -148,9 +152,9 @@ def test_ps_scenarios_numbers():
     assert sc["ps2"]["estimated_annual_cost_m"] == pytest.approx(0.09)
     assert sc["ps3"]["population_affected"] == 4200
     assert sc["ps3"]["co2_saving_t_yr"] == pytest.approx(10.5)
-    assert sc["ps4"]["population_affected"] == 5800
-    assert sc["ps4"]["annual_additional_trips"] == 58000
-    assert sc["ps4"]["aom_ids"] == ["A3", "A2"]
+    assert sc["ps4"]["population_affected"] == 8800
+    assert sc["ps4"]["annual_additional_trips"] == 88000
+    assert sc["ps4"]["aom_ids"] == ["A3", "A1", "A2"]
 
 
 def test_ps_null_propagation_without_inputs():

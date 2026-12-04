@@ -491,6 +491,32 @@ def aom_service_deficit(areas: pd.DataFrame, national_median_tpc: float) -> pd.D
     return grouped.reset_index()[cols]
 
 
+def population_weighted_median_tpc(areas: pd.DataFrame) -> float | None:
+    """Population-weighted median trips per capita over IRIS with population > 0.
+
+    IRIS populations vary widely, so an unweighted area median describes a
+    typical IRIS, not a typical resident. At an exact half-population split
+    the two neighbouring values are averaged, which reproduces the ordinary
+    median when all weights are equal. Returns None without usable rows.
+    """
+    if _need(areas, "population", "trips_per_capita"):
+        return None
+    work = pd.DataFrame(
+        {"weight": _num(areas["population"]), "tpc": _num(areas["trips_per_capita"])}
+    ).dropna()
+    work = work[np.isfinite(work["weight"]) & np.isfinite(work["tpc"]) & work["weight"].gt(0)]
+    if work.empty:
+        return None
+    work = work.sort_values("tpc", kind="mergesort")
+    values = work["tpc"].to_numpy(float)
+    cumulative = work["weight"].cumsum().to_numpy(float)
+    half = cumulative[-1] / 2
+    index = int(np.searchsorted(cumulative, half, side="left"))
+    if cumulative[index] == half and index + 1 < len(values):
+        return float((values[index] + values[index + 1]) / 2)
+    return float(values[index])
+
+
 def top_underserved_aoms(
     national_areas: pd.DataFrame,
     aom_df: pd.DataFrame | None,
@@ -508,10 +534,9 @@ def top_underserved_aoms(
     if _need(national_areas, "aom_id", "population", "trips_per_capita"):
         return None, _need(national_areas, "aom_id", "population", "trips_per_capita")
     if national_median_tpc is None:
-        tpc = _num(national_areas["trips_per_capita"]).dropna()
-        if tpc.empty:
-            return None, "no trips_per_capita values"
-        national_median_tpc = float(tpc.median())
+        national_median_tpc = population_weighted_median_tpc(national_areas)
+        if national_median_tpc is None:
+            return None, "no trips_per_capita values for IRIS with population > 0"
     deficits = aom_service_deficit(national_areas, national_median_tpc)
     idfm_ids = {str(r["aom_id"]) for r in aom_df.to_dict("records") if _is_idfm(r)}
     deficits = deficits[~deficits["aom_id"].astype(str).isin(idfm_ids)]

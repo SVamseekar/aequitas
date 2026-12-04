@@ -15,7 +15,16 @@ from typing import Annotated, Any, Literal
 from urllib.parse import urlsplit
 
 import yaml
-from pydantic import BaseModel, ConfigDict, Field, TypeAdapter, field_validator, model_validator
+from pydantic import (
+    BaseModel,
+    ConfigDict,
+    Field,
+    SerializerFunctionWrapHandler,
+    TypeAdapter,
+    field_validator,
+    model_serializer,
+    model_validator,
+)
 
 Country = Literal["england", "ireland", "netherlands", "france"]
 Scenario = Literal["ps1", "ps2", "ps3", "ps4"]
@@ -50,6 +59,19 @@ class Parameter(Evidence):
     value: Any
     unit: str = Field(min_length=1)
     price_base: str | int
+    # A cited source that could not be stored under data/raw sets local_file
+    # to null and explains why in download_status. Both stay out of the dump
+    # unless the YAML entry sets them.
+    local_file: str | None = None
+    download_status: str | None = None
+
+    @model_serializer(mode="wrap")
+    def _storage_only_when_set(self, handler: SerializerFunctionWrapHandler) -> dict:
+        data = handler(self)
+        for key in ("local_file", "download_status"):
+            if key not in self.model_fields_set:
+                data.pop(key, None)
+        return data
 
 
 @lru_cache(maxsize=4)
