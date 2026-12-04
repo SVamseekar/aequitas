@@ -12,6 +12,7 @@ import sys
 import tarfile
 import time
 import traceback
+from collections.abc import Iterator
 from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -19,7 +20,8 @@ from tempfile import TemporaryDirectory
 WORKING = Path("/kaggle/working")
 INPUT = Path("/kaggle/input")
 MANIFEST = "MANIFEST.sha256"
-REGIONS_OVERRIDE: list[str] | None = None  # set per kernel by push_regions.sh
+REGIONS_OVERRIDE: list[str] | None = None
+BUNDLE_MANIFEST_SHA256: str | None = None
 SHARED = "shared/"
 CODE = "aequitas-code.tar.gz.bin"
 REGIONS_FILE = "REGIONS.json"
@@ -34,8 +36,6 @@ OSMIUM = (
     "osmium==4.3.1 --hash=sha256:2ca8d9ab7595b17cc0eba608a5de66ee346ee1eacb32634688aa808f5b3bdbc7"
 )
 
-
-
 def java_max_memory(meminfo: str = "/proc/meminfo") -> str:
     """75% of the machine's RAM for R5, so it fits whatever Kaggle grants (16 or 30 GB)."""
     try:
@@ -46,60 +46,104 @@ def java_max_memory(meminfo: str = "/proc/meminfo") -> str:
         pass
     return "12G"
 
-def find_bundle(inputs: Path) -> Path:
-    manifests = [*inputs.glob(f"*/{MANIFEST}"), *inputs.glob(f"datasets/*/*/{MANIFEST}")]
-    bundles = {
-        path.parent.resolve(): path.parent
-        for path in manifests
-        if (path.parent / REGIONS_FILE).is_file()
-    }
-    if len(bundles) > 1:
-        # a GTFS-only bundle names its big inputs as shared/<file>; prefer it
-        own = [b for b in bundles.values() if SHARED in (b / MANIFEST).read_text()]
-        if len(own) == 1:
-            return own[0]
-    if len(bundles) != 1:
-        raise ValueError(f"Expected one France reach bundle under {inputs}, found {len(bundles)}")
-    return next(iter(bundles.values()))
+
+def sha256(path: Path) -> str:
+    with path.open("rb") as stream:
+        return hashlib.file_digest(stream, "sha256").hexdigest()
 
 
-def find_shared(filename: str, bundle: Path, inputs: Path = INPUT) -> Path:
-    """Locate a shared input in another attached dataset (not the GTFS bundle)."""
-    found = [
-        path for path in (*inputs.glob(f"*/{filename}"), *inputs.glob(f"datasets/*/*/{filename}"))
-        if path.parent.resolve() != bundle.resolve()
-    ]
-    if not found:
-        raise FileNotFoundError(f"Shared input {filename} not found under {inputs}")
-    return found[0]
-
-
-def verify_bundle(bundle: Path, inputs: Path = INPUT) -> tuple[Path, dict[Path, Path]]:
-    files = {}
-    for line in (bundle / MANIFEST).read_text().splitlines():
-        digest, name = line.split("  ", 1)
-        if name.startswith(SHARED):
-            filename = name.removeprefix(SHARED)
-            source = find_shared(filename, bundle, inputs)
-            with source.open("rb") as stream:
-                actual = hashlib.file_digest(stream, "sha256").hexdigest()
-            if actual != digest or filename in files:
-                raise ValueError(f"Checksum mismatch or duplicate shared file: {source}")
-            files[filename] = source
+def mounted_files(inputs: Path) -> Iterator[Path]:
+    # Kaggle can expose mounted directories through symlinks. Visit each tree once.
+    visited = set()
+    for directory, subdirs, filenames in os.walk(inputs, followlinks=True):
+        folder = Path(directory)
+        real = folder.resolve()
+        if real in visited:
+            subdirs.clear()
             continue
-        match = re.fullmatch(r"(?:part-([0-9]{2})/)?([A-Za-z0-9_-][A-Za-z0-9_.-]*)", name)
-        if not match:
-            raise ValueError(f"Invalid manifest path: {name!r}")
-        part, filename = match.groups()
-        directory = bundle.with_name(f"{bundle.name}-p{part}") if part else bundle
-        source = directory / filename
-        with source.open("rb") as stream:
-            actual = hashlib.file_digest(stream, "sha256").hexdigest()
-        if actual != digest or filename in files:
-            raise ValueError(f"Checksum mismatch or duplicate bundle file: {source}")
-        files[filename] = source
+        visited.add(real)
+        subdirs.sort()
+        yield from (folder / name for name in sorted(filenames))
+
+
+def find_bundle(inputs: Path, expected_digest: str | None = None) -> Path:
+    bundles = {}
+    for manifest in mounted_files(inputs):
+        if manifest.name != MANIFEST:
+            continue
+        if not (manifest.parent / REGIONS_FILE).is_file():
+            continue
+        if expected_digest is None or sha256(manifest) == expected_digest:
+            bundles.setdefault(manifest.parent.resolve(), manifest.parent)
+    candidates = list(bundles.values())
+    if expected_digest is None and len(candidates) > 1:
+        shared = [b for b in candidates if SHARED in (b / MANIFEST).read_text()]
+        if len(shared) == 1:
+            return shared[0]
+    if len(candidates) != 1:
+        raise ValueError(
+            f"Expected one France reach bundle under {inputs} for manifest "
+            f"{expected_digest or '(legacy)'}, found {len(candidates)}"
+        )
+    return candidates[0]
+
+
+def manifest_entries(path: Path) -> dict[str, tuple[str, str]]:
+    entries = {}
+    for line in path.read_text().splitlines():
+        match = re.fullmatch(
+            r"([0-9a-f]{64})  ((?:shared/|part-[0-9]{2}/)?([A-Za-z0-9_-][A-Za-z0-9_.-]*))",
+            line,
+        )
+        if match is None:
+            raise ValueError(f"Invalid manifest entry: {line!r}")
+        digest, name, filename = match.groups()
+        if filename in entries:
+            raise ValueError(f"Duplicate manifest filename: {filename}")
+        entries[filename] = (name, digest)
+    for required in (CODE, REGIONS_FILE):
+        if required not in entries:
+            raise ValueError(f"Missing manifest entry: {required}")
+    return entries
+
+
+def verify_bundle(bundle: Path, inputs: Path | None = None) -> tuple[Path, Path, dict[Path, Path]]:
+    inputs = inputs if inputs is not None else bundle.parent
+    entries = manifest_entries(bundle / MANIFEST)
+    candidates: dict[str, list[Path]] = {name: [] for name in entries}
+    for source in mounted_files(inputs):
+        if source.name in entries and source.is_file():
+            candidates[source.name].append(source)
+
+    files = {}
+    errors = []
+    for filename, (name, digest) in entries.items():
+        # Prefer the manifest's dataset for local entries, including the fresh parquets.
+        matches = candidates[filename]
+        if not matches:
+            errors.append(f"Missing file: {name} (expected SHA-256 {digest})")
+            continue
+        mismatches = []
+        for source in sorted(matches, key=lambda path: path.parent != bundle):
+            try:
+                actual = sha256(source)
+            except OSError as exc:
+                mismatches.append(f"{source}: {exc}")
+                continue
+            if actual == digest:
+                files[filename] = source
+                break
+            mismatches.append(f"{source}: {actual}")
+        else:
+            errors.append(
+                f"Checksum mismatch: {name} (expected SHA-256 {digest}; "
+                f"candidates: {', '.join(mismatches)})"
+            )
+    if errors:
+        raise ValueError("France reach bundle verification failed:\n" + "\n".join(errors))
+
     code = files.pop(CODE)
-    files.pop(REGIONS_FILE)
+    region_file = files.pop(REGIONS_FILE)
     links = {}
     for name, source in files.items():
         if name.endswith(".zip.bin"):
@@ -113,7 +157,7 @@ def verify_bundle(bundle: Path, inputs: Path = INPUT) -> tuple[Path, dict[Path, 
         else:
             raise ValueError(f"Unexpected bundle input: {name}")
         links[relative] = source
-    return code, links
+    return code, region_file, links
 
 
 def install_runtime(work: Path, code: Path, env: dict[str, str]) -> tuple[Path, Path]:
@@ -207,7 +251,8 @@ def restore_checkpoints(inputs: Path, out: Path, regions: list[str]) -> None:
                 with TemporaryDirectory(dir=target_dir) as temp:
                     staged = Path(temp) / key
                     staged.mkdir()
-                    for name in ("origins.sqlite3", "origins.sqlite3-journal", "gtfs_excluded.json"):
+                    filenames = ("origins.sqlite3", "origins.sqlite3-journal", "gtfs_excluded.json")
+                    for name in filenames:
                         source = checkpoint.with_name(name)
                         if source.is_file():
                             shutil.copyfile(source, staged / name)
@@ -306,8 +351,9 @@ def main() -> int:
     out.mkdir(parents=True, exist_ok=True)
     regions = []
     try:
-        bundle = find_bundle(INPUT)
-        regions = json.loads((bundle / REGIONS_FILE).read_text())
+        bundle = find_bundle(INPUT, BUNDLE_MANIFEST_SHA256)
+        code, region_file, inputs = verify_bundle(bundle, INPUT)
+        regions = json.loads(region_file.read_text())
         if REGIONS_OVERRIDE:
             missing = set(REGIONS_OVERRIDE) - set(regions)
             if missing:
@@ -325,7 +371,6 @@ def main() -> int:
             raise ValueError("REGIONS.json must be a nonempty list of unique region slugs")
         for region in regions:
             status(out, region, "pending", None)
-        code, inputs = verify_bundle(bundle, INPUT)
         restore_checkpoints(INPUT, out, regions)
         with TemporaryDirectory(prefix=".reach-", dir=WORKING) as temp:
             work = Path(temp)

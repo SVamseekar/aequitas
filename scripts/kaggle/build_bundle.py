@@ -20,6 +20,11 @@ CODE = "aequitas-code.tar.gz.bin"
 REGIONS_FILE = "REGIONS.json"
 MANIFEST = "MANIFEST.sha256"
 MAX_DATASET_FILES = 50
+RERUN_COMMIT = "6c5c98651dd81e5b8b4c6986a8ef3fbb8ee24b64"
+
+
+def large_input(name: str) -> bool:
+    return name == "france-latest.osm.pbf" or name.endswith(".zip.bin")
 
 
 def select_inputs(data: Path, regions: list[str]) -> dict[str, Path]:
@@ -71,10 +76,12 @@ def shard_paths(names: Iterable[str]) -> list[Path]:
     return result
 
 
-def archive_code(repo: Path, destination: BinaryIO | None) -> tuple[int, str]:
+def archive_code(
+    repo: Path, destination: BinaryIO | None, revision: str = "HEAD",
+) -> tuple[int, str]:
     # Restrict the archive to project code and packaging files. HEAD also tracks data.
     command = [
-        "git", "archive", "--format=tar.gz", "HEAD", "--",
+        "git", "archive", "--format=tar.gz", revision, "--",
         "src", "pyproject.toml", "uv.lock", "LICENSE",
     ]
     digest = hashlib.sha256()
@@ -92,45 +99,79 @@ def archive_code(repo: Path, destination: BinaryIO | None) -> tuple[int, str]:
 
 
 def build_bundle(repo: Path, data: Path, regions: list[str], out: Path, dry_run: bool,
-                 shared: bool = False) -> None:
+                 shared: bool = False, *, rerun: bool = False, manifest_only: bool = False,
+                 include_missing: Path | None = None) -> None:
+    if include_missing is not None and not rerun:
+        raise ValueError("--include-missing requires --rerun")
+    if rerun:
+        head = subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=repo, text=True).strip()
+        if head != RERUN_COMMIT:
+            raise ValueError(f"France rerun requires HEAD at {RERUN_COMMIT}; found {head}")
+    revision = RERUN_COMMIT if rerun else "HEAD"
     inputs = select_inputs(data, regions)
+    if rerun and reach.ORIGINS_FILE not in inputs:
+        raise FileNotFoundError(f"France rerun requires current {reach.ORIGINS_FILE}")
     shared_inputs = {}
     if shared:  # big common inputs already on Kaggle: list them by hash only
         shared_inputs = {n: p for n, p in inputs.items() if not n.endswith(".zip.bin")}
         inputs = {n: p for n, p in inputs.items() if n.endswith(".zip.bin")}
+    if rerun:
+        shared_inputs = {n: p for n, p in inputs.items() if large_input(n)}
+        inputs = {n: p for n, p in inputs.items() if not large_input(n)}
+    report = None
+    missing = set()
+    if include_missing is not None:
+        report = json.loads(include_missing.read_text())
+        missing = set(report["missing"])
+        if missing - shared_inputs.keys():
+            raise ValueError("Audit lists missing files outside the rerun's shared inputs")
+        for name in sorted(missing):
+            inputs[name] = shared_inputs.pop(name)
     files = list(zip(shard_paths(inputs), inputs.values(), strict=True))
     region_bytes = (json.dumps(regions, indent=2) + "\n").encode()
+    if not dry_run and (out.exists() or out.is_symlink()):
+        raise FileExistsError(f"Choose a new staging directory: {out}")
+
+    def manifest(code_hash: str) -> str:
+        hashes = {CODE: code_hash, REGIONS_FILE: hashlib.sha256(region_bytes).hexdigest()}
+        sources = [(f"shared/{name}", source) for name, source in shared_inputs.items()]
+        sources += [(name.as_posix(), source) for name, source in files]
+        for name, source in sources:
+            with source.open("rb") as stream:
+                hashes[name] = hashlib.file_digest(stream, "sha256").hexdigest()
+        if report is not None:
+            audited = {
+                f"shared/{Path(name).name}" if Path(name).name in missing else name: digest
+                for name, digest in hashes.items()
+            }
+            original = "".join(f"{digest}  {name}\n" for name, digest in sorted(audited.items()))
+            if hashlib.sha256(original.encode()).hexdigest() != report["manifest_sha256"]:
+                raise ValueError("Audit does not match the rerun inputs. Generate a fresh audit.")
+        return "".join(f"{digest}  {name}\n" for name, digest in sorted(hashes.items()))
+
     if dry_run:
-        code_size, _ = archive_code(repo, None)
+        code_size, code_hash = archive_code(repo, None, revision)
+        manifest_text = manifest(code_hash)
     else:
-        if out.exists() or out.is_symlink():
-            raise FileExistsError(f"Choose a new staging directory: {out}")
         out.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(prefix=".kaggle-bundle-", dir=out.parent) as temp:
             stage = Path(temp) / "stage"
             stage.mkdir()
             with (stage / CODE).open("wb") as archive:
-                code_size, code_hash = archive_code(repo, archive)
+                code_size, code_hash = archive_code(repo, archive, revision)
             (stage / REGIONS_FILE).write_bytes(region_bytes)
-            hashes = {CODE: code_hash, REGIONS_FILE: hashlib.sha256(region_bytes).hexdigest()}
-            for name, source in shared_inputs.items():
-                with source.open("rb") as stream:
-                    hashes["shared/" + name] = hashlib.file_digest(stream, "sha256").hexdigest()
             for name, source in files:
                 target = stage / name
                 target.parent.mkdir(parents=True, exist_ok=True)
                 target.symlink_to(source.resolve(strict=True))
-                with target.open("rb") as stream:
-                    hashes[name.as_posix()] = hashlib.file_digest(stream, "sha256").hexdigest()
-            (stage / MANIFEST).write_text(
-                "".join(f"{digest}  {name}\n" for name, digest in sorted(hashes.items()))
-            )
+            manifest_text = manifest(code_hash)
+            (stage / MANIFEST).write_text(manifest_text)
             stage.rename(out)
 
-    manifest_size = sum(67 + len(name) for name in (
-        CODE, REGIONS_FILE, *(path.as_posix() for path, _ in files),
-    ))
-    total = code_size + len(region_bytes) + manifest_size
+    if manifest_only:
+        print(manifest_text, end="")
+        return
+    total = code_size + len(region_bytes) + len(manifest_text.encode())
     print(f"{CODE} ({code_size:,} bytes, git archive HEAD)")
     print(f"{REGIONS_FILE} ({', '.join(regions)})")
     for name, source in files:
@@ -148,14 +189,22 @@ def main() -> None:
     )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true")
-    parser.add_argument("--shared", action="store_true",
-                        help="stage GTFS only; PBF/schedule/parquets come from an attached dataset")
+    parser.add_argument("--manifest-only", action="store_true", help="print the SHA-256 manifest")
+    mode = parser.add_mutually_exclusive_group()
+    mode.add_argument("--shared", action="store_true",
+                      help="stage GTFS only; PBF/schedule/parquets come from an attached dataset")
+    mode.add_argument("--rerun", action="store_true",
+                      help="stage current processed inputs and code; reuse GTFS and PBF")
+    parser.add_argument("--include-missing", type=Path, metavar="AUDIT",
+                        help="stage shared files reported missing in this rerun audit")
     args = parser.parse_args()
     regions = list(dict.fromkeys(args.regions))
     if "all" in regions:
         regions = list(reach.REGION_NAME_BY_SLUG)
     try:
-        build_bundle(ROOT, data_dir(), regions, args.out.expanduser(), args.dry_run, args.shared)
+        build_bundle(ROOT, data_dir(), regions, args.out.expanduser(), args.dry_run, args.shared,
+                     rerun=args.rerun, manifest_only=args.manifest_only,
+                     include_missing=args.include_missing)
     except (OSError, ValueError, subprocess.CalledProcessError) as exc:
         parser.exit(1, f"{exc}\n")
 

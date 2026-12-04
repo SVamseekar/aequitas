@@ -1,16 +1,19 @@
 #!/usr/bin/env bash
 set -euo pipefail
 
-if [[ $# != 4 || ! $1 =~ ^(create|version|kernel)$ ]]; then
-  echo "Usage: $0 {create|version|kernel} STAGE OWNER/DATASET OWNER/KERNEL" >&2
+if [[ $# -ne 3 && $# -ne 4 ]] ||
+   [[ $# -eq 3 && $1 != upload ]] ||
+   [[ $# -eq 4 && ! $1 =~ ^(create|version|kernel)$ ]]; then
+  echo "Usage: $0 upload STAGE OWNER/DATASET" >&2
+  echo "       $0 {create|version|kernel} STAGE OWNER/DATASET OWNER/KERNEL" >&2
   exit 2
 fi
 mode=$1
 stage=$(cd -- "$2" && pwd)
 dataset=$3
-kernel=$4
+kernel=${4:-}
 script_dir=$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)
-for ref in "$dataset" "$kernel"; do
+for ref in "$dataset" ${kernel:+"$kernel"}; do
   if [[ ! $ref =~ ^[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9-]{2,45}$ ]]; then
     echo "Expected OWNER/SLUG with a 3–46 character slug: $ref" >&2
     exit 2
@@ -18,7 +21,8 @@ for ref in "$dataset" "$kernel"; do
 done
 
 # Resolve staged paths and reject surprises before providing the folder to the CLI.
-parts=$(uv run --no-sync python - "$stage" <<'PY'
+parts=$(uv run --no-sync python - "$stage" "$mode" <<'PY'
+import hashlib
 import re
 import sys
 from pathlib import Path
@@ -35,8 +39,13 @@ for line in (stage / "MANIFEST.sha256").read_text().splitlines():
     relative = Path(name)
     if len(relative.parts) == 2:
         parts.add(relative.parts[0])
-    if not (stage / relative).is_file():
+    target = stage / relative
+    if not target.is_file():
         raise SystemExit(f"Missing staged file: {relative}")
+    if sys.argv[2] == "upload":
+        with target.open("rb") as stream:
+            if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
+                raise SystemExit(f"Staged file changed: {relative}")
     expected.add(relative)
 for folder in (stage, *(stage / part for part in parts)):
     for path in folder.iterdir():
@@ -83,7 +92,7 @@ for i in "${!datasets[@]}"; do
   folder=${folders[$i]}
   minimum=1
   case "$mode" in
-    create|version)
+    create|version|upload)
       uv run --no-sync python - "$folder" "$ref" <<'PY'
 import json
 import sys
@@ -98,8 +107,12 @@ metadata = {
 }
 (Path(folder) / "dataset-metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
 PY
-      if [[ $mode == create ]]; then
-        kaggle datasets create -p "$folder" --dir-mode skip --keep-tabular
+      if [[ $mode != version ]]; then
+        response=$(kaggle datasets create -p "$folder" --dir-mode skip --keep-tabular)
+        printf '%s\n' "$response"
+        if [[ $response == *"Dataset creation error:"* ]]; then
+          exit 1
+        fi
       else
         current=$(dataset_state "$ref" | uv run --no-sync python -c \
           'import json, sys; print(json.load(sys.stdin)["current_version_number"])')
@@ -110,6 +123,10 @@ PY
   esac
   wait_for_dataset "$ref" "$minimum"
 done
+
+if [[ $mode == upload ]]; then
+  exit 0
+fi
 
 temp=$(mktemp -d)
 trap 'rm -rf -- "$temp"' EXIT
