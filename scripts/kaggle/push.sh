@@ -3,9 +3,9 @@ set -euo pipefail
 
 if [[ $# -ne 3 && $# -ne 4 ]] ||
    [[ $# -eq 3 && $1 != upload ]] ||
-   [[ $# -eq 4 && ! $1 =~ ^(create|version|kernel)$ ]]; then
+   [[ $# -eq 4 && ! $1 =~ ^(create|version|kernel|warehouse)$ ]]; then
   echo "Usage: $0 upload STAGE OWNER/DATASET" >&2
-  echo "       $0 {create|version|kernel} STAGE OWNER/DATASET OWNER/KERNEL" >&2
+  echo "       $0 {create|version|kernel|warehouse} STAGE OWNER/DATASET OWNER/KERNEL" >&2
   exit 2
 fi
 mode=$1
@@ -19,6 +19,22 @@ for ref in "$dataset" ${kernel:+"$kernel"}; do
     exit 2
   fi
 done
+bundle_type=reach
+if [[ -f "$stage/WAREHOUSE.json" ]]; then
+  bundle_type=warehouse
+fi
+if [[ $mode == warehouse && $bundle_type != warehouse ]] ||
+   [[ $bundle_type == warehouse && ! $mode =~ ^(warehouse|upload)$ ]]; then
+  echo "Use warehouse or upload for a warehouse bundle, and the reach commands for reach bundles." >&2
+  exit 2
+fi
+
+if [[ $mode == warehouse ]]; then
+  temp=$(mktemp -d)
+  trap 'rm -rf -- "$temp"' EXIT
+  uv run --no-sync python -m scripts.kaggle.rerun prepare-warehouse \
+    "$stage" "$dataset" "$kernel" "$temp/kernel"
+fi
 
 # Resolve staged paths and reject surprises before providing the folder to the CLI.
 parts=$(uv run --no-sync python - "$stage" "$mode" <<'PY'
@@ -42,7 +58,7 @@ for line in (stage / "MANIFEST.sha256").read_text().splitlines():
     target = stage / relative
     if not target.is_file():
         raise SystemExit(f"Missing staged file: {relative}")
-    if sys.argv[2] == "upload":
+    if sys.argv[2] in {"upload", "warehouse"}:
         with target.open("rb") as stream:
             if hashlib.file_digest(stream, "sha256").hexdigest() != digest:
                 raise SystemExit(f"Staged file changed: {relative}")
@@ -92,17 +108,17 @@ for i in "${!datasets[@]}"; do
   folder=${folders[$i]}
   minimum=1
   case "$mode" in
-    create|version|upload)
-      uv run --no-sync python - "$folder" "$ref" <<'PY'
+    create|version|upload|warehouse)
+      uv run --no-sync python - "$folder" "$ref" "$bundle_type" <<'PY'
 import json
 import sys
 from pathlib import Path
 
-folder, ref = sys.argv[1:]
+folder, ref, bundle_type = sys.argv[1:]
 metadata = {
     "id": ref,
-    "title": ("France reach " + ref.split("/")[1])[:50],
-    "description": "Private Aequitas routing inputs. Source files retain their original terms.",
+    "title": (f"France {bundle_type} " + ref.split("/")[1])[:50],
+    "description": "Private Aequitas inputs. Source files retain their original terms.",
     "licenses": [{"name": "other"}],
 }
 (Path(folder) / "dataset-metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
@@ -125,6 +141,17 @@ PY
 done
 
 if [[ $mode == upload ]]; then
+  exit 0
+fi
+
+if [[ $mode == warehouse ]]; then
+  response=$(kaggle kernels push -p "$temp/kernel" --timeout 43200)
+  printf '%s\n' "$response"
+  if [[ $response != *"successfully pushed"* || $response == *"not valid dataset sources"* ]]; then
+    exit 1
+  fi
+  printf 'Poll: kaggle kernels status %s\nFetch: kaggle kernels output %s -p ./kaggle-results\n' \
+    "$kernel" "$kernel"
   exit 0
 fi
 

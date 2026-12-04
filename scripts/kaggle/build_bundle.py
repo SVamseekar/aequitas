@@ -1,4 +1,4 @@
-"""Stage the committed FR-3 code and its read-only inputs for Kaggle."""
+"""Stage committed code and read-only inputs for France reach or warehouse on Kaggle."""
 
 from __future__ import annotations
 
@@ -7,20 +7,40 @@ import hashlib
 import json
 import re
 import subprocess
+import sys
 from collections.abc import Iterable
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import BinaryIO
 
+import pandas as pd
+
 from aequitas.core.datastore import data_dir
 from aequitas.france import reach
+from aequitas.france.constants import FR_MODES
+from aequitas.france.demographics import ORIGINS_FILE
+from aequitas.france.environment_download import COG_DATASET
+from aequitas.france.process import select_feed_zips
 
 ROOT = Path(__file__).resolve().parents[2]
+if not __package__:
+    sys.path.insert(0, str(ROOT))
+
+from scripts.kaggle.kernel.run_reach import WAREHOUSE_FILE, sha256  # noqa: E402
+
 CODE = "aequitas-code.tar.gz.bin"
 REGIONS_FILE = "REGIONS.json"
 MANIFEST = "MANIFEST.sha256"
 MAX_DATASET_FILES = 50
 RERUN_COMMIT: str | None = None  # pin a commit; None = current HEAD
+WAREHOUSE_RAW = (
+    "fr1_iris_polygons_2154.parquet", "fr1_cog_2025.csv",
+    *(f"fr1_{theme}_2023_melodi.zip"
+      for theme in ("population", "employment", "activity", "housing")),
+    "fr1_filosofi_disposable_2021.zip", "fr1_fedi_2021.xlsx", "fr1_bpe_counts_2025.zip",
+    "fr1_density_2025.xlsx", "iris_centroids.parquet", "fr1_apl.xlsx", "fr1_crime_2025.parquet",
+)
+ROUTE_TABLES = ("route_geometries", "route_trip_frequency", "route_urban_rural")
 
 
 def large_input(name: str) -> bool:
@@ -96,6 +116,158 @@ def archive_code(
         if archive.wait():
             raise subprocess.CalledProcessError(archive.returncode, command)
     return size, digest.hexdigest()
+
+
+def warehouse_inputs(data: Path) -> dict[str, Path]:
+    """Select the inputs of the FR-6 processed rebuild, including its NAP fallback."""
+    raw, processed = data / "raw/france", data / "processed/france"
+    inputs: dict[str, Path] = {}
+
+    def add(path: Path, *, name: str | None = None) -> None:
+        filename = name or path.name
+        if path.suffix == ".zip":
+            filename += ".bin"
+        if not re.fullmatch(r"[A-Za-z0-9_-][A-Za-z0-9_.-]*", filename) or filename in inputs:
+            raise ValueError(f"Invalid or duplicate warehouse filename: {filename}")
+        if not path.is_file():
+            raise FileNotFoundError(f"Missing France warehouse input: {path}")
+        inputs[filename] = path
+
+    for name in WAREHOUSE_RAW:
+        add(raw / name)
+    movements = sorted(raw.glob("fr1_cog_movements_*.csv"))
+    if not movements:
+        raise FileNotFoundError(f"Missing INSEE commune movements under {raw}")
+    for path in movements:
+        add(path)
+    for aom in (raw / "cerema_aom_2026.bin", raw / "cerema_aom_2026/base-rt-2026.ods"):
+        if aom.is_file():
+            add(aom)
+            break
+    pm25 = None
+    for dataset in ("ademe", "pm25", COG_DATASET):
+        if dataset == COG_DATASET and (pm25 is None or pm25.get("resolution") != "commune"):
+            continue
+        pointer = raw / dataset / "latest.json"
+        if pointer.is_file():
+            receipt = json.loads(pointer.read_text())
+            filename = receipt["file"]
+            if Path(filename).name != filename:
+                raise ValueError(f"Invalid snapshot filename in {pointer}")
+            add(pointer, name=f"{dataset}-latest.json")
+            add(pointer.with_name(filename))
+            if dataset == "pm25":
+                pm25 = receipt
+
+    add(processed / ORIGINS_FILE)
+    for name in ("iris_2sfca.parquet", "reach_france.parquet", "bus_appraisals.yaml"):
+        if (processed / name).is_file():
+            add(processed / name)
+    regional_reach = sorted((processed / "reach").glob("*/reach_france.parquet"))
+    for path in regional_reach:
+        add(path, name=f"reach-{path.parent.name}.parquet")
+    legacy_reach = processed / "access_times.parquet"
+    if not regional_reach and "reach_france.parquet" not in inputs and legacy_reach.is_file():
+        add(legacy_reach)
+
+    coordinates = ["lat", "lon"]
+    origins = pd.read_parquet(
+        processed / ORIGINS_FILE, columns=["iris_code", "origin_rank", *coordinates],
+    ).set_index("iris_code")
+    rank_zero = origins.loc[origins.origin_rank.eq(0), coordinates].sort_index()
+    needs_gtfs = False
+    for mode in FR_MODES:
+        service = processed / f"iris_table_{mode}.parquet"
+        if service.is_file():
+            add(service)
+            frame = pd.read_parquet(service, columns=["iris_code", *coordinates])
+            cached = bool(frame.attrs.get("fr6_service_inputs")) and (
+                frame.set_index("iris_code")[coordinates].sort_index().equals(rank_zero)
+            )
+        else:
+            cached = False
+        routes = [processed / f"{name}_{mode}.parquet" for name in ROUTE_TABLES]
+        routes_cached = all(path.is_file() for path in routes)
+        if routes_cached:
+            for path in routes:
+                add(path)
+        needs_gtfs |= not (cached and routes_cached)
+    if needs_gtfs:
+        gtfs = raw / "nap_gtfs"
+        feeds = select_feed_zips(gtfs)
+        if not feeds:
+            raise FileNotFoundError(
+                f"France service/network fallback has no active feeds under {gtfs}"
+            )
+        if (raw / "nap_gtfs_manifest.json").is_file():
+            add(raw / "nap_gtfs_manifest.json")
+        for feed in feeds:
+            add(feed)
+    return inputs
+
+
+def build_warehouse_bundle(
+    repo: Path, data: Path, out: Path, *, dry_run: bool = False, manifest_only: bool = False,
+    reuse: bool = False, datasets: list[str] | None = None,
+) -> None:
+    revision = subprocess.check_output(
+        ["git", "rev-parse", "HEAD"], cwd=repo, text=True,
+    ).strip()
+    inputs = warehouse_inputs(data)
+    hashes = {name: sha256(path) for name, path in inputs.items()}
+    sizes = {name: path.stat().st_size for name, path in inputs.items()}
+    shared: dict[str, str] = {}
+    if reuse or datasets:
+        from scripts.kaggle.rerun import warehouse_reuse, warehouse_sources
+
+        shared = warehouse_reuse(hashes, warehouse_sources(reuse, datasets or []))
+    local = sorted(inputs.keys() - shared.keys())
+    files = dict(zip(local, shard_paths(local), strict=True))
+    spec = {
+        "revision": revision,
+        "inputs": {name: {"path": str(path.relative_to(data)), "bytes": sizes[name]}
+                   for name, path in sorted(inputs.items())},
+        "datasets": sorted(set(shared.values())),
+    }
+    spec_bytes = (json.dumps(spec, indent=2) + "\n").encode()
+
+    def manifest(code_hash: str) -> str:
+        entries = {CODE: code_hash, WAREHOUSE_FILE: hashlib.sha256(spec_bytes).hexdigest()}
+        entries.update({f"shared/{name}": hashes[name] for name in shared})
+        entries.update({path.as_posix(): hashes[name] for name, path in files.items()})
+        return "".join(f"{digest}  {name}\n" for name, digest in sorted(entries.items()))
+
+    if dry_run:
+        code_size, code_hash = archive_code(repo, None, revision)
+        manifest_text = manifest(code_hash)
+    else:
+        if out.exists() or out.is_symlink():
+            raise FileExistsError(f"Choose a new staging directory: {out}")
+        out.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(prefix=".kaggle-warehouse-", dir=out.parent) as temp:
+            stage = Path(temp) / "stage"
+            stage.mkdir()
+            with (stage / CODE).open("wb") as archive:
+                code_size, code_hash = archive_code(repo, archive, revision)
+            (stage / WAREHOUSE_FILE).write_bytes(spec_bytes)
+            for name, relative in files.items():
+                target = stage / relative
+                target.parent.mkdir(parents=True, exist_ok=True)
+                target.symlink_to(inputs[name].resolve(strict=True))
+            manifest_text = manifest(code_hash)
+            (stage / MANIFEST).write_text(manifest_text)
+            stage.rename(out)
+
+    if manifest_only:
+        print(manifest_text, end="")
+        return
+    for name, source in sorted(inputs.items()):
+        destination = f"shared/{name} ({shared[name]})" if name in shared else files[name]
+        print(f"{destination} -> {source} ({sizes[name]:,} bytes)")
+    total = code_size + len(spec_bytes) + len(manifest_text.encode()) + sum(sizes[n] for n in local)
+    print(f"{CODE} ({code_size:,} bytes, git archive {revision})")
+    print(f"Reused: {len(shared)} files ({sum(sizes[n] for n in shared):,} bytes)")
+    print(f"Total upload payload: {total / 1e9:.6f} GB ({total:,} bytes)")
 
 
 def build_bundle(repo: Path, data: Path, regions: list[str], out: Path, dry_run: bool,
@@ -185,7 +357,7 @@ def build_bundle(repo: Path, data: Path, regions: list[str], out: Path, dry_run:
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--regions", nargs="+", choices=[*reach.REGION_NAME_BY_SLUG, "all"], required=True,
+        "--regions", nargs="+", choices=[*reach.REGION_NAME_BY_SLUG, "all"],
     )
     parser.add_argument("--out", type=Path, required=True)
     parser.add_argument("--dry-run", action="store_true")
@@ -195,17 +367,34 @@ def main() -> None:
                       help="stage GTFS only; PBF/schedule/parquets come from an attached dataset")
     mode.add_argument("--rerun", action="store_true",
                       help="stage current processed inputs and code; reuse GTFS and PBF")
+    mode.add_argument("--warehouse", action="store_true", help="stage a France warehouse rebuild")
+    parser.add_argument("--reuse", action="store_true", help="check existing KAGGLE_OWNER datasets")
+    parser.add_argument(
+        "--dataset", action="append", default=[], help="additional SHA reuse candidate",
+    )
     parser.add_argument("--include-missing", type=Path, metavar="AUDIT",
                         help="stage shared files reported missing in this rerun audit")
     args = parser.parse_args()
-    regions = list(dict.fromkeys(args.regions))
+    if args.warehouse:
+        if args.regions or args.include_missing:
+            parser.error("--warehouse builds all France without --regions or --include-missing")
+    elif not args.regions or args.reuse or args.dataset:
+        parser.error("Reach mode needs --regions; --reuse and --dataset require --warehouse")
+    regions = list(dict.fromkeys(args.regions or []))
     if "all" in regions:
         regions = list(reach.REGION_NAME_BY_SLUG)
     try:
-        build_bundle(ROOT, data_dir(), regions, args.out.expanduser(), args.dry_run, args.shared,
-                     rerun=args.rerun, manifest_only=args.manifest_only,
-                     include_missing=args.include_missing)
-    except (OSError, ValueError, subprocess.CalledProcessError) as exc:
+        if args.warehouse:
+            build_warehouse_bundle(ROOT, data_dir(), args.out.expanduser(), dry_run=args.dry_run,
+                                   manifest_only=args.manifest_only, reuse=args.reuse,
+                                   datasets=args.dataset)
+        else:
+            build_bundle(
+                ROOT, data_dir(), regions, args.out.expanduser(), args.dry_run, args.shared,
+                rerun=args.rerun, manifest_only=args.manifest_only,
+                include_missing=args.include_missing,
+            )
+    except (OSError, ValueError, RuntimeError, subprocess.SubprocessError) as exc:
         parser.exit(1, f"{exc}\n")
 
 

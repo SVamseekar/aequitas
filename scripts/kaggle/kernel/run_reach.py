@@ -1,4 +1,4 @@
-"""Run the regions listed in the attached bundle's REGIONS.json on Kaggle CPU."""
+"""Run a France reach or warehouse bundle on Kaggle CPU."""
 
 from __future__ import annotations
 
@@ -25,6 +25,9 @@ BUNDLE_MANIFEST_SHA256: str | None = None
 SHARED = "shared/"
 CODE = "aequitas-code.tar.gz.bin"
 REGIONS_FILE = "REGIONS.json"
+WAREHOUSE_FILE = "WAREHOUSE.json"
+WAREHOUSE_MODE = False
+WAREHOUSE_WORKER: str | None = None
 CHECKPOINTS = "checkpoints"
 # Leave time for cleanup and output collection before Kaggle's 12-hour cutoff.
 RUN_SECONDS = 11 * 3600 + 45 * 60
@@ -35,6 +38,13 @@ JAVA_ASSETS = (
 OSMIUM = (
     "osmium==4.3.1 --hash=sha256:2ca8d9ab7595b17cc0eba608a5de66ee346ee1eacb32634688aa808f5b3bdbc7"
 )
+EXCEL_PINS = (
+    "openpyxl==3.1.5 --hash=sha256:"
+    "5282c12b107bffeef825f4617dc029afaf41d0ea60823bbb665ef3079dc79de2\n"
+    "et-xmlfile==2.0.0 --hash=sha256:"
+    "7a91720bc756843502c3b7504c77b8fe44217c85c537d85037f0f536151b2caa"
+)
+WAREHOUSE_NAME = "aequitas_france.duckdb"
 
 def java_max_memory(meminfo: str = "/proc/meminfo") -> str:
     """75% of the machine's RAM for R5, so it fits whatever Kaggle grants (16 or 30 GB)."""
@@ -66,12 +76,14 @@ def mounted_files(inputs: Path) -> Iterator[Path]:
         yield from (folder / name for name in sorted(filenames))
 
 
-def find_bundle(inputs: Path, expected_digest: str | None = None) -> Path:
+def find_bundle(
+    inputs: Path, expected_digest: str | None = None, *, spec: str = REGIONS_FILE,
+) -> Path:
     bundles = {}
     for manifest in mounted_files(inputs):
         if manifest.name != MANIFEST:
             continue
-        if not (manifest.parent / REGIONS_FILE).is_file():
+        if not (manifest.parent / spec).is_file():
             continue
         if expected_digest is None or sha256(manifest) == expected_digest:
             bundles.setdefault(manifest.parent.resolve(), manifest.parent)
@@ -82,13 +94,15 @@ def find_bundle(inputs: Path, expected_digest: str | None = None) -> Path:
             return shared[0]
     if len(candidates) != 1:
         raise ValueError(
-            f"Expected one France reach bundle under {inputs} for manifest "
+            f"Expected one France bundle with {spec} under {inputs} for manifest "
             f"{expected_digest or '(legacy)'}, found {len(candidates)}"
         )
     return candidates[0]
 
 
-def manifest_entries(path: Path) -> dict[str, tuple[str, str]]:
+def manifest_entries(
+    path: Path, *, spec: str | None = REGIONS_FILE,
+) -> dict[str, tuple[str, str]]:
     entries = {}
     for line in path.read_text().splitlines():
         match = re.fullmatch(
@@ -101,15 +115,15 @@ def manifest_entries(path: Path) -> dict[str, tuple[str, str]]:
         if filename in entries:
             raise ValueError(f"Duplicate manifest filename: {filename}")
         entries[filename] = (name, digest)
-    for required in (CODE, REGIONS_FILE):
-        if required not in entries:
-            raise ValueError(f"Missing manifest entry: {required}")
+    if spec is not None:
+        for required in (CODE, spec):
+            if required not in entries:
+                raise ValueError(f"Missing manifest entry: {required}")
     return entries
 
 
-def verify_bundle(bundle: Path, inputs: Path | None = None) -> tuple[Path, Path, dict[Path, Path]]:
-    inputs = inputs if inputs is not None else bundle.parent
-    entries = manifest_entries(bundle / MANIFEST)
+def resolve_mounts(bundle: Path, inputs: Path, spec: str) -> dict[str, Path]:
+    entries = manifest_entries(bundle / MANIFEST, spec=spec)
     candidates: dict[str, list[Path]] = {name: [] for name in entries}
     for source in mounted_files(inputs):
         if source.name in entries and source.is_file():
@@ -140,8 +154,12 @@ def verify_bundle(bundle: Path, inputs: Path | None = None) -> tuple[Path, Path,
                 f"candidates: {', '.join(mismatches)})"
             )
     if errors:
-        raise ValueError("France reach bundle verification failed:\n" + "\n".join(errors))
+        raise ValueError("France bundle verification failed:\n" + "\n".join(errors))
+    return files
 
+
+def verify_bundle(bundle: Path, inputs: Path | None = None) -> tuple[Path, Path, dict[Path, Path]]:
+    files = resolve_mounts(bundle, inputs if inputs is not None else bundle.parent, REGIONS_FILE)
     code = files.pop(CODE)
     region_file = files.pop(REGIONS_FILE)
     links = {}
@@ -160,14 +178,11 @@ def verify_bundle(bundle: Path, inputs: Path | None = None) -> tuple[Path, Path,
     return code, region_file, links
 
 
-def install_runtime(work: Path, code: Path, env: dict[str, str]) -> tuple[Path, Path]:
-    setup_tmp = work / "tmp"
-    setup_tmp.mkdir()
-    env.update(TMPDIR=str(setup_tmp), UV_PYTHON_INSTALL_DIR=str(work / "python"), UV_NO_CACHE="1")
+def install_java(work: Path, env: dict[str, str]) -> None:
     command = ["curl", "--fail", "--silent", "--show-error", "--location", "--retry", "3"]
     assets = subprocess.check_output([*command, JAVA_ASSETS], env=env)
     package = json.loads(assets)[0]["binary"]["package"]
-    archive = setup_tmp / "java.tar.gz"
+    archive = work / "tmp/java.tar.gz"
     subprocess.run([*command, "-o", str(archive), package["link"]], env=env, check=True)
     with archive.open("rb") as stream:
         if hashlib.file_digest(stream, "sha256").hexdigest() != package["checksum"]:
@@ -179,6 +194,15 @@ def install_runtime(work: Path, code: Path, env: dict[str, str]) -> tuple[Path, 
     java_home, = (path.parent for path in java.glob("*/release"))
     env.update(JAVA_HOME=str(java_home), PATH=f"{java_home / 'bin'}:{env['PATH']}")
 
+
+def install_runtime(
+    work: Path, code: Path, env: dict[str, str], *, warehouse: bool = False,
+) -> tuple[Path, Path]:
+    setup_tmp = work / "tmp"
+    setup_tmp.mkdir()
+    env.update(TMPDIR=str(setup_tmp), UV_PYTHON_INSTALL_DIR=str(work / "python"), UV_NO_CACHE="1")
+    if not warehouse:
+        install_java(work, env)
     uv = shutil.which("uv", path=env["PATH"])
     if uv is None:
         bootstrap = work / "uv"
@@ -197,13 +221,13 @@ def install_runtime(work: Path, code: Path, env: dict[str, str]) -> tuple[Path, 
     python = venv / "bin/python"
     # The unrelated sentence-transformers branch pulls in Torch and CUDA wheels on Linux.
     requirements = subprocess.check_output(
-        [uv, "export", "--frozen", "--no-dev", "--extra", "reach", "--no-emit-project",
-         "--prune", "sentence-transformers"],
+        [uv, "export", "--frozen", "--no-dev", "--no-emit-project",
+         "--prune", "sentence-transformers", *([] if warehouse else ["--extra", "reach"])],
         cwd=project, env=env, text=True,
     )
     pins = work / "requirements.txt"
-    # Pyosmium is required for cold FR-3 cuts and is absent from the project lock.
-    pins.write_text(requirements.rstrip() + "\n" + OSMIUM + "\n")
+    # Excel readers for the FR-1 sources and pyosmium for FR-3 are outside the lock.
+    pins.write_text(requirements.rstrip() + "\n" + (EXCEL_PINS if warehouse else OSMIUM) + "\n")
     subprocess.run(
         [uv, "pip", "sync", "--python", str(python), "--require-hashes", "--only-binary", ":all:",
          str(pins)],
@@ -345,12 +369,63 @@ def run_regions(
     return result_code
 
 
+def verify_warehouse(bundle: Path, inputs: Path) -> tuple[Path, str, dict[Path, Path]]:
+    files = resolve_mounts(bundle, inputs, WAREHOUSE_FILE)
+    code = files.pop(CODE)
+    spec = json.loads(files.pop(WAREHOUSE_FILE).read_text())
+    revision = spec["revision"]
+    if not re.fullmatch(r"[0-9a-f]{40}", revision):
+        raise ValueError("Expected a full Git commit in WAREHOUSE.json")
+    if files.keys() != spec["inputs"].keys():
+        raise ValueError("WAREHOUSE.json inputs must match the manifest")
+    links = {}
+    for name, source in files.items():
+        relative = Path(spec["inputs"][name]["path"])
+        if (
+            relative.parts[:2] not in {("raw", "france"), ("processed", "france")}
+            or len(relative.parts) < 3 or ".." in relative.parts or relative in links
+        ):
+            raise ValueError(f"Invalid or duplicate warehouse input path: {relative}")
+        links[relative] = source
+    return code, revision, links
+
+
+def run_warehouse(out: Path, deadline: float) -> None:
+    if WAREHOUSE_WORKER is None:
+        raise ValueError("Prepare a warehouse kernel before running it")
+    bundle = find_bundle(INPUT, BUNDLE_MANIFEST_SHA256, spec=WAREHOUSE_FILE)
+    code, revision, links = verify_warehouse(bundle, INPUT)
+    with TemporaryDirectory(prefix=".warehouse-", dir=WORKING) as temp:
+        work = Path(temp)
+        data = work / "data"
+        for relative, source in links.items():
+            target = data / relative
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.symlink_to(source)
+        env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
+        project, python = install_runtime(work, code, env, warehouse=True)
+        env.update(AEQUITAS_DATA_DIR=str(data), PYTHONPATH=str(project / "src"))
+        command = [str(python), "-u", "-c", WAREHOUSE_WORKER, str(out), revision]
+        try:
+            subprocess.run(command, cwd=project, env=env, check=True,
+                           timeout=max(0, deadline - time.monotonic()))
+        finally:
+            for report in (data / "logs/timings").glob("france-*.json"):
+                report.replace(out / "timings.json")
+        for name in (WAREHOUSE_NAME, "iris_access_bands.parquet", "timings.json"):
+            if not (out / name).is_file():
+                raise FileNotFoundError(f"Warehouse build did not write {name}")
+
+
 def main() -> int:
     deadline = time.monotonic() + RUN_SECONDS
     out = WORKING / "out"
     out.mkdir(parents=True, exist_ok=True)
     regions = []
     try:
+        if WAREHOUSE_MODE:
+            run_warehouse(out, deadline)
+            return 0
         bundle = find_bundle(INPUT, BUNDLE_MANIFEST_SHA256)
         code, region_file, inputs = verify_bundle(bundle, INPUT)
         regions = json.loads(region_file.read_text())

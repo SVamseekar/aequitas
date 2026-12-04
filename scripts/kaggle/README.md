@@ -1,6 +1,52 @@
-# France reach on Kaggle CPU
+# France builds on Kaggle CPU
 
 Use a phone-verified, authenticated Kaggle CLI account and a CLI with `datasets status --format json`. Run these from the repo root.
+
+## France warehouse rebuild
+
+Set `KAGGLE_OWNER` to your Kaggle username. These commands prepare the stage and kernel locally.
+Use a fresh staging directory for each build.
+
+```sh
+export KAGGLE_OWNER=YOUR_KAGGLE_USERNAME
+stage=/private/tmp/aequitas-fr-warehouse-reuse
+dataset="$KAGGLE_OWNER/fr-warehouse-data-af7cb2a"
+kernel="$KAGGLE_OWNER/fr-warehouse-af7cb2a"
+uv run python -m scripts.kaggle.build_bundle --warehouse --reuse --out "$stage" > "$stage-inputs.txt"
+uv run python -m scripts.kaggle.rerun prepare-warehouse "$stage" "$dataset" "$kernel" "$stage-kernel"
+```
+
+The stage records one committed HEAD and symlinks the current input files. The input report
+lists every source path and byte count, including files reused by SHA-256. The reuse scan
+accepts hashes from Kaggle's listing or the uploaded dataset's own `MANIFEST.sha256`.
+Pass `--dataset OWNER/SLUG` for additional candidates. Files without an exact hash match
+stay in the upload stage. Omit `--reuse` to prepare without querying Kaggle.
+
+At `af7cb2a` the payload before reuse is **2,676,318,852 bytes** across 13 datasets, plus Kaggle
+metadata. The bus and all-mode cached service tables lack service provenance and have older
+coordinates, so HEAD reads 561 active NAP ZIPs when rebuilding service. The existing route
+tables satisfy both mode cache groups. The stage keeps processed medoid origins, 2SFCA,
+national and regional reach, and the raw FR-1, AOM, ADEME and PM₂.₅ inputs. The optional
+`processed/france/bus_appraisals.yaml` is included when present. The France parameter YAML
+comes from the code archive. OSM and the destination inventories are needed for a reach
+rebuild.
+
+When ready to upload and run, use the same variables.
+
+```sh
+bash scripts/kaggle/push.sh warehouse "$stage" "$dataset" "$kernel"
+kaggle kernels status "$kernel"
+kaggle kernels output "$kernel" -p ./kaggle-results
+```
+
+The push command uploads the stage as private datasets, waits for all shards to be ready,
+then submits one private CPU kernel. If the upload already finished, submit the prepared
+kernel with `kaggle kernels push -p "$stage-kernel" --timeout 43200`. The kernel verifies the
+manifest and mounted files, then invokes `run_france_pack(skip_download=True)`. Find
+`aequitas_france.duckdb`, `iris_access_bands.parquet`, and `timings.json` under `out/`.
+Timing records include the archived Git SHA, wall time, process CPU time and peak RSS.
+The section worker stages report parent-observed wall time and parent-process CPU and RSS.
+Stage totals can overlap because the pack and warehouse entries include their child stages.
 
 ## Thirteen-region rerun at `6c5c986`
 

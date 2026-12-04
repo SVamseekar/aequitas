@@ -1,4 +1,4 @@
-"""Audit existing Kaggle inputs and queue one France reach kernel per region."""
+"""Audit existing Kaggle inputs and prepare warehouse or submit regional reach kernels."""
 
 from __future__ import annotations
 
@@ -15,10 +15,17 @@ import time
 from collections import deque
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from zipfile import BadZipFile, ZipFile
 
 from aequitas.france.constants import REGION_NAME_BY_SLUG
 from scripts.kaggle.build_bundle import ROOT, large_input
-from scripts.kaggle.kernel.run_reach import MANIFEST, REGIONS_FILE, manifest_entries, sha256
+from scripts.kaggle.kernel.run_reach import (
+    MANIFEST,
+    REGIONS_FILE,
+    WAREHOUSE_FILE,
+    manifest_entries,
+    sha256,
+)
 
 KERNEL = Path(__file__).with_name("kernel")
 LOG = ROOT / "docs/plan/live/kaggle-rerun.log"
@@ -39,6 +46,7 @@ DATASET_ABSENT = re.compile(
     r"|^\s*(?:not found|dataset\b[^\n]*\bnot found)\.?\s*$", re.I | re.M,
 )
 KERNEL_STATUS = re.compile(r'has status "(?:KernelWorkerStatus\.)?([a-z_]+)"', re.I)
+REF = re.compile(r"[a-z0-9][a-z0-9_-]*/[a-z0-9][a-z0-9-]{2,45}")
 
 
 class DatasetNotFound(RuntimeError):
@@ -92,6 +100,108 @@ def list_dataset(ref: str) -> dict[str, str | None]:
             files[row["name"]] = digest if re.fullmatch(r"[0-9a-f]{64}", digest) else None
         if not token:
             return files
+
+
+def warehouse_sources(defaults: bool, extra: list[str]) -> list[str]:
+    owner = os.environ.get("KAGGLE_OWNER") or os.environ.get("KAGGLE_USERNAME")
+    if defaults and not owner:
+        raise ValueError("Set KAGGLE_OWNER to look up the existing France datasets")
+    refs = []
+    if defaults:
+        refs = [f"{owner}/{ref.split('/', 1)[1]}" for ref in DEFAULT_DATASETS]
+        refs.extend(
+            f"{owner}/fr-rerun-input-6c5c986{part}" for part in ("", "-p02", "-p03", "-p04")
+        )
+    return list(dict.fromkeys([*refs, *extra]))
+
+
+def dataset_manifest(ref: str) -> dict[str, tuple[str, str]]:
+    """Fetch only the published checksum receipt, never the dataset payload."""
+    with TemporaryDirectory(prefix="kaggle-checksums-") as temp:
+        result = kaggle("datasets", "download", ref, "-f", MANIFEST, "-p", temp, "--quiet")
+        path = Path(temp) / MANIFEST
+        zipped = path.with_suffix(path.suffix + ".zip")
+        if result.returncode:
+            raise RuntimeError("checksum receipt download failed")
+        if not path.is_file() and zipped.is_file():
+            with ZipFile(zipped) as archive:
+                path.write_bytes(archive.read(MANIFEST))
+        return manifest_entries(path, spec=None)
+
+
+def warehouse_reuse(expected: dict[str, str], refs: list[str]) -> dict[str, str]:
+    """Use file SHA metadata or the publishing dataset's own manifest and listing."""
+    listings = {}
+    for ref in refs:
+        if not REF.fullmatch(ref):
+            raise ValueError(f"Expected a Kaggle OWNER/SLUG ref: {ref}")
+        try:
+            listings[ref] = list_dataset(ref)
+        except DatasetNotFound:
+            continue
+        except (OSError, RuntimeError, subprocess.SubprocessError) as exc:
+            print(f"Could not list {ref}: {exc}", file=sys.stderr)
+    for ref, listing in listings.items():
+        if MANIFEST not in listing:
+            continue
+        try:
+            receipt = dataset_manifest(ref)
+        except (OSError, RuntimeError, ValueError, KeyError, BadZipFile,
+                subprocess.SubprocessError) as exc:
+            print(f"Could not read the checksum receipt for {ref}: {exc}", file=sys.stderr)
+            continue
+        for filename, (name, digest) in receipt.items():
+            if filename not in expected or name.startswith("shared/"):
+                continue
+            part = re.match(r"part-([0-9]{2})/", name)
+            target = listings.get(f"{ref}-p{part[1]}", {}) if part else listing
+            if filename in target and target[filename] is None:
+                target[filename] = digest
+
+    shared = {}
+    for ref, listing in listings.items():
+        for name, digest in expected.items():
+            if listing.get(name) == digest:
+                shared.setdefault(name, ref)
+    return shared
+
+
+def prepare_warehouse(stage: Path, dataset: str, ref: str, out: Path) -> None:
+    manifest = stage / MANIFEST
+    entries = manifest_entries(manifest, spec=WAREHOUSE_FILE)
+    spec = stage / WAREHOUSE_FILE
+    if sha256(spec) != entries[WAREHOUSE_FILE][1]:
+        raise ValueError("WAREHOUSE.json no longer matches the manifest")
+    parts = sorted({
+        name.split("/", 1)[0].removeprefix("part-")
+        for name, _ in entries.values() if name.startswith("part-")
+    })
+    inputs = [dataset, *(f"{dataset}-p{part}" for part in parts)]
+    existing = json.loads(spec.read_text())["datasets"]
+    if set(inputs) & set(existing):
+        raise ValueError("The new dataset and its shards must be separate from reused datasets")
+    datasets = list(dict.fromkeys([*inputs, *existing]))
+    if any(not REF.fullmatch(value) for value in [ref, *datasets]):
+        raise ValueError("Expected Kaggle OWNER/SLUG refs (slugs are 3–46 characters)")
+    script = (KERNEL / "run_reach.py").read_text()
+    script, mode = re.subn(r"(?m)^WAREHOUSE_MODE = False$", "WAREHOUSE_MODE = True", script)
+    script, pin = re.subn(
+        r"(?m)^BUNDLE_MANIFEST_SHA256:.*$", f"BUNDLE_MANIFEST_SHA256 = {sha256(manifest)!r}", script,
+    )
+    worker_source = (KERNEL / "warehouse_worker.py").read_text()
+    script, worker = re.subn(
+        r"(?m)^WAREHOUSE_WORKER:.*$", lambda _: f"WAREHOUSE_WORKER = {worker_source!r}", script,
+    )
+    if (mode, pin, worker) != (1, 1, 1):
+        raise ValueError("Expected one warehouse mode, manifest pin and worker in the template")
+    metadata = json.loads((KERNEL / "kernel-metadata.json").read_text())
+    metadata.update(
+        id=ref, title=ref.split("/")[1].replace("-", " "), dataset_sources=datasets,
+        code_file="run_warehouse.py",
+    )
+    out.mkdir(parents=True)
+    (out / metadata["code_file"]).write_text(script)
+    (out / "kernel-metadata.json").write_text(json.dumps(metadata, indent=2) + "\n")
 
 
 def read_inventory(path: Path) -> dict[str, dict[str, None]]:
@@ -277,6 +387,11 @@ def main() -> int:
     start.add_argument("--kernel-prefix", required=True)
     start.add_argument("--watch", action="append", default=[], help="count an existing session")
     start.add_argument("--verify-on-kaggle", action="store_true", help="hash listed files on mount")
+    warehouse = commands.add_parser("prepare-warehouse", help="write a warehouse kernel locally")
+    warehouse.add_argument("stage", type=Path)
+    warehouse.add_argument("dataset", help="new dataset in OWNER/SLUG form")
+    warehouse.add_argument("kernel", help="kernel in OWNER/SLUG form")
+    warehouse.add_argument("out", type=Path, help="new local kernel directory")
     args = parser.parse_args()
     try:
         if args.command == "audit":
@@ -284,6 +399,9 @@ def main() -> int:
                            args.inventory)
             print(json.dumps(report, indent=2))
             return int(missing_coverage(report))
+        if args.command == "prepare-warehouse":
+            prepare_warehouse(args.stage, args.dataset, args.kernel, args.out)
+            return 0
         return submit(args)
     except (OSError, RuntimeError, ValueError, subprocess.TimeoutExpired) as exc:
         parser.exit(1, f"{exc}\n")
