@@ -14,7 +14,7 @@ its counts are the population-weighted mean over the routed ones.
 Run: ``uv run --with osmium python -m aequitas.france.reach --supply-only`` then
 ``... --region ile-de-france`` per region, then once without ``--region`` to
 assemble ``reach_france.parquet`` (all five destination types) and England's
-``france/access_times.parquet`` contract (jobs, gp, school) from checkpoints.
+``france/access_times.parquet`` contract (jobs, gp, school) from cached origin minutes.
 """
 
 from __future__ import annotations
@@ -25,10 +25,15 @@ import importlib
 import json
 import math
 import os
+import shutil
+import sqlite3
+import zlib
 from collections.abc import Callable
+from contextlib import closing
 from datetime import datetime, timedelta
 from glob import glob
 from importlib.metadata import version
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Protocol
@@ -46,8 +51,8 @@ from aequitas.analytics.reach import (
     CUTOFFS_MIN,
     JAVA_HINT,
     R5_UNREACHABLE,
+    _minutes_from_travel_time,
     clip_destinations,
-    counts_from_travel_times,
     reach_output_path,
 )
 from aequitas.analytics.reach import DEST_TYPES as ENGLAND_DEST_TYPES
@@ -87,7 +92,15 @@ MAX_OD_PAIRS = 2_000_000
 REGIONAL_BATCH_SIZE = 256
 OSM_WAY_KEYS = ("highway", "public_transport", "railway")
 ROUTER_VERSION = "fr3-r5-v3"
-GTFS_CLIP_VERSION = 4
+DEPARTURE_TIME = "T08:00"
+DEPARTURE_WINDOW_MINUTES = 10
+TRAVEL_PERCENTILE = 50
+TRANSPORT_MODES = ("TRANSIT", "WALK")
+WALK_SPEED_KPH = 3.6
+MAX_TRAVEL_MINUTES = 45
+CACHED_UNREACHABLE = 255
+SITE_COORDS = ["lon", "lat"]
+GTFS_CLIP_VERSION = 6  # Validate frequency instances and reserve source trip IDs.
 OSM_CUT_VERSION = 3
 MOTOR_ONLY_HIGHWAYS = frozenset({"motorway", "motorway_link"})
 CLOSED_ACCESS = frozenset({"private", "no"})
@@ -132,7 +145,7 @@ def _calendar_index(raw: Path) -> tuple[str, dict]:
     """Pin local catalog resources and use the shared national weekday selection."""
     import duckdb
 
-    catalog = json.loads((raw / "nap_gtfs_catalog.json").read_text())
+    catalog = json.loads((raw / "nap_gtfs_catalog.json").read_text(encoding="utf-8"))
     info = {str(i["resource_id"]): i for i in catalog}
     dates, records, seen = {}, {}, {}
     for path in sorted((raw / "nap_gtfs").glob("*.zip")):
@@ -352,7 +365,7 @@ def prepare_supply(raw: Path, processed: Path, origins: pd.DataFrame) -> dict:
         snapshot = {
             "weekday": day,
             "origins_sha256": sha256(processed / "iris_table.parquet"),
-            "origin_points_sha256": _origin_points_sha(processed),
+            "origin_geometry_sha256": _origin_geometry_sha(load_origin_points(processed, origins)),
             "feeds": records,
         }
         scores.attrs["snapshot"] = hashlib.sha256(
@@ -380,24 +393,25 @@ def load_origins(processed: Path) -> pd.DataFrame:
     return origins
 
 
-def _origin_points_sha(processed: Path) -> str | None:
-    path = processed / ORIGINS_FILE
-    return sha256(path) if path.is_file() else None
-
-
 def load_origin_points(processed: Path, origins: pd.DataFrame) -> pd.DataFrame:
     """One routing row per IRIS origin, keyed ``<iris_code>#<rank>`` in ``iris_code``.
 
     ``parent_iris`` holds the IRIS code and ``weight`` the piece's population share among
-    the chosen pieces. Rank 0 must equal the IRIS origin, so a stale list cannot route.
-    Without the processed list each IRIS routes from its single origin.
+    the chosen pieces. Rank 0 must equal the IRIS origin. Without the processed list,
+    each IRIS routes from its single origin. The result records the digest of the bytes read.
     """
     path = processed / ORIGINS_FILE
-    if not path.is_file():
+    try:
+        data = path.read_bytes()
+    except FileNotFoundError:
+        data = None
+    if data is None:
         logger.warning("No {}: routing one origin per IRIS", path)
         table = origins[["iris_code", "lat", "lon"]].assign(origin_rank=0, weight=1.0)
     else:
-        table = pd.read_parquet(path, columns=["iris_code", "origin_rank", "lat", "lon", "weight"])
+        table = pd.read_parquet(
+            BytesIO(data), columns=["iris_code", "origin_rank", "lat", "lon", "weight"]
+        )
         table = table.loc[table.iris_code.isin(origins.iris_code)]
         absent = int((~origins.iris_code.isin(table.iris_code)).sum())
         if absent:
@@ -420,10 +434,24 @@ def load_origin_points(processed: Path, origins: pd.DataFrame) -> pd.DataFrame:
             raise ValueError(f"{path.name} and iris_table origins disagree. Re-run --supply-only.")
     table = table.merge(origins[["iris_code", "region"]], on="iris_code", validate="many_to_one")
     table = table.sort_values(["iris_code", "origin_rank"]).reset_index(drop=True)
-    return table.assign(
+    starts = table.assign(
         parent_iris=table.iris_code,
         iris_code=table.iris_code + "#" + table.origin_rank.astype(int).astype(str),
     )
+    starts.attrs["origin_file_sha256"] = (
+        hashlib.sha256(data).hexdigest() if data is not None else None
+    )
+    return starts
+
+
+def _origin_geometry_sha(starts: pd.DataFrame) -> str:
+    """Hash the sorted IRIS/rank keys and coordinates independently of weights."""
+    digest = hashlib.sha256(json.dumps(starts.iris_code.tolist()).encode())
+    coords = starts[["lat", "lon"]].to_numpy(dtype="<f8", na_value=np.nan, copy=True)
+    coords[np.isnan(coords)] = np.nan
+    coords[coords == 0] = 0.0
+    digest.update(coords.tobytes())
+    return digest.hexdigest()
 
 
 def combine_origins(counts: pd.DataFrame, starts: pd.DataFrame) -> pd.DataFrame:
@@ -476,10 +504,102 @@ def _in_box(frame: pd.DataFrame, bounds: Bounds) -> pd.Series:
     return frame.lon.between(west, east) & frame.lat.between(south, north)
 
 
-def clip_gtfs(source: Path, bounds: Bounds, target: Path, day: str | None = None) -> bool:
-    """Preserve clocks, stop sequence, calendars and frequency windows in the buffered box."""
+def _read_frequency_windows(
+    rows: pd.DataFrame,
+) -> tuple[dict[str, list[calendar.FrequencyWindow]], dict[str, list[str]]]:
+    """Keep frequency templates identifiable even when all their rows are invalid."""
+    headways = rows.get("headway_secs", pd.Series("", index=rows.index, dtype=str))
+    headway = pd.to_numeric(headways, errors="coerce")
+    start = calendar._gtfs_seconds(rows.start_time)
+    end = calendar._gtfs_seconds(rows.end_time)
+    valid_headway = headway.gt(0) & headway.mod(1).eq(0)
+    valid_window = end.gt(start)
+    windows: dict[str, list[calendar.FrequencyWindow]] = {
+        trip_id: [] for trip_id in rows.trip_id.unique()
+    }
+    rejected: dict[str, list[str]] = {}
+    for i, trip_id in enumerate(rows.trip_id):
+        if not valid_headway.iat[i]:
+            reason = f"invalid headway_secs {headways.iat[i]!r}"
+        elif not valid_window.iat[i]:
+            reason = f"invalid frequency window ending at {rows.end_time.iat[i]}"
+        else:
+            windows[trip_id].append(
+                calendar.FrequencyWindow(int(start.iat[i]), int(end.iat[i]), int(headway.iat[i]))
+            )
+            continue
+        rejected.setdefault(trip_id, []).append(
+            f"Frequency trip {trip_id} at {rows.start_time.iat[i]}: {reason}"
+        )
+    return windows, rejected
+
+
+def _frequency_instances(
+    windows: dict[str, list[calendar.FrequencyWindow]],
+    trip_ids: set[str],
+    source_trip_ids: set[str],
+) -> dict[str, dict[int, str]]:
+    """Generate unique departures on the GTFS service clock for both exact_times values."""
+    reserved = source_trip_ids.copy()
+    instances = {}
+    for trip_id in sorted(trip_ids.intersection(windows)):
+        starts = {start for w in windows[trip_id] for start in range(w.start, w.end, w.headway)}
+        departures = {}
+        for start in sorted(starts):
+            base = f"{trip_id}__f{start}"
+            candidate = base
+            suffix = 1
+            while candidate in reserved:
+                candidate = f"{base}_{suffix}"
+                suffix += 1
+            departures[start] = candidate
+            reserved.add(candidate)
+        instances[trip_id] = departures
+    return instances
+
+
+def _gtfs_clock(seconds: int) -> str:
+    hours, remainder = divmod(seconds, 3600)
+    minutes, seconds = divmod(remainder, 60)
+    return f"{hours:02d}:{minutes:02d}:{seconds:02d}"
+
+
+def _expand_frequency_times(
+    template: pd.DataFrame, departures: dict[int, str], excluded: list[str]
+) -> pd.DataFrame:
+    clocks = ["arrival_time", "departure_time"]
+    seconds = template[clocks].apply(calendar._gtfs_seconds)
+    first_stop = pd.to_numeric(template.stop_sequence).argmin()
+    first_departure = seconds.departure_time.iat[first_stop]
+    if not np.isfinite(first_departure):
+        trip_id = template.trip_id.iat[0]
+        raise ValueError(f"Missing or invalid first departure for frequency trip {trip_id}")
+    earliest_clock = seconds.min().min()
+    for start, trip_id in list(departures.items()):
+        if earliest_clock + (start - first_departure) < 0:
+            excluded.append(f"Frequency trip {trip_id}: negative shifted stop time")
+            del departures[start]
+    shifts = np.array(list(departures)) - first_departure
+    expanded = template.iloc[np.tile(np.arange(len(template)), len(departures))].copy()
+    expanded["trip_id"] = np.repeat(list(departures.values()), len(template))
+    # Keep missing intermediate clocks for R5's stop-time interpolation.
+    for column in clocks:
+        shifted = np.add.outer(shifts, seconds[column].to_numpy()).ravel()
+        expanded[column] = [
+            _gtfs_clock(int(second)) if np.isfinite(second) else original
+            for original, second in zip(expanded[column], shifted, strict=True)
+        ]
+    return expanded
+
+
+def clip_gtfs(
+    source: Path, bounds: Bounds, target: Path, day: str | None = None, *,
+    excluded: list[str] | None = None,
+) -> bool:
+    """Clip the timetable to the buffered box and turn frequencies into scheduled trips."""
     from zipfile import ZIP_DEFLATED
 
+    excluded = excluded if excluded is not None else []
     with ZipFile(source) as feed, TemporaryDirectory(dir=target.parent) as temp:
         members = _schedule(feed)
 
@@ -498,12 +618,17 @@ def clip_gtfs(source: Path, bounds: Bounds, target: Path, day: str | None = None
             pd.to_numeric(routes.route_type, errors="coerce").isin(ALL_PT_ROUTE_TYPES)
         ]
         trips = read("trips.txt")
+        source_trip_ids = set(trips.trip_id)
         trips = trips.loc[trips.route_id.isin(routes.route_id)].drop(
             columns=["shape_id"], errors="ignore"
         )
+        windows, invalid = {}, {}
+        if "frequencies.txt" in members and feed.getinfo(members["frequencies.txt"]).file_size:
+            windows, invalid = _read_frequency_windows(read("frequencies.txt"))
         if day is not None:
             flags = calendar.load_trip_flags(
-                feed, trips, country="france", national_dates={"weekday": day}
+                feed, trips, country="france", national_dates={"weekday": day},
+                frequencies={trip_id: periods for trip_id, periods in windows.items() if periods},
             )
             if flags.attrs[calendar.REFERENCE_DATES][source.name]["weekday"] != day:
                 return False
@@ -524,27 +649,14 @@ def clip_gtfs(source: Path, bounds: Bounds, target: Path, day: str | None = None
         if trips.empty:
             return False
         trip_ids = set(trips.trip_id)
-        routes = routes.loc[routes.route_id.isin(trips.route_id)]
+        for trip_id in sorted(trip_ids.intersection(invalid)):
+            excluded.extend(invalid[trip_id])
+        instances = _frequency_instances(windows, trip_ids, source_trip_ids)
         staged = Path(temp) / source.name
         with ZipFile(staged, "w", compression=ZIP_DEFLATED, compresslevel=1) as output:
-            frames = {
-                "trips.txt": trips.drop_duplicates("trip_id"),
-                "routes.txt": routes.drop_duplicates("route_id"),
-                "agency.txt": read("agency.txt"),
-            }
-            for name in ("calendar.txt", "calendar_dates.txt", "frequencies.txt"):
-                if name in members:
-                    frame = read(name)
-                    key = "trip_id" if name == "frequencies.txt" else "service_id"
-                    frames[name] = frame.loc[frame[key].isin(trips[key])]
-            if "feed_info.txt" in members:
-                frames["feed_info.txt"] = read("feed_info.txt").assign(feed_id=source.stem)
-            # frequencies.txt start/end refer to the departure at the original first
-            # stop. Preserve the entire template for frequency trips crossing the box.
-            frequency_trips = (
-                set(frames["frequencies.txt"].trip_id) if "frequencies.txt" in frames else set()
-            )
             used = set()
+            templates = []
+            active_templates = {trip_id for trip_id, departures in instances.items() if departures}
             with (
                 feed.open(members["stop_times.txt"]) as times,
                 output.open("stop_times.txt", "w", force_zip64=True) as stream,
@@ -553,26 +665,69 @@ def clip_gtfs(source: Path, bounds: Bounds, target: Path, day: str | None = None
                 for chunk in pd.read_csv(
                     times, dtype=str, keep_default_na=False, chunksize=150_000
                 ):
-                    keep = chunk.trip_id.isin(trip_ids) & (
-                        chunk.stop_id.isin(stop_ids) | chunk.trip_id.isin(frequency_trips)
-                    )
+                    # Keep the full template, including its original first stop, across chunks.
+                    keep = chunk.trip_id.isin(trip_ids) & chunk.stop_id.isin(stop_ids)
+                    if active_templates:
+                        active = chunk.trip_id.isin(active_templates)
+                        if active.any():
+                            templates.append(chunk.loc[active])
+                    if instances:
+                        keep &= ~chunk.trip_id.isin(instances)
                     retained = chunk.loc[keep]
                     retained.to_csv(stream, header=header, index=False)
                     used.update(retained.stop_id.unique())
                     header = False
+                if templates:
+                    for trip_id, template in pd.concat(templates).groupby("trip_id", sort=False):
+                        expanded = _expand_frequency_times(template, instances[trip_id], excluded)
+                        expanded.to_csv(stream, header=False, index=False)
+                        used.update(expanded.stop_id.unique())
+            instance_ids = {
+                trip_id: list(departures.values())
+                for trip_id, departures in instances.items()
+                if departures
+            }
+            dropped_templates = instances.keys() - instance_ids.keys()
+            scheduled = trips.loc[~trips.trip_id.isin(dropped_templates)].copy()
+            if scheduled.empty:
+                return False
+            if instance_ids:
+                if "block_id" in scheduled:
+                    scheduled.loc[scheduled.trip_id.isin(instance_ids), "block_id"] = ""
+                replacements = scheduled.trip_id.map(instance_ids)
+                scheduled["trip_id"] = replacements.fillna(scheduled.trip_id)
+                scheduled = scheduled.explode("trip_id")
+            routes = routes.loc[routes.route_id.isin(scheduled.route_id)]
+            frames = {
+                "trips.txt": scheduled.drop_duplicates("trip_id"),
+                "routes.txt": routes.drop_duplicates("route_id"),
+                "agency.txt": read("agency.txt"),
+            }
+            for name in ("calendar.txt", "calendar_dates.txt"):
+                if name in members:
+                    frame = read(name)
+                    frames[name] = frame.loc[frame.service_id.isin(scheduled.service_id)]
+            if "feed_info.txt" in members:
+                frames["feed_info.txt"] = read("feed_info.txt").assign(feed_id=source.stem)
             if "parent_station" in stops:
                 used.update(stops.loc[stops.stop_id.isin(used), "parent_station"])
             frames["stops.txt"] = stops.loc[stops.stop_id.isin(used)]
             if "transfers.txt" in members:
                 transfers = read("transfers.txt")
+                scheduled_ids = set(scheduled.trip_id)
                 for prefix in ("from", "to"):
                     for field, allowed in (
                         ("stop_id", used),
                         ("route_id", set(routes.route_id)),
-                        ("trip_id", trip_ids),
+                        ("trip_id", scheduled_ids),
                     ):
                         col = f"{prefix}_{field}"
                         if col in transfers:
+                            if field == "trip_id" and instance_ids:
+                                replacements = transfers[col].map(instance_ids)
+                                transfers = transfers.assign(
+                                    **{col: replacements.fillna(transfers[col])}
+                                ).explode(col)
                             transfers = transfers.loc[
                                 transfers[col].eq("") | transfers[col].isin(allowed)
                             ]
@@ -604,7 +759,36 @@ def walkable_way(tags: Tags) -> bool:
     return not (motor_only or foot == "no" or tags.get("access") in CLOSED_ACCESS)
 
 
-def extract_osm(pbf: Path, jobs: dict[str, tuple[Bounds, Path]], scratch: Path) -> None:
+def regional_cut_path(
+    raw: Path,
+    cache: Path,
+    slug: str,
+    *,
+    cut_inputs: tuple[str, Bounds | None] | None = None,
+) -> Path:
+    """Get the walk network path, reusing the PBF digest and bounds when supplied."""
+    if cut_inputs is None:
+        origins = load_origins(cache.parent)
+        subset = origins.loc[origins.region.eq(slug)]
+        located = subset.loc[metropolitan(subset)]
+        bounds = routing_bounds(located) if not located.empty else None
+        cut_inputs = (sha256(raw / "france-latest.osm.pbf"), bounds)
+    pbf_digest, bounds = cut_inputs
+    cut_key = hashlib.sha256(
+        json.dumps([pbf_digest, bounds, OSM_WAY_KEYS, OSM_CUT_VERSION]).encode()
+    ).hexdigest()
+    # The walk network depends only on the PBF and the box, so counts reruns reuse it.
+    # r5py caches networks by file basename, so the name carries the content key.
+    return cache / "osm" / f"fr3-{slug}-{cut_key}.osm.pbf"
+
+
+def extract_osm(
+    pbf: Path,
+    jobs: dict[str, tuple[Bounds, Path]],
+    scratch: Path,
+    *,
+    expected_pbf_sha256: str | None = None,
+) -> None:
     """Cut every missing regional walk network in one pass over the national PBF.
 
     ``jobs`` maps a region to ``(bounds, target)``. Ways tagged highway,
@@ -622,7 +806,8 @@ def extract_osm(pbf: Path, jobs: dict[str, tuple[Bounds, Path]], scratch: Path) 
     except ImportError:
         # The osmium-tool CLI cannot express the walk-access filter, so it is no fallback.
         raise RuntimeError("Regional OSM cut needs pyosmium (uv run --with osmium)") from None
-    with TemporaryDirectory(dir=scratch) as temp:
+    # Windows keeps the osmium location index open briefly; do not fail the run on cleanup.
+    with TemporaryDirectory(dir=scratch, ignore_cleanup_errors=True) as temp:
         staged = {slug: Path(temp) / f"{slug}.osm.pbf" for slug in pending}
         writers = {
             slug: osmium.BackReferenceWriter(
@@ -662,18 +847,34 @@ def extract_osm(pbf: Path, jobs: dict[str, tuple[Bounds, Path]], scratch: Path) 
             # Closing appends the referenced nodes from the source file.
             for writer in writers.values():
                 writer.close()
+            ways = None  # release the location index before the directory is removed
+        if expected_pbf_sha256 is not None and sha256(pbf) != expected_pbf_sha256:
+            raise ValueError(f"OSM PBF changed while extracting {pbf.name}. Retry the reach run.")
         for slug, (_, target) in pending.items():
             if not kept[slug]:
                 raise ValueError(f"No OSM ways inside the {slug} routing box")
             logger.info("OSM extract {}: {} ways", slug, kept[slug])
             target.parent.mkdir(parents=True, exist_ok=True)
-            staged[slug].replace(target)
+            # scratch may sit on another drive (Dell: C: SSD junction): copy next to the
+            # target first, then rename atomically, so a killed copy never looks complete
+            with TemporaryDirectory(dir=target.parent) as publish_dir:
+                partial = Path(publish_dir) / target.name
+                shutil.copyfile(staged[slug], partial)
+                os.replace(partial, target)
 
 
-def regional_gtfs(raw: Path, folder: Path, bounds: Bounds, schedule: dict) -> list[Path]:
-    """r5py's working-copy cache keys files by basename across all networks."""
-    folder.mkdir(parents=True, exist_ok=True)
-    gtfs = []
+def regional_feed_keys_for_clip(feed: Path, checked: dict[Path, str]) -> tuple[str, str]:
+    """Return the feed name and SHA-256, reusing hashes within one planning or clipping pass."""
+    if feed not in checked:
+        checked[feed] = sha256(feed)
+    return feed.name, checked[feed]
+
+
+def regional_feed_keys(
+    raw: Path, bounds: Bounds, schedule: dict, checked: dict[Path, str]
+) -> list[tuple[Path, str]]:
+    """Identify the dated clips by their source bytes and deterministic clip recipe."""
+    keys = []
     west, south, east, north = bounds
     for name, row in schedule["feeds"].items():
         if "bounds" not in row:
@@ -682,14 +883,40 @@ def regional_gtfs(raw: Path, folder: Path, bounds: Bounds, schedule: dict) -> li
         if e < west or w > east or n < south or s > north:
             continue
         path = raw / "nap_gtfs" / name
-        if sha256(path) != row["sha256"]:
+        name, digest = regional_feed_keys_for_clip(path, checked)
+        if digest != row["sha256"]:
             raise ValueError(f"Changed GTFS {name}. Re-run --supply-only.")
         clip_key = hashlib.sha256(
-            json.dumps([row["sha256"], schedule["weekday"], bounds, GTFS_CLIP_VERSION]).encode()
+            json.dumps([digest, schedule["weekday"], bounds, GTFS_CLIP_VERSION]).encode()
         ).hexdigest()
-        target = folder / f"fr3-{path.stem}-{clip_key}.zip"
-        if target.exists() or clip_gtfs(path, bounds, target, schedule["weekday"]):
-            gtfs.append(target)
+        # r5py's working-copy cache keys files by basename across all networks.
+        keys.append((path, f"fr3-{path.stem}-{clip_key}.zip"))
+    return keys
+
+
+def regional_gtfs(
+    raw: Path, folder: Path, bounds: Bounds, schedule: dict, checked: dict[Path, str] | None = None
+) -> list[Path]:
+    folder.mkdir(parents=True, exist_ok=True)
+    gtfs = []
+    checked = checked if checked is not None else {}
+    for path, name in regional_feed_keys(raw, bounds, schedule, checked):
+        target = folder / name
+        if not target.exists():
+            with TemporaryDirectory(dir=folder) as temp:
+                staged = Path(temp) / name
+                reasons: list[str] = []
+                clipped = clip_gtfs(path, bounds, staged, schedule["weekday"], excluded=reasons)
+                if sha256(path) != checked[path]:
+                    raise ValueError(
+                        f"Changed GTFS {path.name} while clipping. Re-run --supply-only."
+                    )
+                if reasons:
+                    atomic_json({"reasons": reasons}, target.with_suffix(".excluded.json"))
+                if not clipped:
+                    continue
+                staged.replace(target)
+        gtfs.append(target)
     return gtfs
 
 
@@ -734,8 +961,56 @@ def gtfs_lib_errors(path: Path) -> list[str]:
         feed.close()
 
 
+def r5_jar_fingerprint() -> str:
+    """Hash the classpath r5py resolved from its CLI, config, or default."""
+    use_java21()
+    classpath = importlib.import_module("r5py.util.classpath").R5_CLASSPATH
+    return sha256(Path(classpath).resolve(strict=True))
+
+
+def write_r5check(
+    folder: Path,
+    verdicts: dict[str, str] | dict[str, list[str]],
+    r5_version: str,
+    router: str,
+    *,
+    r5_jar_sha256: str | None = None,
+    filename: str = ".r5check.json",
+) -> Path:
+    path = folder / filename
+    atomic_json(
+        {
+            "r5_version": r5_version,
+            "router": router,
+            "r5_jar_sha256": r5_jar_sha256,
+            "verdicts": verdicts,
+        },
+        path,
+    )
+    return path
+
+
+def read_r5check(
+    path: Path, r5_version: str, router: str, *, r5_jar_sha256: str | None = None
+) -> dict[str, str | list[str]] | None:
+    try:
+        data = json.loads(path.read_text(encoding="utf-8"))
+    except (FileNotFoundError, UnicodeDecodeError, json.JSONDecodeError):
+        return None
+    if not isinstance(data, dict) or (
+        data.get("r5_version"), data.get("router"), data.get("r5_jar_sha256")
+    ) != (r5_version, router, r5_jar_sha256):
+        return None
+    verdicts = data.get("verdicts")
+    return verdicts if isinstance(verdicts, dict) else None
+
+
 def screen_gtfs(
-    paths: list[Path], check: Callable[[Path], list[str]] = gtfs_lib_errors
+    paths: list[Path],
+    check: Callable[[Path], list[str]] = gtfs_lib_errors,
+    *,
+    r5_version: str,
+    r5_jar_sha256: str,
 ) -> tuple[list[Path], dict[str, list[str]]]:
     """Keep feeds R5 loads cleanly. One bad feed would otherwise abort the whole region.
 
@@ -745,11 +1020,18 @@ def screen_gtfs(
     kept, excluded = [], {}
     for path in paths:
         sidecar = path.with_name(path.name + ".r5check.json")
-        if sidecar.exists():
-            errors = json.loads(sidecar.read_text())["errors"]
-        else:
+        verdicts = read_r5check(sidecar, r5_version, ROUTER_VERSION, r5_jar_sha256=r5_jar_sha256)
+        errors = verdicts.get(path.name) if verdicts is not None else None
+        if not isinstance(errors, list):
             errors = list(check(path))
-            atomic_json({"errors": errors}, sidecar)
+            write_r5check(
+                path.parent,
+                {path.name: errors},
+                r5_version,
+                ROUTER_VERSION,
+                r5_jar_sha256=r5_jar_sha256,
+                filename=sidecar.name,
+            )
         if errors:
             excluded[path.name] = errors
             logger.warning("R5 cannot load {}: {}", path.name, errors[:3])
@@ -765,14 +1047,53 @@ def unique_sites(points: pd.DataFrame) -> tuple[pd.DataFrame, np.ndarray]:
     return sites, column
 
 
+def _r5_working_copy(source: Path, cache: Path) -> Path:
+    """Stage local inputs before r5py's basename-based WorkingCopy opens them."""
+    source = source.resolve(strict=True)
+    target = cache / f"france-{source.name}"
+    if target.is_symlink():
+        if target.resolve() == source:
+            return target
+    elif target.is_file() and target.stat().st_size == source.stat().st_size:
+        return target
+    with TemporaryDirectory(dir=cache) as temp:
+        staged = Path(temp) / "input"
+        try:
+            staged.symlink_to(source)
+        except OSError:
+            shutil.copyfile(source, staged)
+        staged.replace(target)
+    return target
+
+
 class R5Router:
     """England's request in one JVM: one TravelTimeComputer per origin, on threads."""
 
     def __init__(self, pbf: Path, gtfs: list[Path]) -> None:
-        use_java21()
+        jar_sha256 = r5_jar_fingerprint()
         import r5py
+        from r5py.util import Config
 
-        self.network = r5py.TransportNetwork(str(pbf), [str(path) for path in gtfs])
+        cache = Config().CACHE_DIR
+        network_cache = cache / "aequitas-france" / jar_sha256
+        network_cache.mkdir(parents=True, exist_ok=True)
+
+        # r5py's serialized networks key on input bytes. Scope the read and
+        # write paths to the JAR without changing r5py's process-wide config.
+        class JarScopedNetwork(r5py.TransportNetwork):
+            def _load_pickled_transport_network(self, path: Path) -> object:
+                return super()._load_pickled_transport_network(network_cache / path.name)
+
+            def _save_pickled_transport_network(
+                self, transport_network: object, warnings_: list[str], path: Path
+            ) -> None:
+                super()._save_pickled_transport_network(
+                    transport_network, warnings_, network_cache / path.name
+                )
+
+        self.network = JarScopedNetwork(
+            _r5_working_copy(pbf, cache), [_r5_working_copy(path, cache) for path in gtfs]
+        )
         self.r5 = r5py
 
     @staticmethod
@@ -816,9 +1137,12 @@ class R5Router:
         request = self.r5.RegionalTask(
             self.network,
             destinations=self._points(sites, "dest_id"),
-            departure=datetime.fromisoformat(day + "T08:00"),
-            transport_modes=[self.r5.TransportMode.TRANSIT, self.r5.TransportMode.WALK],
-            max_time=timedelta(minutes=45),
+            departure=datetime.fromisoformat(day + DEPARTURE_TIME),
+            departure_time_window=timedelta(minutes=DEPARTURE_WINDOW_MINUTES),
+            percentiles=[TRAVEL_PERCENTILE],
+            transport_modes=[getattr(self.r5.TransportMode, mode) for mode in TRANSPORT_MODES],
+            speed_walking=WALK_SPEED_KPH,
+            max_time=timedelta(minutes=MAX_TRAVEL_MINUTES),
         )
 
         def one(geometry: Point) -> np.ndarray:
@@ -857,6 +1181,73 @@ class R5Router:
         )
 
 
+def route_minutes(
+    origins: pd.DataFrame,
+    points: pd.DataFrame,
+    router: Router | None,
+    day: str,
+    minute_matrix: MinuteMatrix | None,
+) -> tuple[pd.Series, np.ndarray]:
+    """Return null reasons and a complete OD matrix for the routable rows."""
+    located = origins.loc[metropolitan(origins)]
+    routable = located.iloc[:0]
+    reason = pd.Series("missing_or_invalid_origin", index=origins.iris_code, dtype="string")
+    if points.empty:
+        reason.loc[located.iris_code] = "no_regional_destinations"
+    elif router is None:
+        reason.loc[located.iris_code] = "no_active_regional_timetable"
+    elif not located.empty:
+        routable = located.loc[router.routable(located)]
+        reason.loc[located.iris_code] = "no_walk_link_to_network"
+    reason.loc[routable.iris_code] = pd.NA
+    shape = (len(routable), len(points))
+    if routable.empty:
+        return reason, np.empty(shape)
+    if points.dest_id.duplicated().any():
+        raise ValueError("Incomplete or duplicate R5 OD results")
+    if minute_matrix is not None:
+        minutes = minute_matrix(routable)
+        if minutes.shape != shape:
+            raise ValueError("Incomplete R5 OD results")
+    else:
+        matrix = pd.DataFrame(router.matrix(routable, points, day))
+        keys = pd.MultiIndex.from_product([routable.iris_code, points.dest_id])
+        actual = pd.MultiIndex.from_frame(matrix[["from_id", "to_id"]])
+        if len(actual) != len(keys) or not actual.is_unique or not actual.isin(keys).all():
+            raise ValueError("Incomplete or duplicate R5 OD results")
+        times = _minutes_from_travel_time(matrix.set_index(["from_id", "to_id"]).travel_time)
+        minutes = times.reindex(keys).to_numpy(dtype=float, na_value=np.nan).reshape(shape)
+    return reason, minutes
+
+
+def counts_from_minutes(
+    origins: pd.DataFrame, points: pd.DataFrame, day: str, reason: pd.Series, minutes: np.ndarray
+) -> pd.DataFrame:
+    result = []
+    for kind in DEST_TYPES:
+        values = minutes[:, points.dest_type.eq(kind).to_numpy(dtype=bool)]
+        counts = (
+            pd.DataFrame(
+                {
+                    f"t_{t}": ((values >= 0) & (values <= min(t, MAX_TRAVEL_MINUTES))).sum(axis=1)
+                    for t in CUTOFFS_MIN
+                },
+                index=reason.index[reason.isna()],
+                dtype="Int64",
+            )
+            .reindex(origins.iris_code)
+            .rename_axis("lsoa")
+            .reset_index()
+        )
+        counts["reason"] = counts.lsoa.map(reason)
+        result.append(counts.assign(dest_type=kind))
+    frame = pd.concat(result, ignore_index=True)
+    frame["iris_code"] = frame.lsoa
+    frame["region"] = frame.lsoa.map(origins.set_index("iris_code").region)
+    frame["reference_date"] = day
+    return frame
+
+
 def route_chunk(
     origins: pd.DataFrame,
     points: pd.DataFrame,
@@ -865,66 +1256,8 @@ def route_chunk(
     *,
     minute_matrix: MinuteMatrix | None = None,
 ) -> pd.DataFrame:
-    """Require complete R5 output before interpreting an unreachable OD as zero."""
-    located = origins.loc[metropolitan(origins)]
-    routable = located.iloc[:0]
-    reason = pd.Series("missing_or_invalid_origin", index=origins.iris_code, dtype="string")
-    if router is None:
-        reason.loc[located.iris_code] = "no_active_regional_timetable"
-    elif not located.empty:
-        routable = located.loc[router.routable(located)]
-        reason.loc[located.iris_code] = "no_walk_link_to_network"
-    reason.loc[routable.iris_code] = pd.NA
-    minutes = None
-    matrix = pd.DataFrame(columns=["from_id", "to_id", "travel_time", "dest_type"])
-    if not routable.empty and not points.empty and minute_matrix is not None:
-        # The NumPy count has no OD keys, so reject duplicates before it counts both rows.
-        if points.dest_id.duplicated().any():
-            raise ValueError("Incomplete or duplicate R5 OD results")
-        minutes = minute_matrix(routable)
-        if minutes.shape != (len(routable), len(points)):
-            raise ValueError("Incomplete R5 OD results")
-    elif not routable.empty and not points.empty:
-        matrix = pd.DataFrame(router.matrix(routable, points, day))
-        if (
-            len(matrix) != len(routable) * len(points)
-            or not matrix.from_id.isin(routable.iris_code).all()
-            or not matrix.to_id.isin(points.dest_id).all()
-            or matrix.duplicated(["from_id", "to_id"]).any()
-        ):
-            raise ValueError("Incomplete or duplicate R5 OD results")
-        matrix = matrix.merge(
-            points[["dest_id", "dest_type"]],
-            left_on="to_id",
-            right_on="dest_id",
-            how="left",
-            validate="many_to_one",
-        )
-    result = []
-    for kind in DEST_TYPES:
-        if minutes is None:
-            counts = counts_from_travel_times(
-                matrix.loc[matrix.dest_type.eq(kind)], origins.iris_code.tolist()
-            )
-        else:
-            values = minutes[:, points.dest_type.eq(kind).to_numpy(dtype=bool)]
-            counts = (
-                pd.DataFrame(
-                    {f"t_{t}": ((values >= 0) & (values <= t)).sum(axis=1) for t in CUTOFFS_MIN},
-                    index=routable.iris_code,
-                )
-                .reindex(origins.iris_code)
-                .rename_axis("lsoa")
-                .reset_index()
-            )
-        counts["reason"] = counts.lsoa.map(reason)
-        counts[COUNT_COLS] = counts[COUNT_COLS].astype("Int64").mask(counts.reason.notna(), axis=0)
-        result.append(counts.assign(dest_type=kind))
-    frame = pd.concat(result, ignore_index=True)
-    frame["iris_code"] = frame.lsoa
-    frame["region"] = frame.lsoa.map(origins.set_index("iris_code").region)
-    frame["reference_date"] = day
-    return frame
+    reason, minutes = route_minutes(origins, points, router, day, minute_matrix)
+    return counts_from_minutes(origins, points, day, reason, minutes)
 
 
 def _validate_chunk(frame: pd.DataFrame, ids: list[str], day: str) -> None:
@@ -948,21 +1281,30 @@ def _validate_chunk(frame: pd.DataFrame, ids: list[str], day: str) -> None:
         raise ValueError("Invalid FR-3 checkpoint counts")
 
 
-def batch_plan(
-    origins: pd.DataFrame, n_points: int, folder: Path, chunk_size: int = REGIONAL_BATCH_SIZE
-) -> list[tuple[pd.DataFrame, Path]]:
-    """Sorted origin chunks and their checkpoint paths. Names hash the chunk's IRIS codes."""
-    if chunk_size < 1:
-        raise ValueError("chunk_size must be positive")
-    origins = origins.sort_values("iris_code")
-    # Bound the numeric OD matrix independently of the regional point-set linkage.
-    step = min(chunk_size, max(1, MAX_OD_PAIRS // max(1, n_points)))
-    plan = []
-    for start in range(0, len(origins), step):
-        chunk = origins.iloc[start : start + step]
-        token = hashlib.sha256(json.dumps(chunk.iris_code.tolist()).encode()).hexdigest()
-        plan.append((chunk, folder / f"{token}.parquet"))
-    return plan
+def origin_keys(origins: pd.DataFrame) -> pd.Series:
+    """Coordinate identity is independent of IRIS ID, rank, and population weight."""
+    coordinates = origins[SITE_COORDS].to_numpy(dtype="<f8", na_value=np.nan).copy()
+    coordinates[~metropolitan(origins).to_numpy(dtype=bool, na_value=False)] = np.nan
+    return pd.Series(
+        [hashlib.sha256(pair.tobytes()).digest() for pair in coordinates],
+        index=origins.index,
+        dtype=object,
+    )
+
+
+def has_uncached_origins(path: Path, origins: pd.DataFrame) -> bool:
+    located = origins.loc[metropolitan(origins)]
+    if located.empty:
+        return False
+    if not path.is_file():
+        return True
+    with closing(sqlite3.connect(path)) as db:
+        if db.execute("SELECT 1 FROM sqlite_schema WHERE name = 'origin'").fetchone() is None:
+            return True
+        return any(
+            db.execute("SELECT 1 FROM origin WHERE key = ?", (key,)).fetchone() is None
+            for key in origin_keys(located)
+        )
 
 
 def route_batches(
@@ -975,40 +1317,90 @@ def route_batches(
     chunk_size: int = REGIONAL_BATCH_SIZE,
     legacy_matrix: bool = False,
 ) -> pd.DataFrame:
-    """Atomically checkpoint only reduced counts. Directory is input-fingerprinted by caller."""
-    plan = batch_plan(origins, len(points), folder, chunk_size)
+    """Commit complete origin rows in batches to a routing-input-keyed cache.
+
+    R5 returns whole minutes. Store a compressed byte per site in coordinate
+    order, so revised destination IDs, types and multiplicities can re-count
+    the same minutes. A separate reason distinguishes null from zero.
+    """
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive")
+    if points.empty:
+        # Older checkpoints can contain empty minute rows marked as routed.
+        return route_chunk(origins.sort_values("iris_code"), points, None, day)
+    origins = origins.sort_values("iris_code").assign(key=lambda frame: origin_keys(frame))
+    sites = points.drop_duplicates(SITE_COORDS).reset_index(drop=True)
+    ordered_sites = sites.sort_values(SITE_COORDS)
+    site_columns = pd.MultiIndex.from_frame(ordered_sites[SITE_COORDS]).get_indexer(
+        pd.MultiIndex.from_frame(points[SITE_COORDS])
+    )
+    step = min(chunk_size, max(1, MAX_OD_PAIRS // max(1, len(points))))
     folder.mkdir(parents=True, exist_ok=True)
-    pieces, router, done = [], None, 0
-    network_loaded = False
-    minute_matrix = None
-    for chunk, path in plan:
-        ids = chunk.iris_code.tolist()
-        done += len(chunk)
-        if path.exists():
-            frame = pd.read_parquet(path)
-            _validate_chunk(frame, ids, day)
-        else:
-            if not network_loaded and metropolitan(chunk).any():
-                with StageTimer("france", "fr3.r5_network"):
-                    router = make_router()
-                network_loaded = True
-            with StageTimer("france", "fr3.r5_batch", rows_in=len(chunk)) as timer:
-                if minute_matrix is None and not legacy_matrix and not points.empty:
-                    prepare = getattr(router, "prepare_matrix", None)
-                    if prepare is not None:
-                        minute_matrix = prepare(points, day)
-                frame = route_chunk(chunk, points, router, day, minute_matrix=minute_matrix)
-                _validate_chunk(frame, ids, day)
-                atomic_parquet(frame, path)
-                timer.rows_out = len(frame)
-            logger.info(
-                "{} {}/{} origins; {:.2f}s/origin",
-                chunk.region.iloc[0],
-                done,
-                len(origins),
-                timer.wall_s / len(chunk),
+    router, minute_matrix, network_loaded = None, None, False
+    pieces = []
+    misses = 0
+    with closing(sqlite3.connect(folder / "origins.sqlite3")) as db:
+        db.execute("""CREATE TABLE IF NOT EXISTS origin (
+            key BLOB PRIMARY KEY, reason TEXT, minutes BLOB,
+            CHECK ((reason IS NULL) != (minutes IS NULL))
+        ) WITHOUT ROWID""")
+        for start in range(0, len(origins), step):
+            chunk = origins.iloc[start : start + step]
+            unique = chunk.drop_duplicates("key")
+            saved = {
+                key: db.execute(
+                    "SELECT reason, minutes FROM origin WHERE key = ?", (key,)
+                ).fetchone()
+                for key in unique.key
+            }
+            missing = unique.loc[unique.key.map(saved).isna()]
+            if not missing.empty:
+                misses += len(missing)
+                if not network_loaded and metropolitan(missing).any():
+                    with StageTimer("france", "fr3.r5_network"):
+                        router = make_router()
+                    network_loaded = True
+                with StageTimer("france", "fr3.r5_batch", rows_in=len(missing)) as timer:
+                    if minute_matrix is None and not legacy_matrix and not sites.empty:
+                        prepare = getattr(router, "prepare_matrix", None)
+                        if prepare is not None:
+                            minute_matrix = prepare(sites, day)
+                    reason, minutes = route_minutes(missing, sites, router, day, minute_matrix)
+                    valid = (minutes >= 0) & (minutes <= MAX_TRAVEL_MINUTES)
+                    if np.any(minutes[valid] != np.floor(minutes[valid])):
+                        raise ValueError("Expected whole R5 travel minutes")
+                    packed = np.where(valid, minutes, CACHED_UNREACHABLE).astype(np.uint8)
+                    payloads = iter(
+                        zlib.compress(row.tobytes(), level=1)
+                        for row in packed[:, ordered_sites.index]
+                    )
+                    rows = [
+                        (key, None, next(payloads)) if pd.isna(why) else (key, why, None)
+                        for key, why in zip(missing.key, reason, strict=True)
+                    ]
+                    with db:
+                        db.executemany("INSERT OR IGNORE INTO origin VALUES (?, ?, ?)", rows)
+                    saved.update((key, (why, payload)) for key, why, payload in rows)
+                    timer.rows_out = len(rows)
+                logger.info(
+                    "{} {}/{} origins processed",
+                    chunk.region.iloc[0],
+                    start + len(chunk),
+                    len(origins),
+                )
+            reasons = pd.Series(
+                [saved[key][0] for key in chunk.key], index=chunk.iris_code, dtype="string"
             )
-        pieces.append(frame)
+            cached = np.frombuffer(
+                b"".join(
+                    zlib.decompress(saved[key][1]) for key in chunk.key[reasons.isna().to_numpy()]
+                ),
+                dtype=np.uint8,
+            ).reshape((int(reasons.isna().sum()), len(sites)))
+            frame = counts_from_minutes(chunk, points, day, reasons, cached[:, site_columns])
+            _validate_chunk(frame, chunk.iris_code.tolist(), day)
+            pieces.append(frame)
+    logger.info("FR-3 origin cache: {} origin rows, {} coordinate misses", len(origins), misses)
     return pd.concat(pieces, ignore_index=True)
 
 
@@ -1019,6 +1411,8 @@ def run_reach(
     region: str | None = None,
     chunk_size: int = REGIONAL_BATCH_SIZE,
 ) -> None:
+    if chunk_size < 1:
+        raise ValueError("chunk_size must be positive")
     pbf = raw / "france-latest.osm.pbf"
     destinations = [processed / f"destinations_{kind}.parquet" for kind in DEST_TYPES]
     required = [pbf, *destinations]
@@ -1026,20 +1420,34 @@ def run_reach(
     if missing:
         raise FileNotFoundError("Missing French routing inputs: " + ", ".join(missing))
     cache = processed / "fr3_cache"
-    schedule = json.loads((cache / "schedule.json").read_text())
+    schedule = json.loads((cache / "schedule.json").read_text(encoding="utf-8"))
     day = schedule["weekday"]
     scores = pd.read_parquet(processed / "iris_2sfca.parquet")
     schedule_id = hashlib.sha256(json.dumps(schedule, sort_keys=True).encode()).hexdigest()
     if (
         scores.attrs.get("snapshot") != schedule_id
         or sha256(processed / "iris_table.parquet") != schedule["origins_sha256"]
-        or _origin_points_sha(processed) != schedule.get("origin_points_sha256")
     ):
         raise ValueError("Origin or schedule snapshot changed. Re-run --supply-only.")
+    all_starts = load_origin_points(processed, origins)
+    # Legacy snapshots pin the file bytes. Current snapshots permit weight-only changes.
+    origin_file_sha = all_starts.attrs["origin_file_sha256"]
+    geometry_sha = schedule.get("origin_geometry_sha256")
+    if geometry_sha is not None:
+        origins_changed = _origin_geometry_sha(all_starts) != geometry_sha
+    else:
+        origins_changed = origin_file_sha != schedule.get("origin_points_sha256")
+    if origins_changed:
+        raise ValueError(f"Origin points changed for {ORIGINS_FILE}. Re-run --supply-only.")
     digests = [sha256(p) for p in required]
+    pbf_digest = digests[0]
+    r5_version = version("r5py")
+    r5_jar_sha256 = r5_jar_fingerprint()
     identity = digests + [
         schedule_id,
-        version("r5py"),
+        origin_file_sha,
+        r5_version,
+        r5_jar_sha256,
         BUFFER_KM,
         ROUTER_VERSION,
         GTFS_CLIP_VERSION,
@@ -1064,8 +1472,7 @@ def run_reach(
     regions = [region] if region else sorted(origins.region.dropna().unique())
     if origins.region.isna().any() and not region:
         raise ValueError("Some metropolitan origins have unresolved region codes")
-    all_starts = load_origin_points(processed, origins)
-    jobs, extracts = {}, {}
+    jobs, extracts, checked_feeds = {}, {}, {}
     for slug in regions:
         subset = origins.loc[origins.region.eq(slug)]
         starts = all_starts.loc[all_starts.parent_iris.isin(subset.iris_code)]
@@ -1075,39 +1482,85 @@ def run_reach(
         # England's clip: origin bbox plus BUFFER_KM, inclusive edges.
         candidates = clip_destinations(points, located, BUFFER_KM)
         folder = cache / run_id / slug
-        # The walk network depends only on the PBF and the box, so counts reruns reuse it.
-        # r5py caches networks by file basename, so the name carries the content key.
-        cut_key = hashlib.sha256(
-            json.dumps([digests[0], bounds, OSM_WAY_KEYS, OSM_CUT_VERSION]).encode()
+        extract = regional_cut_path(raw, cache, slug, cut_inputs=(pbf_digest, bounds))
+        cut_key = extract.name.removeprefix(f"fr3-{slug}-").removesuffix(".osm.pbf")
+        feed_keys = regional_feed_keys(raw, bounds, schedule, checked_feeds) if bounds else []
+        site_coords = candidates[SITE_COORDS].drop_duplicates().sort_values(SITE_COORDS)
+        site_key = hashlib.sha256(site_coords.to_numpy(dtype="<f8").tobytes()).hexdigest()
+        # ROUTER_VERSION covers the R5 integration and network screening.
+        # Cut keys include the source digests, regional bounds and cutter versions.
+        routing_key = hashlib.sha256(
+            json.dumps(
+                [
+                    cut_key,
+                    [name for _, name in feed_keys],
+                    day,
+                    site_key,
+                    r5_version,
+                    r5_jar_sha256,
+                    ROUTER_VERSION,
+                    DEPARTURE_TIME,
+                    DEPARTURE_WINDOW_MINUTES,
+                    TRAVEL_PERCENTILE,
+                    TRANSPORT_MODES,
+                    WALK_SPEED_KPH,
+                    MAX_TRAVEL_MINUTES,
+                ]
+            ).encode()
         ).hexdigest()
-        extract = cache / "osm" / f"fr3-{slug}-{cut_key}.osm.pbf"
-        jobs[slug] = (starts, bounds, candidates, folder, extract)
-        if bounds is not None and not all(
-            path.exists()
-            for _, path in batch_plan(starts, len(candidates), folder / "counts", chunk_size)
+        origin_cache = cache / "origin-minutes-v1" / slug / routing_key
+        jobs[slug] = (starts, bounds, candidates, folder, extract, origin_cache)
+        if (
+            bounds is not None
+            and not candidates.empty
+            and not extract.exists()
+            and has_uncached_origins(origin_cache / "origins.sqlite3", starts)
         ):
             extracts[slug] = (bounds, extract)
     if extracts:
         with StageTimer("france", "fr3.osm_extract", rows_in=len(extracts)):
-            extract_osm(pbf, extracts, cache / "scratch")
+            extract_osm(pbf, extracts, cache / "scratch", expected_pbf_sha256=pbf_digest)
     results = []
-    for slug, (starts, bounds, candidates, folder, extract) in jobs.items():
+    for slug, (starts, bounds, candidates, folder, extract, origin_cache) in jobs.items():
+        exclusions_path = origin_cache / "gtfs_excluded.json"
 
         def make_router(
-            extract: Path = extract, bounds: Bounds | None = bounds, folder: Path = folder
+            extract: Path = extract,
+            bounds: Bounds | None = bounds,
+            exclusions_path: Path = exclusions_path,
         ) -> R5Router | None:
             assert bounds is not None
+            excluded: dict[str, list[str]] = {}
+            clip_folder = cache / "gtfs"
+            checked: dict[Path, str] = {}
             with StageTimer("france", "fr3.gtfs_clip"):
-                gtfs = regional_gtfs(raw, cache / "gtfs", bounds, schedule)
+                gtfs = regional_gtfs(raw, clip_folder, bounds, schedule, checked)
+                # Include reports from cached clips and feeds with no remaining trips.
+                for source, name in regional_feed_keys(raw, bounds, schedule, checked):
+                    report = (clip_folder / name).with_suffix(".excluded.json")
+                    if report.is_file():
+                        excluded[source.name] = json.loads(report.read_text(encoding="utf-8"))[
+                            "reasons"
+                        ]
             with StageTimer("france", "fr3.gtfs_screen", rows_in=len(gtfs)) as timer:
-                gtfs, excluded = screen_gtfs(gtfs)
+                gtfs, rejected_feeds = screen_gtfs(
+                    gtfs, r5_version=r5_version, r5_jar_sha256=r5_jar_sha256
+                )
                 timer.rows_out = len(gtfs)
-            atomic_json(excluded, folder / "gtfs_excluded.json")
+            for name, reasons in rejected_feeds.items():
+                excluded.setdefault(name, []).extend(reasons)
+            atomic_json(excluded, exclusions_path)
             return R5Router(extract, gtfs) if gtfs else None
 
         counts = route_batches(
-            starts, candidates, day, folder / "counts", make_router, chunk_size=chunk_size
+            starts, candidates, day, origin_cache, make_router, chunk_size=chunk_size
         )
+        if bounds is not None:
+            # Cache-only runs never call make_router, so check the source bytes here too.
+            regional_feed_keys(raw, bounds, schedule, {})
+        audit_path = folder / exclusions_path.name
+        if exclusions_path.is_file() and not audit_path.exists():
+            atomic_json(json.loads(exclusions_path.read_text(encoding="utf-8")), audit_path)
         counts = combine_origins(counts, starts)
         result = counts.merge(
             scores, on=["iris_code", "region", "reference_date"], validate="many_to_one"
@@ -1162,6 +1615,7 @@ def main() -> None:
         "--gtfs-only", action="store_true", help="Prepare the dated GTFS cuts for --region"
     )
     parser.add_argument("--chunk-size", type=int, default=REGIONAL_BATCH_SIZE)
+    parser.add_argument("-r", "--r5-classpath", help="R5 JAR path or URL, resolved by r5py")
     args = parser.parse_args()
     raw, processed = data_dir() / "raw/france", data_dir() / "processed/france"
     with run_timings("france"):
@@ -1175,7 +1629,7 @@ def main() -> None:
             if not args.region:
                 parser.error("--gtfs-only requires --region")
             cache = processed / "fr3_cache"
-            schedule = json.loads((cache / "schedule.json").read_text())
+            schedule = json.loads((cache / "schedule.json").read_text(encoding="utf-8"))
             bounds = routing_bounds(origins.loc[origins.region.eq(args.region)])
             with StageTimer("france", "fr3.gtfs_clip") as timer:
                 timer.rows_out = len(regional_gtfs(raw, cache / "gtfs", bounds, schedule))

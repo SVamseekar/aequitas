@@ -80,7 +80,7 @@ def atomic_json(value: dict, path: Path) -> None:
     path.parent.mkdir(parents=True, exist_ok=True)
     with TemporaryDirectory(dir=path.parent) as temp:
         staged = Path(temp) / path.name
-        staged.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n")
+        staged.write_text(json.dumps(value, ensure_ascii=False, indent=2) + "\n", encoding="utf-8")
         staged.replace(path)
 
 

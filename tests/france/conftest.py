@@ -1,0 +1,116 @@
+"""Synthetic inputs for the France reach cache tests."""
+
+import sys
+from pathlib import Path
+from types import ModuleType
+from zipfile import ZipFile, ZipInfo
+
+import pandas as pd
+import pytest
+
+from aequitas.france import reach
+
+
+def make_feed(path: Path, trips: int) -> None:
+    trip_rows = [f"r,w,t{i}\n" for i in range(trips)]
+    stop_times = [
+        f"t{i},{stop},08:{minute}:00,08:{minute}:00,{sequence}\n"
+        for i in range(trips)
+        for stop, minute, sequence in [("a", "00", 1), ("b", "10", 2)]
+    ]
+    tables = {
+        "agency": "agency_name,agency_url,agency_timezone\nTest,https://example.test,Europe/Paris\n",
+        "routes": "route_id,route_type,route_short_name\nr,3,12\n",
+        "trips": "route_id,service_id,trip_id\n" + "".join(trip_rows),
+        "stops": "stop_id,stop_name,stop_lat,stop_lon\na,A,42.2,9.1\nb,B,42.2,9.15\n",
+        "calendar_dates": "service_id,date,exception_type\nw,20260819,1\n",
+        "stop_times": "trip_id,stop_id,arrival_time,departure_time,stop_sequence\n"
+        + "".join(stop_times),
+    }
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with ZipFile(path, "w") as feed:
+        for name, rows in tables.items():
+            feed.writestr(ZipInfo(f"{name}.txt"), rows)
+
+
+class FakeRouter:
+    total_origins = 6
+
+    def __init__(self, jar: Path) -> None:
+        self.jar = jar
+        self.calls: list[str] = []
+        self.calls_after_resume = 0
+        self.interrupt_at: int | None = None
+
+    def routable(self, frame: pd.DataFrame) -> pd.Series:
+        return pd.Series(True, index=frame.index)
+
+    def matrix(self, starts: pd.DataFrame, ends: pd.DataFrame, day: str) -> pd.DataFrame:
+        rows = []
+        for code in starts.iris_code:
+            if len(self.calls) == self.interrupt_at:
+                raise KeyboardInterrupt
+            self.calls.append(code)
+            minutes = 13 + int(code.split("#")[0])
+            rows.extend((code, dest_id, minutes) for dest_id in ends.dest_id)
+        return pd.DataFrame(rows, columns=["from_id", "to_id", "travel_time"])
+
+
+@pytest.fixture
+def fake_router(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeRouter:
+    jar = tmp_path / "r5.jar"
+    jar.write_bytes(b"first jar")
+    router = FakeRouter(jar)
+
+    def cut(pbf: Path, jobs: dict, scratch: Path, **kwargs: object) -> None:
+        for _, target in jobs.values():
+            target.parent.mkdir(parents=True, exist_ok=True)
+            target.write_bytes(pbf.read_bytes())
+
+    def make_router(extract: Path, gtfs: list[Path]) -> FakeRouter:
+        assert extract.read_bytes() == b"synthetic OSM" and gtfs
+        return router
+
+    classpath = ModuleType("r5py.util.classpath")
+    classpath.R5_CLASSPATH = str(jar)
+    monkeypatch.setattr(reach, "use_java21", lambda: "fixture")
+    monkeypatch.setitem(sys.modules, classpath.__name__, classpath)
+    monkeypatch.setattr(reach, "extract_osm", cut)
+    monkeypatch.setattr(reach, "screen_gtfs", lambda paths, **kwargs: (paths, {}))
+    monkeypatch.setattr(reach, "R5Router", make_router)
+    return router
+
+
+def run_small_reach(
+    root: Path, router: FakeRouter, chunk_size: int = 1, interrupt_after_origins: int | None = None
+) -> pd.DataFrame:
+    raw, processed = root / "raw", root / "processed"
+    origins = pd.DataFrame(
+        {
+            "iris_code": [str(i) for i in range(router.total_origins)],
+            "region": "corse",
+            "lon": [9.1 + i / 100 for i in range(router.total_origins)],
+            "lat": 42.2,
+            "population": 100,
+        }
+    )
+    if not processed.exists():
+        make_feed(raw / "nap_gtfs/1.zip", trips=2)
+        (raw / "nap_gtfs_catalog.json").write_text(
+            '[{"resource_id":1,"url":"fixture"}]', encoding="utf-8"
+        )
+        (raw / "france-latest.osm.pbf").write_bytes(b"synthetic OSM")
+        processed.mkdir()
+        origins.to_parquet(processed / "iris_table.parquet")
+        reach.prepare_supply(raw, processed, origins)
+        for i, kind in enumerate(reach.DEST_TYPES):
+            pd.DataFrame(
+                {"dest_id": [kind], "dest_type": [kind], "lon": [9.1 + i / 100], "lat": [42.2]}
+            ).to_parquet(processed / f"destinations_{kind}.parquet")
+    start = len(router.calls)
+    router.interrupt_at = (
+        start + interrupt_after_origins if interrupt_after_origins is not None else None
+    )
+    reach.run_reach(raw, processed, origins, "corse", chunk_size=chunk_size)
+    router.calls_after_resume = len(router.calls) - start
+    return pd.read_parquet(processed / "reach/corse/reach_france.parquet")

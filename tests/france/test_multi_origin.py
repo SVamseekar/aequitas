@@ -177,9 +177,10 @@ def test_run_reach_routes_every_origin_and_publishes_one_row_per_iris(
     reach.prepare_supply(raw, processed, areas())
     for kind, frame in points().groupby("dest_type"):
         frame.to_parquet(processed / f"destinations_{kind}.parquet")
-    monkeypatch.setattr(reach, "extract_osm", lambda pbf, jobs, scratch: None)
+    monkeypatch.setattr(reach, "r5_jar_fingerprint", lambda: "fixture-jar")
+    monkeypatch.setattr(reach, "extract_osm", lambda *args, **kwargs: None)
     monkeypatch.setattr(reach, "regional_gtfs", lambda *args: [raw / "nap_gtfs/1.zip"])
-    monkeypatch.setattr(reach, "screen_gtfs", lambda paths: (paths, {}))
+    monkeypatch.setattr(reach, "screen_gtfs", lambda paths, **kwargs: (paths, {}))
     monkeypatch.setattr(reach, "R5Router", lambda extract, gtfs: MultiRouter())
     reach.run_reach(raw, processed, areas(), "ile-de-france", chunk_size=3)
     out = pd.read_parquet(processed / "reach/ile-de-france/reach_france.parquet")
@@ -187,12 +188,20 @@ def test_run_reach_routes_every_origin_and_publishes_one_row_per_iris(
     row = out.set_index(["iris_code", "dest_type"]).loc[("A", "jobs")]
     assert row[reach.COUNT_COLS].tolist() == [1.25, 2, 2]
     assert row.n_origins == 2 and np.isfinite(row.sfca_score)
-    # A changed origin list invalidates the supply snapshot.
+    # The supply snapshot only depends on the primary IRIS origins. A weight
+    # edit uses the same travel minutes and yields the same result as a fresh route.
     origin_table().assign(weight=[0.5, 0.5, 0.6, 0.4, 1.0, 0.5, 0.5]).to_parquet(
         processed / "iris_origins.parquet"
     )
-    with pytest.raises(ValueError, match="supply-only"):
-        reach.run_reach(raw, processed, areas(), "ile-de-france", chunk_size=3)
+    monkeypatch.setattr(reach, "R5Router", lambda *args: pytest.fail("router rebuilt"))
+    reach.run_reach(raw, processed, areas(), "ile-de-france", chunk_size=2)
+    weighted = pd.read_parquet(processed / "reach/ile-de-france/reach_france.parquet")
+    starts = reach.load_origin_points(processed, areas())
+    expected = reach.combine_origins(
+        reach.route_chunk(starts, points(), MultiRouter(), DAY), starts
+    )
+    pd.testing.assert_frame_equal(weighted[expected.columns], expected, check_exact=True)
+    assert weighted.attrs["input_fingerprint"] != out.attrs["input_fingerprint"]
 
 
 def test_apply_processed_origins_replaces_old_coordinates(tmp_path: Path) -> None:

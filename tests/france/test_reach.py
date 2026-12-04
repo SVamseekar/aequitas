@@ -1,6 +1,9 @@
 """FR-3 known network, catchment arithmetic and interrupted writes."""
 
+import hashlib
+import json
 import os
+import shutil
 import sys
 from io import BytesIO
 from itertools import pairwise
@@ -13,6 +16,7 @@ import joblib
 import numpy as np
 import pandas as pd
 import pytest
+from conftest import FakeRouter, make_feed, run_small_reach
 from pyproj import Transformer
 
 from aequitas.france import destinations as dest
@@ -39,7 +43,7 @@ def points() -> pd.DataFrame:
             "dest_id": ["J", "K", "G", "S", "H", "M"],
             "dest_type": ["jobs", "jobs", "gp", "school", "hospital", "supermarket"],
             "lat": 48.8,
-            "lon": 2.3,
+            "lon": [2.30, 2.301, 2.302, 2.303, 2.304, 2.305],
         }
     )
 
@@ -62,7 +66,9 @@ class Timetable:
                 (code, dest_id, time)
                 for code in starts.iris_code
                 # run_reach keys origins "<iris>#<rank>".
-                for dest_id, time in zip(ends.dest_id, self.minutes[code.split("#", 1)[0]], strict=True)
+                for dest_id, time in zip(
+                    ends.dest_id, self.minutes[code.split("#", 1)[0]], strict=True
+                )
             ],
             columns=["from_id", "to_id", "travel_time"],
         )
@@ -97,16 +103,279 @@ def test_checkpoint_resume_after_interruption(tmp_path: Path) -> None:
     router.matrix = interrupt
     with pytest.raises(InterruptedError):
         reach.route_batches(origins(), points(), DAY, tmp_path, lambda: router, chunk_size=1)
-    (saved,) = tmp_path.glob("*.parquet")
-    frame = pd.read_parquet(saved)
-    reach._validate_chunk(frame, ["A"], DAY)
-    before = saved.read_bytes()
     router.matrix = original
-    result = reach.route_batches(origins(), points(), DAY, tmp_path, lambda: router, chunk_size=1)
+    result = reach.route_batches(origins(), points(), DAY, tmp_path, lambda: router, chunk_size=3)
     assert router.calls == ["A", "B", "E"]
-    assert saved.read_bytes() == before
     cached = reach.route_batches(origins(), points(), DAY, tmp_path, pytest.fail, chunk_size=1)
+    pd.testing.assert_frame_equal(
+        cached.sort_values(["iris_code", "dest_type"]).reset_index(drop=True),
+        result.sort_values(["iris_code", "dest_type"]).reset_index(drop=True),
+    )
+
+
+def test_killed_run_resumes_identically(tmp_path: Path, fake_router: FakeRouter) -> None:
+    full = run_small_reach(tmp_path / "full", fake_router)
+    interrupted = tmp_path / "interrupted"
+    with pytest.raises(KeyboardInterrupt):
+        run_small_reach(interrupted, fake_router, interrupt_after_origins=2)
+    extract = next((interrupted / "processed/fr3_cache/osm").glob("fr3-corse-*.osm.pbf"))
+    extract.with_name(extract.name + ".partial").write_bytes(b"half")
+    resumed = run_small_reach(interrupted, fake_router)
+    pd.testing.assert_frame_equal(resumed, full, check_exact=True)
+    assert resumed.attrs == full.attrs
+    assert fake_router.calls_after_resume == fake_router.total_origins - 2
+
+    fake_router.jar.write_bytes(b"replacement jar at the same path and r5py version")
+    refreshed = run_small_reach(interrupted, fake_router)
+    assert fake_router.calls_after_resume == fake_router.total_origins
+    assert refreshed.attrs["input_fingerprint"] != resumed.attrs["input_fingerprint"]
+
+
+def test_run_reach_reweights_cached_minutes_and_rejects_changed_points(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_router: FakeRouter
+) -> None:
+    run_small_reach(tmp_path, fake_router)
+    processed = tmp_path / "processed"
+    areas = reach.load_origins(processed)
+    origin_path = processed / "iris_origins.parquet"
+    primary = areas[["iris_code", "lat", "lon"]].assign(origin_rank=0, weight=1.0)
+    current_weight = 0.634730539
+    primary.loc[primary.iris_code.eq("0"), "weight"] = current_weight
+    second = primary.loc[primary.iris_code.eq("0")].assign(
+        lon=9.105, origin_rank=1, weight=1 - current_weight
+    )
+    pieces = pd.concat([primary, second], ignore_index=True)
+    pieces.to_parquet(origin_path)
+    reach.prepare_supply(tmp_path / "raw", processed, areas)
+
+    matrix = fake_router.matrix
+
+    def route(starts: pd.DataFrame, ends: pd.DataFrame, day: str) -> pd.DataFrame:
+        times = matrix(starts, ends, day)
+        return times.assign(travel_time=times.travel_time.mask(times.from_id.eq("0#1"), 46))
+
+    monkeypatch.setattr(fake_router, "matrix", route)
+    published = run_small_reach(tmp_path, fake_router)
+    first_jobs = published.set_index(["iris_code", "dest_type"]).loc[("0", "jobs")]
+    assert first_jobs[reach.COUNT_COLS].tolist() == [current_weight] * 3
+
+    new_weight = 0.62712584
+    pieces.loc[pieces.iris_code.eq("0"), "weight"] = [new_weight, 1 - new_weight]
+    pieces.iloc[::-1].to_parquet(origin_path)
+    weighted = run_small_reach(tmp_path, fake_router)
+    assert fake_router.calls_after_resume == 0
+    assert weighted.attrs["input_fingerprint"] != published.attrs["input_fingerprint"]
+    starts = reach.load_origin_points(processed, areas)
+    ends = pd.concat(
+        [pd.read_parquet(processed / f"destinations_{kind}.parquet") for kind in reach.DEST_TYPES]
+    )
+    expected = reach.combine_origins(reach.route_chunk(starts, ends, fake_router, DAY), starts)
+    pd.testing.assert_frame_equal(weighted[expected.columns], expected, check_exact=True)
+
+    # Rewriting the same table changes its file digest and leaves the computed counts intact.
+    pieces.to_parquet(origin_path)
+    repacked = run_small_reach(tmp_path, fake_router)
+    assert fake_router.calls_after_resume == 0
+    assert repacked.attrs["input_fingerprint"] != weighted.attrs["input_fingerprint"]
+    pd.testing.assert_frame_equal(repacked, weighted, check_exact=True)
+
+    output = processed / "reach/corse/reach_france.parquet"
+    published_bytes = output.read_bytes()
+    # Even a move to a coordinate that already has cached minutes changes the point set.
+    pieces.loc[pieces.origin_rank.eq(1), "lon"] = areas.loc[areas.iris_code.eq("1"), "lon"].item()
+    pieces.to_parquet(origin_path)
+    with pytest.raises(ValueError, match="Origin points changed.*--supply-only"):
+        run_small_reach(tmp_path, fake_router)
+    assert output.read_bytes() == published_bytes
+
+
+def test_legacy_schedule_rejects_moved_origins_on_cache_hit(
+    tmp_path: Path, fake_router: FakeRouter
+) -> None:
+    run_small_reach(tmp_path, fake_router)
+    processed = tmp_path / "processed"
+    areas = reach.load_origins(processed)
+    path = processed / reach.ORIGINS_FILE
+    primary = areas[["iris_code", "lat", "lon"]].assign(origin_rank=0, weight=1.0)
+    primary.loc[primary.iris_code.eq("0"), "weight"] = 0.5
+    secondary = primary.loc[primary.iris_code.eq("0")].assign(origin_rank=1, lon=9.11)
+    pieces = pd.concat([primary, secondary], ignore_index=True)
+    pieces.to_parquet(path)
+
+    schedule_file = processed / "fr3_cache/schedule.json"
+    schedule = json.loads(schedule_file.read_text())
+    schedule.pop("origin_geometry_sha256")
+    schedule["origin_points_sha256"] = dest.sha256(path)
+    reach.atomic_json(schedule, schedule_file)
+    scores_file = processed / "iris_2sfca.parquet"
+    scores = pd.read_parquet(scores_file)
+    schedule_bytes = json.dumps(schedule, sort_keys=True).encode()
+    scores.attrs["snapshot"] = hashlib.sha256(schedule_bytes).hexdigest()
+    reach.atomic_parquet(scores, scores_file)
+
+    run_small_reach(tmp_path, fake_router)
+    assert fake_router.calls_after_resume == 0
+    output = processed / "reach/corse/reach_france.parquet"
+    published = output.read_bytes()
+    pieces.loc[pieces.origin_rank.eq(1), "lon"] = 9.12
+    pieces.to_parquet(path)
+    with pytest.raises(ValueError, match="Origin points changed.*--supply-only"):
+        run_small_reach(tmp_path, fake_router)
+    assert output.read_bytes() == published
+
+
+def test_full_cache_hit_rechecks_gtfs_before_publishing(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_router: FakeRouter
+) -> None:
+    run_small_reach(tmp_path, fake_router)
+    output = tmp_path / "processed/reach/corse/reach_france.parquet"
+    published = output.read_bytes()
+    calls = fake_router.calls.copy()
+    route_batches = reach.route_batches
+
+    def replace_feed_after_reading_cache(*args, **kwargs) -> pd.DataFrame:
+        counts = route_batches(*args, **kwargs)
+        make_feed(tmp_path / "raw/nap_gtfs/1.zip", trips=3)
+        return counts
+
+    monkeypatch.setattr(reach, "route_batches", replace_feed_after_reading_cache)
+    with pytest.raises(ValueError, match="Changed GTFS 1.zip"):
+        run_small_reach(tmp_path, fake_router)
+    assert fake_router.calls == calls
+    assert output.read_bytes() == published
+
+
+def test_empty_regional_destination_clip_is_unrouted(
+    tmp_path: Path, fake_router: FakeRouter
+) -> None:
+    run_small_reach(tmp_path, fake_router)
+    calls = fake_router.calls.copy()
+    for kind in reach.DEST_TYPES:
+        path = tmp_path / "processed" / f"destinations_{kind}.parquet"
+        pd.read_parquet(path).assign(lon=2.3, lat=48.8).to_parquet(path)
+
+    result = run_small_reach(tmp_path, fake_router)
+    cached = run_small_reach(tmp_path, fake_router)
     pd.testing.assert_frame_equal(cached, result)
+    assert fake_router.calls == calls
+    assert result[reach.COUNT_COLS].isna().all().all()
+    assert result.reason.eq("no_regional_destinations").all()
+    assert result.n_origins_routed.eq(0).all()
+
+
+@pytest.fixture
+def r5_network_stub(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> SimpleNamespace:
+    cache = tmp_path / "r5py-cache"
+    cache.mkdir()
+    jar = tmp_path / "r5.jar"
+    jar.write_bytes(b"first jar")
+    state = SimpleNamespace(cache=cache, jar=jar, inputs=[], loads=[], saves=[])
+
+    class TransportNetwork:
+        def __init__(self, pbf: Path, gtfs: list[Path]) -> None:
+            for source in map(Path, [pbf, *gtfs]):
+                target = cache / source.name
+                if not target.exists():
+                    try:
+                        target.symlink_to(source)
+                    except OSError:
+                        shutil.copyfile(source, target)
+                assert target.read_bytes() == source.read_bytes()
+                state.inputs.append(target)
+            path = cache / "inputs.transport_network"
+            try:
+                self._load_pickled_transport_network(path)
+            except FileNotFoundError:
+                self._save_pickled_transport_network(None, [], path)
+
+        def _load_pickled_transport_network(self, path: Path) -> bytes:
+            state.loads.append(path)
+            return path.read_bytes()
+
+        def _save_pickled_transport_network(
+            self, network: object, warnings: list[str], path: Path
+        ) -> None:
+            state.saves.append(path)
+            path.write_bytes(b"network")
+
+    r5py = ModuleType("r5py")
+    r5py.TransportNetwork = TransportNetwork
+    util = ModuleType("r5py.util")
+    util.Config = lambda: SimpleNamespace(CACHE_DIR=cache)
+    monkeypatch.setitem(sys.modules, "r5py", r5py)
+    monkeypatch.setitem(sys.modules, "r5py.util", util)
+    monkeypatch.setattr(reach, "use_java21", lambda: "fixture")
+    monkeypatch.setattr(reach, "r5_jar_fingerprint", lambda: dest.sha256(jar))
+    return state
+
+
+def test_r5_serialized_network_cache_is_keyed_by_jar(
+    tmp_path: Path, r5_network_stub: SimpleNamespace
+) -> None:
+    pbf = tmp_path / "region.osm.pbf"
+    pbf.write_bytes(b"OSM extract")
+    first = dest.sha256(r5_network_stub.jar)
+    reach.R5Router(pbf, [])
+    reach.R5Router(pbf, [])
+    r5_network_stub.jar.write_bytes(b"second jar")
+    second = dest.sha256(r5_network_stub.jar)
+    reach.R5Router(pbf, [])
+
+    assert len(r5_network_stub.saves) == 2
+    a, b = r5_network_stub.saves
+    assert first in a.parts and second in b.parts
+    assert r5_network_stub.loads == [a, a, b]
+
+
+def test_r5_working_copy_survives_interrupted_copy_without_symlinks(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, r5_network_stub: SimpleNamespace
+) -> None:
+    pbf, feed = tmp_path / "region.osm.pbf", tmp_path / "feed.zip"
+    pbf.write_bytes(b"OSM extract")
+    feed.write_bytes(b"complete feed")
+    copyfile = shutil.copyfile
+
+    def deny_symlinks(*args, **kwargs) -> None:
+        raise OSError("symlinks unavailable")
+
+    def interrupt_feed_copy(source: Path, target: Path) -> None:
+        if Path(source) == feed:
+            Path(target).write_bytes(b"partial")
+            raise InterruptedError("copy interrupted")
+        copyfile(source, target)
+
+    monkeypatch.setattr(Path, "symlink_to", deny_symlinks)
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "copyfile", interrupt_feed_copy)
+        with pytest.raises(InterruptedError, match="copy interrupted"):
+            reach.R5Router(pbf, [feed])
+
+    reach.R5Router(pbf, [feed])
+    working_copies = r5_network_stub.inputs[-2:]
+    assert [path.read_bytes() for path in working_copies] == [b"OSM extract", b"complete feed"]
+
+
+def test_cache_only_routes_new_coordinates_and_recounts_existing_sites(tmp_path: Path) -> None:
+    areas, ends, router = origins(), points(), Timetable()
+    reach.route_batches(areas, ends, DAY, tmp_path, lambda: router)
+    assert router.calls == ["A", "B", "E"]
+
+    # An extra destination shares G's site, but counts as a separate job.
+    updated = pd.concat([ends.iloc[::-1], ends.iloc[[2]].assign(dest_id="L", dest_type="jobs")])
+    cached = reach.route_batches(areas, updated, DAY, tmp_path, pytest.fail)
+    a_jobs = cached.set_index(["iris_code", "dest_type"]).loc[("A", "jobs"), reach.COUNT_COLS]
+    assert a_jobs.tolist() == [1, 2, 3]
+
+    moved = areas.assign(lon=areas.lon.where(areas.iris_code.ne("B"), 2.315))
+    actual = reach.route_batches(moved, ends, DAY, tmp_path, lambda: router, chunk_size=2)
+    assert router.calls == ["A", "B", "E", "B"]
+    expected = reach.route_chunk(moved, ends, Timetable(), DAY)
+    order = ["iris_code", "dest_type"]
+    pd.testing.assert_frame_equal(
+        actual.sort_values(order).reset_index(drop=True),
+        expected.sort_values(order).reset_index(drop=True),
+        check_exact=True,
+    )
 
 
 def test_regional_matrix_counts_are_independent_of_batch_size(tmp_path: Path) -> None:
@@ -234,9 +503,10 @@ def test_prepared_matrix_defaults_to_half_the_cpus(monkeypatch: pytest.MonkeyPat
 
     monkeypatch.setattr(joblib, "Parallel", spy)
     monkeypatch.setattr(os, "cpu_count", lambda: 8)
+    ends = points().assign(lon=2.3)
     router = fake_r5_router(monkeypatch, {2.3: 15})
-    router.prepare_matrix(points(), DAY)(origins().iloc[:1])
-    router.matrix(origins().iloc[:1], points(), DAY)
+    router.prepare_matrix(ends, DAY)(origins().iloc[:1])
+    router.matrix(origins().iloc[:1], ends, DAY)
     assert pools == [4, 4]
 
 
@@ -246,7 +516,9 @@ def test_missing_od_pair_fails_before_checkpoint(tmp_path: Path) -> None:
     router.matrix = lambda *args: matrix(*args).iloc[1:]
     with pytest.raises(ValueError, match="Incomplete"):
         reach.route_batches(origins(), points(), DAY, tmp_path, lambda: router)
-    assert not list(tmp_path.glob("*.parquet"))
+    fixed = Timetable()
+    reach.route_batches(origins(), points(), DAY, tmp_path, lambda: fixed)
+    assert fixed.calls == ["A", "B", "E"]
 
 
 def test_missing_dated_regional_timetable_is_null(tmp_path: Path) -> None:
@@ -405,7 +677,7 @@ def test_jobs_count_active_employer_sites_not_employees(tmp_path: Path) -> None:
     assert frame[["lon", "lat"]].values.round(6).tolist() == [[3.0, 42.0], [2.35, 48.85]]
 
 
-def tiny_gtfs(path: Path) -> None:
+def tiny_gtfs(path: Path, **overrides: str) -> None:
     tables = {
         "routes": "route_id,route_type,route_short_name\nr,3,12\n",
         "trips": "route_id,service_id,trip_id\nr,w,t\nr,w,u\n",
@@ -419,8 +691,186 @@ def tiny_gtfs(path: Path) -> None:
         "transfers": "from_stop_id,to_stop_id,transfer_type\nc,c,0\n",
     }
     with ZipFile(path, "w") as feed:
-        for name, csv in tables.items():
+        for name, csv in (tables | overrides).items():
             feed.writestr(name + ".txt", csv)
+
+
+def test_clip_expands_frequency_trips_on_the_service_clock(tmp_path: Path) -> None:
+    source, clipped = tmp_path / "source.zip", tmp_path / "clipped.zip"
+    tiny_gtfs(
+        source,
+        trips="route_id,service_id,trip_id,trip_headsign\nr,w,t,North\nr,w,u,South\n",
+        stop_times="trip_id,stop_id,arrival_time,departure_time,stop_sequence\n"
+        "t,a,06:08:00,06:09:00,10\nu,a,09:00:00,09:00:00,1\n"
+        "t,c,06:04:00,06:05:00,2\nt,b,06:17:00,06:18:00,20\n"
+        "u,b,09:15:00,09:15:00,2\n",
+        frequencies="trip_id,start_time,end_time,headway_secs,exact_times\n"
+        "t,08:11:00,08:31:00,600,0\nt,24:00:00,24:15:00,420,1\n",
+        transfers="from_stop_id,to_stop_id,from_trip_id,to_trip_id,transfer_type\n"
+        "b,b,t,u,0\n",
+    )
+
+    assert reach.clip_gtfs(source, (2, 48, 3, 49), clipped, DAY)
+    with ZipFile(clipped) as feed:
+        trips = pd.read_csv(feed.open("trips.txt")).set_index("trip_id", verify_integrity=True)
+        times = pd.read_csv(feed.open("stop_times.txt"))
+        transfers = pd.read_csv(feed.open("transfers.txt"))
+        assert "frequencies.txt" not in feed.namelist()
+        assert set(pd.read_csv(feed.open("stops.txt")).stop_id) == {"a", "b", "c"}
+
+    expected = {
+        "t__f29460": ("08:11:00", "08:10:00", "08:14:00", "08:24:00"),
+        "t__f30060": ("08:21:00", "08:20:00", "08:24:00", "08:34:00"),
+        "t__f86400": ("24:00:00", "23:59:00", "24:03:00", "24:13:00"),
+        "t__f86820": ("24:07:00", "24:06:00", "24:10:00", "24:20:00"),
+        "t__f87240": ("24:14:00", "24:13:00", "24:17:00", "24:27:00"),
+    }
+    assert set(trips.index) == set(times.trip_id) == {"u", *expected}
+    assert set(transfers.from_trip_id) == set(expected)
+    assert transfers.to_trip_id.tolist() == ["u"] * 5
+    assert trips.loc[list(expected)].values.tolist() == [["r", "w", "North"]] * 5
+    assert len(times) == 17
+    assert times.loc[times.trip_id.eq("u"), "departure_time"].tolist() == ["09:00:00", "09:15:00"]
+    for trip_id, (departure, first_arrival, next_arrival, last_departure) in expected.items():
+        trip_times = times.loc[times.trip_id.eq(trip_id)].sort_values("stop_sequence")
+        assert trip_times.stop_id.tolist() == ["c", "a", "b"]
+        assert trip_times.departure_time.iloc[[0, 2]].tolist() == [departure, last_departure]
+        assert trip_times.arrival_time.iloc[:2].tolist() == [first_arrival, next_arrival]
+
+
+def test_clip_frequency_dwell_at_midnight_excludes_only_negative_instance(tmp_path: Path) -> None:
+    source, clipped = tmp_path / "source.zip", tmp_path / "clipped.zip"
+    tiny_gtfs(
+        source,
+        stop_times="trip_id,stop_id,arrival_time,departure_time,stop_sequence\n"
+        "t,b,00:11:00,00:12:00,2\nt,a,00:00:00,00:01:00,1\n",
+        frequencies="trip_id,start_time,end_time,headway_secs\nt,00:00:00,00:02:00,60\n",
+    )
+
+    assert reach.clip_gtfs(source, (2, 48, 3, 49), clipped, DAY)
+    with ZipFile(clipped) as feed:
+        assert pd.read_csv(feed.open("trips.txt")).trip_id.tolist() == ["t__f60"]
+        times = pd.read_csv(feed.open("stop_times.txt")).sort_values("stop_sequence")
+    assert times.trip_id.tolist() == ["t__f60", "t__f60"]
+    assert times.arrival_time.tolist() == ["00:00:00", "00:11:00"]
+    assert times.departure_time.tolist() == ["00:01:00", "00:12:00"]
+
+
+@pytest.mark.parametrize("headway", ["0", "-60", "", None])
+def test_clip_invalid_frequency_headway_never_becomes_scheduled(
+    tmp_path: Path, headway: str | None
+) -> None:
+    source, clipped = tmp_path / "source.zip", tmp_path / "clipped.zip"
+    frequencies = "trip_id,start_time,end_time\nt,08:00:00,08:30:00\n"
+    if headway is not None:
+        frequencies = (
+            f"trip_id,start_time,end_time,headway_secs\nt,08:00:00,08:30:00,{headway}\n"
+        )
+    tiny_gtfs(
+        source,
+        stop_times="trip_id,stop_id,arrival_time,departure_time,stop_sequence\n"
+        "t,a,08:00:00,08:00:00,1\nt,b,08:15:00,08:15:00,2\n"
+        "u,a,09:00:00,09:00:00,1\nu,b,09:15:00,09:15:00,2\n",
+        frequencies=frequencies,
+    )
+
+    assert reach.clip_gtfs(source, (2, 48, 3, 49), clipped, DAY)
+    with ZipFile(clipped) as feed:
+        assert pd.read_csv(feed.open("trips.txt")).trip_id.tolist() == ["u"]
+        assert pd.read_csv(feed.open("stop_times.txt")).trip_id.tolist() == ["u", "u"]
+
+
+def test_clip_frequency_ids_avoid_all_source_trip_ids(tmp_path: Path) -> None:
+    source, clipped = tmp_path / "source.zip", tmp_path / "clipped.zip"
+    tiny_gtfs(
+        source,
+        trips="route_id,service_id,trip_id\nr,w,t\nr,w,t__f86400\nr,w,t__f86400_1\n",
+        stop_times="trip_id,stop_id,arrival_time,departure_time,stop_sequence\n"
+        "t,a,08:00:00,08:00:00,1\nt,b,08:15:00,08:15:00,2\n"
+        "t__f86400,a,09:00:00,09:00:00,1\nt__f86400,b,09:15:00,09:15:00,2\n"
+        "t__f86400_1,c,10:00:00,10:00:00,1\n",
+        frequencies="trip_id,start_time,end_time,headway_secs\nt,24:00:00,24:10:00,600\n",
+    )
+
+    for target in (clipped, tmp_path / "repeat.zip"):
+        assert reach.clip_gtfs(source, (2, 48, 3, 49), target, DAY)
+        with ZipFile(target) as feed:
+            assert set(pd.read_csv(feed.open("trips.txt")).trip_id) == {"t__f86400", "t__f86400_2"}
+            times = pd.read_csv(feed.open("stop_times.txt"))
+        first_departures = times.loc[times.stop_sequence.eq(1)].set_index("trip_id").departure_time
+        assert first_departures.to_dict() == {
+            "t__f86400": "09:00:00",
+            "t__f86400_2": "24:00:00",
+        }
+
+
+def test_clip_clears_block_id_only_for_expanded_frequency_trips(tmp_path: Path) -> None:
+    source, clipped = tmp_path / "source.zip", tmp_path / "clipped.zip"
+    tiny_gtfs(
+        source,
+        trips="route_id,service_id,trip_id,block_id\nr,w,t,shared\nr,w,u,shared\n",
+        stop_times="trip_id,stop_id,arrival_time,departure_time,stop_sequence\n"
+        "t,a,08:00:00,08:00:00,1\nt,b,08:15:00,08:15:00,2\n"
+        "u,a,09:00:00,09:00:00,1\nu,b,09:15:00,09:15:00,2\n",
+        frequencies="trip_id,start_time,end_time,headway_secs\nt,08:00:00,08:20:00,600\n",
+    )
+
+    assert reach.clip_gtfs(source, (2, 48, 3, 49), clipped, DAY)
+    with ZipFile(clipped) as feed:
+        trips = pd.read_csv(feed.open("trips.txt"), keep_default_na=False).set_index("trip_id")
+    assert trips.block_id.to_dict() == {"t__f28800": "", "t__f29400": "", "u": "shared"}
+
+
+@pytest.mark.parametrize("keep_valid", [True, False])
+def test_regional_clip_reports_frequency_exclusions(tmp_path: Path, keep_valid: bool) -> None:
+    source = tmp_path / "nap_gtfs" / "source.zip"
+    source.parent.mkdir()
+    tiny_gtfs(
+        source,
+        stop_times="trip_id,stop_id,arrival_time,departure_time,stop_sequence\n"
+        "t,a,00:00:00,00:01:00,1\nt,b,00:11:00,00:12:00,2\n",
+        frequencies="trip_id,start_time,end_time,headway_secs\n"
+        "t,00:01:00,00:02:00,0\n"
+        + ("t,00:00:00,00:02:00,60\n" if keep_valid else "t,00:00:00,00:01:00,60\n"),
+    )
+    bounds = (2, 48, 3, 49)
+    schedule = {
+        "weekday": DAY, "feeds": {source.name: {"bounds": bounds, "sha256": dest.sha256(source)}}
+    }
+    cache = tmp_path / "clips"
+    for _ in range(2):
+        clips = reach.regional_gtfs(tmp_path, cache, bounds, schedule)
+        assert len(clips) == int(keep_valid)
+        (report,) = cache.glob("*.excluded.json")
+        assert json.loads(report.read_text(encoding="utf-8")) == {
+            "reasons": [
+                "Frequency trip t at 00:01:00: invalid headway_secs '0'",
+                "Frequency trip t__f0: negative shifted stop time",
+            ]
+        }
+
+
+def test_regional_clip_rebuilds_pre_re_review_cache(tmp_path: Path) -> None:
+    source = tmp_path / "nap_gtfs" / "source.zip"
+    source.parent.mkdir()
+    tiny_gtfs(
+        source, frequencies="trip_id,start_time,end_time,headway_secs\nt,08:11:00,08:21:00,600\n"
+    )
+    bounds = (2, 48, 3, 49)
+    digest = dest.sha256(source)
+    schedule = {"weekday": DAY, "feeds": {source.name: {"bounds": bounds, "sha256": digest}}}
+    cache = tmp_path / "clips"
+    cache.mkdir()
+    old_key = hashlib.sha256(json.dumps([digest, DAY, bounds, 5]).encode()).hexdigest()
+    old_clip = cache / f"fr3-{source.stem}-{old_key}.zip"
+    shutil.copyfile(source, old_clip)
+
+    (clipped,) = reach.regional_gtfs(tmp_path, cache, bounds, schedule)
+    assert clipped != old_clip
+    assert reach.regional_gtfs(tmp_path, cache, bounds, schedule) == [clipped]
+    with ZipFile(clipped) as feed:
+        assert "frequencies.txt" not in feed.namelist()
+        assert pd.read_csv(feed.open("trips.txt")).trip_id.tolist() == ["t__f29460"]
 
 
 def test_real_calendar_and_gtfs_clip(tmp_path: Path) -> None:
@@ -462,16 +912,89 @@ def test_clip_drops_exact_repeated_rows(tmp_path: Path) -> None:
         assert pd.read_csv(cut.open("calendar_dates.txt")).shape[0] == 1
 
 
+def test_clip_rehashes_feed_bytes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fake_router: FakeRouter
+) -> None:
+    feed = tmp_path / "nap_gtfs/feed.zip"
+    make_feed(feed, trips=1)
+    checked = {}
+    first = reach.regional_feed_keys_for_clip(feed, checked)
+    make_feed(feed, trips=2)
+    assert reach.regional_feed_keys_for_clip(feed, checked) == first
+    assert reach.regional_feed_keys_for_clip(feed, {}) != first
+
+    bounds = (9.0, 42.0, 9.3, 42.4)
+    schedule = {"weekday": DAY, "feeds": {feed.name: {"bounds": bounds, "sha256": first[1]}}}
+    with pytest.raises(ValueError, match="Changed GTFS feed.zip"):
+        reach.regional_gtfs(tmp_path, tmp_path / "clips", bounds, schedule, {})
+
+    schedule["feeds"][feed.name]["sha256"] = dest.sha256(feed)
+    clip_gtfs = reach.clip_gtfs
+
+    def replace_during_clip(
+        source: Path, box: reach.Bounds, target: Path, day: str, *, excluded: list[str]
+    ) -> bool:
+        result = clip_gtfs(source, box, target, day, excluded=excluded)
+        assert result
+        make_feed(source, trips=3)
+        return result
+
+    with monkeypatch.context() as patch:
+        patch.setattr(reach, "clip_gtfs", replace_during_clip)
+        with pytest.raises(ValueError, match="Changed GTFS feed.zip"):
+            reach.regional_gtfs(tmp_path, tmp_path / "clips", bounds, schedule, {})
+    assert not list((tmp_path / "clips").glob("*.zip"))
+
+    cut_osm = reach.extract_osm
+
+    def replace_after_planning(pbf: Path, jobs: dict, scratch: Path, **kwargs: object) -> None:
+        cut_osm(pbf, jobs, scratch, **kwargs)
+        make_feed(pbf.parent / "nap_gtfs/1.zip", trips=3)
+
+    monkeypatch.setattr(reach, "extract_osm", replace_after_planning)
+    with pytest.raises(ValueError, match="Changed GTFS 1.zip"):
+        run_small_reach(tmp_path / "reach", fake_router)
+    assert not fake_router.calls
+
+
+def test_r5check_sidecar_keyed_by_versions(tmp_path: Path) -> None:
+    verdicts = {"a.zip": "ok"}
+    sidecar = reach.write_r5check(tmp_path, verdicts, "1.0", "fr3-r5-v3", r5_jar_sha256="first")
+    assert reach.read_r5check(sidecar, "1.0", "fr3-r5-v3", r5_jar_sha256="first") == verdicts
+    assert reach.read_r5check(sidecar, "1.1", "fr3-r5-v3", r5_jar_sha256="first") is None
+    assert reach.read_r5check(sidecar, "1.0", "fr3-r5-v4", r5_jar_sha256="first") is None
+    assert reach.read_r5check(sidecar, "1.0", "fr3-r5-v3", r5_jar_sha256="second") is None
+
+
+def test_json_roundtrip_utf8(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    write_text = Path.write_text
+
+    def windows_write_text(path: Path, data: str, encoding: str | None = None) -> int:
+        return write_text(path, data, encoding=encoding or "cp1252")
+
+    monkeypatch.setattr(Path, "write_text", windows_write_text)
+    path = tmp_path / "x.json"
+    dest.atomic_json({"msg": "évité → ✓"}, path)
+    assert json.loads(path.read_text(encoding="utf-8"))["msg"] == "évité → ✓"
+
+
 def test_screen_excludes_feeds_r5_cannot_load_and_caches(tmp_path: Path) -> None:
     good, bad = tmp_path / "good.zip", tmp_path / "bad.zip"
     good.write_bytes(b"g")
     bad.write_bytes(b"b")
-    errors = {good: [], bad: ["DuplicateKeyError: calendar_dates line 62"]}
-    kept, excluded = reach.screen_gtfs([good, bad], errors.__getitem__)
+    errors = {good: [], bad: ["DuplicateKeyError: horaire évité → ✓"]}
+    bad.with_name(bad.name + ".r5check.json").write_text(
+        '{"errors": ["legacy verdict"]}', encoding="utf-8"
+    )
+    identity = {"r5_version": "1.0", "r5_jar_sha256": "first"}
+    kept, excluded = reach.screen_gtfs([good, bad], errors.__getitem__, **identity)
     assert kept == [good]
     assert excluded == {"bad.zip": errors[bad]}
     # Cached verdicts: the JVM check is not repeated.
-    assert reach.screen_gtfs([good, bad], pytest.fail) == (kept, excluded)
+    assert reach.screen_gtfs([good, bad], pytest.fail, **identity) == (kept, excluded)
+    assert reach.screen_gtfs(
+        [good, bad], lambda path: [], r5_version="1.0", r5_jar_sha256="second"
+    ) == ([good, bad], {})
 
 
 def test_flex_windows_excluded_from_fixed_service_date(tmp_path: Path) -> None:
@@ -511,7 +1034,9 @@ def test_feed_with_a_missing_calendar_column_is_excluded(tmp_path: Path) -> None
     assert feeds["2.zip"]["reason"].startswith("invalid_gtfs")
 
 
-def test_regional_osm_cut_keeps_complete_walk_ways(tmp_path: Path) -> None:
+def test_regional_osm_cut_keeps_complete_walk_ways(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
     osmium = pytest.importorskip("osmium")
     source = tmp_path / "fr.osm.pbf"
     nodes = {
@@ -546,6 +1071,18 @@ def test_regional_osm_cut_keeps_complete_walk_ways(tmp_path: Path) -> None:
         source, {"ile-de-france": ((2.0, 48.5, 3.0, 49.0), target)}, tmp_path / "scratch"
     )
     assert target.stat().st_mtime_ns == before
+
+    digest = dest.sha256(source)
+    changed_target = tmp_path / "idf/network/changed.osm.pbf"
+    monkeypatch.setattr(reach, "sha256", lambda path: "changed")
+    with pytest.raises(ValueError, match="OSM PBF changed"):
+        reach.extract_osm(
+            source,
+            {"ile-de-france": ((2.0, 48.5, 3.0, 49.0), changed_target)},
+            tmp_path / "scratch",
+            expected_pbf_sha256=digest,
+        )
+    assert not changed_target.exists()
 
 
 @pytest.mark.parametrize(
@@ -606,7 +1143,13 @@ def test_run_reach_end_to_end_nulls_and_resume(
     raw, processed = tmp_path / "raw", tmp_path / "processed"
     (raw / "nap_gtfs").mkdir(parents=True)
     processed.mkdir()
-    tiny_gtfs(raw / "nap_gtfs/1.zip")
+    tiny_gtfs(
+        raw / "nap_gtfs/1.zip",
+        stop_times="trip_id,stop_id,arrival_time,departure_time,stop_sequence\n"
+        "t,a,08:00:00,08:00:00,1\nt,b,08:15:00,08:15:00,2\n"
+        "u,a,09:00:00,09:00:00,1\nu,b,09:15:00,09:15:00,2\n",
+        frequencies="trip_id,start_time,end_time,headway_secs\nu,09:00:00,09:30:00,0\n",
+    )
     (raw / "nap_gtfs_catalog.json").write_text('[{"resource_id":1,"url":"fixture"}]')
     (raw / "france-latest.osm.pbf").write_bytes(b"placeholder")
     areas = origins()
@@ -615,11 +1158,17 @@ def test_run_reach_end_to_end_nulls_and_resume(
     for kind, frame in points().groupby("dest_type"):
         frame.to_parquet(processed / f"destinations_{kind}.parquet")
     cuts = []
-    monkeypatch.setattr(reach, "extract_osm", lambda pbf, jobs, scratch: cuts.append(sorted(jobs)))
-    monkeypatch.setattr(reach, "regional_gtfs", lambda *args: [raw / "nap_gtfs/1.zip"])
-    monkeypatch.setattr(reach, "screen_gtfs", lambda paths: (paths, {}))
+    monkeypatch.setattr(reach, "r5_jar_fingerprint", lambda: "fixture-jar")
+    monkeypatch.setattr(
+        reach, "extract_osm", lambda pbf, jobs, scratch, **kwargs: cuts.append(sorted(jobs))
+    )
+    monkeypatch.setattr(reach, "screen_gtfs", lambda paths, **kwargs: (paths, {}))
     monkeypatch.setattr(reach, "R5Router", lambda extract, gtfs: Timetable())
     reach.run_reach(raw, processed, areas, "ile-de-france", chunk_size=2)
+    (report,) = (processed / "fr3_cache" / "origin-minutes-v1").rglob("gtfs_excluded.json")
+    assert json.loads(report.read_text(encoding="utf-8")) == {
+        "1.zip": ["Frequency trip u at 09:00:00: invalid headway_secs '0'"]
+    }
     out = pd.read_parquet(processed / "reach/ile-de-france/reach_france.parquet")
     out = out.set_index(["iris_code", "dest_type"])
     assert cuts == [["ile-de-france"]]
@@ -645,6 +1194,13 @@ def test_run_reach_end_to_end_nulls_and_resume(
     assert shared.columns.tolist()[:6] == ["lsoa", "dest_type", "t_15", "t_30", "t_45", "region"]
     a_jobs = shared.set_index(["lsoa", "dest_type"]).loc[("A", "jobs"), reach.COUNT_COLS]
     assert a_jobs.tolist() == [1, 2, 2]
+    # A genuine change in the coordinate set needs a new point linkage.
+    gp = processed / "destinations_gp.parquet"
+    pd.read_parquet(gp).assign(lon=2.3055).to_parquet(gp)
+    refreshed = Timetable()
+    monkeypatch.setattr(reach, "R5Router", lambda *args: refreshed)
+    reach.run_reach(raw, processed, areas, "ile-de-france", chunk_size=2)
+    assert refreshed.calls == ["A#0", "B#0", "E#0"]
 
 
 def test_missing_inputs_never_publish_counts(tmp_path: Path) -> None:
@@ -654,7 +1210,10 @@ def test_missing_inputs_never_publish_counts(tmp_path: Path) -> None:
 
 
 @pytest.mark.skipif(os.getenv("AEQUITAS_TEST_R5") != "1", reason="requires a local R5 jar and JDK")
-def test_live_r5_transit_beats_walk_and_preserves_unlinked_origin(tmp_path: Path) -> None:
+@pytest.mark.parametrize("frequency", [False, True], ids=["scheduled", "frequency"])
+def test_live_r5_transit_beats_walk_and_preserves_unlinked_origin(
+    tmp_path: Path, frequency: bool
+) -> None:
     """6 km walk, or a bus at 08:11 arriving at 08:30. Median trip falls in (15, 30]."""
     import osmium
 
@@ -697,6 +1256,12 @@ def test_live_r5_transit_beats_walk_and_preserves_unlinked_origin(tmp_path: Path
             "trip_id,stop_id,arrival_time,departure_time,stop_sequence\n"
             "t,a,08:11:00,08:11:00,1\nt,b,08:30:00,08:30:00,2\n",
         )
+        if frequency:
+            out.writestr(
+                "frequencies.txt",
+                "trip_id,start_time,end_time,headway_secs,exact_times\n"
+                "t,08:11:00,09:11:00,600,0\n",
+            )
     areas = pd.DataFrame(
         {
             "iris_code": ["A", "island"],
@@ -707,7 +1272,19 @@ def test_live_r5_transit_beats_walk_and_preserves_unlinked_origin(tmp_path: Path
         index=[4, 7],
     )
     ends = pd.DataFrame({"dest_id": ["G"], "lon": [2.38], "lat": [48.802], "dest_type": "gp"})
-    result = reach.route_chunk(areas, ends, reach.R5Router(source, [feed]), DAY)
+    if frequency:
+        clipped = tmp_path / "fr3-test-frequency-expanded.zip"
+        assert reach.clip_gtfs(feed, (2, 48, 3, 49), clipped, DAY)
+        feed = clipped
+        with ZipFile(feed) as expanded:
+            assert "frequencies.txt" not in expanded.namelist()
+    router = reach.R5Router(source, [feed])
+    if frequency:
+        located = areas.iloc[:1]
+        first = router.matrix(located, ends, DAY)
+        second = router.matrix(located, ends, DAY)
+        pd.testing.assert_frame_equal(first, second, check_exact=True)
+    result = reach.route_chunk(areas, ends, router, DAY)
     gp = result.loc[result.dest_type.eq("gp")].set_index("iris_code")
     assert gp.loc["A", reach.COUNT_COLS].tolist() == [0, 1, 1]
     assert gp.loc["island", reach.COUNT_COLS].isna().all()
