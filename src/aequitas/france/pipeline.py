@@ -13,7 +13,6 @@ import pandas as pd
 from loguru import logger
 
 from aequitas.analytics.appraisal import load_schemes
-from aequitas.analytics.reach import reach_output_path
 from aequitas.analytics.score import compute_score
 from aequitas.core.config import PipelineConfig
 from aequitas.core.datastore import data_dir
@@ -60,6 +59,7 @@ from aequitas.france.process import (
     merge_nap_feeds,
     write_processed,
 )
+from aequitas.france.reach import load_national_reach, regional_reach_paths
 from aequitas.france.warehouse import build_france_warehouse, france_warehouse_path
 
 _C = "france"
@@ -172,49 +172,14 @@ def _load_aoms(
 def _load_access(processed: Path) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """Load a single routing vintage, with regional verification of national results."""
     national = processed / "reach_france.parquet"
-    paths = sorted((processed / "reach").glob("*/reach_france.parquet"))
-    frames = [pd.read_parquet(path) for path in paths]
-    dates = [_reach_reference_date(frame) for frame in frames]
-    if dates and (None in dates or len(set(dates)) != 1):
-        raise ValueError(
-            "France regional reach checkpoints have missing or differing reference_date"
-        )
-    reach_reason = None
-    if national.is_file():
-        candidate = pd.read_parquet(national)
-        regional = {
-            path.parent.name: frame.attrs.get("input_fingerprint")
-            for path, frame in zip(paths, frames, strict=True)
-        }
-        if "regional_fingerprints" in candidate.attrs:
-            try:
-                expected = json.loads(candidate.attrs["regional_fingerprints"])
-            except (TypeError, ValueError):
-                expected = None
-        else:
-            # In-process national runs used a single fingerprint for every region.
-            expected = dict.fromkeys(
-                candidate.get("region", pd.Series(dtype=str)).dropna().unique(),
-                candidate.attrs.get("input_fingerprint"),
-            )
-        current = (
-            bool(regional)
-            and all(isinstance(value, str) and value for value in regional.values())
-            and regional == expected
-            and _reach_reference_date(candidate) == dates[0]
-        )
-        if current:
-            paths, frames = [national], [candidate]
-        else:
-            reach_reason = (
-                "National FR-3 reach could not be validated against regional fingerprints and dates."
-            )
-            logger.warning("{} File: {}", reach_reason, national)
-    elif not paths:
-        shared = reach_output_path(processed.parent, _C)
-        if shared.is_file():
-            reach_reason = "National FR-3 access times have no regional fingerprints to validate."
-            logger.warning("{} File: {}", reach_reason, shared)
+    regional_paths = regional_reach_paths(processed)
+    regional = {slug: pd.read_parquet(path) for slug, path in regional_paths.items()}
+    candidate, reach_reason = load_national_reach(processed, regional)
+    paths, frames = list(regional_paths.values()), list(regional.values())
+    if candidate is not None:
+        paths, frames = [national], [candidate]
+    elif reach_reason:
+        logger.warning("{} Directory: {}", reach_reason, processed)
     reach = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
     scores = processed / "iris_2sfca.parquet"
     sfca = pd.read_parquet(scores) if scores.is_file() else pd.DataFrame()
@@ -251,15 +216,6 @@ def _load_access(processed: Path) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
         "reach_reason": reach_reason if reach.empty else None,
     }
     return sfca, reach, source
-
-
-def _reach_reference_date(frame: pd.DataFrame) -> str | None:
-    if "reference_date" not in frame:
-        return None
-    dates = frame["reference_date"].unique()
-    if len(dates) != 1 or pd.isna(dates[0]):
-        return None
-    return str(dates[0]).strip() or None
 
 
 def _join_access(areas: pd.DataFrame, sfca: pd.DataFrame) -> pd.DataFrame:

@@ -3,6 +3,7 @@
 import hashlib
 import json
 import sys
+from collections.abc import Callable
 from pathlib import Path
 
 import pandas as pd
@@ -77,6 +78,12 @@ def test_load_access_falls_back_after_regional_fingerprint_changes(
     updated.attrs["input_fingerprint"] = "new-fingerprint"
     updated.loc[updated.dest_type.eq("jobs"), "t_45"] = 42
     dest.atomic_parquet(updated, path)
+    if assembled:
+        for slug, region_path in regional_reach.items():
+            if slug != "bretagne":
+                refreshed = pd.read_parquet(region_path)
+                refreshed.attrs["input_fingerprint"] = "new-fingerprint"
+                dest.atomic_parquet(refreshed, region_path)
     _, loaded, source = _load_access(processed)
     bretagne_jobs = loaded.region.eq("bretagne") & loaded.dest_type.eq("jobs")
     assert loaded.loc[bretagne_jobs, "t_45"].item() == 42
@@ -106,3 +113,18 @@ def test_reach_rejects_unvalidated_national_and_mixed_dates(
     updated.to_parquet(regional_reach["bretagne"])
     with pytest.raises(ValueError, match="reference_date"):
         _load_access(processed)
+
+
+@pytest.mark.parametrize("load", [_load_access, reach.assemble_reach], ids=["fallback", "assemble"])
+def test_regional_reach_rejects_mixed_same_date_input_snapshots(
+    tmp_path: Path, regional_reach: dict[str, Path], load: Callable[[Path], object],
+) -> None:
+    processed = tmp_path / "processed/france"
+    for slug, path in regional_reach.items():
+        frame = pd.read_parquet(path)
+        frame.attrs["input_fingerprint"] = "updated-destinations" if slug == "bretagne" else "original"
+        frame.to_parquet(path)
+
+    with pytest.raises(ValueError, match="differing input_fingerprint"):
+        load(processed)
+    assert not (processed / "reach_france.parquet").exists()

@@ -1284,7 +1284,7 @@ def regional_reach(tmp_path: Path) -> dict[str, Path]:
                 **{col: pd.Series([0, None, 1], dtype="Float64") for col in reach.COUNT_COLS},
             }
         )
-        frame.attrs["input_fingerprint"] = hashlib.sha256(slug.encode()).hexdigest()
+        frame.attrs["input_fingerprint"] = "shared-routing-inputs"
         path = tmp_path / "processed/france/reach" / slug / "reach_france.parquet"
         dest.atomic_parquet(frame, path)
         paths[slug] = path

@@ -13,6 +13,7 @@ from aequitas.analytics.coverage_model import (
     N_FOLDS,
     CoverageFit,
     fit_coverage_model,
+    shap_importance_reason,
 )
 from aequitas.analytics.ml_anomaly import detect_anomalies
 from aequitas.analytics.ml_clustering import cluster_lsoas_hdbscan
@@ -170,8 +171,6 @@ def _model_sections(areas: pd.DataFrame, random_state: int) -> dict[str, Section
         "features": features,
         "mean_abs_shap": importance.to_dict("records"),
         "n_features": len(features),
-        "top_feature": features[0]["name"],
-        "top_importance": features[0]["importance"],
     }
     results = _coverage_payloads(
         stats,
@@ -186,8 +185,17 @@ def _model_sections(areas: pd.DataFrame, random_state: int) -> dict[str, Section
 def _coverage_payloads(
     stats: dict[str, Any], pairs: pd.DataFrame, random_state: int,
 ) -> dict[str, SectionPayload]:
+    features = stats["features"]
+    reason = shap_importance_reason(feature["importance"] for feature in features)
+    top = features[0] if reason is None else {}
+    stats.update(top_feature=top.get("name"), top_importance=top.get("importance"))
+    if reason:
+        stats["reason"] = reason
     results = {
-        section: {"stats": deepcopy(stats), "chart_data": _build_shap_bar(section, stats)}
+        section: {
+            "stats": deepcopy(stats),
+            "chart_data": {"empty_reason": reason} if reason else _build_shap_bar(section, stats),
+        }
         for section in _SHAP_SECTIONS
     }
     if len(pairs) > _MAX_SCATTER_POINTS:
@@ -203,7 +211,7 @@ def _coverage_payloads(
     model_stats = deepcopy(stats)
     model_stats["y_true"] = [point["y"] for point in chart["data"]] if chart else None
     model_stats["y_pred"] = [point["x"] for point in chart["data"]] if chart else None
-    if not chart:
+    if not chart and not reason:
         model_stats["reason"] = "The held-out predictions or observations do not vary."
     results[_MODEL_SECTION] = {"stats": model_stats, "chart_data": chart}
     return results
@@ -282,8 +290,6 @@ def build_filtered_coverage_sections(
         "features": features,
         "mean_abs_shap": mean_abs_shap,
         "n_features": len(features),
-        "top_feature": features[0]["name"],
-        "top_importance": features[0]["importance"],
     }
     pairs = prepared[["iris_code"]].assign(actual=fit.y_true, predicted=fit.y_pred)
     return _coverage_payloads(stats, pairs, random_state)

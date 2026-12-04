@@ -23,6 +23,25 @@ def _country_label(country: str) -> str:
 def load_reach_frame(cfg: PipelineConfig | None = None, country: str = "england") -> pd.DataFrame:
     """Load that country's travel-time parquet only. Never fall through to England."""
     cfg = cfg or PipelineConfig()
+    if country == "france":
+        from aequitas.france.reach import ReachSnapshotError, load_national_reach, regional_reach_paths
+
+        processed = cfg.processed_dir / country
+        try:
+            regional = {
+                slug: pd.read_parquet(path, columns=["reference_date"])
+                for slug, path in regional_reach_paths(processed).items()
+            }
+            frame, reason = load_national_reach(processed, regional)
+        except ReachSnapshotError as error:
+            frame, reason = None, str(error)
+        except (FileNotFoundError, ValueError):
+            frame, reason = None, "France reach could not verify the regional checkpoint files."
+        if frame is not None:
+            return frame
+        unavailable = pd.DataFrame()
+        unavailable.attrs["reach_reason"] = reason
+        return unavailable
     path = reach_output_path(cfg.processed_dir, country=country)
     if path.exists():
         return pd.read_parquet(path)
@@ -61,6 +80,10 @@ def query_reach(
             classification_missing = True
             df = pd.DataFrame()
     if df.empty:
+        reason = (
+            "Official origin area classification is unavailable for this filter. "
+            if classification_missing else df.attrs.get("reach_reason")
+        )
         return {
             "available": False,
             "geographies": [],
@@ -70,9 +93,7 @@ def query_reach(
             "n_areas": 0,
             "histogram": [],
             "ranked": [],
-            "note": (
-                "Official origin area classification is unavailable for this filter. "
-                if classification_missing else
+            "note": reason or (
                 f"15/30/45 destination counts are not in the {label} pack. "
                 "We do not invent them or copy another country's travel times."
             ),

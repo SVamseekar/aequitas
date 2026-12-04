@@ -7,7 +7,7 @@ predicted by a model that did not see it. When the frame cannot support a fit,
 the result is null with a reason; no national figure is substituted.
 """
 
-from collections.abc import Sequence
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -34,6 +34,13 @@ MIN_FEATURES = 3
 MIN_LEAF = 50
 MIN_ROWS = 10 * MIN_LEAF
 N_FOLDS = 5
+
+
+def shap_importance_reason(values: Iterable[float]) -> str | None:
+    """An all-zero SHAP profile has no highest contributing feature."""
+    if not any(value > 0 for value in values):
+        return "All mean absolute SHAP values are zero."
+    return None
 
 
 @dataclass(frozen=True)

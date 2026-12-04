@@ -89,10 +89,34 @@ def test_scheme_money_is_rebased_and_ps5_discloses_price_year() -> None:
     mixed_comparison = policy.build_ps5_stats(mixed, policy.PolicyParameters())
     assert mixed_comparison["lowest_cost_per_person_scenario"] is None
     assert profile["indices"].value["2021"] == pytest.approx(106.45)
-    with pytest.raises(ValueError, match="INSEE.*1900"):
-        precompute_france(areas, {"bus_appraisals": {
-            ("all", "all", "bus", "ps1"): first.model_copy(update={"price_year": 1900})
-        }})
+    for source_year, expected_cost in ((2025, 400 * 112.01 / 120.95), (2026, None)):
+        results = _scope(precompute_france(areas, {"bus_appraisals": {
+            ("all", "all", "bus", "ps1"): first.model_copy(update={"price_year": source_year})
+        }}))
+        j1 = results["j1_economic_value"]["stats"]
+        scenario = results["ps1_freq_restoration"]["stats"]["scenario"]
+        if expected_cost is not None:
+            assert j1["operating_cost"] == pytest.approx(expected_cost)
+            assert scenario["price_year"] == year
+        else:
+            assert j1["operating_cost"] is j1["annual_benefit"] is None
+            assert results["j2_bcr"]["stats"]["bcr"] is None
+            assert scenario["estimated_annual_cost_m"] is scenario["price_year"] is None
+            assert "2026" in j1["unavailable"]["operating_cost"]
+            assert "2026" in j1["reason"]
+            assert "2026" in scenario["unavailable"]["estimated_annual_cost_m"]
+
+
+def test_ps1_all_missing_fedi_ranks_returns_unavailable() -> None:
+    areas = _areas().assign(fedi_decile=np.nan)
+    rows = _scope(precompute_france(areas), "bretagne")
+    ps1 = rows["ps1_freq_restoration"]
+    scenario = ps1["stats"]["scenario"]
+    assert scenario["population_affected"] is scenario["n_iris"] is None
+    assert "F-EDI" in scenario["unavailable"]["population_affected"]
+    assert "F-EDI" in ps1["chart_data"]["empty_reason"]
+    assert "proportion" not in ps1["chart_data"]
+    assert rows["ps5_scenario_comparison"]["stats"]["scenarios"][0]["population"] is None
 
 
 def test_a7_and_j2_distinguish_unobserved_from_zero() -> None:

@@ -40,6 +40,22 @@ describe('Scenario reference and source boundaries', () => {
     expect(screen.getAllByText('—')).toHaveLength(8)
     expect(screen.getAllByText('No stored values for this measure.')).toHaveLength(2)
   })
+  it('shows the PS5 cost price year in the table and chart', () => {
+    const scenarios = [{ id: 'ps1', name: 'Restore NAP frequency', population: 820, cost_m: 1.5, price_year: 2022 }]
+    const section = { section_id: 'ps5_scenario_comparison', dimension: 'scenarios', suppressed: false, stats: { scenarios, price_year: 2022 }, chart_data: {}, narrative: '' }
+    const common = renderAt(<ScenarioComparison country='france' section={section} />)
+    const table = screen.getByRole('table', { name: 'Stored scenario comparison' })
+    expect(within(table).getByRole('columnheader', { name: 'Price year' })).toBeInTheDocument()
+    expect(within(table).getByRole('cell', { name: '2022' })).toBeInTheDocument()
+    expect(screen.getByRole('img', { name: 'Scenario cost comparison' })).toHaveTextContent('2022 prices')
+    common.unmount()
+
+    const mixed = [...scenarios, { id: 'ps2', name: 'Evening service', population: 125, cost_m: 0.2, price_year: 2025 }]
+    renderAt(<ScenarioComparison country='france' section={{ ...section, stats: { scenarios: mixed, price_year: null } }} />)
+    const costChart = screen.getByRole('img', { name: 'Scenario cost comparison' })
+    expect(costChart).toHaveTextContent('2022 prices')
+    expect(costChart).toHaveTextContent('2025 prices')
+  })
   it('renders stored target population and unavailable estimates without unsupported narrative claims', () => {
     renderAt(<ScenarioOverview section={{ section_id: 'ps4_franchise', dimension: 'scenarios', suppressed: false,
       stats: { scenario: { name: 'Bus Services Act — franchise top-5 LADs', scope: '5 LADs (highest readiness scores)', population_affected: 760008, estimated_annual_cost_m: null, co2_saving_t_yr: null } },

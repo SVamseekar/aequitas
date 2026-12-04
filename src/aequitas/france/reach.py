@@ -1487,6 +1487,9 @@ def run_reach(
     pbf_digest = digests[0]
     r5_version = version("r5py")
     r5_jar_sha256 = r5_jar_fingerprint()
+    # Every region records the same input snapshot ID. It includes the origin files,
+    # destination inventories, and the source digests and recipes behind the regional
+    # GTFS/OSM cut keys. Those cut keys themselves differ by region.
     identity = digests + [
         schedule_id,
         origin_file_sha,
@@ -1640,6 +1643,76 @@ def _write_national_reach(processed: Path, national: pd.DataFrame) -> None:
     atomic_parquet(shared, reach_output_path(processed.parent, "france"))
 
 
+def regional_reach_paths(processed: Path) -> dict[str, Path]:
+    return {
+        path.parent.name: path
+        for path in sorted((processed / "reach").glob("*/reach_france.parquet"))
+    }
+
+
+def _reach_reference_date(frame: pd.DataFrame) -> str | None:
+    dates = frame.get("reference_date", pd.Series(dtype=str)).unique()
+    if len(dates) != 1 or pd.isna(dates[0]):
+        return None
+    return str(dates[0]).strip() or None
+
+
+class ReachSnapshotError(ValueError):
+    """Regional checkpoints cannot be treated as one routing snapshot."""
+
+
+def _regional_reach_snapshot(regional: dict[str, pd.DataFrame]) -> tuple[str, dict[str, str]]:
+    reference_date = None
+    fingerprints: dict[str, str] = {}
+    for slug, frame in regional.items():
+        day = _reach_reference_date(frame)
+        if day is None or (reference_date is not None and day != reference_date):
+            raise ReachSnapshotError(
+                f"France regional reach has missing or differing reference_date for {slug}"
+            )
+        reference_date = day
+        fingerprint = frame.attrs.get("input_fingerprint")
+        if not isinstance(fingerprint, str) or not fingerprint.strip():
+            raise ReachSnapshotError(f"France regional reach lacks a valid input_fingerprint for {slug}")
+        fingerprints[slug] = fingerprint
+    if len(set(fingerprints.values())) != 1:
+        raise ReachSnapshotError(
+            "France regional reach has differing input_fingerprint values. "
+            "Rebuild the regional checkpoints from one routing input snapshot."
+        )
+    assert reference_date is not None
+    return reference_date, fingerprints
+
+
+def load_national_reach(
+    processed: Path, regional: dict[str, pd.DataFrame],
+) -> tuple[pd.DataFrame | None, str | None]:
+    """Load national reach only when current regional checkpoints verify its snapshot."""
+    snapshot = _regional_reach_snapshot(regional) if regional else None
+    path = processed / "reach_france.parquet"
+    if not path.is_file():
+        if reach_output_path(processed.parent, "france").is_file():
+            return None, "France FR-3 access times have no national reach file to verify."
+        return None, None
+    if snapshot is not None:
+        reference_date, fingerprints = snapshot
+        candidate = pd.read_parquet(path)
+        if "regional_fingerprints" in candidate.attrs:
+            try:
+                expected = json.loads(candidate.attrs["regional_fingerprints"])
+            except (TypeError, ValueError):
+                expected = None
+        else:
+            # In-process national runs record the snapshot once for all their regions.
+            expected = dict.fromkeys(
+                candidate.get("region", pd.Series(dtype=str)).dropna().unique(),
+                candidate.attrs.get("input_fingerprint"),
+            )
+        if fingerprints == expected and _reach_reference_date(candidate) == reference_date:
+            return candidate, None
+    return None, "National France reach could not be validated against regional fingerprints and dates."
+
+
 def assemble_reach(processed: Path) -> None:
     """Publish national reach from all metropolitan regional results."""
     paths = {
@@ -1650,32 +1723,24 @@ def assemble_reach(processed: Path) -> None:
     if missing:
         raise FileNotFoundError(f"Missing regional reach parquets: {', '.join(missing)}")
 
-    frames = []
-    regional_fingerprints = {}
+    frames: dict[str, pd.DataFrame] = {}
     seen_irises = set()
-    reference_date = None
     for slug, path in paths.items():
         frame = pd.read_parquet(path)
-        if frames and not frame.columns.equals(frames[0].columns):
+        first = next(iter(frames.values()), None)
+        if first is not None and not frame.columns.equals(first.columns):
             raise ValueError(f"Reach columns differ for {slug}")
-        if frames and not frame.dtypes.equals(frames[0].dtypes):
+        if first is not None and not frame.dtypes.equals(first.dtypes):
             raise ValueError(f"Reach dtypes differ for {slug}")
-        dates = frame["reference_date"].unique()
-        if len(dates) != 1 or pd.isna(dates[0]) or (frames and dates[0] != reference_date):
-            raise ValueError(f"Invalid or differing reference_date for {slug}: {dates}")
-        reference_date = dates[0]
         irises = set(frame["iris_code"])
         overlapping = seen_irises & irises
         if overlapping:
             raise ValueError(f"iris_code appears in two regions: {min(overlapping)} (in {slug})")
         seen_irises.update(irises)
-        fingerprint = frame.attrs.get("input_fingerprint")
-        if not isinstance(fingerprint, str) or not fingerprint:
-            raise ValueError(f"Missing or invalid input_fingerprint for {slug}")
-        regional_fingerprints[slug] = fingerprint
-        frames.append(frame)
+        frames[slug] = frame
 
-    national = pd.concat(frames, ignore_index=True)
+    _, regional_fingerprints = _regional_reach_snapshot(frames)
+    national = pd.concat(frames.values(), ignore_index=True)
     national.attrs["input_fingerprint"] = hashlib.sha256(
         "".join(sorted(regional_fingerprints.values())).encode()
     ).hexdigest()

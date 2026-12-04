@@ -131,14 +131,16 @@ indices:
     "2022": 112.01
     "2023": 117.47
     "2024": 119.82
+    "2025": 120.95
   unit: "index"
   price_base: "2015=100"
   source_title: "INSEE Indice des prix à la consommation, moyennes annuelles"
-  url: "https://www.insee.fr/fr/statistiques/8330913"
+  url: "https://www.insee.fr/fr/statistiques/8726461"
   table_page: >-
     France hors Mayotte, ensemble des ménages, ensemble. Données complémentaires
-    2024.xls, sheet Moyennes annuelles, row ENSEMBLE, for 2023–2024.
-    The linked release also reports 2022. Earlier matching index levels:
+    2025, sheet Moyennes annuelles, row ENSEMBLE, for 2023–2025.
+    Earlier matching index levels:
+    https://www.insee.fr/fr/statistiques/8330913 (2022),
     https://www.insee.fr/fr/statistiques/7750173 (2021),
     https://www.insee.fr/fr/statistiques/5012290 (2019–2020),
     https://www.insee.fr/fr/statistiques/3695758 (2017–2018),

@@ -18,6 +18,24 @@ SHAP_SECTIONS = ("a8_coverage_prediction", "d8_feature_importance", "g4_shap")
 ROUTE_SECTIONS = ("c6_route_archetypes", "g1_route_clusters")
 
 
+def test_scoped_coverage_without_splits_has_no_top_feature() -> None:
+    iris = pd.DataFrame({
+        "iris_code": [f"{i:09d}" for i in range(500)],
+        "trips_per_capita": np.linspace(0, 5, 500),
+        "fedi_score": 1.0,
+        "elderly_share": 0.2,
+        "unemp_rate": 0.1,
+    })
+    results = build_filtered_coverage_sections(iris)
+    for section in (*SHAP_SECTIONS, "g3_coverage_model"):
+        stats = results[section]["stats"]
+        assert stats["rf_r2_test"] is not None
+        assert stats["top_feature"] is stats["top_importance"] is None
+        assert "SHAP" in stats["reason"]
+        if section in SHAP_SECTIONS:
+            assert "SHAP" in results[section]["chart_data"]["empty_reason"]
+
+
 @pytest.fixture(scope="module")
 def france_inputs() -> tuple[pd.DataFrame, pd.DataFrame]:
     rng = np.random.default_rng(658)

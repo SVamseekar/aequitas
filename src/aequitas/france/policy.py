@@ -287,15 +287,13 @@ def _scheme_price_year() -> int:
     return int(parameters("france")["price_year"].value)
 
 
-def _common_price_scheme(scheme: Scheme) -> Scheme:
+def _common_price_scheme(scheme: Scheme) -> Scheme | None:
     target = _scheme_price_year()
     if scheme.price_year == target:
         return scheme
     indices = parameters("france")["indices"].value
     if str(scheme.price_year) not in indices or str(target) not in indices:
-        raise ValueError(
-            f"No INSEE CPI conversion from {scheme.price_year} to {target} for France appraisal"
-        )
+        return None
     factor = indices[str(target)] / indices[str(scheme.price_year)]
 
     def convert(value: float | None) -> float | None:
@@ -427,11 +425,15 @@ def elderly_q3_threshold(national_areas: pd.DataFrame) -> float | None:
 
 
 def ps1_scope(areas: pd.DataFrame) -> tuple[pd.DataFrame | None, str | None]:
-    """IRIS with ``fedi_decile == 1``. IRIS without F-EDI are out of scope (never imputed)."""
+    """Select IRIS with ``fedi_decile == 1`` and report if the ranks are unobserved."""
     miss = _need(areas, "fedi_decile")
     if miss:
         return None, miss
-    return areas[_num(areas["fedi_decile"]) == 1], None
+    ranks = _num(areas["fedi_decile"])
+    scope = areas[ranks == 1]
+    if not areas.empty and not ranks.notna().any():
+        return scope, "No observed F-EDI ranks in this filter."
+    return scope, None
 
 
 def ps2_scope(areas: pd.DataFrame) -> tuple[pd.DataFrame | None, str | None]:
@@ -591,7 +593,7 @@ def build_ps_scenarios(
         elderly_threshold = elderly_q3_threshold(national_areas)
     out: dict[str, dict[str, Any]] = {}
     scope, reason = ps1_scope(areas)
-    out["ps1"] = build_scenario("ps1", scope, reason, params)
+    out["ps1"] = build_scenario("ps1", None if reason else scope, reason, params)
     scope, reason = ps2_scope(areas)
     out["ps2"] = build_scenario("ps2", scope, reason, params)
     scope, reason = ps3_scope(areas, elderly_threshold)
@@ -765,10 +767,20 @@ def a7_chart_rows(areas: pd.DataFrame, national_areas: pd.DataFrame) -> list[dic
 
 
 def _appraise_section(section_id: str, region_name: str, scheme: Scheme | None) -> dict[str, Any]:
-    stats = build_economic_stats(section_id, None, region_name, country="france", scheme=scheme)
+    rebased = _common_price_scheme(scheme) if scheme is not None else None
+    stats = build_economic_stats(section_id, None, region_name, country="france", scheme=rebased)
+    reason = None
+    if scheme is not None and rebased is None:
+        reason = (
+            f"No INSEE CPI conversion from {scheme.price_year} to {_scheme_price_year()} "
+            "for France appraisal."
+        )
+        stats.update(reason=reason, price_year=None)
     for result in (stats, *stats["sensitivity"].values()):
+        if reason:
+            result["unavailable"] = dict.fromkeys(result["unavailable"], reason)
         if result["pv_net_public_expenditure"] is None:
-            result["unavailable"]["pv_net_public_expenditure"] = (
+            result["unavailable"]["pv_net_public_expenditure"] = reason or (
                 "Needs a complete discounted public funding account, including tax receipts."
             )
     return stats
@@ -1060,7 +1072,7 @@ def build_policy_section_stats(
     the same scenario dicts, so ``ps5["rows"][0] is ps1["scenario"]``.
     """
     scenarios = build_ps_scenarios(areas, national_areas, aom_df, params)
-    schemes = {sid: _common_price_scheme(scheme) for sid, scheme in (schemes or {}).items()}
+    schemes = schemes or {}
     for sid, sc in scenarios.items():
         result = _appraise_section(_SCENARIO_META[sid]["section"], region_name, schemes.get(sid))
         population_reason = sc["unavailable"].get("population_affected")
@@ -1077,7 +1089,7 @@ def build_policy_section_stats(
             scenario_fields(result),
             appraisal=result,
             time_benefit_eur=result["time_benefit"],
-            price_year=schemes[sid].price_year if sid in schemes else None,
+            price_year=result["price_year"] if sid in schemes else None,
             co2_value_eur=result["carbon_benefit"],
             unavailable=unavailable,
         )

@@ -92,3 +92,33 @@ def test_missing_bands_read_does_not_build_data(
     cfg = PipelineConfig(processed_dir=tmp_path, raw_dir=tmp_path / "raw")
     assert reach_query.load_bands_frame(cfg).empty
     assert not list(Path(tmp_path).rglob("*.parquet"))
+
+
+def test_france_reach_endpoint_rejects_stale_national_file(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    monkeypatch.setenv("AEQUITAS_DATA_DIR", str(tmp_path))
+    processed = tmp_path / "processed/france"
+    regional = processed / "reach/bretagne/reach_france.parquet"
+    regional.parent.mkdir(parents=True)
+    frame = pd.DataFrame({
+        "iris_code": ["123456789"], "lsoa": ["123456789"], "region": ["bretagne"],
+        "dest_type": ["jobs"], "t_15": [1], "t_30": [2], "t_45": [3],
+        "reason": [None], "reference_date": ["2026-08-19"],
+    })
+    frame.attrs["input_fingerprint"] = "old-inputs"
+    for path in (regional, processed / "reach_france.parquet", processed / "access_times.parquet"):
+        frame.to_parquet(path)
+    client = TestClient(create_app())
+    url = "/api/reach?country=france"
+    assert client.get(url).json()["median"] == 3
+
+    frame.attrs["input_fingerprint"] = "new-inputs"
+    frame["t_45"] = 42
+    frame.to_parquet(regional)
+    response = client.get(url)
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["available"] is False
+    assert payload["median"] is None
+    assert "fingerprint" in payload["note"]
