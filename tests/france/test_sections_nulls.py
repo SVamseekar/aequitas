@@ -84,8 +84,11 @@ def test_all_null_sqi_is_unavailable_across_the_bundle(dtype: str) -> None:
             assert row["stats"]["national_avg"] is None
             assert row["stats"]["value"] is None
             assert all(region["value"] is None for region in row["stats"]["by_région"])
-            assert all(bar["value"] is None for bar in row["chart_data"]["data"])
-            assert "is unavailable" in row["narrative"]
+            if row["chart_data"].get("empty_reason"):
+                assert "No IRIS input" in row["narrative"]
+            else:
+                assert all(bar["value"] is None for bar in row["chart_data"]["data"])
+                assert "is unavailable" in row["narrative"]
 
 
 def test_empty_service_percentages_are_none() -> None:

@@ -23,25 +23,41 @@ FEDI_DATASET_SLUG = (
     "indice-de-defavorisation-sociale-edi-european-deprivation-index-"
     "pour-la-france-metropolitaine-version-2021"
 )
-FEDI_IRIS_RESOURCE = "https://www.data.gouv.fr/api/1/datasets/r/8c8b3425-b6bf-40d5-8e02-559d40d687a6"
-FEDI_COMMUNE_RESOURCE = "https://www.data.gouv.fr/api/1/datasets/r/e507b4c1-da47-40f6-a006-ed1048d55cc5"
-
-# INSEE recensement IRIS 2018 + grille de densité 7 niveaux 2024.
-INSEE_IRIS_POP_ZIP = (
-    "https://www.insee.fr/fr/statistiques/fichier/5650720/base-ic-evol-struct-pop-2018_csv.zip"
+FEDI_IRIS_RESOURCE = (
+    "https://www.data.gouv.fr/api/1/datasets/r/8c8b3425-b6bf-40d5-8e02-559d40d687a6"
 )
+FEDI_COMMUNE_RESOURCE = (
+    "https://www.data.gouv.fr/api/1/datasets/r/e507b4c1-da47-40f6-a006-ed1048d55cc5"
+)
+
+# Official source releases consumed by the France pack.
+INSEE_IRIS_POP_ZIP = (
+    "https://api.insee.fr/melodi/file/DS_RP_POPULATION_PRINC_IRIS/"
+    "DS_RP_POPULATION_PRINC_IRIS_2023_CSV_FR"
+)
+INSEE_DENSITY_PAGE = "https://www.insee.fr/fr/information/8391822"
+# The legacy downloader caches the 2024 file under a vintage-specific name.
 INSEE_DENSITY_XLSX = (
     "https://www.insee.fr/fr/statistiques/fichier/6439600/grille_densite_7_niveaux_2024.xlsx"
 )
-
-# Filosofi IRIS — tried; may 404. Do not invent a second path.
 FILOSOFI_IRIS_CANDIDATES = (
-    "https://www.insee.fr/fr/statistiques/fichier/8229323/BASE_TD_FILO_DISP_IRIS_2021.xlsx",
-    "https://www.insee.fr/fr/statistiques/fichier/6692218/BASE_TD_FILO_DISP_IRIS_2020.xlsx",
-    "https://www.insee.fr/fr/statistiques/fichier/6036907/BASE_TD_FILO_DISP_IRIS_2019.xlsx",
+    "https://www.insee.fr/fr/statistiques/fichier/8229323/BASE_TD_FILO_IRIS_2021_DISP_CSV.zip",
 )
+INSEE_BPE_PAGE = "https://www.insee.fr/fr/statistiques/8217525"
+DREES_APL_PAGE = (
+    "https://data.drees.solidarites-sante.gouv.fr/explore/dataset/"
+    "accessibilite-potentielle-localisee-apl-aux-professionnels-de-sante/"
+)
+SSMSI_CRIME_PAGE = (
+    "https://www.data.gouv.fr/datasets/bases-statistiques-communale-departementale-et-regionale-"
+    "de-la-delinquance-enregistree-par-la-police-et-la-gendarmerie-nationales"
+)
+EEA_PM25_PAGE = (
+    "https://www.eea.europa.eu/en/datahub/datahubitem-view/c816f363-a892-4f62-86d1-0460437bc023"
+)
+GEOFABRIK_FRANCE_PBF = "https://download.geofabrik.de/europe/france-latest.osm.pbf"
 
-# 13 metropolitan régions. Slugs match france-geojson `nom` folded (Fryslân trap).
+# 13 metropolitan régions. Slugs match france-geojson `nom` folded.
 FR_REGIONS: list[tuple[str, str, str]] = [
     ("auvergne-rhone-alpes", "Auvergne-Rhône-Alpes", "84"),
     ("bourgogne-franche-comte", "Bourgogne-Franche-Comté", "27"),
@@ -61,6 +77,7 @@ FR_REGIONS: list[tuple[str, str, str]] = [
 REGION_NAME_BY_SLUG: dict[str, str] = {s: n for s, n, _ in FR_REGIONS}
 REGION_SLUG_BY_CODE: dict[str, str] = {c: s for s, _n, c in FR_REGIONS}
 REGION_SLUG_BY_NAME: dict[str, str] = {n.lower(): s for s, n, _c in FR_REGIONS}
+FR_MODES = ("bus", "all")
 
 # Mainland + Corsica WGS84. DOM out.
 FR_BBOX = (-5.20, 41.30, 9.70, 51.20)  # west, south, east, north
@@ -71,14 +88,13 @@ FR_EVENING_NOTE = (
     "calendar date. NAP feeds do not share one evening product."
 )
 
-# INSEE grille de densité 7 niveaux (2024, géographie 01/01/2024).
+# INSEE grille de densité 7 niveaux.
 # 1–4 = centres + ceintures urbaines; 5–7 = bourgs ruraux + rural dispersé.
 URBAN_DENSITY_MAX = 4
 DENSITY_NOTE = (
-    "Urban/rural is official INSEE grille communale de densité 7 niveaux (2024): "
+    "Urban/rural is official INSEE grille communale de densité 7 niveaux (2025): "
     "levels 1–4 urban (grands/centres/petites villes/ceintures), 5–7 rural "
-    "(bourgs + habitat dispersé). Joined commune → IRIS. Not Ireland’s 150/km² "
-    "and not CBS stedelijkheid."
+    "(bourgs + habitat dispersé). Joined commune → IRIS."
 )
 
 BUS_ROUTE_TYPES = frozenset({3, 11, *range(700, 800)})
@@ -105,7 +121,9 @@ ALL_PT_ROUTE_TYPES = frozenset(
 LAMBERT93 = "EPSG:2154"
 
 # Mainland départements 01–95 (Corsica 2A/2B). 20 unused (became 2A/2B).
-MAINLAND_DEPS = [f"{i:02d}" for i in range(1, 20)] + ["2A", "2B"] + [f"{i:02d}" for i in range(21, 96)]
+MAINLAND_DEPS = (
+    [f"{i:02d}" for i in range(1, 20)] + ["2A", "2B"] + [f"{i:02d}" for i in range(21, 96)]
+)
 
 
 def in_fr_bbox(lat: float, lon: float) -> bool:

@@ -5,7 +5,13 @@ import pandas as pd
 import pytest
 
 import aequitas.analytics.coverage_model as coverage_model_mod
-from aequitas.analytics.coverage_model import FEATURES, MIN_ROWS, N_FOLDS, fit_coverage_model
+from aequitas.analytics.coverage_model import (
+    FEATURES,
+    MIN_LEAF,
+    MIN_ROWS,
+    N_FOLDS,
+    fit_coverage_model,
+)
 from aequitas.analytics.ml_prediction import compute_shap_importance, train_coverage_model
 
 
@@ -66,6 +72,15 @@ def test_features_can_be_joined_from_a_second_table():
     fit = fit_coverage_model(slim, features_df=full.drop(columns="trips_per_capita"))
     assert len(fit.importance) == len(FEATURES)
     assert fit.importance[0][0] == "nocar_pct"
+
+
+def test_england_default_fit_matches_explicit_features() -> None:
+    full = _frame()
+    slim = full[["lsoa_cd", "imd_score", "trips_per_capita"]]
+    predictors = full.drop(columns="trips_per_capita")
+    default = fit_coverage_model(slim, features_df=predictors)
+    assert default.r2 is not None and default.r2 > 0.7
+    assert default == fit_coverage_model(slim, features_df=predictors, features=FEATURES)
 
 
 def test_features_join_accepts_lsoa_code_key_from_master_table():
@@ -133,3 +148,50 @@ def test_unfittable_input_gives_null_with_a_reason(frame, expected):
     assert fit.importance == ()
     assert fit.y_true is None and fit.y_pred is None
     assert expected in fit.reason
+
+
+@pytest.mark.parametrize("n", [N_FOLDS - 1, N_FOLDS + 1])
+def test_min_rows_below_fold_count_returns_reason_when_too_few_complete(n: int) -> None:
+    frame = _frame(n)
+    frame.loc[N_FOLDS - 1:, "nocar_pct"] = np.nan
+    fit = fit_coverage_model(frame, min_rows=N_FOLDS - 1)
+    assert fit.n_lsoas == N_FOLDS - 1
+    assert fit.r2 is fit.y_true is fit.y_pred is None
+    assert fit.importance == ()
+    assert fit.reason and f"at least {N_FOLDS * MIN_LEAF}" in fit.reason
+
+
+def test_low_min_rows_cannot_bypass_fold_training_minimum() -> None:
+    fold_minimum = N_FOLDS * MIN_LEAF
+    frame = _frame(fold_minimum)
+    frame.loc[0, "nocar_pct"] = np.nan
+    fit = fit_coverage_model(frame, min_rows=1)
+    assert fit.n_lsoas == fold_minimum - 1
+    assert fit.r2 is fit.y_true is fit.y_pred is None
+    assert fit.importance == ()
+    assert fit.reason and f"at least {fold_minimum}" in fit.reason
+
+    fit_at_minimum = fit_coverage_model(_frame(fold_minimum), min_rows=1)
+    assert fit_at_minimum.reason is None
+    assert fit_at_minimum.r2 is not None
+
+
+def test_fit_accepts_custom_features_and_iris_code() -> None:
+    rng = np.random.default_rng(19)
+    n = 600
+    cols = ("fedi_score", "elderly_share", "unemp_rate", "no_car_share", "urban_rural")
+    frame = pd.DataFrame({
+        "iris_code": [f"75000{i:04d}" for i in range(n)],
+        "fedi_score": rng.normal(0, 1, n),
+        "elderly_share": rng.uniform(0.05, 0.35, n),
+        "unemp_rate": rng.uniform(0.03, 0.2, n),
+        "no_car_share": rng.uniform(0.05, 0.75, n),
+        "urban_rural": rng.integers(0, 2, n).astype(float),
+    })
+    frame["trips_per_capita"] = np.expm1(2.0 * frame["no_car_share"] + rng.normal(0, 0.05, n))
+    fit = fit_coverage_model(frame.sample(frac=1, random_state=3), features=cols)
+    assert fit.reason is None
+    assert fit.n_lsoas == n
+    assert fit.r2 > 0.7
+    assert fit.importance[0][0] == "no_car_share"
+    assert {name for name, _ in fit.importance} == set(cols)

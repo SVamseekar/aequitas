@@ -209,10 +209,13 @@ def test_api_reach_never_returns_england_lsoa_count(country: str):
     resp = client.get("/api/reach", params={"country": country, "dest_type": "jobs", "cutoff": 45})
     assert resp.status_code == 200
     body = resp.json()
-    assert body["available"] is False
-    assert body["n_areas"] == 0
+    # England's LSOA count must never leak into another country's answer.
     assert body["n_areas"] != 33755
-    assert country in str(body.get("note") or "").lower()
+    if body["available"]:
+        assert body["n_areas"] > 0
+    else:
+        assert body["n_areas"] == 0
+        assert country in str(body.get("note") or "").lower()
 
 
 @pytest.mark.requires_data

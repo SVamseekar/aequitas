@@ -831,11 +831,12 @@ def _build_disparity_ratio(
             "value": by_decile["trips_per_capita"].round(3),
         }
     )
+    france = stats.get("index") == "F-EDI 2021"
     return chart_data_builder.build_horizontal_bar(
         data=data,
-        title=SECTION_REGISTRY[section_id].title,
+        title="Disparity by F-EDI decile" if france else SECTION_REGISTRY[section_id].title,
         x_label="Trips per capita",
-        y_label="IMD Decile",
+        y_label="F-EDI decile (1 = most deprived)" if france else "IMD Decile",
     )
 
 

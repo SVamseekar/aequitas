@@ -1,30 +1,37 @@
-"""France answers for every England section_id (same / replace / omit). Re-derived from INSEE / NAP / F-EDI."""
+"""Build scoped analytical exhibits from France-native sources."""
 
 from __future__ import annotations
 
+from collections.abc import Callable
+from dataclasses import replace
+from functools import partial
 from typing import Any
 
 import numpy as np
 import pandas as pd
+from joblib import parallel_config
 from loguru import logger
 
-from aequitas.analytics.route_distributions import LENGTH_OMIT, STOPS_OMIT, network_charts
-from aequitas.france.constants import FR_EVENING_NOTE, REGION_NAME_BY_SLUG
+from aequitas.analytics.appraisal import SCENARIOS
+from aequitas.france import demographics, ml, policy
+from aequitas.france.constants import REGION_NAME_BY_SLUG
 from aequitas.france.environment import PM25_SECTION, environment_result
 from aequitas.france.environment_download import ADEME_BUS_ID, ADEME_CAR_ID
+from aequitas.france.network import NetworkTables, topology_stats
+from aequitas.france.network import section_stats as network_stats
 from aequitas.france.policy import PolicyParameters, build_j3_stats, policy_chart
+from aequitas.intelligence import chart_data_builder as chart
 from aequitas.intelligence.chart_data_builder import build_kpi_tiles
-from aequitas.warehouse.stats_builders.economic import apply_country_appraisals
-from aequitas.warehouse.stats_builders.equity import (
-    build_deprivation_stats,
-    _population_weighted_gini,
-)
+from aequitas.intelligence.section_registry import SECTION_REGISTRY
+from aequitas.warehouse.chart_dispatch import build_chart_data
+from aequitas.warehouse.precompute import SectionResult, _filter_routes_by_urban_rural, _Sources
+from aequitas.warehouse.stats_builders.equity import build_deprivation_stats, build_equity_stats
+from aequitas.warehouse.stats_builders.market_concentration import build_market_concentration_stats
+from aequitas.warehouse.stats_builders.ranking import build_ranking_stats
 
 SAME = "same"
 REPLACE = "replace"
-OMIT = "omit"
 
-# Re-checked INSEE recensement 2018 + F-EDI 2021 + grille densité 2024 (2026-08-17). Do not copy IE/NL omits.
 CATALOGUE: dict[str, str] = {
     "a1_route_density": SAME,
     "a2_stop_density": SAME,
@@ -47,21 +54,21 @@ CATALOGUE: dict[str, str] = {
     "c6_route_archetypes": SAME,
     "c7_network_topology": SAME,
     "d1_coverage_deprivation": SAME,
-    "d2_coverage_unemployment": OMIT,  # structure table 2018 has no chômage series
-    "d3_coverage_car": OMIT,  # structure table 2018 has no ménage voiture column
-    "d4_coverage_elderly": SAME,  # P18_POP65P / P18_POP
-    "d5_coverage_income": OMIT,  # Filosofi IRIS xlsx 500/404 on the three URLs tried
+    "d2_coverage_unemployment": SAME,
+    "d3_coverage_car": SAME,
+    "d4_coverage_elderly": SAME,
+    "d5_coverage_income": SAME,
     "d6_transport_poverty": SAME,
     "d7_deprivation_urban_rural": SAME,
     "d8_feature_importance": SAME,
-    "d9a_health_access": OMIT,  # no free IRIS health-domain score
-    "d9b_employment_access": OMIT,  # activity/emploi IRIS table not on the files that 200'd
-    "d9c_crime_access": OMIT,  # no free IRIS crime series
+    "d9a_health_access": SAME,
+    "d9b_employment_access": SAME,
+    "d9c_crime_access": SAME,
     PM25_SECTION: REPLACE,
-    "d9e_barriers_access": OMIT,  # no HLM/logement column in structure-pop 2018
+    "d9e_barriers_access": SAME,
     "f1_gini": SAME,
     "f2_disparity_ratio": SAME,
-    "f3_ethnic_access": SAME,  # immigrés share if joined — origin, not ethnicity
+    "f3_ethnic_access": SAME,
     "f5_rural_penalty": SAME,
     "f6_equitable_regions": SAME,
     "g1_route_clusters": SAME,
@@ -83,6 +90,7 @@ CATALOGUE: dict[str, str] = {
     "ps5_scenario_comparison": REPLACE,
 }
 
+
 TITLES: dict[str, str] = {
     "a1_route_density": "Route density by région",
     "a2_stop_density": "Stop density by région",
@@ -90,33 +98,33 @@ TITLES: dict[str, str] = {
     "a4_coverage_equity": "Equity of coverage within régions",
     "a5_service_deserts": "Service deserts (people beyond 400 m)",
     "a6_urban_rural_gap": "Urban vs rural coverage (INSEE density)",
-    "a7_investment_gap": "People-gap to national 400 m average",
-    "a8_coverage_prediction": "Coverage ~ F-EDI and INSEE density",
+    "a7_investment_gap": "Gap to national median weekday service",
+    "a8_coverage_prediction": "Coverage prediction",
     "b1_frequency": "Average weekday service quality by région",
     "b2_operating_hours": "Evening service (after 19:00)",
     "b3_weekend_penalty": "Sunday NAP penalty",
-    "b4_route_frequency": "Most/least frequent NAP agencies",
+    "b4_route_frequency": "Most and least frequent NAP routes",
     "b5_frequency_deprivation": "Frequency vs F-EDI",
-    "c1_route_length": "Stops-per-route distribution",
+    "c1_route_length": "Route length distribution",
     "c2_stops_per_route": "Stops per NAP route",
     "c3_operator_hhi": "NAP operator HHI (0–10,000)",
-    "c4_urban_rural_routes": "Urban vs rural stop mass",
-    "c5_length_vs_frequency": "Stops per route vs agency share",
+    "c4_urban_rural_routes": "Urban, rural and mixed NAP routes",
+    "c5_length_vs_frequency": "Route length vs stop count",
     "c6_route_archetypes": "NAP route archetypes",
     "c7_network_topology": "Network topology (NAP)",
     "d1_coverage_deprivation": "Coverage vs F-EDI",
-    "d2_coverage_unemployment": "Coverage vs chômage (omit — no IRIS series)",
-    "d3_coverage_car": "Coverage vs no-car households (omit — no IRIS series)",
+    "d2_coverage_unemployment": "Coverage vs unemployment",
+    "d3_coverage_car": "Coverage vs households without a car",
     "d4_coverage_elderly": "Coverage vs elderly population",
-    "d5_coverage_income": "Coverage vs income per inhabitant",
+    "d5_coverage_income": "Coverage vs median disposable income",
     "d6_transport_poverty": "Transport poverty clusters (F-EDI × service)",
     "d7_deprivation_urban_rural": "F-EDI × INSEE density",
     "d8_feature_importance": "French feature importance",
-    "d9a_health_access": "Coverage vs health domain (none at IRIS)",
-    "d9b_employment_access": "Coverage vs labour participation",
+    "d9a_health_access": "Coverage vs access to general practitioners",
+    "d9b_employment_access": "Coverage vs employment",
     "d9c_crime_access": "Service quality vs crime",
     PM25_SECTION: "Service quality vs PM₂.₅",
-    "d9e_barriers_access": "Coverage vs social-rental share",
+    "d9e_barriers_access": "Coverage vs local essential services and social housing",
     "f1_gini": "Gini of NAP weekday trips per capita",
     "f2_disparity_ratio": "Disparity by F-EDI decile",
     "f3_ethnic_access": "Access by immigrés share (origin, not ethnicity)",
@@ -125,27 +133,30 @@ TITLES: dict[str, str] = {
     "g1_route_clusters": "Route clustering",
     "g2_anomalies": "Anomaly detection",
     "g3_coverage_model": "Coverage prediction",
-    "g4_shap": "Feature importance (F-EDI + INSEE density)",
-    "g5_scenario_model": "SPC / rural holes intervention KPIs",
+    "g4_shap": "Feature importance",
+    "g5_scenario_model": "France scenario model",
     "j1_economic_value": "Frequency restoration — annual user time benefit",
     "j2_bcr": "Frequency restoration — benefit-cost appraisal",
     "j3_carbon": "Carbon reduction from modal shift",
     "j4_investment_priority": "Région × F-EDI coverage gap",
-    "bsa1_franchising_readiness": "LOM / AOM / SPC",
+    "bsa1_franchising_readiness": "AOM governance readiness",
     "bsa2_operator_concentration": "NAP operator concentration",
-    "bsa3_tier_distribution": "AOM / SPC / rural-hole tiers",
+    "bsa3_tier_distribution": "AOM governance tiers",
     "ps1_freq_restoration": "Restore NAP weekday frequency",
     "ps2_evening_extension": "Evening NAP",
-    "ps3_drt_rural": "Rural SPC / hole",
-    "ps4_franchise": "Combined SPC package",
+    "ps3_drt_rural": "Rural demand-responsive transport",
+    "ps4_franchise": "Combined AOM package",
     "ps5_scenario_comparison": "French intervention comparison",
 }
 
-def catalogue_counts() -> dict[str, int]:
-    from collections import Counter
 
-    c = Counter(CATALOGUE.values())
-    return {"same": c[SAME], "replace": c[REPLACE], "omit": c[OMIT], "answers": len(CATALOGUE)}
+def catalogue_counts() -> dict[str, int]:
+    return {
+        "same": sum(value == SAME for value in CATALOGUE.values()),
+        "replace": sum(value == REPLACE for value in CATALOGUE.values()),
+        "omit": 0,
+        "answers": len(CATALOGUE),
+    }
 
 
 def _filter_areas(df: pd.DataFrame, region: str, urban_rural: str) -> pd.DataFrame:
@@ -155,13 +166,6 @@ def _filter_areas(df: pd.DataFrame, region: str, urban_rural: str) -> pd.DataFra
     if urban_rural and urban_rural != "all":
         out = out[out["urban_rural"].astype(str) == urban_rural]
     return out
-
-
-def _corr(x: pd.Series, y: pd.Series) -> float | None:
-    if len(x) < 3 or float(x.std() or 0) == 0 or float(y.std() or 0) == 0:
-        return None
-    r = float(x.corr(y))
-    return None if r != r else r
 
 
 _EVENING_UNAVAILABLE = "Evening service unavailable: no usable GTFS reference date for the feed."
@@ -179,7 +183,7 @@ def _flag_counts(areas: pd.DataFrame, col: str) -> tuple[int | None, int]:
     return (int(obs.sum()) if len(obs) else None), int(len(obs))
 
 
-def _pct(num: int | None, den: int) -> float | None:
+def _pct(num: float | None, den: float | None) -> float | None:
     return None if num is None or not den else num / den * 100.0
 
 
@@ -188,19 +192,20 @@ def _mean_sqi(areas: pd.DataFrame) -> float | None:
     return float(mean) if pd.notna(mean) and np.isfinite(mean) else None
 
 
-def _omit(reason: str) -> dict[str, Any]:
-    return {"omit": True, "reason": reason, "insufficient_data": True}
-
-
 def _reg_name(slug: str) -> str:
-    return REGION_NAME_BY_SLUG.get(str(slug), str(slug).replace("-", " ").title())
+    return "France" if slug == "all" else REGION_NAME_BY_SLUG.get(slug, slug)
 
 
 def _ranking_chart(
     rows: list[dict[str, Any]], *, title: str = "", x_label: str = "Value", note: str | None = None
 ) -> dict[str, Any]:
     data = [{"label": row.get("label") or row.get("name"), "value": row["value"]} for row in rows]
-    out: dict[str, Any] = {"type": "horizontal_bar", "title": title, "x_label": x_label, "data": data}
+    out: dict[str, Any] = {
+        "type": "horizontal_bar",
+        "title": title,
+        "x_label": x_label,
+        "data": data,
+    }
     if note:
         out["note"] = note
     return out
@@ -218,74 +223,13 @@ def _brief(key: str, so_what: str, caveat: str) -> str:
     return f"**Key finding.** {key}\n\n**So what.** {so_what}\n\n**Caveat.** {caveat}"
 
 
-def _lorenz_payload(areas: pd.DataFrame, gini: float | None, n: int, pop: float) -> dict[str, Any]:
-    title = f"Lorenz — NAP weekday trips per capita ({int(pop):,} people, {n:,} IRIS)"
-    if n < 3 or "trips_per_capita" not in areas or "population" not in areas:
-        return {"type": "lorenz_curve", "title": title, "gini": gini, "curve_points": []}
-    ranked = areas[["trips_per_capita", "population"]].dropna().copy().sort_values("trips_per_capita")
-    w = ranked["population"].to_numpy(dtype=float)
-    v = ranked["trips_per_capita"].to_numpy(dtype=float)
-    if w.sum() <= 0:
-        return {"type": "lorenz_curve", "title": title, "gini": gini, "curve_points": []}
-    cum_w = np.cumsum(w)
-    cum_vw = np.cumsum(v * w)
-    total_w = float(cum_w[-1])
-    total_vw = float(cum_vw[-1])
-    xs = np.concatenate([[0.0], cum_w / total_w])
-    ys = np.zeros_like(xs) if total_vw <= 0 else np.concatenate([[0.0], cum_vw / total_vw])
-    step = max(1, len(xs) // 80)
-    idx = list(range(0, len(xs), step))
-    if idx[-1] != len(xs) - 1:
-        idx.append(len(xs) - 1)
-    points = [{"cum_pop": float(xs[i]), "cum_service": float(ys[i])} for i in idx]
-    return {"type": "lorenz_curve", "title": title, "gini": gini, "curve_points": points}
-
-
-def _sample_scatter(areas, x_col, y_col, title, x_label, y_label, *, max_points: int = 80) -> dict[str, Any]:
-    if x_col not in areas or y_col not in areas or len(areas) < 3:
-        return {"type": "scatter_regression", "title": title, "data": []}
-    work = areas[[x_col, y_col]].copy()
-    work[x_col] = pd.to_numeric(work[x_col], errors="coerce")
-    work[y_col] = pd.to_numeric(work[y_col], errors="coerce")
-    clean = work.dropna()
-    if len(clean) < 3:
-        return {"type": "scatter_regression", "title": title, "data": []}
-    r = float(clean[x_col].corr(clean[y_col]))
-    sample = clean.sample(n=min(max_points, len(clean)), random_state=42) if len(clean) > max_points else clean
-    slope = intercept = None
-    if float(clean[x_col].std() or 0) > 0:
-        coef = np.polyfit(clean[x_col].astype(float), clean[y_col].astype(float), 1)
-        slope, intercept = float(coef[0]), float(coef[1])
-    points = [{"x": float(a), "y": float(b)} for a, b in zip(sample[x_col], sample[y_col])]
-    out: dict[str, Any] = {
-        "type": "scatter_regression",
-        "title": title,
-        "x_label": x_label,
-        "y_label": y_label,
-        "r": None if r != r else r,
-        "data": points,
-    }
-    if slope is not None:
-        out["regression_line"] = {"slope": slope, "intercept": intercept}
-    return out
-
-
-def _box_from_values(label: str, values: list[float]) -> dict[str, Any] | None:
-    if len(values) < 4:
-        return None
-    arr = np.array(values, dtype=float)
-    return {
-        "label": label,
-        "min": float(np.min(arr)),
-        "q1": float(np.percentile(arr, 25)),
-        "median": float(np.median(arr)),
-        "q3": float(np.percentile(arr, 75)),
-        "max": float(np.max(arr)),
-    }
-
-
 def _carbon_exhibit(
-    areas: pd.DataFrame, region: str, urban_rural: str, mode: str, place: str, extras: dict[str, Any],
+    areas: pd.DataFrame,
+    region: str,
+    urban_rural: str,
+    mode: str,
+    place: str,
+    extras: dict[str, Any],
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     params = extras.get("carbon_parameters") or PolicyParameters()
     source = extras.get("carbon_source")
@@ -293,8 +237,13 @@ def _carbon_exhibit(
     scheme = studies.get((region, urban_rural, mode, "ps1"))
     stats = build_j3_stats(areas if scheme else areas.iloc[:0], params, place, scheme=scheme)
     if scheme is None:
-        reason = "No France frequency-restoration appraisal supplies displaced car trips for this filter."
-        stats["unavailable"] = dict.fromkeys(("co2_saving_tonnes", "co2_value_k", "modal_shift_trips"), reason)
+        reason = (
+            "No France frequency-restoration appraisal supplies displaced car trips "
+            "for this filter."
+        )
+        stats["unavailable"].update(
+            dict.fromkeys(("co2_saving_tonnes", "co2_value_k", "modal_shift_trips"), reason)
+        )
     stats["reason"] = stats["unavailable"].get("co2_saving_tonnes")
     stats["source"] = source
     if source:
@@ -305,36 +254,49 @@ def _carbon_exhibit(
         for slug in REGION_NAME_BY_SLUG:
             regional = studies.get((slug, urban_rural, mode, "ps1"))
             if regional is not None:
-                value = build_j3_stats(areas, params, _reg_name(slug), scheme=regional)["co2_saving_tonnes"]
+                value = build_j3_stats(areas, params, _reg_name(slug), scheme=regional)[
+                    "co2_saving_tonnes"
+                ]
                 if value is not None:
                     stats["by_region"].append({"name": _reg_name(slug), "value": value})
 
     annual = stats["co2_saving_tonnes"]
     chart = policy_chart("j3_carbon", stats)
     if not chart and annual is not None:
-        chart = build_kpi_tiles([
-            {"label": "Net CO₂e saved", "value": annual, "unit": "t/yr"},
-            {"label": "Carbon value", "value": stats["co2_value_k"], "unit": "€k/yr"},
-            {"label": "Car passenger trips replaced", "value": stats["modal_shift_trips"], "unit": "trips/yr"},
-        ], TITLES["j3_carbon"])
+        chart = build_kpi_tiles(
+            [
+                {"label": "Net CO₂e saved", "value": annual, "unit": "t/yr"},
+                {"label": "Carbon value", "value": stats["co2_value_k"], "unit": "€k/yr"},
+                {
+                    "label": "Car passenger trips replaced",
+                    "value": stats["modal_shift_trips"],
+                    "unit": "trips/yr",
+                },
+            ],
+            TITLES["j3_carbon"],
+        )
     if not chart and stats["reason"]:
         chart = {"type": "kpi_tiles", "title": TITLES["j3_carbon"], "empty_reason": stats["reason"]}
     finding = (
-        stats["reason"] if annual is None
-        else f"Appraised annual net CO₂e savings from frequency restoration in {place}: {annual:,.2f} tonnes."
+        stats["reason"]
+        if annual is None
+        else f"Appraised annual net CO₂e savings from frequency restoration in {place} "
+        f"are {annual:,.2f} tonnes."
     )
     factors = stats["factors_g_per_pkm"]
     labels = source.get("factor_labels", {}) if source else {}
     source_note = (
         f"ADEME Base Carbone / Base Empreinte: {labels[ADEME_BUS_ID]} ({factors['bus']:g}) and "
         f"{labels[ADEME_CAR_ID]} ({factors['car']:g}) gCO₂e per passenger-km."
-        if ADEME_BUS_ID in labels and ADEME_CAR_ID in labels
-        and factors["bus"] is not None and factors["car"] is not None
+        if ADEME_BUS_ID in labels
+        and ADEME_CAR_ID in labels
+        and factors["bus"] is not None
+        and factors["car"] is not None
         else "Validated ADEME Base Carbone factors are unavailable."
     )
     value_note = (
-        " Monetary values use the Quinet 2025 value in 2023 euros, "
-        "grown to the scheme opening year."
+        " Monetary values use the Quinet 2025 value in 2023 euros, grown to the scheme "
+        f"opening year and rebased to {stats['price_year']} euros with INSEE CPI."
         if scheme and stats["carbon_price"] is not None
         else " The Quinet anchor is the 2025 value in 2023 euros."
     )
@@ -347,13 +309,16 @@ def _carbon_exhibit(
 
 
 def _environment_exhibit(
-    areas: pd.DataFrame, source: dict[str, Any] | None, place: str,
+    areas: pd.DataFrame,
+    source: dict[str, Any] | None,
+    place: str,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     stats, chart = environment_result(areas, source, place)
     source_note = (
         f"Source: {source['name']} {source['year']} annual mean PM₂.₅ "
         f"({source['resolution']}{', interim' if source.get('interim') else ''}). "
-        if source else ""
+        if source
+        else ""
     )
     finding = (
         f"Weekday SQI and PM₂.₅ in {place} have Pearson r = {stats['r']:.3f} "
@@ -361,539 +326,862 @@ def _environment_exhibit(
         if stats["r"] is not None
         else f"{stats['n_communes']:,} matched communes in {place}. {stats['reason']}"
     )
-    return stats, chart, _brief(
-        finding, "Air quality and scheduled service are compared at commune level.",
-        source_note + stats["caveat"],
+    return (
+        stats,
+        chart,
+        _brief(
+            finding,
+            "Air quality and scheduled service are compared at commune level.",
+            source_note + stats["caveat"],
+        ),
     )
 
 
-def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[str, Any]]:
-    mode = str(extras.get("mode") or "bus")
-    mode_lab = "bus only" if mode == "bus" else "all public transport"
-    n = len(areas)
-    empty = n == 0
-    pop = float(areas["population"].sum()) if n else 0.0
-    nat_pop = float(all_areas["population"].sum()) if len(all_areas) else 0.0
-    covered_pop = float(areas.loc[areas["within_400m"], "population"].sum()) if n else 0.0
-    pct_covered = (covered_pop / pop * 100.0) if pop else 0.0
-    nat_cov = (
-        float(all_areas.loc[all_areas["within_400m"], "population"].sum()) / nat_pop * 100.0 if nat_pop else 0.0
-    )
-    n_zero = int((~areas["within_400m"]).sum()) if n else 0
-    pop_zero = float(areas.loc[~areas["within_400m"], "population"].sum()) if n else 0.0
-    mean_sqi = _mean_sqi(areas)
-    n_eve, n_eve_obs = _flag_counts(areas, "evening_isolated") if n else (None, 0)
-    n_sun, n_sun_obs = _flag_counts(areas, "sunday_desert") if n else (None, 0)
-    eve_pct = _pct(n_eve, n_eve_obs)
-    sun_pct = _pct(n_sun, n_sun_obs)
-    hhi = extras.get("hhi")
-    agencies = extras.get("agencies") or []
-    spr = extras.get("stops_per_route") or []
-    ses_col = "fedi_score" if "fedi_score" in areas.columns else "hp_relative"
-    r_ses = _corr(areas[ses_col].astype(float), areas["stops_per_1k"].astype(float)) if n >= 3 and ses_col in areas else None
-    r_freq = _corr(areas[ses_col].astype(float), areas["sqi"].astype(float)) if n >= 3 and ses_col in areas else None
-    gini = None
-    deprivation = build_deprivation_stats(areas if n >= 3 else areas.iloc[:0], "fedi_decile")
-    if n >= 3 and "trips_per_capita" in areas:
-        gini = _population_weighted_gini(
-            areas["trips_per_capita"].astype(float), areas["population"].astype(float)
-        )
+_EQUITY_SECTIONS = ("a4_coverage_equity", "f1_gini", "f2_disparity_ratio")
+_COVERAGE_SECTIONS = {
+    "a8_coverage_prediction", "d8_feature_importance", "g3_coverage_model", "g4_shap"
+}
+_HHI_SECTIONS = {"c3_operator_hhi", "bsa2_operator_concentration"}
+_ROUTE_SECTIONS = (
+    "a1_route_density",
+    "b4_route_frequency",
+    "c1_route_length",
+    "c2_stops_per_route",
+    "c3_operator_hhi",
+    "c4_urban_rural_routes",
+    "c5_length_vs_frequency",
+    "c7_network_topology",
+    "bsa2_operator_concentration",
+)
 
-    src = all_areas if region == "all" else areas
-    known_slugs = set(REGION_NAME_BY_SLUG)
-    if len(src) and "region" in src.columns:
-        leftover_mask = ~src["region"].astype(str).isin(known_slugs)
-        n_leftover_region = int(leftover_mask.sum())
-        src_known = src.loc[~leftover_mask]
-    else:
-        n_leftover_region = 0
-        src_known = src
-    leftover_note = (
-        f"{n_leftover_region:,} IRIS with no région slug excluded from région bars."
-        if n_leftover_region
-        else None
-    )
-    region_rows = []
-    for slug, grp in src_known.groupby("region"):
-        p = float(grp["population"].sum())
-        cov = float(grp.loc[grp["within_400m"], "population"].sum()) / p * 100.0 if p else 0.0
-        region_rows.append(
-            {
-                "code": str(slug),
-                "name": _reg_name(str(slug)),
-                "pct_covered": cov,
-                "mean_sqi": _mean_sqi(grp),
-                "stops": int(grp["stop_count"].sum()) if "stop_count" in grp else 0,
-                "pop": p,
-                "area_km2": float(grp["area_km2"].sum()) if "area_km2" in grp else 0.0,
-                "pop_desert": float(grp.loc[~grp["within_400m"], "population"].sum()),
-                "mean_fedi": float(grp[ses_col].mean()) if ses_col in grp else 0.0,
-            }
-        )
 
-    def density_rank(key: str) -> list[dict[str, Any]]:
-        out = []
-        for row in region_rows:
-            area = row["area_km2"] or 1.0
-            val = (row["stops"] / area) if key == "stops_area" else (row["stops"] / max(row["pop"], 1) * 1000)
-            if key == "stops_area":
-                val = row["stops"] / area
-            out.append({"name": row["name"], "value": val, "code": row["code"]})
-        return sorted(out, key=lambda x: x["value"], reverse=True)
+def _payload(stats: dict, exhibit: dict | None = None, narrative: str = "") -> dict:
+    return {"stats": stats, "chart_data": exhibit or {}, "narrative": narrative}
 
-    ur_stats: dict[str, Any] = {}
-    if n and "urban_rural" in areas:
-        for label, grp in areas.groupby("urban_rural"):
-            p = float(grp["population"].sum())
-            ur_stats[str(label)] = {
-                "n": int(len(grp)),
-                "pop": p,
-                "pct_covered": float(grp.loc[grp["within_400m"], "population"].sum()) / p * 100.0 if p else 0.0,
-                "mean_sqi": _mean_sqi(grp),
-            }
-    by_decile = []
-    dec_col = "fedi_decile" if "fedi_decile" in areas.columns else "hp_decile"
-    n_fedi = 0
-    n_no_fedi = n
-    if n and dec_col in areas:
-        dec_num = pd.to_numeric(areas[dec_col], errors="coerce")
-        n_fedi = int(dec_num.notna().sum())
-        n_no_fedi = n - n_fedi
-        ses_only = areas.loc[dec_num.notna()].copy()
-        ses_only[dec_col] = dec_num.loc[dec_num.notna()].astype(int)
-        for d, grp in ses_only.groupby(dec_col):
-            p = float(grp["population"].sum())
-            cov = float(grp.loc[grp["within_400m"], "population"].sum()) / p * 100.0 if p else 0.0
-            by_decile.append({"decile": int(d), "pct_covered": cov, "n": int(len(grp)), "pop_desert": float(grp.loc[~grp["within_400m"], "population"].sum())})
 
-    def _tier(row) -> str:
-        sted = getattr(row, "INSEE density", 5)
-        try:
-            sted_i = int(sted)
-        except (TypeError, ValueError):
-            sted_i = 5
-        if sted_i <= 2 and bool(row.within_400m):
-            return "Urban AOM"
-        if bool(row.within_400m) and getattr(row, "urban_rural", "") == "rural":
-            return "Rural SPC / hole"
-        if bool(row.within_400m):
-            return "Regional AOM"
-        return "Unserved (400 m)"
-
-    tiers = {"Urban AOM": 0, "Regional AOM": 0, "Rural SPC / hole": 0, "Unserved (400 m)": 0}
-    if n:
-        for rec in areas.itertuples(index=False):
-            tiers[_tier(rec)] += 1
-    rural = areas[areas["urban_rural"] == "rural"] if n and "urban_rural" in areas else areas.iloc[0:0]
-    if n and "weekday_trips" in areas:
-        med = float(areas["weekday_trips"].median())
-        if med <= 0:
-            low_freq = areas[areas["weekday_trips"] <= 0]
-        else:
-            low_freq = areas[areas["weekday_trips"] < med]
-    else:
-        low_freq = areas.iloc[0:0]
-    eve = (
-        areas[areas["evening_isolated"].astype("boolean").fillna(False).astype(bool)]  # NULL = unknown, not in scope
-        if n and n_eve is not None
-        else areas.iloc[0:0]
-    )
-    rural_desert = rural[~rural["within_400m"]] if len(rural) else rural
-    ps1_pop = float(low_freq["population"].sum()) if len(low_freq) else 0.0
-    ps2_pop = (float(eve["population"].sum()) if len(eve) else 0.0) if n_eve is not None or not n else None
-    ps3_pop = float(rural_desert["population"].sum()) if len(rural_desert) else 0.0
-    ps4_pop = float(areas.loc[~areas["within_400m"], "population"].sum()) if n else 0.0
-    def has_col(col: str) -> bool:
-        return bool(n and col in areas and areas[col].notna().sum() >= 3)
-
-    r_unemp = _corr(pd.to_numeric(areas["unemp_rate"], errors="coerce"), areas["stops_per_1k"]) if has_col("unemp_rate") else None
-    r_car = _corr(pd.to_numeric(areas["no_car_share"], errors="coerce"), areas["stops_per_1k"]) if has_col("no_car_share") else None
-    r_eld = _corr(pd.to_numeric(areas["elderly_share"], errors="coerce"), areas["stops_per_1k"]) if has_col("elderly_share") else None
-    r_inc = _corr(pd.to_numeric(areas["income"], errors="coerce"), areas["stops_per_1k"]) if has_col("income") else None
-    r_wmo = None
-    r_lab = _corr(pd.to_numeric(areas["activity_rate"], errors="coerce"), areas["stops_per_1k"]) if has_col("activity_rate") else None
-    r_huur = _corr(pd.to_numeric(areas["hlm_share"], errors="coerce"), areas["stops_per_1k"]) if has_col("hlm_share") else None
-    r_eth = _corr(pd.to_numeric(areas["immig_share"], errors="coerce"), areas["stops_per_1k"]) if has_col("immig_share") else None
-
-    omit_crime = _omit("No free IRIS crime series on INSEE / data.gouv hits.")
-    omit_health = _omit("No free IRIS health-domain score; F-EDI is a composite, not a health cousin.")
-    omit_unemp = _omit("INSEE base-ic-evol-struct-pop-2018 has no chômage series (activity table not downloaded; Filosofi IRIS 500/404).")
-    omit_car = _omit("INSEE structure-pop 2018 has no ménage voiture column.")
-    omit_income = _omit("Filosofi IRIS xlsx returned 500, 404, 500 on the three INSEE fichier URLs tried.")
-    omit_labour = _omit("INSEE activity/emploi IRIS table was not among the files that returned 200.")
-    omit_hlm = _omit("INSEE structure-pop 2018 has no HLM / logement-social column.")
-
-    empty_note = "No IRIS match this région / INSEE density cut."
-    place = _filter_label(region, urban_rural, mode)
-    vintage = extras.get("vintage") or "NAP GTFS harvest, F-EDI 2021, IGN IRIS, INSEE recensement 2018 / densité 2024."
-    caveat_base = (
-        f"{n:,} IRIS in {place}. F-EDI present for {n_fedi:,} IRIS "
-        f"({n_no_fedi:,} null — not imputed). {vintage} Ranks stay inside metropolitan France (F-EDI × NAP)."
+def _unavailable(message: str, **stats: object) -> dict:
+    return _payload(
+        {**stats, "insufficient_data": True, "reason": message}, {"empty_reason": message}, message
     )
 
-    paired_rows: list[dict[str, Any]] = []
-    if "urban_rural" in src.columns:
-        for slug, grp in src_known.groupby("region"):
-            rec: dict[str, Any] = {"name": _reg_name(str(slug)), "code": str(slug)}
-            for label, sub in grp.groupby("urban_rural"):
-                p = float(sub["population"].sum())
-                rec[str(label)] = float(sub.loc[sub["within_400m"], "population"].sum()) / p * 100.0 if p else 0.0
-            paired_rows.append(rec)
 
-    top_agency_share = top_agency_name = None
-    if agencies:
-        total_r = sum(float(a.get("n_routes") or 0) for a in agencies) or 1.0
-        top = max(agencies, key=lambda a: float(a.get("n_routes") or 0))
-        top_agency_name = top.get("name")
-        top_agency_share = float(top.get("n_routes") or 0) / total_r * 100.0
+def _number(value: float | int | None) -> float | None:
+    return float(value) if pd.notna(value) and np.isfinite(value) else None
 
-    def corr_or_omit(has: bool, r: float | None, xlab: str) -> dict[str, Any]:
-        if not has:
-            return _omit(f"INSEE column for {xlab} did not join at IRIS in this pack.")
-        return {"r": r, "x_label": xlab, "y_label": "Stops per 1,000 people", "insufficient_data": r is None}
 
-    stats_map: dict[str, dict[str, Any]] = {
-        "a1_route_density": {"national_avg": float(np.mean([r["stops"] / max(r["area_km2"], 1e-6) for r in region_rows])) if region_rows else 0.0, "unit": "NAP stops per km²", "insufficient_data": empty, "n_IRIS": n},
-        "a2_stop_density": {"national_avg": float(np.mean([r["stops"] / max(r["pop"], 1) * 1000 for r in region_rows])) if region_rows else 0.0, "unit": "stops per 1,000 people", "insufficient_data": empty},
-        "a3_walking_distance": {"pct_covered": pct_covered, "n_zero_access": n_zero, "pct_zero_access": (n_zero / n * 100.0) if n else 0.0, "pop_zero_access": pop_zero, "n_sas": n, "n_IRIS": n, "insufficient_data": empty, "entity_type": "IRIS", "mode": mode},
-        "a4_coverage_equity": {"gini": gini, "n_IRIS": n, "insufficient_data": gini is None, "metric": "trips_per_capita (NAP weekday)"},
-        "a5_service_deserts": {"n_desert_sas": n_zero, "pop_affected": pop_zero, "mean_fedi": float(areas.loc[~areas["within_400m"], ses_col].mean()) if n_zero and ses_col in areas else None, "n_IRIS": n, "insufficient_data": empty},
-        "a6_urban_rural_gap": {"urban": ur_stats.get("urban", {}), "rural": ur_stats.get("rural", {}), "gap_pp": (ur_stats.get("urban", {}).get("pct_covered", 0) - ur_stats.get("rural", {}).get("pct_covered", 0)) if ur_stats else 0.0, "insufficient_data": empty},
-        "a7_investment_gap": {"national_pct_covered": nat_cov, "local_pct_covered": pct_covered, "people_gap": max(0.0, (nat_cov - pct_covered) / 100.0 * pop), "currency": None, "note": "People below the national 400 m average. No free ADEME unit cost — not € invented.", "insufficient_data": empty},
-        "a8_coverage_prediction": {"r": r_ses, "features": ["fedi_score", "INSEE density"], "insufficient_data": r_ses is None},
-        "b1_frequency": {"national_avg": mean_sqi, "value": mean_sqi, "unit": "SQI (NAP weekday analogue, 0–100)", "by_région": [{"name": r["name"], "value": r["mean_sqi"]} for r in region_rows], "n_excluded_no_région": n_leftover_region, "insufficient_data": empty},
-        "b2_operating_hours": {"pct_evening_isolated": eve_pct, "n_evening_isolated": n_eve if n else 0, "n_observed": n_eve_obs, "unavailable": bool(n and n_eve is None), "reason": _EVENING_UNAVAILABLE if n and n_eve is None else None, "insufficient_data": empty},
-        "b3_weekend_penalty": {"pct_sunday_deserts": sun_pct, "n_sunday_deserts": n_sun if n else 0, "pct_sunday_desert": sun_pct, "n_sunday_desert": n_sun if n else 0, "n_observed": n_sun_obs, "unavailable": bool(n and n_sun is None), "reason": _SUNDAY_UNAVAILABLE if n and n_sun is None else None, "sunday_source": "NAP calendar.txt OR calendar_dates.txt (exception_type=1) joined to stop_times; an IRIS is a Sunday desert if no Sunday departure within 400 m — not a broken join", "insufficient_data": empty},
-        "b4_route_frequency": {"agencies": agencies[:12], "insufficient_data": not agencies},
-        "b5_frequency_deprivation": {"r": r_freq, "x_label": "F-EDI 2021 score", "y_label": "SQI (NAP weekday)", "insufficient_data": r_freq is None},
-        "c1_route_length": {"n_routes": extras.get("n_routes"), "p50_stops": float(np.median(spr)) if spr else None, "insufficient_data": not spr, "unit": "stops per route"},
-        "c2_stops_per_route": {"mean": extras.get("mean_stops_per_route"), "n_routes": extras.get("n_routes"), "insufficient_data": extras.get("mean_stops_per_route") is None},
-        "c3_operator_hhi": {"hhi": hhi, "scale": "0-10000", "n_agencies": extras.get("n_agencies"), "top_agency": top_agency_name, "top_agency_share_pct": top_agency_share, "insufficient_data": hhi is None},
-        "c4_urban_rural_routes": {"urban_stops": int(areas.loc[areas["urban_rural"] == "urban", "stop_count"].sum()) if n else 0, "rural_stops": int(areas.loc[areas["urban_rural"] == "rural", "stop_count"].sum()) if n else 0, "insufficient_data": empty},
-        "c5_length_vs_frequency": {"r": float(areas["stop_count"].corr(areas["sqi"])) if n and "stop_count" in areas and "sqi" in areas else None, "insufficient_data": n < 3},
-        "c6_route_archetypes": {"clusters": [{"name": "Urban frequent", "n": int((areas["urban_rural"] == "urban").sum()) if n else 0}, {"name": "Rural sparse", "n": int((areas["urban_rural"] == "rural").sum()) if n else 0}], "insufficient_data": empty},
-        "c7_network_topology": {"n_agencies": extras.get("n_agencies"), "n_routes": extras.get("n_routes"), "n_IRIS": n, "insufficient_data": extras.get("n_routes") is None},
-        "d1_coverage_deprivation": {"r": r_ses, "x_label": "F-EDI 2021", "y_label": "Stops per 1,000 people", "insufficient_data": empty or r_ses is None},
-        "d2_coverage_unemployment": omit_unemp,
-        "d3_coverage_car": omit_car,
-        "d4_coverage_elderly": corr_or_omit(has_col("elderly_share"), r_eld, "Share aged 65+"),
-        "d5_coverage_income": omit_income,
-        "d6_transport_poverty": {"method": "F-EDI decile 1–3 and not within 400 m", "n_sas": int(((areas[dec_col] <= 3) & (~areas["within_400m"])).sum()) if n else 0, "population": float(areas.loc[(areas[dec_col] <= 3) & (~areas["within_400m"]), "population"].sum()) if n else 0.0, "insufficient_data": empty},
-        "d7_deprivation_urban_rural": {"cells": ur_stats, "index": "F-EDI 2021", "n_with_fedi": n_fedi, "n_without_fedi": n_no_fedi, "insufficient_data": empty},
-        "d8_feature_importance": {"features": [{"name": "fedi_score", "r": r_ses}, {"name": "INSEE density", "note": "grille 7 niveaux"}], "insufficient_data": r_ses is None},
-        "d9a_health_access": omit_health,
-        "d9b_employment_access": omit_labour,
-        "d9c_crime_access": omit_crime,
-        PM25_SECTION: {},
-        "d9e_barriers_access": omit_hlm,
-        "f1_gini": {"gini": gini, **deprivation, "n_sas": n, "n_IRIS": n, "insufficient_data": gini is None, "metric": "trips_per_capita (NAP weekday)"},
-        "f2_disparity_ratio": {"by_decile": by_decile, "index": "F-EDI 2021", "n_with_fedi": n_fedi, "n_without_fedi": n_no_fedi, "ratio": (by_decile[-1]["pct_covered"] / by_decile[0]["pct_covered"]) if len(by_decile) >= 2 and by_decile[0]["pct_covered"] else None, "insufficient_data": empty or len(by_decile) < 2},
-        "f3_ethnic_access": corr_or_omit(has_col("immig_share"), r_eth, "immigrés share (recensement origin)"),
-        "f5_rural_penalty": {"urban": ur_stats.get("urban", {}), "rural": ur_stats.get("rural", {}), "penalty_pp": (ur_stats.get("urban", {}).get("pct_covered", 0) - ur_stats.get("rural", {}).get("pct_covered", 0)) if ur_stats else 0.0, "insufficient_data": empty},
-        "f6_equitable_regions": {"ranking": sorted(region_rows, key=lambda r: r["pct_covered"], reverse=True)[:12], "insufficient_data": not region_rows},
-        "g1_route_clusters": {"n_clusters": 2, "labels": ["urban frequent", "rural sparse"], "insufficient_data": empty},
-        "g2_anomalies": {"n_flagged": int(((areas["within_400m"]) & (areas[dec_col] <= 2) & (areas["sqi"] < 20)).sum()) if n else 0, "rule": "F-EDI decile ≤2, a stop nearby, SQI < 20", "insufficient_data": empty},
-        "g3_coverage_model": {"r": r_ses, "insufficient_data": r_ses is None},
-        "g4_shap": {"features": [{"name": "fedi_score", "r": r_ses}, {"name": "INSEE density", "r": None}], "insufficient_data": r_ses is None},
-        "g5_scenario_model": {"points_at": ["ps1_freq_restoration", "ps2_evening_extension", "ps3_drt_rural", "ps4_franchise"], "insufficient_data": empty},
-        "j1_economic_value": {"by_county": [{"name": r["name"], "value": r["pop_desert"]} for r in region_rows], "national": pop_zero},
-        "j2_bcr": {"people_gap": pop_zero},
-        "j3_carbon": {},
-        "j4_investment_priority": {"ranking": sorted(region_rows, key=lambda r: (r["pop_desert"], -r["mean_fedi"]), reverse=True)[:12], "insufficient_data": not region_rows},
-        "bsa1_franchising_readiness": {"national_avg": pct_covered, "unit": "% people within 400 m", "programme": "LOM / AOM / SPC", "insufficient_data": empty},
-        "bsa2_operator_concentration": {"hhi": hhi, "scale": "0-10000", "same_as": "c3_operator_hhi", "insufficient_data": hhi is None},
-        "bsa3_tier_distribution": {"tiers": tiers, "insufficient_data": empty},
-        "ps1_freq_restoration": {"scenario": {"population_affected": ps1_pop, "who": "IRIS below median weekday NAP trips"}, "euro": None, "insufficient_data": empty},
-        "ps2_evening_extension": {"scenario": {"population_affected": ps2_pop, "who": "IRIS with no departure after 19:00"}, "euro": None, "insufficient_data": empty},
-        "ps3_drt_rural": {"scenario": {"population_affected": ps3_pop, "who": "Rural IRIS beyond 400 m"}, "euro": None, "insufficient_data": empty or urban_rural == "urban"},
-        "ps4_franchise": {"scenario": {"population_affected": ps4_pop, "who": "Combined SPC people beyond 400 m"}, "euro": None, "note": "Combined SPC package.", "insufficient_data": empty},
-        "ps5_scenario_comparison": {"rows": [{"id": "ps1", "title": TITLES["ps1_freq_restoration"], "people": ps1_pop}, {"id": "ps2", "title": TITLES["ps2_evening_extension"], "people": ps2_pop}, {"id": "ps3", "title": TITLES["ps3_drt_rural"], "people": ps3_pop}, {"id": "ps4", "title": TITLES["ps4_franchise"], "people": ps4_pop}], "insufficient_data": empty},
+def _proximity(areas: pd.DataFrame) -> dict:
+    observed = areas.loc[areas["within_400m"].notna() & areas["population"].notna()]
+    covered = observed["within_400m"].astype(bool)
+    pop = _number(observed["population"].sum(min_count=1))
+    in_pop = float(observed.loc[covered, "population"].sum()) if pop is not None else None
+    beyond = float(observed.loc[~covered, "population"].sum()) if pop is not None else None
+    return {
+        "pct_covered": _pct(in_pop, pop),
+        "pop_covered": in_pop,
+        "pop_zero_access": beyond,
+        "pop_total": pop,
+        "n_zero_access": int((~covered).sum()) if len(observed) else None,
+        "pct_zero_access": _pct(int((~covered).sum()), len(observed)),
+        "n_IRIS": len(areas),
+        "n_sas": len(areas),
+        "entity_type": "IRIS",
     }
-    if empty:
-        stats_map["a3_walking_distance"]["empty_reason"] = empty_note
 
-    narratives: dict[str, str] = {}
-    for sid, action in CATALOGUE.items():
-        if action == OMIT or stats_map[sid].get("omit"):
-            narratives[sid] = stats_map[sid].get("reason") or empty_note
-        elif empty and sid not in ("j2_bcr",):
-            narratives[sid] = empty_note
 
-    if not empty:
-        r_ses_txt = f"{r_ses:.3f}" if r_ses is not None else "n/a"
-        gini_txt = f"{gini:.3f}" if gini is not None else "not computed"
-        gap_pp = stats_map["a6_urban_rural_gap"]["gap_pp"]
-        people_gap = stats_map["a7_investment_gap"]["people_gap"]
-        narratives.update(
-            {
-                "a1_route_density": _brief(f"NAP stop density varies by région in {place}.", "Région ranks show stop mass, not who can walk to a stop.", caveat_base),
-                "a2_stop_density": _brief(f"Stops per 1,000 people in {place} re-ranks régions versus area density.", "A dense stop field can still leave people behind.", f"{caveat_base} Deprivation is F-EDI 2021."),
-                "a3_walking_distance": _brief(f"{pct_covered:.1f}% of people in {place} live within 400 m of an NAP stop ({int(covered_pop):,} in, {int(pop_zero):,} out).", "People count behind the 400 m door. Mode is labelled.", caveat_base),
-                "a4_coverage_equity": _brief(f"Gini of NAP weekday trips per capita in {place} is {gini_txt}.", "One Lorenz — people-weighted trips per capita.", caveat_base),
-                "a5_service_deserts": _brief(f"{int(pop_zero):,} people in {n_zero:,} IRIS in {place} live beyond 400 m.", "The map is people, not empty polygons.", caveat_base),
-                "a6_urban_rural_gap": _brief(f"In {place} the urban–rural 400 m gap is {gap_pp:.1f} percentage points.", "INSEE density 1–3 vs 4–5.", caveat_base),
-                "a7_investment_gap": _brief(f"{people_gap:,.0f} people in {place} sit below the national 400 m average.", "People-gap only: no free ADEME unit cost.", caveat_base),
-                "a8_coverage_prediction": _brief(f"F-EDI vs stops per 1,000 in {place}: r = {r_ses_txt}.", "Association, not a causal model.", caveat_base),
-                "b1_frequency": _brief(
-                    f"Mean weekday SQI in {place} is {mean_sqi:.1f} / 100."
-                    if mean_sqi is not None else f"Mean weekday SQI in {place} is unavailable.",
-                    "Weekday SQI distribution.",
-                    f"{caveat_base} Built from NAP stop_times.",
-                ),
-                "b2_operating_hours": _brief(f"{eve_pct:.1f}% of IRIS in {place} have no departure after 19:00 ({n_eve:,} of {n_eve_obs:,} observed IRIS)." if eve_pct is not None else f"Evening service in {place} is unavailable (no GTFS reference date).", "Evening isolation is a clock-time question.", f"{caveat_base} {FR_EVENING_NOTE}"),
-                "b3_weekend_penalty": _brief(
-                    f"{sun_pct:.1f}% of IRIS in {place} have no Sunday trip ({n_sun:,} of {n_sun_obs:,} observed IRIS)." if sun_pct is not None else f"Sunday service in {place} is unavailable (no GTFS reference date).",
-                    "Sunday is the weekend penalty after joining calendar.txt or calendar_dates.txt — not a missing file.",
-                    caveat_base,
-                ),
-                "b4_route_frequency": _brief(f"NAP agencies ranked by route count for {place}.", "Agency route mass, not HHI.", caveat_base),
-                "b5_frequency_deprivation": _brief(f"F-EDI vs weekday SQI in {place}: r = {r_freq:.3f}." if r_freq is not None else f"SES–SQI in {place} is not identified.", "Do thinner weekday services sit on lower SES IRIS?", caveat_base),
-                "c1_route_length": _brief(
-                    LENGTH_OMIT if not extras.get("route_length_km") else f"Route-length histogram for this NAP mode in {place}.",
-                    "Kilometres from GTFS shapes. Feed ids stay prefixed so NAP route ids do not collide.",
-                    caveat_base,
-                ),
-                "c2_stops_per_route": _brief(
-                    STOPS_OMIT
-                    if not spr
-                    else f"Mean stops per route is {extras.get('mean_stops_per_route')}.",
-                    "Histogram of stops per NAP route for this mode. Route ids are prefixed with the dataset id.",
-                    caveat_base,
-                ),
-                "c3_operator_hhi": _brief(
-                    f"NAP operator HHI ({mode_lab}) is {hhi:.0f} / 10,000." if hhi is not None else "HHI needs agency.txt.",
-                    "One 0–10,000 concentration exhibit. Dual-mode scores may match; HHI still names the mode.",
-                    caveat_base,
-                ),
-                "c4_urban_rural_routes": _brief(f"Stop mass in {place} splits urban vs rural under INSEE density.", "Infrastructure location, not 400 m people coverage.", caveat_base),
-                "c5_length_vs_frequency": _brief(f"Stop mass vs weekday SQI in {place}.", "Stops per 1,000 vs SQI.", caveat_base),
-                "c6_route_archetypes": _brief("Two archetypes: urban frequent vs rural sparse (INSEE density).", "NAP inputs.", caveat_base),
-                "c7_network_topology": _brief(f"NAP: {extras.get('n_routes')} routes, {extras.get('n_agencies')} agencies in {place}.", "Agency route mass.", caveat_base),
-                "d1_coverage_deprivation": _brief(f"F-EDI vs stops per 1,000 in {place}: r = {r_ses_txt}.", "In-country SES–service association.", caveat_base),
-                "d6_transport_poverty": _brief(f"{stats_map['d6_transport_poverty']['n_sas']:,} IRIS in {place} are F-EDI deciles 1–3 and beyond 400 m.", "Transport-poverty cluster.", caveat_base),
-                "d7_deprivation_urban_rural": _brief(f"F-EDI crossed with INSEE density in {place}.", "Where disadvantage and rural INSEE density stack, walk-to-stop is thinner.", caveat_base),
-                "d8_feature_importance": _brief(f"In {place}, F-EDI vs stops per 1,000 has r = {r_ses_txt}.", "French features only.", caveat_base),
-                "f1_gini": _brief(f"Gini of NAP weekday trips per capita in {place} is {gini_txt} ({int(pop):,} people).", "One Lorenz for this question.", caveat_base),
-                "f2_disparity_ratio": _brief(f"F-EDI decile slope of 400 m coverage in {place}.", "People-weighted 400 m by SES decile.", caveat_base),
-                "f5_rural_penalty": _brief(f"Rural 400 m coverage in {place} trails urban by {stats_map['f5_rural_penalty']['penalty_pp']:.1f} pp.", "Paired région dots.", caveat_base),
-                "f6_equitable_regions": _brief(f"Régions ranked by 400 m coverage for {place}.", "In-country ranks only.", caveat_base),
-                "g1_route_clusters": _brief("Two-cluster method on INSEE density × service.", "Appendix to Correlations.", caveat_base),
-                "g2_anomalies": _brief(f"{stats_map['g2_anomalies']['n_flagged']:,} IRIS in {place} are F-EDI decile ≤2, near a stop, SQI < 20.", "A nearby stop with thin weekday service.", caveat_base),
-                "g3_coverage_model": _brief(f"Coverage association in {place}: r = {r_ses_txt}.", "Same features as a8.", caveat_base),
-                "g4_shap": _brief("F-EDI + INSEE density.", "French features only.", caveat_base),
-                "g5_scenario_model": _brief(f"KPIs for {place} point at the SPC / rural holes list.", "People only.", caveat_base),
-                "j4_investment_priority": _brief(f"Régions ranked by people beyond 400 m and SES disadvantage ({place}).", "Priority is a people-gap.", caveat_base),
-                "bsa1_franchising_readiness": _brief(f"LOM / AOM / SPC in {place}: {pct_covered:.1f}% of people within 400 m.", "EU TEN-T / CEF is funding context, not this gap.", caveat_base),
-                "bsa2_operator_concentration": _brief(f"Same NAP HHI as Network: {hhi:.0f} / 10,000." if hhi is not None else "HHI unavailable.", "Hidden so HHI is not shown twice.", caveat_base),
-                "bsa3_tier_distribution": _brief(f"Concession tiers in {place}: urban concession, regional, rural flex, unserved.", "French concession tiers.", caveat_base),
-                "ps1_freq_restoration": _brief(f"{int(ps1_pop):,} people in {place} live in IRIS below median weekday trips.", "Restore NAP weekday frequency — people only.", caveat_base),
-                "ps2_evening_extension": _brief(f"{int(ps2_pop):,} people in {place} have no departure after 19:00." if ps2_pop is not None else f"Evening service in {place} is unavailable (no GTFS reference date).", "Evening NAP.", caveat_base),
-                "ps3_drt_rural": _brief(f"{int(ps3_pop):,} people in rural IRIS of {place} are beyond 400 m.", "Rural SPC / hole.", caveat_base),
-                "ps4_franchise": _brief(f"{int(ps4_pop):,} people in {place} live beyond 400 m — combined concession.", "People and SES, not a euro BCR.", caveat_base),
-                "ps5_scenario_comparison": _brief(f"Four French interventions compared on people in {place}.", "No invented euro.", caveat_base),
-            }
-        )
-        if has_col("unemp_rate"):
-            narratives["d2_coverage_unemployment"] = _brief(f"Unemployment vs stops per 1,000 in {place}: r = {r_unemp}." if r_unemp is not None else "Unemployment vs stop mass not identified.", "INSEE recensement chômage / actifs.", caveat_base)
-        if has_col("no_car_share"):
-            narratives["d3_coverage_car"] = _brief(f"Low-car share vs stops per 1,000 in {place}: r = {r_car}." if r_car is not None else "Low-car vs stop mass not identified.", "Personenauto's per huishouden inverted.", caveat_base)
-        if has_col("elderly_share"):
-            narratives["d4_coverage_elderly"] = _brief(f"65+ vs stops per 1,000 in {place}: r = {r_eld}." if r_eld is not None else "65+ not identified.", "INSEE P18_POP65P.", caveat_base)
-        if has_col("income"):
-            narratives["d5_coverage_income"] = _brief(f"Income vs stops per 1,000 in {place}: r = {r_inc}." if r_inc is not None else "Income not identified.", "Filosofi IRIS if joined.", caveat_base)
-        if has_col("activity_rate"):
-            narratives["d9b_employment_access"] = _brief(f"Labour participation vs stops per 1,000 in {place}: r = {r_lab}.", "activity rate (recensement).", caveat_base)
-        if has_col("hlm_share"):
-            narratives["d9e_barriers_access"] = _brief(f"Huur share vs stops per 1,000 in {place}: r = {r_huur}.", "Social-rental / huur share.", caveat_base)
-        if has_col("immig_share"):
-            narratives["f3_ethnic_access"] = _brief(f"Immigrés share vs stops per 1,000 in {place}: r = {r_eth}.", "INSEE origin (immigrés), not ethnicity.", caveat_base)
+def _coverage_comparison(areas: pd.DataFrame) -> tuple[dict, list[dict]]:
+    both = {ur: _proximity(_filter_areas(areas, "all", ur)) for ur in ("urban", "rural")}
+    urban, rural = (both[ur]["pct_covered"] for ur in both)
+    paired = []
+    for slug, group in areas.groupby("region"):
+        pair = [_proximity(_filter_areas(group, "all", ur))["pct_covered"] for ur in both]
+        if all(value is not None for value in pair):
+            paired.append({"id": _reg_name(slug), "x": pair[0], "y": pair[1]})
+    return {
+        **both,
+        "urban_value": urban,
+        "rural_value": rural,
+        "gap_pp": urban - rural if urban is not None and rural is not None else None,
+        "unit": "% of population within 400 m",
+        "insufficient_data": urban is None or rural is None,
+    }, paired
 
-    sqi_box = _box_from_values("Weekday SQI", areas["sqi"].astype(float).tolist()) if n and "sqi" in areas else None
-    geo = "france_region"
-    if empty:
-        charts = {sid: {} for sid in CATALOGUE}
+
+def _ranking(section: str, rows: list[dict], region: str, metric: str, unit: str) -> dict:
+    """Adapt a native France ranking to the shared best/worst and regional KPI contracts."""
+    records = [row for row in rows if row["value"] is not None]
+    if not records:
+        return _unavailable(f"No observed {unit} for this filter.", value=None)
+    areas = pd.DataFrame(records)
+    name = _reg_name(region)
+    # The ranking builder's generic shape is independent of its source column.
+    frame = areas.rename(columns={"label": "region", "value": "stops_per_1k"})
+    stats = build_ranking_stats("a2_stop_density", frame, frame, region, name)
+    stats.update(unit=unit, metric=metric, ranking=records)
+    if region == "all":
+        display = _ranking_chart(records, title=TITLES[section], x_label=unit)
     else:
-        charts = {
-            "a1_route_density": _ranking_chart(density_rank("stops_area"), title=f"NAP stops per km² — {place}", x_label="Stops per km²"),
-            "a2_stop_density": _ranking_chart(density_rank("pop"), title=f"NAP stops per 1,000 people — {place}", x_label="Stops per 1,000 people"),
-            "a3_walking_distance": {"type": "stacked_bar", "title": f"People in/out of 400 m — {place}", "x_label": "People", "data": [{"label": place, "group": "Within 400 m", "value": covered_pop}, {"label": place, "group": "Beyond 400 m", "value": pop_zero}]},
-            "a4_coverage_equity": _lorenz_payload(areas, gini, n, pop),
-            "a5_service_deserts": {"type": "choropleth", "geography": "france_region", "title": f"People beyond 400 m — {place}", "metric_label": "People", "data": [{"area_code": r["code"], "area_name": r["name"], "value": r["pop_desert"]} for r in region_rows]},
-            "a6_urban_rural_gap": {"type": "scatter_regression", "title": f"Urban vs rural 400 m by région — {place}", "x_label": "Urban % within 400 m", "y_label": "Rural % within 400 m", "data": [{"x": float(r.get("urban") or 0), "y": float(r.get("rural") or 0), "id": r["name"]} for r in paired_rows]},
-            "a7_investment_gap": _ranking_chart([{"label": r["name"], "value": max(0.0, (nat_cov - r["pct_covered"]) / 100.0 * r["pop"])} for r in sorted(region_rows, key=lambda x: -max(0.0, (nat_cov - x["pct_covered"]) / 100.0 * x["pop"]))], title=f"People below national 400 m average — {place}", x_label="People"),
-            "a8_coverage_prediction": {"type": "shap_bar", "title": f"French features (F-EDI + INSEE density) — {place}", "features": [{"name": "F-EDI 2021", "importance": abs(r_ses) if r_ses is not None else 0.0}, {"name": "INSEE density", "importance": 0.5}]},
-            "b1_frequency": _ranking_chart(
-                [
-                    {"label": r["name"], "value": r["mean_sqi"]}
-                    for r in sorted(
-                        region_rows,
-                        key=lambda row: row["mean_sqi"] if row["mean_sqi"] is not None else -np.inf,
-                        reverse=True,
-                    )
-                ]
-                if region == "all"
-                else [
-                    {"label": lab, "value": _mean_sqi(sub)}
-                    for lab, sub in (areas.groupby("urban_rural") if n and "urban_rural" in areas else [])
-                ],
-                title=f"Weekday SQI by {'région' if region == 'all' else 'INSEE density'} — {place}",
-                x_label="Mean SQI (0–100)",
-                note=leftover_note if region == "all" else None,
-            ),
-            "b2_operating_hours": _ranking_chart(
-                [
-                    {
-                        "label": _reg_name(str(slug)),
-                        "value": _pct(*_flag_counts(grp, "evening_isolated")),
-                    }
-                    for slug, grp in src_known.groupby("region")
-                ]
-                if region == "all"
-                else [
-                    {"label": "Isolated after 19:00", "value": n_eve},
-                    {"label": "Has evening departure", "value": None if n_eve is None else max(n_eve_obs - n_eve, 0)},
-                ],
-                title=f"Evening isolation % by région — {place}" if region == "all" else f"Evening isolation — {place}",
-                x_label="% of IRIS" if region == "all" else "IRIS",
-            ),
-            "b3_weekend_penalty": _ranking_chart(
-                [
-                    {
-                        "label": _reg_name(str(slug)),
-                        "value": _pct(*_flag_counts(grp, "sunday_desert")),
-                    }
-                    for slug, grp in src_known.groupby("region")
-                ]
-                if region == "all"
-                else [
-                    {"label": "No Sunday trip", "value": n_sun},
-                    {"label": "Has a Sunday trip", "value": None if n_sun is None else max(n_sun_obs - n_sun, 0)},
-                ],
-                title=f"Sunday desert % by région — {place}" if region == "all" else f"Sunday desert — {place}",
-                x_label="% of IRIS" if region == "all" else "IRIS",
-            ),
-            "b4_route_frequency": _ranking_chart([{"label": a.get("name"), "value": a.get("n_routes") or 0} for a in agencies[:15]], title=f"NAP agencies by route count — {place}", x_label="Routes"),
-            "b5_frequency_deprivation": _sample_scatter(areas, ses_col, "sqi", f"F-EDI vs weekday SQI — {place}", "F-EDI 2021", "SQI (NAP weekday)"),
-            "c1_route_length": network_charts(
-                extras,
-                place=place,
-                length_title="Route length — {place}",
-                stops_title="Stops per NAP route — {place}",
-            )[0],
-            "c2_stops_per_route": network_charts(
-                extras,
-                place=place,
-                length_title="Route length — {place}",
-                stops_title="Stops per NAP route — {place}",
-            )[1],
-            "c3_operator_hhi": {
-                "type": "gauge",
-                "title": f"NAP operator HHI (0–10,000) — {place}",
-                "value": hhi,
-                "min": 0,
-                "max": 10000,
-                "unit": "/ 10,000",
-                "markers": [{"label": "HHI", "value": float(hhi) if hhi is not None else 0.0}],
-                "bands": [
-                    {"label": "Low", "min": 0.0, "max": 1500.0, "color_hint": "green"},
-                    {"label": "Moderate", "min": 1500.0, "max": 2500.0, "color_hint": "orange"},
-                    {"label": "High", "min": 2500.0, "max": 10000.0, "color_hint": "red"},
-                ],
-            },
-            "c4_urban_rural_routes": {"type": "stacked_bar", "title": f"Stop mass urban vs rural — {place}", "data": [{"label": "Stops", "group": "Urban", "value": stats_map["c4_urban_rural_routes"]["urban_stops"]}, {"label": "Stops", "group": "Rural", "value": stats_map["c4_urban_rural_routes"]["rural_stops"]}]},
-            "c5_length_vs_frequency": _sample_scatter(areas, "stops_per_1k", "sqi", f"Stop mass vs weekday SQI — {place}", "Stops per 1,000 people", "SQI"),
-            "c6_route_archetypes": {"type": "scatter_clusters", "title": f"NAP archetypes — {place}", "cluster_sizes": [{"label": "Urban frequent", "n": int((areas["urban_rural"] == "urban").sum()) if n else 0}, {"label": "Rural sparse", "n": int((areas["urban_rural"] == "rural").sum()) if n else 0}]},
-            "c7_network_topology": _ranking_chart([{"label": a.get("name"), "value": a.get("n_routes") or 0} for a in agencies[:15]], title=f"NAP agencies (topology mass) — {place}", x_label="Routes"),
-            "d1_coverage_deprivation": _sample_scatter(areas, ses_col, "stops_per_1k", f"F-EDI vs stops per 1,000 — {place}", "F-EDI 2021", "Stops per 1,000 people"),
-            "d7_deprivation_urban_rural": {
-                "type": "heatmap",
-                "title": f"F-EDI × INSEE density 400 m % — {place} (n SES={n_fedi:,}; {n_no_fedi:,} null dropped)",
-                "x_labels": ["Urban", "Rural"],
-                "y_labels": [f"D{d}" for d in range(1, 11)],
-                "z": [
-                    [
-                        (
-                            float(
-                                areas.loc[
-                                    (pd.to_numeric(areas[dec_col], errors="coerce") == d)
-                                    & (areas["urban_rural"] == ur),
-                                    "within_400m",
-                                ].mean()
-                                * 100
-                            )
-                            if n
-                            and dec_col in areas
-                            and areas.loc[
-                                (pd.to_numeric(areas[dec_col], errors="coerce") == d) & (areas["urban_rural"] == ur)
-                            ].shape[0]
-                            else None
-                        )
-                        for ur in ("urban", "rural")
-                    ]
-                    for d in range(1, 11)
-                ],
-            },
-            "d8_feature_importance": {"type": "shap_bar", "title": f"French features — {place}", "features": [{"name": "F-EDI", "importance": abs(r_ses) if r_ses is not None else 0.0}, {"name": "INSEE density", "importance": 0.4}]},
-            "f1_gini": _lorenz_payload(areas, gini, n, pop),
-            "f2_disparity_ratio": {"type": "line", "title": f"F-EDI decile slope of 400 m — {place}", "x_label": "F-EDI decile (1 = lowest SES)", "y_label": "% within 400 m", "data": [{"x": r["decile"], "y": r["pct_covered"]} for r in by_decile]},
-            "f5_rural_penalty": {"type": "scatter_regression", "title": f"Urban vs rural 400 m by région — {place}", "data": [{"x": float(r.get("urban") or 0), "y": float(r.get("rural") or 0), "id": r["name"]} for r in paired_rows]},
-            "f6_equitable_regions": _ranking_chart([{"label": r["name"], "value": r["pct_covered"]} for r in sorted(region_rows, key=lambda x: -x["pct_covered"])], title=f"400 m coverage by région — {place}", x_label="% within 400 m"),
-            "j4_investment_priority": _ranking_chart([{"label": r["name"], "value": r["pop_desert"]} for r in sorted(region_rows, key=lambda x: -x["pop_desert"])], title=f"Priority people-gap — {place}", x_label="People"),
-            "bsa1_franchising_readiness": {"type": "choropleth", "geography": "france_region", "title": f"LOM / AOM / SPC — {place}", "data": [{"area_code": r["code"], "area_name": r["name"], "value": r["pct_covered"]} for r in region_rows]},
-            "bsa3_tier_distribution": {"type": "horizontal_bar", "title": f"Concession tiers — {place}", "data": [{"label": k, "value": v} for k, v in tiers.items()]},
-            "ps1_freq_restoration": {"type": "horizontal_bar", "title": f"Restore OV frequency — {place}", "data": [{"label": "People", "value": ps1_pop}]},
-            "ps2_evening_extension": {"type": "horizontal_bar", "title": f"Evening NAP — {place}", "data": [{"label": "People", "value": ps2_pop}]},
-            "ps3_drt_rural": {"type": "horizontal_bar", "title": f"Rural SPC / hole — {place}", "data": [{"label": "People", "value": ps3_pop}]},
-            "ps4_franchise": {"type": "horizontal_bar", "title": f"Combined SPC — {place}", "data": [{"label": "People", "value": ps4_pop}]},
-            "ps5_scenario_comparison": {"type": "horizontal_bar", "title": f"Intervention comparison — {place}", "data": [{"label": TITLES["ps1_freq_restoration"], "value": ps1_pop}, {"label": TITLES["ps2_evening_extension"], "value": ps2_pop}, {"label": TITLES["ps3_drt_rural"], "value": ps3_pop}, {"label": TITLES["ps4_franchise"], "value": ps4_pop}]},
-        }
-        for sid, col, xlab in (
-            ("d2_coverage_unemployment", "unemp_rate", "WW share"),
-            ("d3_coverage_car", "no_car_share", "Low-car share"),
-            ("d4_coverage_elderly", "elderly_share", "65+ share"),
-            ("d5_coverage_income", "income", "Income per inhabitant"),
-
-            ("d9b_employment_access", "activity_rate", "Labour participation"),
-            ("d9e_barriers_access", "hlm_share", "Huur share"),
-            ("f3_ethnic_access", "immig_share", "Buiten Europa share"),
-        ):
-            if has_col(col):
-                charts[sid] = _sample_scatter(areas, col, "stops_per_1k", f"{xlab} vs stops per 1,000 — {place}", xlab, "Stops per 1,000 people")
-        d7 = charts.get("d7_deprivation_urban_rural")
-        if isinstance(d7, dict) and d7.get("z") is not None:
-            d7["values"] = d7["z"]
-
-    apply_country_appraisals("france", region, urban_rural, mode, place, extras,
-                             stats_map, narratives, charts, TITLES)
-    stats_map[PM25_SECTION], charts[PM25_SECTION], narratives[PM25_SECTION] = _environment_exhibit(
-        areas, extras.get("pm25_source"), place,
-    )
-    stats_map["j3_carbon"], charts["j3_carbon"], narratives["j3_carbon"] = _carbon_exhibit(
-        areas, region, urban_rural, mode, place, extras,
-    )
-    rows = []
-    for sid in CATALOGUE:
-        rows.append(
-            {
-                "region": region,
-                "urban_rural": urban_rural,
-                "section_id": sid,
-                "stats": {**stats_map[sid], "title": TITLES[sid], "catalogue": CATALOGUE[sid], "mode": mode},
-                "chart_data": charts.get(sid) or {},
-                "narrative": narratives.get(sid, ""),
-            }
+        value = next((row["value"] for row in records if row["label"] == name), None)
+        if value is None:
+            return _unavailable(f"No observed {unit} in {name}.", value=None)
+        display = build_kpi_tiles(
+            [
+                {"label": name, "value": value, "unit": unit},
+                {
+                    "label": "France regional mean",
+                    "value": float(areas["value"].mean()),
+                    "unit": unit,
+                },
+            ],
+            TITLES[section],
         )
-    return rows
+    detail = stats.get("best") if region == "all" else {"name": name, "value": value}
+    if detail is None:
+        detail = {"name": records[0]["label"], "value": records[0]["value"]}
+    return _payload(stats, display, f"{detail['name']} records {detail['value']:,.2f} {unit}.")
 
 
-def precompute_france(areas: pd.DataFrame, extras: dict[str, Any] | None = None) -> list[dict[str, Any]]:
-    extras = extras or {}
-    known = set(REGION_NAME_BY_SLUG)
-    regions = ["all", *sorted(r for r in set(areas["region"].astype(str)) if r in known)]
+def _area_sections(
+    areas: pd.DataFrame, regions: pd.DataFrame, region_df: pd.DataFrame, region: str
+) -> dict:
+    proximity = _proximity(areas)
+    in_pct = proximity["pct_covered"]
+    away = proximity["pop_zero_access"]
+    coverage = _unavailable("Population with observed stop proximity is unavailable.", **proximity)
+    if in_pct is not None:
+        coverage = _payload(
+            proximity,
+            {
+                "type": "stacked_bar",
+                "title": TITLES["a3_walking_distance"],
+                "x_label": "People",
+                "data": [
+                    {
+                        "label": "Population",
+                        "group": "Within 400 m",
+                        "value": proximity["pop_covered"],
+                    },
+                    {"label": "Population", "group": "Beyond 400 m", "value": away},
+                ],
+            },
+            f"{in_pct:.1f}% of residents are within 400 m of a scheduled NAP stop, "
+            "measured from IRIS origins.",
+        )
+    region_rows = [
+        {
+            "code": slug,
+            "label": _reg_name(slug),
+            **_proximity(group),
+            "sqi": _mean_sqi(group),
+            "stop_density": _number(group["stops_per_1k"].mean()),
+        }
+        for slug, group in regions.groupby("region")
+    ]
+    local_rows = [row for row in region_rows if region == "all" or row["code"] == region]
+    desert_chart = {
+        "type": "choropleth",
+        "geography": "france_region",
+        "title": TITLES["a5_service_deserts"],
+        "metric_label": "People beyond 400 m",
+        "data": [
+            {"area_code": row["code"], "area_name": row["label"], "value": row["pop_zero_access"]}
+            for row in local_rows
+        ],
+    }
+    deserts = (
+        _payload(
+            {
+                "pop_affected": away,
+                "n_desert_sas": proximity["n_zero_access"],
+                "n_IRIS": len(areas),
+            },
+            desert_chart,
+            f"{away:,.0f} residents are beyond 400 m of a scheduled stop.",
+        )
+        if away is not None
+        else _unavailable("Stop proximity observations are unavailable.", pop_affected=None)
+    )
+    gap, paired = _coverage_comparison(region_df)
+    gap_chart = {
+        "type": "scatter_regression",
+        "title": TITLES["a6_urban_rural_gap"],
+        "x_label": "Urban population within 400 m (%)",
+        "y_label": "Rural population within 400 m (%)",
+        "data": paired,
+    }
+    gap_reason = "Both urban and rural population with observed stop proximity are required."
+    gap_narrative = (
+        f"Urban coverage is {gap['urban_value']:.1f}% "
+        f"and rural coverage is {gap['rural_value']:.1f}%."
+        if gap["gap_pp"] is not None
+        else gap_reason
+    )
+    gap.update(reason=gap_reason if gap["gap_pp"] is None else None, penalty_pp=gap["gap_pp"])
+    out = {
+        "a3_walking_distance": coverage,
+        "a5_service_deserts": deserts,
+        "a6_urban_rural_gap": _payload(gap, gap_chart, gap_narrative),
+        "f5_rural_penalty": _payload(
+            gap, {**gap_chart, "title": TITLES["f5_rural_penalty"]}, gap_narrative
+        ),
+    }
+    for sid, field, metric, unit in (
+        ("a2_stop_density", "stop_density", "Mean IRIS stop density", "stops per 1,000 residents"),
+        ("b1_frequency", "sqi", "Mean NAP weekday SQI", "SQI points"),
+        ("f6_equitable_regions", "pct_covered", "Stop proximity", "% of population within 400 m"),
+        (
+            "j4_investment_priority",
+            "pop_zero_access",
+            "Population beyond 400 m",
+            "residents beyond 400 m",
+        ),
+    ):
+        rows = [
+            {"code": row["code"], "label": row["label"], "value": row[field]} for row in region_rows
+        ]
+        rows.sort(
+            key=lambda row: row["value"] if row["value"] is not None else -np.inf, reverse=True
+        )
+        out[sid] = _ranking(sid, rows, region, metric, unit)
+        if sid == "b1_frequency":
+            value = _mean_sqi(areas)
+            out[sid]["stats"].update(
+                value=value,
+                by_région=[{"name": row["label"], "value": row["value"]} for row in rows],
+            )
+            if value is None:
+                out[sid]["stats"].update(
+                    national_avg=None, reason="Mean weekday SQI is unavailable."
+                )
+                out[sid]["chart_data"] = _ranking_chart(rows, title=TITLES[sid], x_label=unit)
+                out[sid]["narrative"] = "Mean weekday SQI is unavailable."
+
+    for sid, flag, stem, reason in (
+        ("b2_operating_hours", "evening_isolated", "evening_isolated", _EVENING_UNAVAILABLE),
+        ("b3_weekend_penalty", "sunday_desert", "sunday_deserts", _SUNDAY_UNAVAILABLE),
+    ):
+        count, observed = _flag_counts(areas, flag)
+        pct = _pct(count, observed)
+        stats = {
+            f"pct_{stem}": pct,
+            f"n_{stem}": count,
+            "n_observed": observed,
+            "unavailable": bool(len(areas) and not observed),
+            "reason": reason if pct is None else None,
+        }
+        if sid == "b3_weekend_penalty":
+            stats.update(pct_sunday_desert=pct, n_sunday_desert=count)
+        display = _ranking_chart(
+            [
+                {"label": _reg_name(slug), "value": _pct(*_flag_counts(group, flag))}
+                for slug, group in regions.groupby("region")
+                if region == "all" or slug == region
+            ],
+            title=TITLES[sid],
+            x_label="% of observed IRIS",
+        )
+        departure = "departure from 19:00" if flag == "evening_isolated" else "Sunday departure"
+        finding = (
+            reason
+            if pct is None
+            else (
+                f"{pct:.1f}% of measured IRIS have no {departure} "
+                f"({count:,} of {observed:,} observed)."
+            )
+        )
+        out[sid] = _payload(stats, display, finding)
+
+    heat = (
+        areas.assign(covered_pct=areas["within_400m"].astype("Float64") * 100)
+        .groupby(["fedi_decile", "urban_rural"])["covered_pct"]
+        .mean()
+    )
+    labels = ("urban", "rural")
+    values = [[_number(heat.get((d, ur), np.nan)) for ur in labels] for d in range(1, 11)]
+    out["d7_deprivation_urban_rural"] = (
+        _payload(
+            {
+                "index": "F-EDI 2021",
+                "n_with_fedi": int(areas["fedi_decile"].notna().sum()),
+                "n_without_fedi": int(areas["fedi_decile"].isna().sum()),
+            },
+            {
+                "type": "heatmap",
+                "title": TITLES["d7_deprivation_urban_rural"],
+                "values": values,
+                "z": values,
+                "x_labels": ["Urbain", "Rural"],
+                "y_labels": [f"D{d}" for d in range(1, 11)],
+            },
+            "The share of observed IRIS within 400 m of a stop is split by F-EDI decile "
+            "and INSEE density.",
+        )
+        if heat.notna().any()
+        else _unavailable("No IRIS with both F-EDI and observed stop proximity in this filter.")
+    )
+    return out
+
+
+def _correlation_sections(areas: pd.DataFrame, region: str, ur: str, extras: dict) -> dict:
+    results = demographics.build_section_results(
+        areas, region=region, urban_rural=ur, health=extras.get("health"), crime=extras.get("crime")
+    )
+    results.pop("a2_stop_density")
+    results.pop(PM25_SECTION)
+    scoped = _filter_areas(areas, region, ur)
+    results["b5_frequency_deprivation"] = demographics._correlation(
+        scoped,
+        "iris_code",
+        "fedi_score",
+        "sqi",
+        "F-EDI 2021 score",
+        "Weekday SQI",
+        TITLES["b5_frequency_deprivation"],
+    )
+    out = {}
+    for sid, item in results.items():
+        stats, display = item["stats"], item["chart_data"]
+        if "housing" in item:
+            stats["social_housing"] = item["housing"]["stats"]
+            if display:
+                display["social_housing"] = item["housing"]["chart_data"]
+        if stats.get("r") is None:
+            reason = (
+                f"{stats['x_label']} and {stats['y_label']} need at least three matched, "
+                "varying observations."
+            )
+            out[sid] = _unavailable(reason, **stats)
+        else:
+            out[sid] = _payload(
+                stats,
+                display,
+                (
+                    f"{stats['x_label']} versus {stats['y_label']} has Pearson "
+                    f"r = {stats['r']:.3f} across {stats['n']:,} matched observations."
+                ),
+            )
+    return out
+
+
+def _equity_sections(areas: pd.DataFrame, shared_chart: Callable[[str, dict], dict]) -> dict:
+    out = {}
+    for sid in _EQUITY_SECTIONS:
+        stats = build_equity_stats(sid, areas)
+        if not stats or stats.get("insufficient_data"):
+            metrics = (
+                {"ratio": None}
+                if sid == "f2_disparity_ratio"
+                else {
+                    "gini": None,
+                    **build_deprivation_stats(areas, "imd_decile"),
+                }
+            )
+            out[sid] = _unavailable(
+                "Too few observed IRIS or F-EDI deciles for this exhibit.", **metrics
+            )
+            continue
+        stats.update(index="F-EDI 2021", n_IRIS=len(areas))
+        plot = shared_chart(sid, stats)
+        if sid == "f2_disparity_ratio":
+            stats["by_decile"] = [
+                {"decile": int(d), "trips_per_capita": float(value)}
+                for d, value in areas.groupby("imd_decile")["trips_per_capita"].mean().items()
+            ]
+            finding = (
+                "Weekday departures per person across F-EDI deciles in "
+                f"{len(areas):,} observed IRIS."
+            )
+            if stats["ratio"] is None:
+                stats["reason"] = (
+                    "The most deprived observed decile has zero weekday departures per person."
+                )
+        else:
+            finding = (
+                f"Population-weighted Gini of weekday departures per person is {stats['gini']:.4f}."
+            )
+            stats["unavailable"] = {
+                key: reason
+                for key, reason in (
+                    (
+                        "palma",
+                        "A positive service share for the most deprived 40% of ranked population "
+                        "is required.",
+                    ),
+                    (
+                        "concentration_index",
+                        "Distinct F-EDI ranks and positive mean service are required.",
+                    ),
+                )
+                if stats[key] is None
+            }
+        out[sid] = _payload(stats, plot, finding)
+    return out
+
+
+def _access_summary(section: dict, areas: pd.DataFrame, reach: pd.DataFrame, source: dict) -> None:
+    sfca = areas["sfca_score_norm"].dropna()
+    ids = areas["iris_code"]
+    scope = reach.loc[reach["iris_code"].isin(ids)] if not reach.empty else reach
+    stats = section["stats"]
+    stats["sfca_score_norm"] = _number(sfca.mean())
+    stats["n_sfca_iris"] = len(sfca)
+    stats["access_source"] = source
+    stats["reach"] = {}
+    for kind in ("jobs", "gp", "school", "hospital", "supermarket"):
+        rows = scope.loc[scope["dest_type"].eq(kind)] if not scope.empty else scope
+        stats["reach"][kind] = {
+            col: {"mean": _number(rows[col].mean()), "n_observed": int(rows[col].count())}
+            if col in rows
+            else {"mean": None, "n_observed": 0}
+            for col in ("t_15", "t_30", "t_45")
+        }
+    stats["reach_reason"] = (
+        None
+        if not scope.empty and scope["t_45"].notna().any()
+        else (
+            source.get("reach_reason")
+            or "FR-3 routing has no observed travel counts for this filter."
+        )
+    )
+    stats["reach_n_iris"] = (
+        int(scope.loc[scope["t_45"].notna(), "iris_code"].nunique()) if len(scope) else 0
+    )
+    stats["sfca_reason"] = (
+        None if len(sfca) else "FR-3 stop-catchment 2SFCA is unavailable for this filter."
+    )
+    stats["reach_mode"] = "all"
+    stats["sfca_mode"] = "all"
+
+
+def _route_sections(
+    network: NetworkTables | None,
+    routes: pd.DataFrame,
+    areas: pd.DataFrame,
+    region: str,
+    ur: str,
+    shared_chart: Callable[[str, dict], dict],
+) -> dict:
+    if network is None or network.route_geometries.empty:
+        return {
+            sid: _unavailable("FR-2 NAP route-level data is unavailable.")
+            for sid in _ROUTE_SECTIONS
+        }
+    name = _reg_name(region)
+    # Match distributions, correlations and topology to the selected route classification.
+    # c4 retains the complete classification breakdown for comparison.
+    known_mix = network.route_urban_rural.loc[
+        network.route_urban_rural["urban_rural_classification"].isin(["urban", "rural", "mixed"])
+    ]
+    filtered = replace(
+        network,
+        route_geometries=routes.drop(columns="cross_la", errors="ignore"),
+        route_urban_rural=known_mix,
+    )
+    stats = network_stats(filtered, region=region, region_name=name, urban_rural=ur)
+    scoped = routes if region == "all" else routes.loc[routes["primary_region"].eq(name)]
+    counts = routes.groupby("primary_region").size()
+    land = areas.groupby("region")["area_km2"].sum(min_count=1)
+    rows = [
+        {
+            "code": slug,
+            "label": _reg_name(slug),
+            "value": float(counts.get(_reg_name(slug), 0) / km2),
+            "n_routes": int(counts.get(_reg_name(slug), 0)),
+            "area_km2": float(km2),
+        }
+        for slug, km2 in land.dropna().items()
+        if km2 > 0
+    ]
+    rows.sort(key=lambda row: row["value"], reverse=True)
+    density = _ranking(
+        "a1_route_density", rows, region, "NAP routes per land area", "routes per km²"
+    )
+    density["stats"]["regions"] = rows
+    matched_area = sum(row["area_km2"] for row in rows)
+    density["stats"]["national_routes_per_km2"] = (
+        sum(row["n_routes"] for row in rows) / matched_area if matched_area else None
+    )
+    concentration = build_market_concentration_stats("c3_operator_hhi", scoped, name)
+    if concentration:
+        concentration["by_region"] = [
+            {"name": r, **regional}
+            for r, group in routes.groupby("primary_region")
+            if r in REGION_NAME_BY_SLUG.values()
+            if (regional := build_market_concentration_stats("c3_operator_hhi", group, r))
+        ]
+    stats["c3_operator_hhi"] = stats["bsa2_operator_concentration"] = concentration
+    stats["c7_network_topology"] = topology_stats(routes, region, name)
+    stats["c4_urban_rural_routes"].update(
+        {
+            key: value
+            for key, value in stats["c7_network_topology"].items()
+            if key in ("n_cross_aom", "pct_cross_aom")
+        }
+    )
+    results = {"a1_route_density": density}
+    for sid in _ROUTE_SECTIONS[1:]:
+        st = stats[sid]
+        if sid in ("c1_route_length", "c2_stops_per_route") and st:
+            field = "length_km" if sid == "c1_route_length" else "stop_count"
+            st.update(n_routes=len(scoped), n_observed=int(scoped[field].count()))
+        if (
+            not st
+            or st.get("insufficient_data")
+            or (sid == "c5_length_vs_frequency" and st.get("r") is None)
+        ):
+            results[sid] = _unavailable(
+                "Insufficient observed routes or route attributes for this filter.", **st
+            )
+            continue
+        if sid == "c7_network_topology":
+            regional = st.get("cross_aom_by_region", {})
+            exhibit = (
+                _ranking_chart(
+                    [{"label": label, "value": count} for label, count in regional.items()],
+                    title=TITLES[sid],
+                    x_label="Routes crossing AOM boundaries",
+                )
+                if regional
+                else build_kpi_tiles(
+                    [
+                        {
+                            "label": "Routes crossing AOM boundaries",
+                            "value": st["n_cross_aom"],
+                            "unit": "routes",
+                        },
+                        {
+                            "label": "Share crossing AOM boundaries",
+                            "value": st["pct_cross_aom"],
+                            "unit": "%",
+                        },
+                        {
+                            "label": "Mean route length",
+                            "value": st.get("mean_length"),
+                            "unit": "km",
+                        },
+                    ],
+                    TITLES[sid],
+                )
+            )
+            finding = (
+                f"{st['n_cross_aom']:,} routes cross AOM boundaries "
+                f"({st['pct_cross_aom']:.1f}% of routes with known geography)."
+            )
+        else:
+            if sid in _HHI_SECTIONS and region == "all" and len(st["by_region"]) < 2:
+                reason = "Comparison needs observed operators in at least two régions."
+                results[sid] = _payload(
+                    {**st, "reason": reason}, {"empty_reason": reason},
+                    f"Route-share HHI is {st['hhi']:.1f} out of 10,000. {reason}",
+                )
+                continue
+            if sid == "c3_operator_hhi" and region == "all":
+                exhibit = _ranking_chart(
+                    [{"label": row["name"], "value": row["hhi"]} for row in st["by_region"]],
+                    title=TITLES[sid], x_label="HHI",
+                )
+            else:
+                exhibit = shared_chart(sid, st)
+            finding = f"{TITLES[sid]} for the selected NAP network and geography."
+            if sid == "c5_length_vs_frequency":
+                finding = f"Route length and stop count have Pearson r = {st['r']:.3f}."
+            if sid in _HHI_SECTIONS:
+                finding = f"Route-share HHI is {st['hhi']:.1f} out of 10,000."
+        results[sid] = _payload(st, exhibit, finding)
+    return results
+
+
+def _policy_sections(
+    areas: pd.DataFrame,
+    national: pd.DataFrame,
+    readiness: pd.DataFrame,
+    region: str,
+    ur: str,
+    extras: dict,
+    shared_chart: Callable[[str, dict], dict],
+) -> dict:
+    mode = extras["mode"]
+    name = _reg_name(region)
+    aoms = extras.get("aoms")
+    params = extras.get("carbon_parameters") or PolicyParameters()
+    schemes = {
+        sid: study
+        for (r, u, m, sid), study in (extras.get("bus_appraisals") or {}).items()
+        if (r, u, m) == (region, ur, mode)
+    }
+    stats = policy.build_policy_section_stats(
+        areas,
+        national,
+        aoms,
+        params,
+        region=region,
+        region_name=name,
+        urban_rural=ur,
+        schemes=schemes,
+    )
+    if aoms is not None:
+        current = readiness if region == "all" else readiness.loc[readiness["region"].eq(name)]
+        stats["bsa1_franchising_readiness"] = policy.build_bsa1_stats(
+            readiness, params, region, name
+        )
+        stats["bsa1_franchising_readiness"].update(
+            chart_rows=policy.readiness_chart_rows(current),
+            area_type_scope="all",
+        )
+        stats["bsa3_tier_distribution"] = policy.build_bsa3_stats(current, params, ur)
+    comparison = stats["ps5_scenario_comparison"]
+    for index, (section, short_id) in enumerate(SCENARIOS.items()):
+        scenario = stats[section]["scenario"]
+        unavailable = scenario["unavailable"]
+        # Keep the original population scopes. The shared appraisal supplies only
+        # the exact-scope scheme effects; it cannot replace the FR-5 populations.
+        if (
+            short_id == "ps2"
+            and not areas.get("evening_isolated", pd.Series(dtype=bool)).notna().any()
+        ):
+            scenario["population_affected"] = None
+            unavailable["population_affected"] = _EVENING_UNAVAILABLE
+        scenario["people"] = scenario["population_affected"]
+        comparison["scenarios"][index]["population"] = scenario["population_affected"]
+        stats[section]["insufficient_data"] = scenario["population_affected"] is None
+        stats[section]["euro"] = scenario.get("time_benefit_eur")
+    out = {}
+    for sid, st in stats.items():
+        if sid == "j3_carbon":
+            continue
+        if sid in ("j1_economic_value", "j2_bcr"):
+            field = "annual_benefit" if sid == "j1_economic_value" else "bcr"
+            st["insufficient_data"] = st[field] is None
+            exhibit = shared_chart(sid, st) if st["insufficient_data"] else policy_chart(sid, st)
+            finding = (
+                st.get("reason")
+                or "France frequency restoration appraisal for the selected filter."
+            )
+        else:
+            exhibit = policy_chart(sid, st)
+            scenario = st.get("scenario")
+            if scenario:
+                pop = scenario["population_affected"]
+                finding = (
+                    f"{pop:,} residents in scope. {scenario['scope']}."
+                    if pop is not None
+                    else scenario["unavailable"].get(
+                        "population_affected", "Target population is unavailable."
+                    )
+                )
+                st["reason"] = finding if pop is None else None
+                basis = national if scenario["id"] == "ps4" else areas
+                denominator = _number(basis["population"].sum(min_count=1))
+                if exhibit and pop is not None and denominator is not None and denominator >= pop:
+                    exhibit["proportion"] = chart.build_grouped_bar(
+                        categories=[
+                            "France" if scenario["id"] == "ps4" or region == "all" else name
+                        ],
+                        series=[
+                            {"name": "Population affected", "values": [pop]},
+                            {"name": "Remaining population", "values": [denominator - pop]},
+                        ],
+                        title=f"{TITLES[sid]} — population in scope",
+                    )
+            elif sid == "ps5_scenario_comparison":
+                finding = (
+                    "The comparison uses the same targets and appraisal results as the four "
+                    "individual scenarios."
+                )
+            else:
+                finding = st.get("reason") or TITLES[sid]
+        if not exhibit and st.get("reason"):
+            exhibit = {"empty_reason": st["reason"]}
+        out[sid] = _payload(st, exhibit, finding)
+    return out
+
+
+def _chart_sources(equity: pd.DataFrame, routes: pd.DataFrame, route_mix: pd.DataFrame) -> _Sources:
+    empty = pd.DataFrame()
+    regional_hhi = (
+        [
+            {"region": name, "region_hhi": stats["hhi"]}
+            for name, group in routes.groupby("primary_region")
+            if name in REGION_NAME_BY_SLUG.values()
+            if (stats := build_market_concentration_stats("c3_operator_hhi", group, name))
+        ]
+        if not routes.empty
+        else []
+    )
+    return _Sources(
+        policy_df=empty,
+        equity_df=equity,
+        equity_summary={},
+        route_geometries_df=routes,
+        route_urban_rural_df=route_mix,
+        route_trip_frequency_df=empty,
+        route_clusters_df=empty,
+        lsoa_clusters_df=empty,
+        shap_df=empty,
+        anomalies_df=empty,
+        lta_df=pd.DataFrame(regional_hhi),
+        policy_scenarios_df=empty,
+        service_levels_df=empty,
+        service_quality_df=empty,
+        appraisal_df=empty,
+        national_median_trips_per_capita=np.nan,
+        ranking_df=empty,
+        correlation_df=empty,
+        rf_r2=None,
+    )
+
+
+def _missing_scope_sections(areas: pd.DataFrame, reason: str) -> dict:
+    # Preserve service, appraisal and model fields in exports for unavailable scopes.
+    stats = policy.build_policy_section_stats(areas, areas, None, PolicyParameters())
+    area_sections = _area_sections(areas, areas, areas, "all")
+    stats.update({sid: item["stats"] for sid, item in area_sections.items()})
+    stats.update({sid: {"rf_r2_test": None, "r2": None} for sid in _COVERAGE_SECTIONS})
+    return {sid: _unavailable(reason, **stats.get(sid, {})) for sid in SECTION_REGISTRY}
+
+
+def precompute_france(
+    areas: pd.DataFrame, extras: dict[str, Any] | None = None
+) -> list[dict[str, Any]]:
+    extras = {"mode": "bus", **(extras or {})}
+    mode = extras["mode"]
+    areas = areas.reindex(
+        columns=areas.columns.union(
+            [
+                "com",
+                "iris_code",
+                "region",
+                "urban_rural",
+                "within_400m",
+                "population",
+                "fedi_decile",
+                "fedi_score",
+                "trips_per_capita",
+                "sqi",
+                "weekday_trips",
+                "stops_per_1k",
+                "area_km2",
+                "sfca_score_norm",
+            ],
+            sort=False,
+        )
+    )
+    regions = ("all", *REGION_NAME_BY_SLUG)
+    equity = (
+        areas[["iris_code", "fedi_decile", "trips_per_capita", "population"]]
+        .rename(
+            columns={"iris_code": "lsoa_cd", "fedi_decile": "imd_decile"},
+        )
+        .dropna(subset=["trips_per_capita", "population"])
+    )
+    equity = equity.loc[equity["population"].gt(0) & equity["trips_per_capita"].ge(0)].copy()
+    equity["imd_decile"] = (
+        equity["imd_decile"].where(equity["imd_decile"].between(1, 10)).astype("Int64")
+    )
+    reach = extras.get("reach", pd.DataFrame())
+    network = extras.get("network")
+    routes = network.route_geometries if network is not None else pd.DataFrame(columns=["route_id"])
+    mix = network.route_urban_rural if network is not None else pd.DataFrame()
+    if not mix.empty:
+        mix = mix.loc[mix["urban_rural_classification"].isin(["urban", "rural", "mixed"])]
+    # Route IDs and operator keys come from FR-2. Keep actual operator names for display.
+    ml_payloads = extras.get("ml_results")
+    if ml_payloads is None:
+        model_input = areas if mode == "all" else areas.assign(sfca_score_norm=np.nan)
+        prepared = ml.prepare_iris_features(model_input, reach if mode == "all" else None)
+        ml_payloads = {
+            **ml._route_sections(routes),
+            "d6_transport_poverty": ml._iris_clusters(prepared),
+            "g2_anomalies": ml._anomalies(prepared, random_state=42),
+        }
+    national_ml = {
+        sid: _payload(
+            {**item["stats"], "model_scope": "metropolitan France", "area_type_scope": "all"},
+            item["chart_data"],
+            item["stats"].get("reason")
+            or f"{TITLES[sid]} uses the metropolitan France cohort for this NAP network mode.",
+        )
+        for sid, item in ml_payloads.items()
+        if sid not in _COVERAGE_SECTIONS
+    }
+    aoms = extras.get("aoms")
+    readiness = policy.build_aom_readiness(aoms, areas) if aoms is not None else pd.DataFrame()
     rows: list[dict[str, Any]] = []
-    for region in regions:
-        for ur in ("all", "urban", "rural"):
-            sl = _filter_areas(areas, region, ur)
-            rows.extend(_section_bundle(sl, areas, region, ur, extras))
-    logger.info("France sections: {} rows ({} regions × 3 INSEE density × {})", len(rows), len(regions), len(CATALOGUE))
+    for ur in ("all", "urban", "rural"):
+        typed = _filter_areas(areas, "all", ur)
+        routes_typed = _filter_routes_by_urban_rural(routes, mix, ur)
+        sources = _chart_sources(equity, routes_typed, mix)
+        for region in regions:
+            name = _reg_name(region)
+            scoped = _filter_areas(typed, region, "all")
+            region_df = _filter_areas(areas, region, "all")
+            place = _filter_label(region, ur, mode)
+
+            if scoped.empty:
+                sections = _missing_scope_sections(
+                    scoped, f"No IRIS input is available for {place}."
+                )
+            else:
+                shared_chart = partial(
+                    build_chart_data,
+                    region=region,
+                    region_name=name,
+                    urban_rural=ur,
+                    filtered=scoped,
+                    region_df=region_df,
+                    sources=sources,
+                    lsoa_cds=scoped["iris_code"],
+                )
+
+                sections = _area_sections(scoped, typed, region_df, region)
+                _access_summary(
+                    sections["a3_walking_distance"], scoped, reach, extras.get("access_source", {})
+                )
+                sections.update(
+                    _equity_sections(
+                        equity.loc[equity["lsoa_cd"].isin(scoped["iris_code"])], shared_chart
+                    )
+                )
+                sections.update(_correlation_sections(areas, region, ur, extras))
+                sections.update(
+                    _route_sections(network, routes_typed, typed, region, ur, shared_chart)
+                )
+                sections.update(national_ml)
+                # Keep the fitter's joblib work inside the warehouse mode worker.
+                with parallel_config(backend="threading"):
+                    fit = ml.build_filtered_coverage_sections(scoped)
+                for sid, item in fit.items():
+                    stats = {**item["stats"], "model_scope": name, "area_type_scope": ur}
+                    reason = stats.get("reason")
+                    sections[sid] = _payload(
+                        stats,
+                        item["chart_data"] or {"empty_reason": reason},
+                        reason or f"{TITLES[sid]} uses out-of-fold predictions for {place}.",
+                    )
+                sections.update(
+                    _policy_sections(scoped, areas, readiness, region, ur, extras, shared_chart)
+                )
+                for sid, exhibit in (
+                    (PM25_SECTION, _environment_exhibit(scoped, extras.get("pm25_source"), place)),
+                    ("j3_carbon", _carbon_exhibit(scoped, region, ur, mode, place, extras)),
+                ):
+                    stats, display, narrative = exhibit
+                    sections[sid] = _payload(stats, display, narrative)
+            if set(sections) != set(SECTION_REGISTRY):
+                mismatch = sorted(set(sections) ^ set(SECTION_REGISTRY))
+                raise ValueError(f"France section coverage mismatch: {mismatch}")
+            for sid, item in sections.items():
+                stats = {
+                    **item["stats"],
+                    "title": TITLES[sid],
+                    "catalogue": CATALOGUE[sid],
+                    "mode": mode,
+                }
+                rows.append(
+                    SectionResult(
+                        region, ur, sid, stats, item["chart_data"], item["narrative"]
+                    ).to_dict()
+                )
+    logger.info(
+        "France {} sections: {} rows across {} geographic scopes", mode, len(rows), len(regions)
+    )
     return rows

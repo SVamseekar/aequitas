@@ -84,7 +84,7 @@ def test_j3_uses_appraised_displaced_trips_and_paired_distances() -> None:
     stats = build_j3_stats(pd.DataFrame(), params, scheme=scheme)
     assert stats["modal_shift_trips"] == 1000
     assert stats["co2_saving_tonnes"] == pytest.approx(1.2)
-    assert stats["co2_value_k"] == pytest.approx(1.2 * 264.192 / 1000)
+    assert stats["co2_value_k"] == pytest.approx(1.2 * 264.192 * (112.01 / 117.47) / 1000)
     assert not stats["insufficient_data"]
 
 
@@ -98,9 +98,9 @@ def test_j3_opening_year_quinet_price_and_fetched_labels() -> None:
     }
     stats, _, narrative = _carbon_exhibit(pd.DataFrame(), "all", "all", "bus", "France", extras)
     assert stats["co2_saving_tonnes"] == pytest.approx(1)
-    assert stats["carbon_price"] == pytest.approx(264.192)
-    assert stats["co2_value_k"] * 1000 == pytest.approx(264.192)
-    assert stats["price_year"] == 2023 and stats["carbon_valuation_year"] == 2026
+    assert stats["carbon_price"] == pytest.approx(264.192 * (112.01 / 117.47))
+    assert stats["co2_value_k"] * 1000 == pytest.approx(stats["carbon_price"])
+    assert stats["price_year"] == 2022 and stats["carbon_valuation_year"] == 2026
     assert "2025 value in 2023 euros" in narrative
     assert "Renamed bus" in narrative and "Renamed car" in narrative
 

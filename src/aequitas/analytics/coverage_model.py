@@ -1,12 +1,13 @@
-"""Coverage model refitted on one filter's England LSOAs.
+"""Coverage model refitted on one geographic filter.
 
-Random Forest on IMD 2025 and Census 2021 columns, target
-log1p(trips_per_capita), with the hyperparameters of
-``analytics.ml_prediction``. Predictions are out-of-fold, so every LSOA is
+Random Forest on country-specific predictors (by default IMD 2025 and Census
+2021), with target log1p(trips_per_capita) and the hyperparameters of
+``analytics.ml_prediction``. Predictions are out-of-fold, so every area is
 predicted by a model that did not see it. When the frame cannot support a fit,
 the result is null with a reason; no national figure is substituted.
 """
 
+from collections.abc import Sequence
 from dataclasses import dataclass
 from functools import lru_cache
 
@@ -51,17 +52,19 @@ def fit_coverage_model(
     frame: pd.DataFrame | None,
     *,
     features_df: pd.DataFrame | None = None,
+    features: Sequence[str] = FEATURES,
     min_rows: int = MIN_ROWS,
     random_state: int = 42,
 ) -> CoverageFit:
-    """Fit the coverage model on the LSOAs in ``frame``.
+    """Fit the coverage model on the areas in ``frame``.
 
     Args:
-        frame: One row per LSOA of the active filter, with ``trips_per_capita``.
+        frame: One row per LSOA or IRIS of the active filter, with ``trips_per_capita``.
         features_df: Optional table keyed on ``lsoa_cd`` (or ``lsoa_code``, as
             returned by ``build_master_lsoa_table``) supplying any feature
             columns that ``frame`` lacks.
-        min_rows: Fewest complete LSOAs for which a model is fitted.
+        features: Predictor columns to consider (defaults to England ``FEATURES``).
+        min_rows: Fewest complete areas for a fit, with a floor of N_FOLDS * MIN_LEAF.
         random_state: Seed for folds, forest and SHAP sampling.
 
     Returns:
@@ -72,35 +75,48 @@ def fit_coverage_model(
         return CoverageFit(0, reason="no LSOA frame was supplied")
     if TARGET not in frame.columns:
         return CoverageFit(len(frame), reason=f"the frame has no {TARGET} column")
-    too_small = f"a fit needs at least {min_rows} complete LSOAs, this filter has "
+    is_iris = "iris_code" in frame.columns
+    areas = "IRIS" if is_iris else "LSOAs"
+    minimum = max(min_rows, N_FOLDS * MIN_LEAF)
+    too_small = f"a fit needs at least {minimum} complete {areas}, this filter has "
     if len(frame) < min_rows:
         return CoverageFit(len(frame), reason=f"{too_small}{len(frame)}")
 
+    candidate_features = tuple(features)
     if "lsoa_cd" not in frame.columns and "lsoa_code" in frame.columns:
         frame = frame.rename(columns={"lsoa_code": "lsoa_cd"})
     if features_df is not None and "lsoa_cd" in frame.columns:
         if "lsoa_cd" not in features_df.columns and "lsoa_code" in features_df.columns:
             features_df = features_df.rename(columns={"lsoa_code": "lsoa_cd"})
         if "lsoa_cd" in features_df.columns:
-            missing = [c for c in FEATURES if c not in frame.columns and c in features_df.columns]
+            missing = [
+                c for c in candidate_features if c not in frame.columns and c in features_df.columns
+            ]
             if missing:
                 frame = frame.merge(
-                    features_df[["lsoa_cd", *missing]], on="lsoa_cd", how="left", validate="many_to_one",
+                    features_df[["lsoa_cd", *missing]], on="lsoa_cd", how="left",
+                    validate="many_to_one",
                 )
 
-    features = [c for c in FEATURES if c in frame.columns and frame[c].notna().any()]
+    features = [c for c in candidate_features if c in frame.columns and frame[c].notna().any()]
     if len(features) < MIN_FEATURES:
+        feature_type = "demographic or geographic" if is_iris else "IMD or Census"
         return CoverageFit(
             len(frame),
-            reason=f"the model needs at least {MIN_FEATURES} IMD or Census features, found {len(features)}",
+            reason=(
+                f"the model needs at least {MIN_FEATURES} {feature_type} features, "
+                f"found {len(features)}"
+            ),
         )
 
     if "lsoa_cd" in frame.columns:
         frame = frame.sort_values("lsoa_cd")
+    elif is_iris:
+        frame = frame.sort_values("iris_code")
     rows = frame[[TARGET, *features]].apply(pd.to_numeric, errors="coerce")
     rows = rows.replace([np.inf, -np.inf], np.nan).dropna()
     n = len(rows)
-    if n < min_rows:
+    if n < minimum:
         return CoverageFit(n, reason=f"{too_small}{n}")
     if rows[TARGET].nunique() < 2:
         return CoverageFit(n, reason=f"{TARGET} does not vary across this filter")
@@ -138,7 +154,9 @@ def _fit(
         fold_forest.fit(X.iloc[train_idx], y_log[train_idx])
         X_val = X.iloc[val_idx]
         predicted_log[val_idx] = fold_forest.predict(X_val)
-        fold_shap = compute_shap_importance(fold_forest, X_val, random_state=random_state + fold_idx)
+        fold_shap = compute_shap_importance(
+            fold_forest, X_val, random_state=random_state + fold_idx,
+        )
         for row in fold_shap.itertuples():
             shap_totals[str(row.feature)] += float(row.mean_abs_shap)
 

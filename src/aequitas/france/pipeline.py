@@ -1,53 +1,59 @@
-"""End-to-end France pack: download → process → warehouse.
-
-Never touches data/aequitas.duckdb, aequitas_ireland.duckdb, or aequitas_netherlands.duckdb.
-"""
+"""Assemble the metropolitan France pack from the FR-1 through FR-5 inputs."""
 
 from __future__ import annotations
 
 import json
-from datetime import datetime, timezone
 from pathlib import Path
-
-from aequitas.analytics.appraisal import load_schemes
+from tempfile import TemporaryDirectory
 from zipfile import ZipFile
 
+import geopandas as gpd
 import numpy as np
 import pandas as pd
 from loguru import logger
 
+from aequitas.analytics.appraisal import load_schemes
+from aequitas.analytics.reach import reach_output_path
 from aequitas.analytics.score import compute_score
 from aequitas.core.config import PipelineConfig
 from aequitas.core.datastore import data_dir
+from aequitas.core.gtfs_calendar import NATIONAL_REFERENCE_DATES
 from aequitas.core.timing import StageTimer, run_timings
+from aequitas.france import demographics as demo
 from aequitas.france.constants import (
-    DENSITY_NOTE,
-    MAINLAND_DEPS,
-    region_from_insee_reg,
-    slug_region,
+    FR_MODES,
+    REGION_NAME_BY_SLUG,
+    REGION_SLUG_BY_CODE,
     iris_text,
+    region_from_insee_reg,
 )
-from aequitas.france.demographics import apply_processed_origins
 from aequitas.france.download import (
-    download_fedi_iris,
-    download_filosofi_iris,
-    download_insee_density,
-    download_insee_iris_pop,
+    download_fr1_sources,
     download_iris_wfs,
-    download_nap_gtfs,
     download_region_geojson,
-    write_download_manifest,
 )
-from aequitas.france.environment import load_pm25_by_iris
+from aequitas.france.environment import load_pm25_by_iris, read_cog_movements
 from aequitas.france.environment_download import (
     ADEME_BUS_ID,
     ADEME_CAR_ID,
+    COG_DATASET,
+    _publish_snapshot,
     load_snapshot,
     parse_ademe,
     refresh_environment_sources,
 )
-from aequitas.france.network import load_nap_network
+from aequitas.france.nap_harvest import harvest
+from aequitas.france.network import (
+    FrGeography,
+    NetworkTables,
+    build_network,
+    load_commune_aom,
+    load_nap_network,
+    read_ods_sheet,
+    write_route_tables,
+)
 from aequitas.france.policy import PolicyParameters
+from aequitas.france.policy_sources import download_cerema_aom
 from aequitas.france.process import (
     build_fr_areas,
     fedi_decile_from_score,
@@ -56,9 +62,476 @@ from aequitas.france.process import (
 )
 from aequitas.france.warehouse import build_france_warehouse, france_warehouse_path
 
+_C = "france"
+_ROUTE_TABLES = ("route_geometries", "route_trip_frequency", "route_urban_rural")
+_SERVICE_COLUMNS = (
+    "stop_count",
+    "nearest_stop_m",
+    "within_400m",
+    "weekday_trips",
+    "evening_trips",
+    "sunday_trips",
+    "sqi",
+    "evening_isolated",
+    "sunday_desert",
+    "no_service",
+    "fallback_feed_share",
+)
 
+
+def _score_terms(df: pd.DataFrame) -> dict:
+    def observed_population_share(flag: pd.Series) -> float | None:
+        population = df["population"].where(flag.notna())
+        denominator = population.sum(min_count=1)
+        return (
+            float(population[flag.eq(True)].sum() / denominator)
+            if pd.notna(denominator) and denominator > 0
+            else None
+        )
+
+    sqi = df["sqi"].mean()
+    corr = df["fedi_score"].corr(df["stops_per_1k"]) if len(df) >= 3 else np.nan
+    return {
+        "pop_within_400m": observed_population_share(df["within_400m"]),
+        "evening_served": observed_population_share(~df["evening_isolated"]),
+        "weekday_frequency": float(sqi) / 100 if pd.notna(sqi) else None,
+        "deprivation_service": abs(float(corr)) if pd.notna(corr) else None,
+    }
+
+
+def _load_demographics(raw: Path, processed: Path) -> tuple[pd.DataFrame, dict]:
+    polygons = gpd.read_parquet(raw / "fr1_iris_polygons_2154.parquet")
+    cog = pd.read_csv(raw / "fr1_cog_2025.csv", dtype=str)
+    geography = demo.build_iris_geography(polygons, cog)
+    sources = {
+        theme: demo.read_census(raw / f"fr1_{theme}_2023_melodi.zip", theme)
+        for theme in ("population", "employment", "activity", "housing")
+    }
+    sources.update(
+        filosofi=demo.read_filosofi(raw / "fr1_filosofi_disposable_2021.zip"),
+        fedi=demo.read_fedi(raw / "fr1_fedi_2021.xlsx"),
+        bpe=demo.read_bpe_counts(raw / "fr1_bpe_counts_2025.zip", geography),
+    )
+    density = demo.read_density(raw / "fr1_density_2025.xlsx")
+    areas, joins = demo.build_iris_table(
+        geography.drop(columns="geometry"), sources, density=density
+    )
+    origin_columns = ["iris_code", "lat", "lon", "name", "origin_method", "origin_shift_m"]
+    areas["region"] = areas["region"].map(
+        {name: slug for slug, name in REGION_NAME_BY_SLUG.items()}
+    )
+    origins = pd.read_parquet(raw / "iris_centroids.parquet").reindex(columns=origin_columns)
+    areas = areas.merge(origins, on="iris_code", how="left", validate="one_to_one")
+    areas = demo.apply_processed_origins(areas, processed)
+    moves = pd.concat(
+        [pd.read_csv(path, dtype=str) for path in sorted(raw.glob("fr1_cog_movements_*.csv"))],
+        ignore_index=True,
+    ).drop_duplicates()
+    health = demo.read_apl(raw / "fr1_apl.xlsx")
+    crime = demo.build_crime_rates(pd.read_parquet(raw / "fr1_crime_2025.parquet"))
+    health = health[health["com"].isin(demo.stable_communes(moves, areas["com"], 2023, 2026))]
+    crime = crime[crime["com"].isin(demo.stable_communes(moves, areas["com"], 2025, 2026))]
+    return areas, {"health": health, "crime": crime, "demographic_joins": joins, "density": density}
+
+
+def _load_aoms(
+    raw: Path, areas: pd.DataFrame, cache: Path
+) -> tuple[pd.DataFrame, pd.DataFrame | None]:
+    ods = raw / "cerema_aom_2026" / "base-rt-2026.ods"
+    download = raw / "cerema_aom_2026.bin"
+    if download.is_file():
+        ods = download
+    if not ods.is_file():
+        return areas, None
+    membership = load_commune_aom(ods, cache)
+    areas = areas.merge(membership, on="com", how="left", validate="many_to_one")
+    aoms = read_ods_sheet(
+        ods,
+        "RT_2026_AOM",
+        {
+            "N° SIREN AOM": "aom_id",
+            "Nom de l’AOM": "aom_name",
+            "Code INSEE Region": "region_code",
+            "Forme juridique De l’AOM": "forme_juridique",
+            "VM_Taux_max": "vm_taux",
+        },
+    )
+    aoms["aom_id"] = aoms["aom_id"].str.strip()
+    aoms["region"] = aoms["region_code"].map(REGION_SLUG_BY_CODE).map(REGION_NAME_BY_SLUG)
+    aoms["vm_taux"] = pd.to_numeric(aoms["vm_taux"].str.replace(",", "."), errors="coerce")
+    metro = aoms["region"].notna() | aoms["aom_id"].isin(areas["aom_id"].dropna())
+    aoms = aoms.loc[metro & aoms["aom_id"].str.fullmatch(r"\d{9}")].drop_duplicates("aom_id")
+    for aom_id, group in areas.dropna(subset=["aom_id"]).groupby("aom_id"):
+        regions = group["region"].dropna().unique()
+        if len(regions) == 1:
+            mask = aoms["aom_id"].eq(aom_id) & aoms["region"].isna()
+            aoms.loc[mask, "region"] = REGION_NAME_BY_SLUG.get(regions[0])
+    return areas, aoms
+
+
+def _load_access(processed: Path) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    """Load a single routing vintage, with regional verification of national results."""
+    national = processed / "reach_france.parquet"
+    paths = sorted((processed / "reach").glob("*/reach_france.parquet"))
+    frames = [pd.read_parquet(path) for path in paths]
+    dates = [_reach_reference_date(frame) for frame in frames]
+    if dates and (None in dates or len(set(dates)) != 1):
+        raise ValueError(
+            "France regional reach checkpoints have missing or differing reference_date"
+        )
+    reach_reason = None
+    if national.is_file():
+        candidate = pd.read_parquet(national)
+        regional = {
+            path.parent.name: frame.attrs.get("input_fingerprint")
+            for path, frame in zip(paths, frames, strict=True)
+        }
+        if "regional_fingerprints" in candidate.attrs:
+            try:
+                expected = json.loads(candidate.attrs["regional_fingerprints"])
+            except (TypeError, ValueError):
+                expected = None
+        else:
+            # In-process national runs used a single fingerprint for every region.
+            expected = dict.fromkeys(
+                candidate.get("region", pd.Series(dtype=str)).dropna().unique(),
+                candidate.attrs.get("input_fingerprint"),
+            )
+        current = (
+            bool(regional)
+            and all(isinstance(value, str) and value for value in regional.values())
+            and regional == expected
+            and _reach_reference_date(candidate) == dates[0]
+        )
+        if current:
+            paths, frames = [national], [candidate]
+        else:
+            reach_reason = (
+                "National FR-3 reach could not be validated against regional fingerprints and dates."
+            )
+            logger.warning("{} File: {}", reach_reason, national)
+    elif not paths:
+        shared = reach_output_path(processed.parent, _C)
+        if shared.is_file():
+            reach_reason = "National FR-3 access times have no regional fingerprints to validate."
+            logger.warning("{} File: {}", reach_reason, shared)
+    reach = pd.concat(frames, ignore_index=True) if frames else pd.DataFrame()
+    scores = processed / "iris_2sfca.parquet"
+    sfca = pd.read_parquet(scores) if scores.is_file() else pd.DataFrame()
+    if not reach.empty:
+        if "iris_code" not in reach:
+            reach["iris_code"] = reach["lsoa"]
+        reach = reach.set_index(["iris_code", "dest_type"], verify_integrity=True).reset_index()
+        reach.loc[reach["reason"].notna(), ["t_15", "t_30", "t_45"]] = np.nan
+        if sfca.empty and "sfca_score_norm" in reach:
+            sfca = reach.reindex(
+                columns=[
+                    "iris_code",
+                    "sfca_score",
+                    "sfca_score_norm",
+                    "sfca_reason",
+                    "reference_date",
+                ]
+            )
+            sfca = (
+                sfca.drop_duplicates().set_index("iris_code", verify_integrity=True).reset_index()
+            )
+    source = {
+        "2sfca": scores.name if scores.is_file() else None,
+        "2sfca_reference_dates": sorted(
+            str(x) for x in sfca.get("reference_date", pd.Series(dtype=str)).dropna().unique()
+        ),
+        "reach": [
+            {
+                "file": str(path.relative_to(processed)),
+                "fingerprint": frame.attrs.get("input_fingerprint"),
+            }
+            for path, frame in zip(paths, frames, strict=True)
+        ],
+        "reach_reason": reach_reason if reach.empty else None,
+    }
+    return sfca, reach, source
+
+
+def _reach_reference_date(frame: pd.DataFrame) -> str | None:
+    if "reference_date" not in frame:
+        return None
+    dates = frame["reference_date"].unique()
+    if len(dates) != 1 or pd.isna(dates[0]):
+        return None
+    return str(dates[0]).strip() or None
+
+
+def _join_access(areas: pd.DataFrame, sfca: pd.DataFrame) -> pd.DataFrame:
+    fields = ["sfca_score", "sfca_score_norm", "sfca_reason", "sfca_reference_date"]
+    areas = areas.drop(columns=fields, errors="ignore")
+    if sfca.empty:
+        return areas.assign(**dict.fromkeys(fields, None))
+    scores = sfca.rename(columns={"reference_date": "sfca_reference_date"}).reindex(
+        columns=["iris_code", *fields]
+    )
+    joined = areas.merge(scores, on="iris_code", how="left", validate="one_to_one")
+    joined.attrs.update(areas.attrs)
+    return joined
+
+
+def _load_pm25_concentrations(
+    raw: Path,
+    path: Path,
+    source: dict,
+    codes: pd.Series,
+) -> pd.DataFrame:
+    france = raw / "france"
+    polygons = france / "fr1_iris_polygons_2154.parquet"
+    if source["resolution"] != "commune" or (france / COG_DATASET / "latest.json").exists():
+        return load_pm25_by_iris(path, source, codes, polygons)
+    older, newer = (france / f"fr1_cog_movements_{year}.csv" for year in (2025, 2026))
+    if not older.is_file() or not newer.is_file():
+        return load_pm25_by_iris(path, source, codes, polygons)
+    events = read_cog_movements(older)
+    keys = list(events.columns)
+    other = read_cog_movements(newer)
+    if (
+        not events.sort_values(keys)
+        .reset_index(drop=True)
+        .equals(other.sort_values(keys).reset_index(drop=True))
+    ):
+        logger.warning("Local INSEE movement releases disagree for the 2023–2024 PM₂.₅ join")
+        return load_pm25_by_iris(path, source, codes, polygons)
+    with TemporaryDirectory(prefix="aequitas-fr-cog-") as temporary:
+        staged = Path(temporary) / "france"
+        local_pm25 = staged / "pm25" / path.name
+        local_pm25.parent.mkdir(parents=True)
+        local_pm25.symlink_to(path.resolve())
+        _publish_snapshot(
+            staged / COG_DATASET,
+            older,
+            {
+                "name": "INSEE — Mouvements des communes (2025 historical release)",
+                "url": "https://www.insee.fr/fr/information/8377162",
+                "download_url": (
+                    "https://www.insee.fr/fr/statistiques/fichier/8377162/v_mvt_commune_2025.csv"
+                ),
+                "year": 2025,
+                "licence": "Licence Ouverte",
+                "verified_against": "2026 history for the 2023–2024 join window",
+            },
+            ".csv",
+        )
+        return load_pm25_by_iris(local_pm25, source, codes, polygons)
+
+
+def _attach_environment_sources(
+    raw: Path,
+    areas_by_mode: dict[str, pd.DataFrame],
+    extras_by_mode: dict[str, dict],
+) -> None:
+    """Load verified snapshots once and attach them to both network modes."""
+    pm25 = load_snapshot(raw, "pm25")
+    if pm25 is not None:
+        path, source = pm25
+        codes = pd.concat(
+            [frame["iris_code"] for frame in areas_by_mode.values()], ignore_index=True
+        )
+        concentrations = _load_pm25_concentrations(raw, path, source, codes.drop_duplicates())
+        refreshed = concentrations.columns.difference(["iris_code"])
+        for mode, frame in areas_by_mode.items():
+            joined = frame.drop(columns=refreshed, errors="ignore").merge(
+                concentrations,
+                on="iris_code",
+                how="left",
+                validate="one_to_one",
+            )
+            joined.attrs.update(frame.attrs)
+            areas_by_mode[mode] = joined
+            extras_by_mode[mode]["pm25_source"] = source
+    ademe = load_snapshot(raw, "ademe")
+    if ademe is not None:
+        path, source = ademe
+        factors = parse_ademe(path.read_bytes())
+        params = PolicyParameters(
+            bus_gco2e_per_pkm=factors[ADEME_BUS_ID]["kg_co2e"] * 1000,
+            car_gco2e_per_pkm=factors[ADEME_CAR_ID]["kg_co2e"] * 1000,
+            ademe_year=source["year"],
+            ademe_source_url=source["url"],
+        )
+        selected_ids = {"bus": ADEME_BUS_ID, "car": ADEME_CAR_ID}
+        for extras in extras_by_mode.values():
+            extras.update(
+                carbon_parameters=params,
+                carbon_source={**source, "selected_factor_ids": selected_ids},
+            )
+
+
+def _network_tables(
+    cfg: PipelineConfig, mode: str, geography: FrGeography, cache: Path, refresh: bool
+) -> NetworkTables:
+    processed = cfg.processed_dir / "france"
+    paths = [processed / f"{name}_{mode}.parquet" for name in _ROUTE_TABLES]
+    if not refresh and all(path.is_file() for path in paths):
+        return NetworkTables(*(pd.read_parquet(path) for path in paths), extras={})
+    return build_network(
+        cfg.raw_dir / "france" / "nap_gtfs", mode=mode, geo=geography, cache_dir=cache
+    )
+
+
+def _build_pack(
+    cfg: PipelineConfig,
+    dest: Path,
+    *,
+    refresh: bool = False,
+    cache_dir: Path,
+    workers: int = 1,
+) -> Path:
+    processed = cfg.processed_dir / "france"
+    raw = cfg.raw_dir / "france"
+    with StageTimer(_C, "fr1_demographics"):
+        base, inputs = _load_demographics(raw, processed)
+    base, aoms = _load_aoms(raw, base, cache_dir)
+    sfca, reach, access_source = _load_access(processed)
+    studies = load_schemes(cfg.processed_dir, "france")
+    geo = FrGeography.from_tables(
+        base, inputs["density"], base.reindex(columns=["com", "aom_id", "aom_name"]).dropna()
+    )
+    areas_by_mode, extras_by_mode, stops_by_mode = {}, {}, {}
+    for mode in FR_MODES:
+        service_path = processed / f"iris_table_{mode}.parquet"
+        service = pd.read_parquet(service_path) if not refresh and service_path.is_file() else None
+        with StageTimer(_C, f"fr2_service[{mode}]"):
+            if (
+                service is not None
+                and service.attrs.get("fr6_service_inputs")
+                and (
+                    base.set_index("iris_code")[["lat", "lon"]]
+                    .sort_index()
+                    .equals(service.set_index("iris_code")[["lat", "lon"]].sort_index())
+                )
+            ):
+                built = base.merge(
+                    service[["iris_code", *_SERVICE_COLUMNS]],
+                    on="iris_code",
+                    how="left",
+                    validate="one_to_one",
+                )
+                positive_pop = built["population"].where(built["population"].gt(0))
+                built["trips_per_capita"] = built["weekday_trips"].astype(float) / positive_pop
+                built["stops_per_1k"] = built["stop_count"].astype(float) / positive_pop * 1000
+                built["fedi_decile"] = fedi_decile_from_score(built["fedi_score"])
+                built.attrs.update(service.attrs)
+            else:
+                stops, departures, service_info = merge_nap_feeds(
+                    raw / "nap_gtfs",
+                    mode=mode,
+                    cache_dir=cache_dir,
+                    workers=workers,
+                )
+                if stops.empty:
+                    logger.warning("No metropolitan France NAP stops for {}", mode)
+                    continue
+                built = build_fr_areas(
+                    areas=base, stops=stops, stop_times=departures, density=inputs["density"]
+                )
+                built.attrs["fr6_service_inputs"] = {
+                    "n_feeds": service_info["n_feeds"],
+                    "national_reference_dates": service_info[NATIONAL_REFERENCE_DATES],
+                    "n_fallback_feeds": service_info["n_fallback_feeds"],
+                    "n_undated_feeds": service_info["n_undated_feeds"],
+                }
+                stops_by_mode[mode] = stops
+        built = _join_access(built, sfca)
+        with StageTimer(_C, f"fr2_routes[{mode}]"):
+            network = _network_tables(cfg, mode, geo, cache_dir, refresh)
+        if refresh:
+            write_processed(built, cfg.processed_dir, mode=mode)
+            write_route_tables(network, cfg.processed_dir, mode=mode)
+        areas_by_mode[mode] = built
+        extras_by_mode[mode] = {
+            **inputs,
+            "network": network,
+            "aoms": aoms,
+            "reach": reach,
+            "access_source": access_source,
+            "bus_appraisals": studies,
+        }
+    default_areas = areas_by_mode.get("bus", areas_by_mode.get("all", pd.DataFrame()))
+    n_iris = len(default_areas)
+    if n_iris < 20_000:
+        raise RuntimeError(f"France warehouse is not IRIS-scale (n={n_iris})")
+    _attach_environment_sources(cfg.raw_dir, areas_by_mode, extras_by_mode)
+    n_with = int(default_areas["fedi_score"].notna().sum())
+    vintages = {
+        "population": "INSEE RP 2023 (Mélodi)",
+        "density": "INSEE grille communale de densité à sept niveaux 2025",
+        "small_areas": "IGN CONTOURS-IRIS / INSEE COG 2025",
+        "income": "INSEE Filosofi 2021, median disposable income by consumption unit",
+        "gtfs": "NAP feeds, deduplicated by trip and stop, with reference-date provenance",
+        "join_rate": f"{n_with / n_iris:.4f}",
+        "n_with_index": str(n_with),
+        "n_without_index": str(n_iris - n_with),
+    }
+    with StageTimer(_C, "fr6_warehouse"):
+        return build_france_warehouse(
+            areas_by_mode,
+            dest,
+            extras_by_mode=extras_by_mode,
+            vintages=vintages,
+            stops_by_mode=stops_by_mode,
+        )
+
+
+def _rebuild_from_processed(
+    cfg: PipelineConfig,
+    dest: Path,
+    *,
+    cache_dir: Path | None = None,
+    workers: int = 1,
+) -> Path:
+    """Build from local snapshots, leaving processed routing and service inputs in place."""
+    if not (cfg.raw_dir / "france" / "fr1_iris_polygons_2154.parquet").is_file():
+        if (cfg.processed_dir / "france" / "iris_table_bus.parquet").is_file():
+            return _rebuild_legacy_processed(cfg, dest)
+        return _build_legacy_raw(cfg, dest)
+    if cache_dir is not None:
+        return _build_pack(cfg, dest, cache_dir=cache_dir, workers=workers)
+    with TemporaryDirectory(prefix="aequitas-fr-nap-") as cache:
+        return _build_pack(cfg, dest, cache_dir=Path(cache), workers=workers)
+
+
+def run_france_pack(
+    cfg: PipelineConfig | None = None,
+    *,
+    skip_download: bool = False,
+    dest: Path | None = None,
+) -> Path:
+    cfg = cfg or PipelineConfig()
+    dest = dest or france_warehouse_path(cfg.project_root)
+    with run_timings(_C):
+        if skip_download:
+            return _rebuild_from_processed(cfg, dest)
+        with StageTimer(_C, "download"):
+            download_fr1_sources(cfg.raw_dir, refresh_grid=False)
+            download_iris_wfs(cfg.raw_dir, refresh_grid=False)
+            download_region_geojson(
+                cfg.raw_dir,
+                public_boundaries=cfg.project_root
+                / "frontend"
+                / "public"
+                / "boundaries"
+                / "france_regions.geojson",
+            )
+            harvest(cfg.raw_dir, refresh_stale=True)
+            download_cerema_aom(cfg.raw_dir)
+            refresh_environment_sources(cfg.raw_dir)
+        return _build_pack(
+            cfg, dest, refresh=True, cache_dir=cfg.processed_dir / "france" / "nap_cache"
+        )
+
+
+# Compatibility for the pre-FR-1 raw and processed pack schemas.
 def _load_fedi(path: Path) -> pd.DataFrame:
-    df = pd.read_excel(path, sheet_name="EDI2021_IRIS", dtype={"IRIS": str, "REG": str, "DEP": str, "COM": str})
+    df = pd.read_excel(
+        path, sheet_name="EDI2021_IRIS", dtype={"IRIS": str, "REG": str, "DEP": str, "COM": str}
+    )
     out = pd.DataFrame(
         {
             "iris_code": df["IRIS"].map(iris_text),
@@ -157,30 +630,36 @@ def _load_iris_pop(path: Path | None) -> pd.DataFrame:
         out["population"] = pd.to_numeric(df[pop], errors="coerce")
     eld = col("P18_POP65P", "P18_POP65P_PLUS", "P17_POP65P")
     if eld and pop:
-        out["elderly_share"] = pd.to_numeric(df[eld], errors="coerce") / out["population"].replace(0, np.nan)
+        out["elderly_share"] = pd.to_numeric(df[eld], errors="coerce") / out["population"].replace(
+            0, np.nan
+        )
     chom = col("P18_CHOM1564", "P18_CHOM15P", "C18_POP15P_CS8")
     act = col("P18_ACT1564", "P18_ACT15P")
     if chom and act:
-        out["unemp_rate"] = pd.to_numeric(df[chom], errors="coerce") / pd.to_numeric(df[act], errors="coerce").replace(
+        out["unemp_rate"] = pd.to_numeric(df[chom], errors="coerce") / pd.to_numeric(
+            df[act], errors="coerce"
+        ).replace(0, np.nan)
+    if act and pop:
+        out["activity_rate"] = pd.to_numeric(df[act], errors="coerce") / out["population"].replace(
             0, np.nan
         )
-    if act and pop:
-        out["activity_rate"] = pd.to_numeric(df[act], errors="coerce") / out["population"].replace(0, np.nan)
     men0 = col("C18_MEN_VOIT0", "P18_RP_VOIT0", "C18_MENVOIT0")
     men = col("C18_MEN", "P18_MEN")
     if men0 and men:
-        out["no_car_share"] = pd.to_numeric(df[men0], errors="coerce") / pd.to_numeric(df[men], errors="coerce").replace(
-            0, np.nan
-        )
+        out["no_car_share"] = pd.to_numeric(df[men0], errors="coerce") / pd.to_numeric(
+            df[men], errors="coerce"
+        ).replace(0, np.nan)
     imm = col("P18_POP_IMM", "P18_POPIMM", "P18_IMMI")
     if imm and pop:
-        out["immig_share"] = pd.to_numeric(df[imm], errors="coerce") / out["population"].replace(0, np.nan)
+        out["immig_share"] = pd.to_numeric(df[imm], errors="coerce") / out["population"].replace(
+            0, np.nan
+        )
     hlm = col("P18_RP_LOCHLMV", "P18_RP_HLM")
     rp = col("P18_RP")
     if hlm and rp:
-        out["hlm_share"] = pd.to_numeric(df[hlm], errors="coerce") / pd.to_numeric(df[rp], errors="coerce").replace(
-            0, np.nan
-        )
+        out["hlm_share"] = pd.to_numeric(df[hlm], errors="coerce") / pd.to_numeric(
+            df[rp], errors="coerce"
+        ).replace(0, np.nan)
     logger.info("INSEE IRIS pop {} rows from {}", len(out), use.name)
     return out.drop_duplicates("iris_code")
 
@@ -202,89 +681,22 @@ def _load_filosofi(path: Path | None) -> pd.DataFrame:
     ).drop_duplicates("iris_code")
 
 
-def _score_terms(df: pd.DataFrame) -> dict:
-    if df.empty:
-        return {}
-    pop = float(df["population"].sum()) or 1.0
-    cov = float(df.loc[df["within_400m"], "population"].sum()) / pop
-    eve = float(df.loc[~df["evening_isolated"], "population"].sum()) / pop
-    freq = float(df["sqi"].mean()) / 100.0 if "sqi" in df else None
-    r = None
-    work = df.dropna(subset=["fedi_score"]) if "fedi_score" in df.columns else df.iloc[0:0]
-    if len(work) > 5 and "stops_per_1k" in work:
-        r = float(work["fedi_score"].corr(work["stops_per_1k"]))
-        if r != r:
-            r = None
-    gap = abs(r) if r is not None else None
-    return {
-        "pop_within_400m": cov,
-        "evening_served": eve,
-        "weekday_frequency": freq,
-        "deprivation_service": gap,
-    }
-
-
-def _missing_deps(stops: pd.DataFrame, areas: pd.DataFrame) -> list[str]:
-    """Départements with IRIS but no stop in bbox."""
-    if stops.empty or "lon" not in areas:
-        return list(MAINLAND_DEPS)
-    # IRIS code: 2-digit dep (or 2A/2B)
-    have = set()
-    for code in areas.loc[areas["stop_count"] > 0, "iris_code"].astype(str):
-        if code.startswith("97"):
-            continue
-        if code[:2] in {"2A", "2B"} or (len(code) >= 2 and code[0] == "2" and code[1] in "AB"):
-            have.add(code[:2])
-        else:
-            have.add(code[:2])
-    return [d for d in MAINLAND_DEPS if d not in have]
-
-
-def _attach_environment_sources(
-    raw: Path, areas_by_mode: dict[str, pd.DataFrame], extras_by_mode: dict[str, dict],
-) -> None:
-    """Load verified snapshots once and attach them to both network modes."""
-    pm25 = load_snapshot(raw, "pm25")
-    if pm25 is not None:
-        path, source = pm25
-        codes = pd.concat([frame["iris_code"] for frame in areas_by_mode.values()], ignore_index=True)
-        concentrations = load_pm25_by_iris(
-            path, source, codes.drop_duplicates(), raw / "france" / "fr1_iris_polygons_2154.parquet",
-        )
-        for mode, frame in areas_by_mode.items():
-            areas_by_mode[mode] = frame.drop(columns=["pm25_ug_m3", "pm25_coverage"], errors="ignore").merge(
-                concentrations, on="iris_code", how="left", validate="one_to_one",
-            )
-            extras_by_mode[mode]["pm25_source"] = source
-    ademe = load_snapshot(raw, "ademe")
-    if ademe is not None:
-        path, source = ademe
-        factors = parse_ademe(path.read_bytes())
-        params = PolicyParameters(
-            bus_gco2e_per_pkm=factors[ADEME_BUS_ID]["kg_co2e"] * 1000,
-            car_gco2e_per_pkm=factors[ADEME_CAR_ID]["kg_co2e"] * 1000,
-            ademe_year=source["year"],
-            ademe_source_url=source["url"],
-        )
-        selected_ids = {"bus": ADEME_BUS_ID, "car": ADEME_CAR_ID}
-        for extras in extras_by_mode.values():
-            extras.update(carbon_parameters=params, carbon_source={**source, "selected_factor_ids": selected_ids})
-
-
-def _rebuild_from_processed(cfg: PipelineConfig, dest: Path) -> Path | None:
+def _rebuild_legacy_processed(cfg: PipelineConfig, dest: Path) -> Path:
     """Write warehouse from processed IRIS tables without re-reading 441 GTFS zips."""
     bus_p = cfg.processed_dir / "france" / "iris_table_bus.parquet"
     all_p = cfg.processed_dir / "france" / "iris_table_all.parquet"
-    if not bus_p.exists():
-        return None
-    bus = apply_processed_origins(pd.read_parquet(bus_p), cfg.processed_dir / "france")
+    bus = _join_access(
+        demo.apply_processed_origins(pd.read_parquet(bus_p), cfg.processed_dir / "france"),
+        pd.DataFrame(),
+    )
     areas_by_mode = {"bus": bus}
     extras_by_mode: dict[str, dict] = {}
     gtfs_dir = cfg.raw_dir / "france" / "nap_gtfs"
     extras_by_mode["bus"] = load_nap_network(gtfs_dir, mode="bus")
     if all_p.exists():
-        areas_by_mode["all"] = apply_processed_origins(
-            pd.read_parquet(all_p), cfg.processed_dir / "france"
+        areas_by_mode["all"] = _join_access(
+            demo.apply_processed_origins(pd.read_parquet(all_p), cfg.processed_dir / "france"),
+            pd.DataFrame(),
         )
         extras_by_mode["all"] = load_nap_network(gtfs_dir, mode="all")
     terms_idf = _score_terms(bus[bus["region"] == "ile-de-france"])
@@ -313,43 +725,13 @@ def _rebuild_from_processed(cfg: PipelineConfig, dest: Path) -> Path | None:
     for extra in extras_by_mode.values():
         extra["bus_appraisals"] = load_schemes(cfg.processed_dir, "france")
     _attach_environment_sources(cfg.raw_dir, areas_by_mode, extras_by_mode)
-    return build_france_warehouse(areas_by_mode, dest, extras_by_mode=extras_by_mode, vintages=vintages, stops_by_mode=None)
+    return build_france_warehouse(
+        areas_by_mode, dest, extras_by_mode=extras_by_mode, vintages=vintages, stops_by_mode=None
+    )
 
 
-_C = "france"
-
-
-def run_france_pack(cfg: PipelineConfig | None = None, *, skip_download: bool = False) -> Path:
-    with run_timings(_C):
-        return _run_france_pack(cfg, skip_download=skip_download)
-
-
-def _run_france_pack(cfg: PipelineConfig | None = None, *, skip_download: bool = False) -> Path:
-    cfg = cfg or PipelineConfig()
+def _build_legacy_raw(cfg: PipelineConfig, dest: Path) -> Path:
     raw = cfg.raw_dir
-    dest = france_warehouse_path(cfg.project_root)
-    nap_limit = None  # full harvest; set via env if needed
-
-    if skip_download:
-        with StageTimer(_C, "rebuild_from_processed"):
-            rebuilt = _rebuild_from_processed(cfg, dest)
-        if rebuilt is not None:
-            return rebuilt
-
-    if not skip_download:
-        with StageTimer(_C, "download"):
-            download_fedi_iris(raw)
-            download_insee_density(raw)
-            download_insee_iris_pop(raw)
-            download_filosofi_iris(raw)
-            download_iris_wfs(raw)
-            download_region_geojson(
-                raw,
-                public_boundaries=cfg.project_root / "frontend" / "public" / "boundaries" / "france_regions.geojson",
-            )
-            download_nap_gtfs(raw, limit=nap_limit)
-            refresh_environment_sources(raw)
-
     fedi_path = raw / "france" / "EDI2021_IRIS_FM.xlsx"
     # also accept data/france/raw copy
     alt_fedi = data_dir(cfg.project_root) / "france" / "raw" / "EDI2021_IRIS_FM.xlsx"
@@ -359,14 +741,13 @@ def _run_france_pack(cfg: PipelineConfig | None = None, *, skip_download: bool =
 
         shutil.copy2(alt_fedi, fedi_path)
 
-    t_geo = StageTimer(_C, "load_geography_population_deprivation").start()
     iris_cent = raw / "france" / "iris_centroids.parquet"
     areas = pd.read_parquet(iris_cent)
     areas["iris_code"] = areas["iris_code"].map(iris_text)
     # drop DOM
     areas = areas[~areas["com"].astype(str).str.startswith("97")].copy()
     areas = areas[~areas["iris_code"].astype(str).str.startswith("97")].copy()
-    areas = apply_processed_origins(areas, cfg.processed_dir / "france")
+    areas = demo.apply_processed_origins(areas, cfg.processed_dir / "france")
     fedi = _load_fedi(fedi_path)
     areas = areas.merge(fedi, on="iris_code", how="left", suffixes=("", "_fedi"))
     if "com_fedi" in areas.columns:
@@ -374,11 +755,9 @@ def _run_france_pack(cfg: PipelineConfig | None = None, *, skip_download: bool =
     if "region" not in areas.columns or areas["region"].isna().all():
         areas["region"] = areas.get("reg", pd.Series(index=areas.index)).map(region_from_insee_reg)
     else:
-        areas["region"] = areas["region"].fillna(areas.get("reg", pd.Series(index=areas.index)).map(region_from_insee_reg))
-    join_rate = float(areas["fedi_score"].notna().mean()) if "fedi_score" in areas else 0.0
-    n_with = int(areas["fedi_score"].notna().sum()) if "fedi_score" in areas else 0
-    n_without = int(len(areas) - n_with)
-    logger.info("F-EDI join rate {:.2%} ({} with / {} without)", join_rate, n_with, n_without)
+        areas["region"] = areas["region"].fillna(
+            areas.get("reg", pd.Series(index=areas.index)).map(region_from_insee_reg)
+        )
 
     dens = _load_density(raw / "france" / "grille_densite_7_niveaux_2024.xlsx")
     if not dens.empty:
@@ -390,12 +769,16 @@ def _run_france_pack(cfg: PipelineConfig | None = None, *, skip_download: bool =
         areas = areas.merge(pop, on="iris_code", how="left")
     if "population" not in areas.columns:
         areas["population"] = np.nan
-    # residual: keep IRIS with geometry even if pop missing — fill 0 only after documenting
+    # Keep IRIS with geography and unavailable census population.
     miss_pop = int(areas["population"].isna().sum())
     logger.info("IRIS missing population: {} / {}", miss_pop, len(areas))
-    areas["population"] = pd.to_numeric(areas["population"], errors="coerce").fillna(0)
+    areas["population"] = pd.to_numeric(areas["population"], errors="coerce")
 
-    filo = _load_filosofi(next((raw / "france").glob("BASE_TD_FILO*.xlsx"), None) if (raw / "france").exists() else None)
+    filo = _load_filosofi(
+        next((raw / "france").glob("BASE_TD_FILO*.xlsx"), None)
+        if (raw / "france").exists()
+        else None
+    )
     if not filo.empty:
         areas = areas.merge(filo, on="iris_code", how="left")
 
@@ -403,98 +786,24 @@ def _run_france_pack(cfg: PipelineConfig | None = None, *, skip_download: bool =
         areas["fedi_decile"] = fedi_decile_from_score(areas["fedi_score"])
     else:
         areas["fedi_decile"] = np.nan
-    t_geo.rows_out = len(areas)
-    t_geo.stop()
 
-    gtfs_dir = raw / "france" / "nap_gtfs"
-    modes = ("bus", "all")
-    areas_by_mode: dict[str, pd.DataFrame] = {}
-    extras_by_mode: dict[str, dict] = {}
-    stops_by_mode: dict[str, pd.DataFrame] = {}
-    missing_by_mode: dict[str, list[str]] = {}
-    for mode in modes:
-        logger.info("Building FR areas for mode={}", mode)
-        with StageTimer(_C, f"load_gtfs[{mode}]") as t:
-            stops, stop_times, _merge_meta = merge_nap_feeds(gtfs_dir, mode=mode)
-            t.rows_out = len(stop_times)
-        with StageTimer(_C, f"build_areas[{mode}]", rows_in=len(areas)) as t:
-            built = build_fr_areas(areas=areas, stops=stops, stop_times=stop_times)
-            t.rows_out = len(built)
-        with StageTimer(_C, f"write_processed[{mode}]", rows_in=len(built)):
-            write_processed(built, cfg.processed_dir, mode=mode)
-        with StageTimer(_C, f"network[{mode}]"):
-            extras = load_nap_network(gtfs_dir, mode=mode)
-            extras["missing_deps"] = _missing_deps(stops, built)
-        missing_by_mode[mode] = extras["missing_deps"]
-        areas_by_mode[mode] = built
-        extras["bus_appraisals"] = load_schemes(cfg.processed_dir, "france")
-        extras_by_mode[mode] = extras
+    areas_by_mode, stops_by_mode, extras_by_mode = {}, {}, {}
+    for mode in FR_MODES:
+        stops, stop_times, _ = merge_nap_feeds(raw / "france" / "nap_gtfs", mode=mode)
+        areas_by_mode[mode] = build_fr_areas(
+            areas=areas, stops=stops, stop_times=stop_times, density=dens
+        )
         stops_by_mode[mode] = stops
-
-    bus = areas_by_mode["bus"]
-    n = len(bus)
-    terms_idf = _score_terms(bus[bus["region"] == "ile-de-france"])
-    terms_occ = _score_terms(bus[bus["region"] == "occitanie"])
-    score_idf = compute_score(terms_idf).score
-    score_occ = compute_score(terms_occ).score
-    differ = (
-        score_idf is not None
-        and score_occ is not None
-        and abs(float(score_idf) - float(score_occ)) > 0.5
-    )
-    logger.info("FR n={} Île-de-France={} Occitanie={} differ={}", n, score_idf, score_occ, differ)
-    if n < 20_000:
-        raise RuntimeError(f"France warehouse is not IRIS-scale (n={n}). Not writing packReady warehouse.")
-    if not differ:
-        raise RuntimeError("Île-de-France and Occitanie scores do not differ — still a seed. Not writing.")
-
-    harvest_log = raw / "france" / "nap_harvest_log.json"
-    merged = skipped = 0
-    if harvest_log.exists():
-        payload = json.loads(harvest_log.read_text(encoding="utf-8"))
-        merged = int((payload.get("summary") or {}).get("merged") or 0)
-        skipped = int((payload.get("summary") or {}).get("skipped") or 0)
-    miss = missing_by_mode.get("bus") or []
-    harvest_note = f"NAP merged={merged} skipped={skipped}; missing départements={len(miss)} ({','.join(miss[:20])})"
-    logger.info(harvest_note)
-
-    vintages = {
-        "gtfs": harvest_note,
-        "small_areas": f"IGN WFS CONTOURS-IRIS n={n} (numberMatched logged at download)",
-        "join_rate": f"{join_rate:.4f}",
-        "score_idf": str(score_idf),
-        "score_occ": str(score_occ),
-        "nap_merged": str(merged),
-        "nap_skipped": str(skipped),
-        "harvest_note": harvest_note,
-        "n_with_index": str(n_with),
-        "n_without_index": str(n_without),
-        "urban_rural": DENSITY_NOTE,
-    }
-    write_download_manifest(
-        raw,
-        {
-            "iris_n": n,
-            "ign_wfs_target": 49386,
-            "fedi_n": 48577,
-            "join_rate": join_rate,
-            "n_with_index": n_with,
-            "n_without_index": n_without,
-            "nap_merged": merged,
-            "nap_skipped": skipped,
-            "missing_deps": miss,
-            "score_idf": score_idf,
-            "score_occ": score_occ,
-            "density": DENSITY_NOTE,
+        extras_by_mode[mode] = {"bus_appraisals": load_schemes(cfg.processed_dir, "france")}
+    _attach_environment_sources(raw, areas_by_mode, extras_by_mode)
+    return build_france_warehouse(
+        areas_by_mode,
+        dest,
+        extras_by_mode=extras_by_mode,
+        stops_by_mode=stops_by_mode,
+        vintages={
+            "population": "INSEE RP 2018",
+            "density": "INSEE density 2024",
+            "small_areas": "IGN WFS CONTOURS-IRIS",
         },
     )
-    _attach_environment_sources(raw, areas_by_mode, extras_by_mode)
-    with StageTimer(_C, "warehouse", rows_in=n):
-        written = build_france_warehouse(
-            areas_by_mode,
-            dest,
-            extras_by_mode=extras_by_mode,
-            vintages=vintages,
-            stops_by_mode=stops_by_mode,
-        )
-    return written

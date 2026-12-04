@@ -286,10 +286,13 @@ def test_api_reach_france_never_returns_england_lsoa_count() -> None:
     resp = client.get("/api/reach", params={"country": "france", "dest_type": "jobs", "cutoff": 45})
     assert resp.status_code == 200
     body = resp.json()
-    assert body["available"] is False
-    assert body["n_areas"] == 0
+    # England's LSOA count must never leak into another country's answer.
     assert body["n_areas"] != 33755
-    assert "france" in str(body.get("note") or "").lower()
+    if body["available"]:
+        assert body["n_areas"] > 0
+    else:
+        assert body["n_areas"] == 0
+        assert "france" in str(body.get("note") or "").lower()
 
 
 def test_api_destinations_france_does_not_report_england_files(tmp_path: Path) -> None:
