@@ -10,11 +10,53 @@ import duckdb
 
 from aequitas.validation.report import count_statuses
 from aequitas.verify import second, warehouse
-from aequitas.verify.compare import Check, compare, observation, query
+from aequitas.verify.compare import (
+    Check,
+    compare,
+    compare_section,
+    observation,
+    query,
+    query_section,
+)
 from aequitas.verify.golden import check_golden
 from aequitas.verify.official_checks import check_official
-from aequitas.verify.registry import METRICS
+from aequitas.verify.registry import FRANCE_SCOPES, METRICS, SectionMetric, section_metrics
 from aequitas.verify.samples import check_samples
+
+
+def _section_results(
+    actual: duckdb.DuckDBPyConnection,
+    reference: duckdb.DuckDBPyConnection,
+    metrics: tuple[SectionMetric, ...],
+    blocked: dict[str, str],
+) -> list[Check]:
+    checks = []
+    for scope in FRANCE_SCOPES:
+        applicable = [metric for metric in metrics if scope in metric.scopes]
+        if not applicable:
+            continue
+        reference.execute("SET VARIABLE verify_mode = ?", [scope.mode])
+        reference.execute("SET VARIABLE verify_region = ?", [scope.region])
+        reference.execute("SET VARIABLE verify_urban_rural = ?", [scope.urban_rural])
+        for metric in applicable:
+            try:
+                if metric.key in blocked:
+                    raise ValueError(blocked[metric.key])
+                lhs = warehouse.section_observation(actual, metric, scope)
+                rhs = query_section(reference, metric.second, metric)
+                checks.append(compare_section("a", metric, lhs, rhs, scope=scope))
+            except (duckdb.Error, ValueError) as exc:
+                checks.append(
+                    Check(
+                        "a",
+                        metric.key,
+                        "FAIL",
+                        tolerance=metric.tolerance,
+                        detail=str(exc).splitlines()[0],
+                        scope=scope,
+                    )
+                )
+    return checks
 
 
 def _second_results(
@@ -23,6 +65,7 @@ def _second_results(
     root: Path,
 ) -> tuple[list[Check], dict]:
     checks = []
+    metrics = section_metrics(country)
     with (
         TemporaryDirectory(prefix="aequitas-verify-spill-") as scratch,
         closing(duckdb.connect(config={"threads": 4, "temp_directory": scratch})) as reference,
@@ -70,6 +113,8 @@ def _second_results(
                         detail=str(exc).splitlines()[0],
                     )
                 )
+        if metrics:
+            checks.extend(_section_results(actual, reference, metrics, evidence.blocked))
     return checks, asdict(evidence)
 
 
@@ -112,7 +157,7 @@ def verify(country: str, root: Path, method: str) -> dict:
             Check(m, "warehouse", "FAIL", detail=str(exc).splitlines()[0]) for m in methods
         )
     rows = [c.to_dict() for c in checks]
-    return {
+    report = {
         "schema_version": 1,
         "country": country,
         "scope": {
@@ -129,3 +174,6 @@ def verify(country: str, root: Path, method: str) -> dict:
         "checks": rows,
         "evidence": evidence,
     }
+    if country == "france":
+        report["scopes"] = [asdict(scope) for scope in FRANCE_SCOPES]
+    return report

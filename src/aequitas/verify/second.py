@@ -12,6 +12,8 @@ from zipfile import BadZipFile, ZipFile
 import duckdb
 
 from aequitas.verify.calendar_inputs import holidays
+from aequitas.verify.france import metric_modules
+from aequitas.verify.registry import METRICS
 
 SQL = Path(__file__).with_name("second_impl")
 AREA_FILES = {
@@ -228,6 +230,27 @@ def _national_dates(
 def prepare(db: duckdb.DuckDBPyConnection, country: str, root: Path) -> SecondEvidence:
     """Populate the temporary SQL inputs. Partial feeds are disclosed in evidence."""
     evidence = SecondEvidence()
+    modules = tuple(metric_modules()) if country == "france" else ()
+    try:
+        _prepare_national(db, country, root, evidence)
+    except (duckdb.Error, OSError, ValueError) as exc:
+        if not modules:
+            raise
+        # Section plugins can have independent sources when the legacy area input is missing.
+        message = str(exc).splitlines()[0]
+        evidence.blocked.update(dict.fromkeys(METRICS, message))
+    for module in modules:
+        try:
+            module.prepare(db, root, evidence)
+        except (duckdb.Error, OSError, ValueError, BadZipFile) as exc:
+            message = f"{module.__name__}: {str(exc).splitlines()[0]}"
+            evidence.blocked.update(dict.fromkeys((m.key for m in module.SECTION_METRICS), message))
+    return evidence
+
+
+def _prepare_national(
+    db: duckdb.DuckDBPyConnection, country: str, root: Path, evidence: SecondEvidence
+) -> None:
     area_paths = [root / "data" / name for name in AREA_FILES[country]]
     areas = next((path for path in area_paths if path.is_file()), area_paths[0])
     db.execute("SET VARIABLE areas_path = ?", [str(areas)])
@@ -330,4 +353,3 @@ def prepare(db: duckdb.DuckDBPyConnection, country: str, root: Path) -> SecondEv
     db.execute("SET VARIABLE service_available = ?", [service])
     _run(db, "radius")
     _run(db, "metrics")
-    return evidence

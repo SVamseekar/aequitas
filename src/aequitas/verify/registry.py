@@ -1,10 +1,72 @@
-"""Scalar and area-keyed metric declarations for national verification."""
+"""Metric declarations for national and scoped section verification."""
 
 from dataclasses import dataclass
+from itertools import product
+from math import isfinite
 from typing import Literal
+
+from aequitas.france.constants import FR_MODES, REGION_NAME_BY_SLUG
+from aequitas.verify.france import metric_modules
 
 Number = int | float | None
 Value = Number | dict[str, Number]
+CompareKind = Literal["scalar", "list", "set", "matrix", "rank"]
+
+
+@dataclass(frozen=True)
+class Scope:
+    mode: str
+    region: str
+    urban_rural: str
+
+
+FRANCE_SCOPES = tuple(
+    Scope(*parts)
+    for parts in product(FR_MODES, ("all", *REGION_NAME_BY_SLUG), ("all", "urban", "rural"))
+)
+
+
+@dataclass(frozen=True)
+class SectionMetric:
+    """Compare a JSON field within the published and independently computed stats.
+
+    `second` selects one column containing a JSON stats object for the scope.
+    The query can use DuckDB variables verify_mode, verify_region and
+    verify_urban_rural. Rank tolerance is the minimum Spearman correlation.
+    """
+
+    section_id: str
+    json_path: str
+    second: str
+    tolerance: float = 0.0
+    compare: CompareKind = "scalar"
+    scopes: tuple[Scope, ...] = FRANCE_SCOPES
+
+    def __post_init__(self) -> None:
+        if not self.scopes or set(self.scopes) - set(FRANCE_SCOPES):
+            raise ValueError(f"invalid scopes for section metric {self.key}")
+        if self.compare == "rank":
+            valid_tolerance = -1 <= self.tolerance <= 1
+        else:
+            valid_tolerance = isfinite(self.tolerance) and self.tolerance >= 0
+        if not valid_tolerance:
+            raise ValueError(f"invalid tolerance for section metric {self.key}")
+
+    @property
+    def key(self) -> str:
+        return f"{self.section_id}:{self.json_path}"
+
+
+def section_metrics(country: str) -> tuple[SectionMetric, ...]:
+    if country != "france":
+        return ()
+    metrics: dict[str, SectionMetric] = {}
+    for module in metric_modules():
+        for metric in module.SECTION_METRICS:
+            if metric.key in metrics:
+                raise ValueError(f"duplicate section metric {metric.key}")
+            metrics[metric.key] = metric
+    return tuple(metrics.values())
 
 
 @dataclass(frozen=True)

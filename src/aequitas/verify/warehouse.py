@@ -8,6 +8,8 @@ from tempfile import TemporaryDirectory
 import duckdb
 
 from aequitas.api.services.score import load_section_stats, score_for_filter
+from aequitas.verify.compare import ChartDataMetric, SectionObservation, query_section
+from aequitas.verify.registry import Scope, SectionMetric
 
 WAREHOUSES = {
     "england": "aequitas.duckdb",
@@ -51,6 +53,35 @@ def _columns(db: duckdb.DuckDBPyConnection, table: str) -> set[str]:
 
 def _first(columns: set[str], *choices: str) -> str:
     return next((name for name in choices if name in columns), "NULL")
+
+
+def prepare_sections(db: duckdb.DuckDBPyConnection) -> None:
+    """Expose one row per top-level stats key, with its JSON value intact."""
+    columns = _columns(db, "section_results")
+    mode = "mode" if "mode" in columns else "'bus' AS mode"
+    chart_data = "chart_data" if "chart_data" in columns else "NULL::JSON AS chart_data"
+    db.execute(f"""
+        CREATE TEMP VIEW warehouse_section_stats AS
+        SELECT {mode}, region, urban_rural, section_id, stats, {chart_data}
+        FROM section_results;
+
+        CREATE TEMP VIEW warehouse_sections AS
+        SELECT mode, region, urban_rural, section_id, entry.key, entry.value
+        FROM warehouse_section_stats, LATERAL json_each(stats) AS entry;
+    """)
+
+
+def section_observation(
+    db: duckdb.DuckDBPyConnection, metric: SectionMetric, scope: Scope
+) -> SectionObservation:
+    column = "chart_data" if isinstance(metric, ChartDataMetric) else "stats"
+    return query_section(
+        db,
+        f"""SELECT {column} FROM warehouse_section_stats
+           WHERE mode = ? AND region = ? AND urban_rural = ? AND section_id = ?""",
+        metric,
+        [scope.mode, scope.region, scope.urban_rural, metric.section_id],
+    )
 
 
 def prepare(db: duckdb.DuckDBPyConnection, country: str) -> None:
@@ -129,3 +160,5 @@ def prepare(db: duckdb.DuckDBPyConnection, country: str) -> None:
             *([equity[0] if equity else None] * 3),
         ],
     )
+    if country == "france":
+        prepare_sections(db)

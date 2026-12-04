@@ -1,0 +1,344 @@
+"""Hand-calculated France A-AREA fixtures. No warehouse or external services."""
+
+from collections.abc import Iterator
+from contextlib import closing
+from pathlib import Path
+from xml.sax.saxutils import escape
+from zipfile import ZipFile
+
+import duckdb
+import geopandas as gpd
+import pytest
+from pyproj import Transformer
+from shapely.geometry import box
+
+from aequitas.verify.compare import SectionObservation, query_section
+from aequitas.verify.registry import section_metrics
+from aequitas.verify.second import SecondEvidence
+from aequitas.verify.second import prepare as prepare_reference
+
+POINTS = [(42.1, 9.1), (42.2, 9.2), (48.1, -2.1), (48.2, -2.2)]
+CODES = ("2A001", "2A002", "35001", "35002")
+
+
+def _workbook(path: Path, sheet: str, rows: list[tuple[str | int, ...]]) -> None:
+    namespace = "http://schemas.openxmlformats.org/spreadsheetml/2006/main"
+    relations = "http://schemas.openxmlformats.org/officeDocument/2006/relationships"
+    body = []
+    for i, row in enumerate(rows, 1):
+        cells = "".join(
+            f'<c r="{chr(65 + j)}{i}" t="inlineStr"><is><t>{escape(str(value))}</t></is></c>'
+            for j, value in enumerate(row)
+        )
+        body.append(f'<row r="{i}">{cells}</row>')
+    with ZipFile(path, "w") as archive:
+        archive.writestr(
+            "xl/workbook.xml",
+            f'<workbook xmlns="{namespace}" xmlns:r="{relations}">'
+            f'<sheets><sheet name="{sheet}" r:id="rId1"/></sheets></workbook>',
+        )
+        archive.writestr(
+            "xl/_rels/workbook.xml.rels",
+            '<Relationships><Relationship Id="rId1" Target="worksheets/sheet1.xml"/>'
+            "</Relationships>",
+        )
+        archive.writestr(
+            "xl/worksheets/sheet1.xml",
+            f'<worksheet xmlns="{namespace}"><sheetData>{"".join(body)}</sheetData></worksheet>',
+        )
+
+
+def _geography(root: Path, db: duckdb.DuckDBPyConnection) -> Path:
+    raw = root / "data/raw/france"
+    raw.mkdir(parents=True)
+    (raw / "fr1_cog_2025.csv").write_text(
+        "TYPECOM,COM,COMPARENT,REG\nCOM,2A001,,94\nCOM,2A002,,94\n"
+        "ARM,35001,35003,53\nCOM,35003,,53\nCOM,35002,,53\n"
+    )
+    rp = ["GEO;GEO_OBJECT;TIME_PERIOD;SEX;AGE;IMMI;NATIONALITY_TYPE;HAR;RP_MEASURE;OBS_VALUE"]
+    edi = [("IRIS", "EDI2021")]
+    density = [("INSEE",)] * 4 + [("CODGEO", "DENS7")]
+    for code, level in zip(("2A001", "2A002", "35003", "35002"), (4, 5, 1, 7), strict=True):
+        density.append((code, level))
+    _workbook(raw / "fr1_density_2025.xlsx", "Maille communale", density)
+
+    project = Transformer.from_crs(4326, 2154, always_xy=True)
+    db.execute("CREATE TABLE polygons (code_iris VARCHAR, geometry BLOB)")
+    db.execute("CREATE TABLE origins (iris_code VARCHAR, lat DOUBLE, lon DOUBLE)")
+    for group, (code, (lat, lon)) in enumerate(zip(CODES, POINTS, strict=True)):
+        x, y = project.transform(lon, lat)
+        for i in range(15):
+            iris = f"{code}{i + 1:04d}"
+            rp.append(f"{iris};IRIS;2023;_T;_T;_T;_T;_T;POP;{200 if group == 1 else 100}")
+            edi.append((iris, 60 - 15 * group - i))
+            db.execute(
+                "INSERT INTO polygons VALUES (?, ?)", [iris, box(x, y, x + 100, y + 100).wkb]
+            )
+            db.execute("INSERT INTO origins VALUES (?, ?, ?)", [iris, lat, lon])
+    # Wrong vintage, sex subtotal, and overlapping commune total must never contribute.
+    rp.extend(
+        [
+            "2A0010001;IRIS;2022;_T;_T;_T;_T;_T;POP;900",
+            "2A0010001;IRIS;2023;F;_T;_T;_T;_T;POP;900",
+            "2A001;COM;2023;_T;_T;_T;_T;_T;POP;900",
+        ]
+    )
+    with ZipFile(raw / "fr1_population_2023_melodi.zip", "w") as archive:
+        archive.writestr("DS_RP_POPULATION_PRINC_IRIS_2023_data.csv", "\n".join(rp))
+    _workbook(raw / "EDI2021_IRIS_FM.xlsx", "EDI2021_IRIS", edi)
+    polygons = db.table("polygons").df()
+    geometry = gpd.GeoSeries.from_wkb(polygons.pop("geometry").map(bytes), crs=2154)
+    gpd.GeoDataFrame(polygons, geometry=geometry).to_parquet(raw / "fr1_iris_polygons_2154.parquet")
+    db.table("origins").write_parquet(str(raw / "iris_centroids.parquet"))
+    return raw
+
+
+def _feed(
+    folder: Path,
+    name: str = "mixed.zip",
+    *,
+    sunday: bool = True,
+    undated: bool = False,
+) -> None:
+    folder.mkdir(exist_ok=True)
+    stop_locs = POINTS[:3] if not undated else POINTS[3:]
+    stops = [f"{i},{lat},{lon},Stop {lat}" for i, (lat, lon) in enumerate(stop_locs)]
+    with ZipFile(folder / name, "w") as archive:
+        archive.writestr("stops.txt", "stop_id,stop_lat,stop_lon,stop_name\n" + "\n".join(stops))
+        archive.writestr("routes.txt", "route_id,route_type\nb,3\nr,100\nx,9999\n")
+        if undated:
+            archive.writestr("trips.txt", "trip_id,route_id,service_id\nu,b,missing\n")
+            archive.writestr(
+                "stop_times.txt", "trip_id,stop_id,departure_time,stop_sequence\nu,0,19:00:00,1\n"
+            )
+            return
+        archive.writestr(
+            "trips.txt",
+            "trip_id,route_id,service_id\nf,b,w\nlate,b,w\nearly,b,w\nrail,r,w\n"
+            "s,b,sun\nrs,r,sun\nunsupported,x,w\n",
+        )
+        archive.writestr(
+            "stop_times.txt",
+            "trip_id,stop_id,departure_time,stop_sequence\nf,0,08:00:00,1\nlate,0,24:00:00,1\n"
+            "early,2,18:59:59,1\nrail,1,18:00:00,1\ns,0,12:00:00,1\nrs,1,12:00:00,1\n"
+            "unsupported,2,19:59:00,1\n",
+        )
+        archive.writestr(
+            "frequencies.txt",
+            "trip_id,start_time,end_time,headway_secs\nf,18:30:00,19:30:00,1800\n",
+        )
+        archive.writestr(
+            "calendar_dates.txt",
+            "service_id,date,exception_type\nw,20261208,1\n"
+            + ("sun,20261213,1\n" if sunday else ""),
+        )
+
+
+def _fixture_reach(root: Path, db: duckdb.DuckDBPyConnection) -> None:
+    processed = root / "data/processed/france"
+    processed.mkdir(parents=True)
+    db.sql("""
+        SELECT * FROM (VALUES
+            ('2A0010001', 'gp', 0, 2, 10, NULL), ('2A0020001', 'gp', NULL, 4, 20, NULL),
+            ('350010001', 'gp', 3, 6, 30, NULL), ('350020001', 'gp', 0, 0, 0, 'Unroutable')
+        ) t(iris_code, dest_type, t_15, t_30, t_45, reason)
+    """).write_parquet(str(processed / "reach_france.parquet"))
+
+
+@pytest.fixture
+def prepared(tmp_path: Path) -> Iterator[tuple[duckdb.DuckDBPyConnection, SecondEvidence]]:
+    from aequitas.verify.france.area import prepare
+
+    with closing(duckdb.connect()) as db:
+        raw = _geography(tmp_path, db)
+        _feed(raw / "nap_gtfs")
+        _fixture_reach(tmp_path, db)
+        evidence = SecondEvidence()
+        prepare(db, tmp_path, evidence)
+        yield db, evidence
+
+
+def _metric(
+    db: duckdb.DuckDBPyConnection,
+    section: str,
+    field: str,
+    mode: str = "bus",
+    region: str = "all",
+    urban_rural: str = "all",
+) -> SectionObservation:
+    metric = next(m for m in section_metrics("france") if m.key == f"{section}:$.{field}")
+    for key, value in (("mode", mode), ("region", region), ("urban_rural", urban_rural)):
+        db.execute(f"SET VARIABLE verify_{key} = ?", [value])
+    observation = query_section(db, metric.second, metric)
+    assert observation.present
+    return observation
+
+
+def test_scoped_proximity_and_dated_service(
+    prepared: tuple[duckdb.DuckDBPyConnection, SecondEvidence],
+) -> None:
+    db, evidence = prepared
+    a3 = "a3_walking_distance"
+    assert _metric(db, a3, "pct_covered").value == pytest.approx(40)
+    assert _metric(db, a3, "pop_covered", "all").value == 6000
+    assert _metric(db, a3, "pop_total").value == 7500
+    assert _metric(db, a3, "pct_covered", "bus", "corse", "rural").value == 0
+    assert _metric(db, "a5_service_deserts", "pop_affected").value == 4500
+    assert _metric(db, "a5_service_deserts", "n_desert_sas").value == 30
+    assert _metric(db, "a6_urban_rural_gap", "gap_pp", "bus", "corse", "rural").value == 100
+    assert _metric(db, "f5_rural_penalty", "penalty_pp", "all", "corse").value == 0
+    density = _metric(db, "a2_stop_density", "ranking").value
+    assert density == [
+        {"code": "bretagne", "label": "Bretagne", "value": 5},
+        {"code": "corse", "label": "Corse", "value": 5},
+    ]
+    assert _metric(db, "b1_frequency", "value").value == pytest.approx(37.5)
+    assert _metric(db, "b2_operating_hours", "pct_evening_isolated").value == 75
+    assert _metric(db, "b2_operating_hours", "n_evening_isolated").value == 45
+    assert _metric(db, "b3_weekend_penalty", "pct_sunday_deserts", "all").value == 50
+    assert _metric(db, "b3_weekend_penalty", "n_sunday_deserts").value == 45
+    assert db.execute("SELECT sum(area_km2) FROM area_geography").fetchone()[0] == pytest.approx(
+        0.6
+    )
+    assert any(path.endswith("fr1_population_2023_melodi.zip") for path in evidence.inputs)
+
+
+def test_equity_and_rankings(prepared: tuple[duckdb.DuckDBPyConnection, SecondEvidence]) -> None:
+    db, _ = prepared
+    gini = "f1_gini"
+    assert _metric(db, gini, "gini").value == pytest.approx(0.7)
+    assert _metric(db, gini, "gini", "bus", "corse").value == pytest.approx(2 / 3)
+    assert _metric(db, gini, "gini", "bus", "all", "urban").value == pytest.approx(0.25)
+    # National tied population mid-ranks allocate service in six decile bands.
+    midpoint = (18 * 0.04 + 18 * 0.12 + 9 * 0.22 + 6 * 0.64 + 6 * 0.72 + 3 * 0.8) / 60
+    assert _metric(db, gini, "concentration_index").value == pytest.approx(2 * midpoint - 1)
+    assert _metric(db, gini, "palma").value == 0
+    assert _metric(db, "a4_coverage_equity", "gini").value == pytest.approx(0.7)
+    assert _metric(db, "a7_investment_gap", "target").value == pytest.approx(0.005)
+    assert _metric(db, "a7_investment_gap", "gap_trips").value == pytest.approx(22.5)
+    assert _metric(db, "f2_disparity_ratio", "ratio").value == 0
+    assert _metric(db, "f2_disparity_ratio", "by_decile").value[0] == {
+        "decile": 1,
+        "trips_per_capita": 0.03,
+    }
+    assert _metric(db, "d7_deprivation_urban_rural", "n_with_fedi").value == 60
+    matrix = _metric(db, "d7_deprivation_urban_rural", "values").value
+    assert len(matrix) == 10
+    assert matrix[0] == [100, None]
+    assert matrix[-1] == [None, 0]
+    assert _metric(db, "f6_equitable_regions", "ranking").value[0] == {
+        "code": "bretagne",
+        "label": "Bretagne",
+        "value": 50,
+    }
+    assert _metric(db, "j4_investment_priority", "ranking").value[0] == {
+        "code": "corse",
+        "label": "Corse",
+        "value": 3000,
+    }
+
+
+def test_reach_means_and_stop_catchment_sfca(
+    prepared: tuple[duckdb.DuckDBPyConnection, SecondEvidence],
+) -> None:
+    db, _ = prepared
+    a3 = "a3_walking_distance"
+    assert _metric(db, a3, "reach.gp.t_15.mean", "all").value == 1.5
+    assert _metric(db, a3, "reach.gp.t_15.n_observed", "all").value == 2
+    assert _metric(db, a3, "reach.gp.t_30.mean", "all", "corse").value == 3
+    assert _metric(db, a3, "sfca_score_norm", "all").value == pytest.approx(0.375)
+    assert _metric(db, a3, "sfca_score_norm").value == pytest.approx(0.375)
+
+
+def test_missing_days_are_null_and_plugin_runs_without_legacy_inputs(tmp_path: Path) -> None:
+    with closing(duckdb.connect()) as db:
+        raw = _geography(tmp_path, db)
+        _feed(raw / "nap_gtfs", sunday=False)
+        _feed(raw / "nap_gtfs", "undated.zip", undated=True)
+        evidence = prepare_reference(db, "france", tmp_path)
+        sunday = _metric(db, "b3_weekend_penalty", "pct_sunday_deserts")
+        assert sunday.value is None and sunday.reason
+        assert _metric(db, "b3_weekend_penalty", "n_observed").value == 0
+        assert _metric(db, "b2_operating_hours", "n_observed").value == 45
+        assert _metric(db, "a3_walking_distance", "pop_covered").value == 4500
+        assert _metric(db, "a3_walking_distance", "reach.gp.t_15.mean", "all").value is None
+        assert "total_population" in evidence.blocked
+        assert not any(key.startswith("a3_walking_distance") for key in evidence.blocked)
+
+
+def test_reference_days_are_selected_per_mode_and_use_calendar_exceptions(tmp_path: Path) -> None:
+    from aequitas.verify.france.area import prepare
+
+    with closing(duckdb.connect()) as db:
+        raw = _geography(tmp_path, db)
+        feeds = raw / "nap_gtfs"
+        feeds.mkdir()
+        with ZipFile(feeds / "different-dates.zip", "w") as archive:
+            archive.writestr("routes.txt", "route_id,route_type\nb,3\nr,2\n")
+            archive.writestr("stops.txt", "stop_id,stop_lat,stop_lon\nx,42.1,9.1\n")
+            archive.writestr(
+                "trips.txt", "trip_id,route_id,service_id\nb,b,reg\nr1,r,extra\nr2,r,extra"
+            )
+            archive.writestr(
+                "stop_times.txt",
+                "trip_id,stop_id,departure_time,stop_sequence\n"
+                "b,x,19:00:00,1\nr1,x,19:00:00,1\nr2,x,19:00:00,1\n",
+            )
+            archive.writestr(
+                "calendar.txt",
+                "service_id,monday,tuesday,wednesday,thursday,friday,"
+                "saturday,sunday,start_date,end_date\nreg,0,1,1,0,0,0,0,20261208,20261209\n",
+            )
+            archive.writestr(
+                "calendar_dates.txt",
+                "service_id,date,exception_type\nreg,20261209,2\nextra,20261209,1\n",
+            )
+        with ZipFile(feeds / "flex.zip", "w") as archive:
+            archive.writestr("routes.txt", "route_id,route_type\nb,3\n")
+            archive.writestr("stops.txt", "stop_id,stop_lat,stop_lon\nx,42.1,9.1\n")
+            archive.writestr("trips.txt", "trip_id,route_id,service_id\nb,b,w\n")
+            archive.writestr("calendar_dates.txt", "service_id,date,exception_type\nw,20261208,1")
+            archive.writestr("stop_times.txt", "trip_id,location_group_id,stop_sequence\nb,g,1\n")
+        evidence = SecondEvidence()
+        prepare(db, tmp_path, evidence)
+        assert any("flex.zip" in note and "fixed stop" in note for note in evidence.notes)
+        assert evidence.reference_dates["area/bus/different-dates.zip"]["weekday"] == "2026-12-08"
+        assert evidence.reference_dates["area/all/different-dates.zip"]["weekday"] == "2026-12-09"
+        assert db.execute("""
+            SELECT mode, weekday, evening FROM area_service WHERE iris_code = '2A0010001'
+            ORDER BY mode
+        """).fetchall() == [("all", 2, 2), ("bus", 1, 1)]
+
+
+def test_copied_stops_and_trips_keep_the_largest_publisher_multiplicity(tmp_path: Path) -> None:
+    from aequitas.verify.france.area import prepare
+
+    with closing(duckdb.connect()) as db:
+        raw = _geography(tmp_path, db)
+        feeds = raw / "nap_gtfs"
+        feeds.mkdir()
+        for name, trip_ids in (("local.zip", ("1", "2")), ("regional.zip", ("A",))):
+            with ZipFile(feeds / name, "w") as archive:
+                archive.writestr("routes.txt", "route_id,route_type\nb,3\n")
+                archive.writestr(
+                    "stops.txt",
+                    "stop_id,stop_lat,stop_lon,stop_name\nx,42.1,9.1,Église\ny,42.2,9.2,Gare\n",
+                )
+                archive.writestr(
+                    "calendar_dates.txt",
+                    "service_id,date,exception_type\nw,20261208,1\nw,20261213,1\n",
+                )
+                archive.writestr(
+                    "trips.txt",
+                    "trip_id,route_id,service_id\n" + "".join(f"{trip},b,w\n" for trip in trip_ids),
+                )
+                archive.writestr(
+                    "stop_times.txt",
+                    "trip_id,stop_id,departure_time,stop_sequence\n"
+                    + "".join(f"{trip},x,19:00:00,1\n{trip},y,19:15:00,2\n" for trip in trip_ids),
+                )
+        prepare(db, tmp_path, SecondEvidence())
+        assert db.execute("""
+            SELECT stops, weekday, evening, sunday FROM area_service
+            WHERE iris_code = '2A0010001' AND mode = 'bus'
+        """).fetchone() == (1, 2, 2, 2)

@@ -1,0 +1,249 @@
+"""Hand-calculated route verification from a raw GTFS and geography fixture."""
+
+import math
+import shutil
+from collections.abc import Iterator
+from pathlib import Path
+from zipfile import ZipFile
+
+import duckdb
+import geopandas as gpd
+import pytest
+from pyproj import Transformer
+from shapely.geometry import box
+from test_area import _workbook
+
+from aequitas.verify import compare, registry
+from aequitas.verify.second import SecondEvidence
+from aequitas.verify.second import prepare as prepare_reference
+
+
+def _write_feed(path: Path) -> None:
+    with ZipFile(path, "w") as archive:
+        for member, contents in {
+            "agency": "agency_id,agency_name\na,Alpha\nb,Beta",
+            "routes": (
+                "route_id,route_type,agency_id,route_short_name\n"
+                "u,3,a,U\nr,700,a,R\nm,3,b,M\nx,100,b,X\nz,9999,b,Z"
+            ),
+            "trips": (
+                "trip_id,route_id,service_id,shape_id\n"
+                "u,u,w,bent\nremoved,u,removed,\nr,r,w,invalid\nm,m,w,\nx,x,s,\nx2,x,w,\nz,z,w,"
+            ),
+            "stops": ("stop_id,stop_lat,stop_lon\nu1,42,9\nu2,42,9.01\nr1,42,9.05\nr2,42,9.07"),
+            "stop_times": (
+                "trip_id,stop_id,stop_sequence,departure_time\n"
+                "u,u2,20,08:10:00\nu,u1,10,08:00:00\n"
+                "r,r2,2,09:10:00\nr,r1,1,09:00:00\n"
+                "m,r2,3,10:30:00\nm,u2,2,10:10:00\nm,u1,1,10:00:00\n"
+                "m,u1,4,11:00:00\nx,r1,1,12:00:00\nx,r2,2,12:20:00\nx2,r2,1,15:00:00\n"
+                "removed,r2,1,16:00:00\nz,r2,1,17:00:00"
+            ),
+            "shapes": (
+                "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n"
+                "bent,42,9.01,30\nbent,42,9,10\nbent,42.005,9.005,20\n"
+                "invalid,42,9.05,1\ninvalid,45,9.05,2"
+            ),
+            "calendar": (
+                "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+                "removed,0,1,0,0,0,0,0,20261208,20261208"
+            ),
+            "calendar_dates": (
+                "service_id,date,exception_type\nw,20261208,1\ns,20261213,1\nremoved,20261208,2"
+            ),
+            "frequencies": "trip_id,start_time,end_time,headway_secs\nu,08:00:00,09:00:00,600",
+        }.items():
+            archive.writestr(f"gtfs/{member}.txt", contents + "\n")
+
+
+def _raw_inputs(root: Path) -> Path:
+    raw = root / "data/raw/france"
+    (raw / "nap_gtfs").mkdir(parents=True)
+    (raw / "cerema_aom_2026").mkdir()
+    _write_feed(raw / "nap_gtfs/fixture.zip")
+    (raw / "fr1_cog_2025.csv").write_text(
+        "TYPECOM,COM,COMPARENT,REG\nCOM,2A001,,94\nCOM,35001,,53\n", encoding="utf-8"
+    )
+    _workbook(
+        raw / "fr1_density_2025.xlsx",
+        "Maille communale",
+        [("INSEE",)] * 4 + [("CODGEO", "DENS7"), ("2A001", 4), ("35001", 5)],
+    )
+    project = Transformer.from_crs(4326, 2154, always_xy=True)
+    polygons = []
+    for lon in (9.005, 9.06):
+        x, y = project.transform(lon, 42)
+        polygons.append(box(x - 1000, y - 1000, x + 1000, y + 1000))
+    gpd.GeoDataFrame(
+        {"code_iris": ["2A0010000", "350010000"]}, geometry=polygons, crs=2154
+    ).to_parquet(raw / "fr1_iris_polygons_2154.parquet")
+    with ZipFile(raw / "cerema_aom_2026/base-rt-2026.ods", "w") as archive:
+        archive.writestr(
+            "content.xml",
+            "<office:document-content "
+            'xmlns:office="urn:oasis:names:tc:opendocument:xmlns:office:1.0" '
+            'xmlns:table="urn:oasis:names:tc:opendocument:xmlns:table:1.0" '
+            'xmlns:text="urn:oasis:names:tc:opendocument:xmlns:text:1.0">'
+            '<table:table table:name="RT_2026_composition_communale">'
+            + "".join(
+                "<table:table-row>"
+                + "".join(f"<table:table-cell><text:p>{v}</text:p></table:table-cell>" for v in row)
+                + "</table:table-row>"
+                for row in (
+                    ("N° INSEE", "N° SIRENAOM"),
+                    ("2A001", "111"),
+                    ("2A001", "333"),
+                    ("35001", "222"),
+                )
+            )
+            + "</table:table></office:document-content>",
+        )
+    return raw
+
+
+def _read(
+    db: duckdb.DuckDBPyConnection, section: str, field: str, **filters: str
+) -> compare.JSONValue:
+    metric = next(m for m in registry.section_metrics("france") if m.key == f"{section}:$.{field}")
+    for key, default in (("mode", "bus"), ("region", "all"), ("urban_rural", "all")):
+        db.execute(f"SET VARIABLE verify_{key} = ?", [filters.get(key, default)])
+    return compare.query_section(db, metric.second, metric).value
+
+
+@pytest.fixture
+def prepared(tmp_path: Path) -> Iterator[tuple[duckdb.DuckDBPyConnection, SecondEvidence]]:
+    _raw_inputs(tmp_path)
+    evidence = SecondEvidence()
+    matches = [m for m in registry.metric_modules() if m.__name__.endswith(".routes")]
+    assert len(matches) == 1
+    with duckdb.connect() as db:
+        matches[0].prepare(db, tmp_path, evidence)
+        yield db, evidence
+
+
+def test_route_module_is_discovered() -> None:
+    sections = {metric.section_id for metric in registry.section_metrics("france")}
+    assert {
+        "a1_route_density",
+        "b4_route_frequency",
+        "c1_route_length",
+        "c2_stops_per_route",
+        "c3_operator_hhi",
+        "c4_urban_rural_routes",
+        "c5_length_vs_frequency",
+        "c7_network_topology",
+        "bsa2_operator_concentration",
+    } <= sections
+
+
+def test_route_supply_from_calendar_shape_and_ordered_stops(
+    prepared: tuple[duckdb.DuckDBPyConnection, SecondEvidence],
+) -> None:
+    db, evidence = prepared
+    top = _read(db, "b4_route_frequency", "top_routes")
+    assert [row["n_trips_per_day"] for row in top] == [6, 1, 1]
+    assert top[0]["route_short_name"] == "U"
+    assert _read(db, "b4_route_frequency", "bottom_routes") == []
+    assert _read(db, "b4_route_frequency", "n_routes", mode="all") == 4
+    assert _read(db, "a1_route_density", "national_routes_per_km2") == pytest.approx(3 / 8)
+    assert _read(db, "a1_route_density", "national_routes_per_km2", urban_rural="rural") == 0.25
+    regions = _read(db, "a1_route_density", "regions")
+    assert sum(row["n_routes"] for row in regions) == 3
+    assert _read(db, "c2_stops_per_route", "mean") == 2.3333
+    assert _read(db, "c2_stops_per_route", "median") == 2
+    assert _read(db, "c1_route_length", "n_observed") == 3
+    # R's corrupt shape must fall back to its 0.02-degree longitude chord.
+    chord = 2 * 6371 * math.asin(math.cos(math.radians(42)) * math.sin(math.radians(0.01)))
+    assert _read(db, "c1_route_length", "median") == pytest.approx(chord, abs=0.00005)
+    # U's valid three-point shape is longer than its 0.01-degree stop chord (~0.83 km).
+    assert _read(db, "c1_route_length", "median", urban_rural="urban") == pytest.approx(
+        1.3859, abs=0.001
+    )
+    assert _read(db, "c1_route_length", "bins") == [
+        {"label": "0–5 km", "value": 2},
+        {"label": "10–20 km", "value": 1},
+    ]
+    assert [group["label"] for group in _read(db, "c1_route_length", "groups")] == [
+        "Bretagne",
+        "Corse",
+    ]
+    assert _read(db, "c5_length_vs_frequency", "r") > 0.99
+    assert evidence.reference_dates["routes/bus/fixture.zip"]["weekday"] == "2026-12-08"
+
+
+def test_spatial_authority_counts_and_operator_concentration(
+    prepared: tuple[duckdb.DuckDBPyConnection, SecondEvidence],
+) -> None:
+    db, evidence = prepared
+    mix = "c4_urban_rural_routes"
+    assert [_read(db, mix, field) for field in ("n_urban", "n_rural", "n_mixed")] == [1, 1, 1]
+    assert _read(db, mix, "n_cross_aom") == 1
+    assert _read(db, mix, "pct_cross_aom") == 33.3
+    assert _read(db, mix, "n_cross_aom", urban_rural="urban") == 0
+    assert _read(db, "c7_network_topology", "cross_aom_by_region") == {"Corse": 1}
+    assert _read(db, "c7_network_topology", "n_cross_aom", region="bretagne") == 0
+    assert _read(db, "c7_network_topology", "mean_length", region="bretagne") == 1.7
+    assert _read(db, "c3_operator_hhi", "hhi") == 5555.6
+    assert _read(db, "bsa2_operator_concentration", "hhi") == 5555.6
+    assert _read(db, "c3_operator_hhi", "hhi", mode="all") == 5000
+    assert [row["hhi"] for row in _read(db, "c3_operator_hhi", "by_region")] == [10000, 5000]
+    assert any(path.endswith("base-rt-2026.ods") for path in evidence.inputs)
+
+
+def test_reference_prepares_routes_when_cerema_source_is_missing(tmp_path: Path) -> None:
+    raw = _raw_inputs(tmp_path)
+    (raw / "cerema_aom_2026/base-rt-2026.ods").unlink()
+    with duckdb.connect() as db:
+        evidence = prepare_reference(db, "france", tmp_path)
+        assert "Cerema source unavailable" in evidence.blocked["c7_network_topology:$.n_cross_aom"]
+        assert "c3_operator_hhi:$.hhi" not in evidence.blocked
+        assert _read(db, "c3_operator_hhi", "hhi") == 5555.6
+
+
+def test_frequency_rankings_deduplicate_mirror_feed_and_keep_disjoint_tails(tmp_path: Path) -> None:
+    from aequitas.verify.france.routes import prepare
+
+    raw = _raw_inputs(tmp_path)
+    path = raw / "nap_gtfs/fixture.zip"
+    with ZipFile(path, "w") as archive:
+        archive.writestr("agency.txt", "agency_name\nAlpha\n")
+        archive.writestr("stops.txt", "stop_id,stop_lat,stop_lon\na,42,9\nb,42,9.01\n")
+        archive.writestr("calendar_dates.txt", "service_id,date,exception_type\nw,20261208,1\n")
+        archive.writestr(
+            "routes.txt",
+            "route_id,route_short_name,route_type\n"
+            + "".join(f"r{i},Route {i},3\n" for i in range(1, 12)),
+        )
+        archive.writestr(
+            "trips.txt",
+            "trip_id,route_id,service_id\n" + "".join(f"t{i},r{i},w\n" for i in range(1, 12)),
+        )
+        archive.writestr(
+            "stop_times.txt",
+            "trip_id,stop_id,departure_time\n"
+            + "".join(f"t{i},a,08:{i:02d}:00\nt{i},b,09:{i:02d}:00\n" for i in range(1, 12)),
+        )
+        archive.writestr(
+            "frequencies.txt",
+            "trip_id,start_time,end_time,headway_secs\n"
+            + "".join(f"t{i},08:00:00,08:{i:02d}:00,60\n" for i in range(1, 12)),
+        )
+    shutil.copyfile(path, path.with_name("mirror.zip"))
+    with duckdb.connect() as db:
+        prepare(db, tmp_path, SecondEvidence())
+        frequency = "b4_route_frequency"
+        assert _read(db, frequency, "n_routes") == 11
+        assert [row["n_trips_per_day"] for row in _read(db, frequency, "top_routes")] == [
+            11,
+            10,
+            9,
+            8,
+            7,
+        ]
+        assert [row["n_trips_per_day"] for row in _read(db, frequency, "bottom_routes")] == [
+            1,
+            2,
+            3,
+            4,
+            5,
+        ]
