@@ -229,8 +229,8 @@ def submit(args: argparse.Namespace) -> int:
     if report["listed_unverified"] and not args.verify_on_kaggle:
         raise ValueError("Use --verify-on-kaggle to check listed inputs without SHA-256 metadata")
     regions = json.loads((args.stage / REGIONS_FILE).read_text())
-    if len(regions) != 13 or set(regions) != set(REGION_NAME_BY_SLUG):
-        raise ValueError("The France rerun requires exactly the 13 metropolitan regions")
+    if not regions or len(set(regions)) != len(regions) or not set(regions) <= set(REGION_NAME_BY_SLUG):
+        raise ValueError("REGIONS.json must list distinct metropolitan France region slugs")
     owner = args.dataset.split("/")[0]
     kernels = {f"{owner}/{args.kernel_prefix}-{region}": region for region in regions}
     parts = sorted({
