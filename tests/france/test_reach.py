@@ -695,6 +695,60 @@ def tiny_gtfs(path: Path, **overrides: str) -> None:
             feed.writestr(name + ".txt", csv)
 
 
+@pytest.mark.parametrize("missing", [" ", "unknown_agency"])
+@pytest.mark.parametrize("first_id", ["a", "aequitas_unassigned"])
+@pytest.mark.parametrize("keep_valid", [True, False])
+def test_clip_repairs_routes_without_an_agency_in_multi_agency_feeds(
+    tmp_path: Path, keep_valid: bool, first_id: str, missing: str
+) -> None:
+    source = tmp_path / "nap_gtfs" / "source.zip"
+    source.parent.mkdir()
+    tiny_gtfs(
+        source,
+        agency="agency_id,agency_name,agency_url,agency_timezone,agency_lang\n"
+        f"{first_id},First,https://example.test,Europe/Paris,fr\n"
+        "b,Second,https://example.test,Europe/Paris,en\n",
+        routes=f"route_id,agency_id,route_type,route_short_name\nr,{first_id},3,12\ns,{missing},3,13\n",
+        trips=f"route_id,service_id,trip_id\n{'r' if keep_valid else 's'},w,t\ns,w,u\n",
+        stop_times="trip_id,stop_id,arrival_time,departure_time,stop_sequence\n"
+        "t,a,08:00:00,08:00:00,1\nt,b,08:15:00,08:15:00,2\n"
+        "u,a,09:00:00,09:00:00,1\nu,b,09:15:00,09:15:00,2\n",
+        frequencies="trip_id,start_time,end_time,headway_secs\nu,09:00:00,10:00:00,600\n",
+        transfers="from_stop_id,to_stop_id,from_route_id,to_route_id,transfer_type\na,b,s,r,0\n",
+    )
+    bounds = (2, 48, 3, 49)
+    schedule = {
+        "weekday": DAY, "feeds": {source.name: {"bounds": bounds, "sha256": dest.sha256(source)}}
+    }
+    cache = tmp_path / "clips"
+    (clipped,) = reach.regional_gtfs(tmp_path, cache, bounds, schedule)
+    assert reach.regional_gtfs(tmp_path, cache, bounds, schedule) == [clipped]
+    report = clipped.with_suffix(".excluded.json")
+    assert json.loads(report.read_text(encoding="utf-8")) == {
+        "reasons": [], "repairs": {"blank_agency_id": 1}
+    }
+    with ZipFile(clipped) as feed:
+        agencies = pd.read_csv(feed.open("agency.txt")).set_index("agency_id")
+        source_id = "aequitas_unassigned_source" if first_id == "aequitas_unassigned" else first_id
+        assert agencies.index.tolist() == [source_id, "b", "aequitas_unassigned"]
+        assert agencies.loc["aequitas_unassigned"].to_dict() == {
+            "agency_name": "Unassigned (blank agency_id in source)",
+            "agency_url": "https://example.test",
+            "agency_timezone": "Europe/Paris",
+            "agency_lang": "fr",
+        }
+        routes = pd.read_csv(feed.open("routes.txt")).set_index("route_id")
+        expected_routes = {"r": source_id} if keep_valid else {}
+        assert routes.agency_id.to_dict() == expected_routes | {"s": "aequitas_unassigned"}
+        trips = pd.read_csv(feed.open("trips.txt")).set_index("trip_id")
+        expected_trips = {"t": "r" if keep_valid else "s"}
+        expected_trips.update({f"u__f{start}": "s" for start in range(32400, 36000, 600)})
+        assert trips.route_id.to_dict() == expected_trips
+        stop_times = pd.read_csv(feed.open("stop_times.txt"))
+        assert stop_times.trip_id.value_counts().to_dict() == dict.fromkeys(expected_trips, 2)
+        assert ("transfers.txt" in feed.namelist()) is keep_valid
+
+
 def test_clip_expands_frequency_trips_on_the_service_clock(tmp_path: Path) -> None:
     source, clipped = tmp_path / "source.zip", tmp_path / "clipped.zip"
     tiny_gtfs(
@@ -932,9 +986,10 @@ def test_clip_rehashes_feed_bytes(
     clip_gtfs = reach.clip_gtfs
 
     def replace_during_clip(
-        source: Path, box: reach.Bounds, target: Path, day: str, *, excluded: list[str]
+        source: Path, box: reach.Bounds, target: Path, day: str, *,
+        excluded: list[str], repairs: dict[str, int],
     ) -> bool:
-        result = clip_gtfs(source, box, target, day, excluded=excluded)
+        result = clip_gtfs(source, box, target, day, excluded=excluded, repairs=repairs)
         assert result
         make_feed(source, trips=3)
         return result
@@ -1145,6 +1200,9 @@ def test_run_reach_end_to_end_nulls_and_resume(
     processed.mkdir()
     tiny_gtfs(
         raw / "nap_gtfs/1.zip",
+        agency="agency_id,agency_name,agency_url,agency_timezone\n"
+        "a,First,https://example.test,Europe/Paris\n"
+        "b,Second,https://example.test,Europe/Paris\n",
         stop_times="trip_id,stop_id,arrival_time,departure_time,stop_sequence\n"
         "t,a,08:00:00,08:00:00,1\nt,b,08:15:00,08:15:00,2\n"
         "u,a,09:00:00,09:00:00,1\nu,b,09:15:00,09:15:00,2\n",
@@ -1167,7 +1225,8 @@ def test_run_reach_end_to_end_nulls_and_resume(
     reach.run_reach(raw, processed, areas, "ile-de-france", chunk_size=2)
     (report,) = (processed / "fr3_cache" / "origin-minutes-v1").rglob("gtfs_excluded.json")
     assert json.loads(report.read_text(encoding="utf-8")) == {
-        "1.zip": ["Frequency trip u at 09:00:00: invalid headway_secs '0'"]
+        "1.zip": ["Frequency trip u at 09:00:00: invalid headway_secs '0'"],
+        "repairs": {"1.zip": {"blank_agency_id": 1}},
     }
     out = pd.read_parquet(processed / "reach/ile-de-france/reach_france.parquet")
     out = out.set_index(["iris_code", "dest_type"])
@@ -1243,9 +1302,11 @@ def test_live_r5_transit_beats_walk_and_preserves_unlinked_origin(
     with ZipFile(feed, "w") as out:
         out.writestr(
             "agency.txt",
-            "agency_name,agency_timezone,agency_url\nTest,Europe/Paris,https://example.org\n",
+            "agency_id,agency_name,agency_timezone,agency_url\n"
+            "a,First,Europe/Paris,https://example.org\n"
+            "b,Second,Europe/Paris,https://example.org\n",
         )
-        out.writestr("routes.txt", "route_id,route_short_name,route_type\n12,12,3\n")
+        out.writestr("routes.txt", "route_id,agency_id,route_short_name,route_type\n12,,12,3\n")
         out.writestr("trips.txt", "route_id,service_id,trip_id\n12,w,t\n")
         out.writestr("calendar_dates.txt", "service_id,date,exception_type\nw,20260819,1\n")
         out.writestr(
@@ -1272,13 +1333,13 @@ def test_live_r5_transit_beats_walk_and_preserves_unlinked_origin(
         index=[4, 7],
     )
     ends = pd.DataFrame({"dest_id": ["G"], "lon": [2.38], "lat": [48.802], "dest_type": "gp"})
-    if frequency:
-        clipped = tmp_path / "fr3-test-frequency-expanded.zip"
-        assert reach.clip_gtfs(feed, (2, 48, 3, 49), clipped, DAY)
-        feed = clipped
-        with ZipFile(feed) as expanded:
-            assert "frequencies.txt" not in expanded.namelist()
-    router = reach.R5Router(source, [feed])
+    clipped = tmp_path / "fr3-test-repaired.zip"
+    assert reach.clip_gtfs(feed, (2, 48, 3, 49), clipped, DAY)
+    with ZipFile(clipped) as repaired:
+        assert "frequencies.txt" not in repaired.namelist()
+        routes = pd.read_csv(repaired.open("routes.txt"))
+        assert routes.agency_id.tolist() == ["aequitas_unassigned"]
+    router = reach.R5Router(source, [clipped])
     if frequency:
         located = areas.iloc[:1]
         first = router.matrix(located, ends, DAY)

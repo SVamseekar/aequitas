@@ -100,7 +100,7 @@ WALK_SPEED_KPH = 3.6
 MAX_TRAVEL_MINUTES = 45
 CACHED_UNREACHABLE = 255
 SITE_COORDS = ["lon", "lat"]
-GTFS_CLIP_VERSION = 6  # Validate frequency instances and reserve source trip IDs.
+GTFS_CLIP_VERSION = 8
 OSM_CUT_VERSION = 3
 MOTOR_ONLY_HIGHWAYS = frozenset({"motorway", "motorway_link"})
 CLOSED_ACCESS = frozenset({"private", "no"})
@@ -595,6 +595,7 @@ def _expand_frequency_times(
 def clip_gtfs(
     source: Path, bounds: Bounds, target: Path, day: str | None = None, *,
     excluded: list[str] | None = None,
+    repairs: dict[str, int] | None = None,
 ) -> bool:
     """Clip the timetable to the buffered box and turn frequencies into scheduled trips."""
     from zipfile import ZIP_DEFLATED
@@ -648,6 +649,7 @@ def clip_gtfs(
         trips = trips.loc[trips.trip_id.isin(counts.index[counts >= 2])]
         if trips.empty:
             return False
+        agency = read("agency.txt").drop_duplicates()
         trip_ids = set(trips.trip_id)
         for trip_id in sorted(trip_ids.intersection(invalid)):
             excluded.extend(invalid[trip_id])
@@ -698,10 +700,44 @@ def clip_gtfs(
                 scheduled["trip_id"] = replacements.fillna(scheduled.trip_id)
                 scheduled = scheduled.explode("trip_id")
             routes = routes.loc[routes.route_id.isin(scheduled.route_id)]
+            routes = routes.drop_duplicates("route_id")
+            repaired_routes = 0
+            if len(agency) > 1:
+                # R5 requires an agency for each route in a multi-agency feed.
+                agency_ids = routes.get("agency_id", pd.Series("", index=routes.index, dtype=str))
+                known_agency_ids = set(agency.get("agency_id", pd.Series(dtype=str)).str.strip())
+                missing_agency = agency_ids.str.strip().eq("") | ~agency_ids.str.strip().isin(
+                    known_agency_ids
+                )
+                repaired_routes = int(missing_agency.sum())
+                if repaired_routes:
+                    synthetic_id = "aequitas_unassigned"
+                    first_agency = agency.iloc[0]
+                    synthetic = {
+                        key: first_agency[key]
+                        for key in ("agency_url", "agency_timezone", "agency_lang")
+                        if key in first_agency
+                    }
+                    synthetic.update(
+                        agency_id=synthetic_id, agency_name="Unassigned (blank agency_id in source)"
+                    )
+                    # Preserve any source agency already using the reserved ID.
+                    source_agency_ids = set(agency.get("agency_id", ()))
+                    if synthetic_id in source_agency_ids:
+                        existing_ids = source_agency_ids | set(agency_ids)
+                        source_id = f"{synthetic_id}_source"
+                        while source_id in existing_ids:
+                            source_id += "_"
+                        agency = agency.assign(
+                            agency_id=agency.agency_id.replace(synthetic_id, source_id)
+                        )
+                        agency_ids = agency_ids.replace(synthetic_id, source_id)
+                    agency = pd.concat([agency, pd.DataFrame([synthetic])], ignore_index=True)
+                    routes = routes.assign(agency_id=agency_ids.mask(missing_agency, synthetic_id))
             frames = {
                 "trips.txt": scheduled.drop_duplicates("trip_id"),
-                "routes.txt": routes.drop_duplicates("route_id"),
-                "agency.txt": read("agency.txt"),
+                "routes.txt": routes,
+                "agency.txt": agency,
             }
             for name in ("calendar.txt", "calendar_dates.txt"):
                 if name in members:
@@ -739,6 +775,8 @@ def clip_gtfs(
                 if name in required or not frame.empty:
                     output.writestr(name, frame.drop_duplicates().to_csv(index=False))
         staged.replace(target)
+        if repaired_routes and repairs is not None:
+            repairs["blank_agency_id"] = repaired_routes
         return True
 
 
@@ -906,13 +944,19 @@ def regional_gtfs(
             with TemporaryDirectory(dir=folder) as temp:
                 staged = Path(temp) / name
                 reasons: list[str] = []
-                clipped = clip_gtfs(path, bounds, staged, schedule["weekday"], excluded=reasons)
+                repairs: dict[str, int] = {}
+                clipped = clip_gtfs(
+                    path, bounds, staged, schedule["weekday"], excluded=reasons, repairs=repairs
+                )
                 if sha256(path) != checked[path]:
                     raise ValueError(
                         f"Changed GTFS {path.name} while clipping. Re-run --supply-only."
                     )
-                if reasons:
-                    atomic_json({"reasons": reasons}, target.with_suffix(".excluded.json"))
+                if reasons or repairs:
+                    report: dict[str, list[str] | dict[str, int]] = {"reasons": reasons}
+                    if repairs:
+                        report["repairs"] = repairs
+                    atomic_json(report, target.with_suffix(".excluded.json"))
                 if not clipped:
                     continue
                 staged.replace(target)
@@ -1531,6 +1575,7 @@ def run_reach(
         ) -> R5Router | None:
             assert bounds is not None
             excluded: dict[str, list[str]] = {}
+            repairs: dict[str, dict[str, int]] = {}
             clip_folder = cache / "gtfs"
             checked: dict[Path, str] = {}
             with StageTimer("france", "fr3.gtfs_clip"):
@@ -1539,9 +1584,11 @@ def run_reach(
                 for source, name in regional_feed_keys(raw, bounds, schedule, checked):
                     report = (clip_folder / name).with_suffix(".excluded.json")
                     if report.is_file():
-                        excluded[source.name] = json.loads(report.read_text(encoding="utf-8"))[
-                            "reasons"
-                        ]
+                        clip_audit = json.loads(report.read_text(encoding="utf-8"))
+                        if clip_audit["reasons"]:
+                            excluded[source.name] = clip_audit["reasons"]
+                        if clip_audit.get("repairs"):
+                            repairs[source.name] = clip_audit["repairs"]
             with StageTimer("france", "fr3.gtfs_screen", rows_in=len(gtfs)) as timer:
                 gtfs, rejected_feeds = screen_gtfs(
                     gtfs, r5_version=r5_version, r5_jar_sha256=r5_jar_sha256
@@ -1549,7 +1596,10 @@ def run_reach(
                 timer.rows_out = len(gtfs)
             for name, reasons in rejected_feeds.items():
                 excluded.setdefault(name, []).extend(reasons)
-            atomic_json(excluded, exclusions_path)
+            audit: dict[str, list[str] | dict[str, dict[str, int]]] = dict(excluded)
+            if repairs:
+                audit["repairs"] = repairs
+            atomic_json(audit, exclusions_path)
             return R5Router(extract, gtfs) if gtfs else None
 
         counts = route_batches(
