@@ -10,7 +10,7 @@ from aequitas.verify.france import metric_modules
 
 Number = int | float | None
 Value = Number | dict[str, Number]
-CompareKind = Literal["scalar", "list", "set", "matrix", "rank"]
+CompareKind = Literal["scalar", "list", "set", "matrix", "map", "rank"]
 
 
 @dataclass(frozen=True)

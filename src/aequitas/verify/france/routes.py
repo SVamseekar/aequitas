@@ -17,11 +17,13 @@ from aequitas.verify.compare import ChartDataMetric
 from aequitas.verify.france.area import (
     ALL_TYPES,
     BUS_TYPES,
+    COMMUNES,
     DAYS,
     PROJECT,
     REGIONS,
     _archives,
     _calendar_index,
+    _half,
     _input,
     _xlsx,
 )
@@ -61,6 +63,8 @@ def _metric(
     )
 
 
+# The reference is unrounded. Values production publishes rounded are compared
+# within half a unit of the published decimal place (see area._half).
 SECTION_METRICS = (
     _metric("a1_route_density", "regions", 1e-8, "list"),
     _metric("a1_route_density", "national_routes_per_km2", 1e-8),
@@ -70,7 +74,7 @@ SECTION_METRICS = (
         for field in ("top_routes", "bottom_routes")
     ),
     *(
-        _metric(section, field, 1e-8)
+        _metric(section, field, _half(4))
         for section in (C1, C2)
         for field in (
             "mean",
@@ -84,21 +88,22 @@ SECTION_METRICS = (
             "n_observed",
         )
     ),
-    *(_metric(section, "groups", 1e-8, "list", chart_data=True) for section in (C1, C2)),
+    *(_metric(section, "groups", _half(2), "list", chart_data=True) for section in (C1, C2)),
     # Current box/violin packs publish groups. Keep the planned histogram check
     # explicit so the report shows when its published bins are missing.
     _metric(C1, "bins", kind="list", chart_data=True),
-    _metric(C3, "hhi", 1e-8),
-    _metric(C3, "by_region", 1e-8, "list"),
+    _metric(C3, "hhi", _half(1)),
+    _metric(C3, "by_region", _half(1), "list"),
     *(_metric(C4, field) for field in ("n_urban", "n_rural", "n_mixed", "n_cross_aom")),
-    _metric(C4, "pct_cross_aom", 1e-8),
-    _metric("c5_length_vs_frequency", "r", 1e-8),
+    _metric(C4, "pct_cross_aom", _half(1)),
+    _metric("c5_length_vs_frequency", "r", _half(4)),
     _metric("c5_length_vs_frequency", "n"),
     _metric(C7, "n_cross_aom"),
-    _metric(C7, "pct_cross_aom", 1e-8),
-    _metric(C7, "mean_length", 1e-8),
-    _metric(C7, "cross_aom_by_region", national=True),
-    _metric("bsa2_operator_concentration", "hhi", 1e-8),
+    _metric(C7, "pct_cross_aom", _half(1)),
+    _metric(C7, "mean_length", _half(1)),
+    _metric(C7, "cross_aom_by_region", kind="map", national=True),
+    _metric("bsa2_operator_concentration", "hhi", _half(1)),
+    _metric("bsa2_operator_concentration", "by_region", _half(1), "list"),
 )
 
 MEMBERS = {
@@ -220,13 +225,12 @@ def _geography(
     previous = db.execute("SELECT current_setting('enable_geoparquet_conversion')").fetchone()[0]
     db.execute("SET enable_geoparquet_conversion = false")
     try:
+        # Same commune-to-parent geography as A-AREA (area.COMMUNES).
         db.execute(
-            """
+            f"""
             CREATE TEMP TABLE route_polygons AS
             WITH communes AS (
-                SELECT COM, coalesce(nullif(COMPARENT, ''), COM) AS commune, REG
-                FROM read_csv(?, all_varchar=true) WHERE TYPECOM IN ('COM', 'ARM', 'COMD', 'COMA')
-                QUALIFY row_number() OVER (PARTITION BY COM ORDER BY TYPECOM != 'COM') = 1
+                SELECT COM, parent AS commune, region_code AS REG FROM ({COMMUNES})
             ), levels AS (
                 SELECT lpad(upper(trim(CODGEO)), 5, '0') AS commune,
                        min(try_cast(DENS7 AS INTEGER)) AS density

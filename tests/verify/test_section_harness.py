@@ -51,11 +51,15 @@ def test_d7_matrix_compares_chart_data_independently_of_stats() -> None:
                 section_id VARCHAR, stats JSON, chart_data JSON);
             INSERT INTO section_results VALUES ('corse', 'rural',
                 'd7_deprivation_urban_rural', '{"values":[[99,99]]}',
-                '{"values":[[null,0]]}');
+                '{"values":[[null,0]],"unavailable":{"values":"No urban IRIS in decile 1"}}');
         """)
         warehouse.prepare_sections(db)
         actual = warehouse.section_observation(db, metric, scope)
-        expected = compare.query_section(db, "SELECT '{\"values\":[[null,0]]}'::JSON", metric)
+        expected = compare.query_section(
+            db,
+            """SELECT '{"values":[[null,0]],"unavailable":{"values":"Empty cell"}}'::JSON""",
+            metric,
+        )
         assert compare.compare_section("a", metric, actual, expected).status == "PASS"
 
         stats = registry.SectionMetric(metric.section_id, metric.json_path, "")
@@ -85,7 +89,9 @@ def test_chart_metric_is_missing_in_legacy_stats_only_warehouse() -> None:
         ("set", 0, ["A", "A", "B"], ["B", "A"], "PASS"),
         ("set", 0, ["A"], ["B"], "FAIL"),
         ("set", 0, [True], [1], "FAIL"),
-        ("matrix", 0.1, [[1, None], [2, 0]], [[1.05, None], [2, 0]], "PASS"),
+        # A null cell needs an unavailable[field] reason on both sides.
+        ("matrix", 0.1, [[1, None], [2, 0]], [[1.05, None], [2, 0]], "FAIL"),
+        ("list", 0, [{"id": "A", "value": None}], [{"id": "A", "value": None}], "FAIL"),
         ("matrix", 0.1, [[1, None]], [[1, 0]], "FAIL"),
         ("matrix", 0, [[1, 2]], [[1], [2]], "FAIL"),
         ("matrix", 0, [[1], [2, 3]], [[1], [2, 3]], "FAIL"),
@@ -116,6 +122,48 @@ def test_section_comparison(
     )
     assert check.status == status
     assert "scope" not in compare.Check("a", "legacy", "PASS").to_dict()
+
+
+@pytest.mark.parametrize(
+    ("kind", "actual", "expected", "reasons", "status"),
+    [
+        ("matrix", [[1, None]], [[1, None]], ("No rural IRIS", "Empty cell"), "PASS"),
+        ("matrix", [[1, None]], [[1, None]], ("No rural IRIS", None), "FAIL"),
+        ("matrix", [[1, None]], [[1, 0]], ("No rural IRIS", "Empty cell"), "FAIL"),
+        ("list", [{"v": None}], [{"v": None}], ("No value", "No value"), "PASS"),
+        ("list", [{"v": 1}], [{"v": 1}], (None, None), "PASS"),
+    ],
+)
+def test_nested_nulls_require_field_reasons_on_both_sides(
+    kind: registry.CompareKind,
+    actual: compare.JSONValue,
+    expected: compare.JSONValue,
+    reasons: tuple[str | None, str | None],
+    status: str,
+) -> None:
+    metric = registry.SectionMetric("fixture", "$.result", "", 0, compare=kind)
+    check = compare.compare_section(
+        "a",
+        metric,
+        compare.SectionObservation(actual, reasons[0]),
+        compare.SectionObservation(expected, reasons[1]),
+    )
+    assert check.status == status
+
+
+def test_module_without_declarations_is_reported(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, caplog: pytest.LogCaptureFixture
+) -> None:
+    from aequitas.verify import france
+
+    (tmp_path / "v0_misspelled.py").write_text("SECTION_METRIC = ()\n", encoding="utf-8")
+    (tmp_path / "v0_listed_helper.py").write_text('"""Helper."""\n', encoding="utf-8")
+    monkeypatch.setattr(france, "__path__", [str(tmp_path)])
+    monkeypatch.setattr(france, "HELPER_MODULES", frozenset({"v0_listed_helper"}))
+    with caplog.at_level("WARNING", logger=france.__name__):
+        assert list(france.metric_modules()) == []
+    assert "v0_misspelled" in caplog.text
+    assert "v0_listed_helper" not in caplog.text
 
 
 @pytest.mark.parametrize(

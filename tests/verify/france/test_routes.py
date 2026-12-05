@@ -8,14 +8,26 @@ from zipfile import ZipFile
 
 import duckdb
 import geopandas as gpd
+import pandas as pd
 import pytest
 from pyproj import Transformer
 from shapely.geometry import box
 from test_area import _workbook
 
+from aequitas.france.network import topology_stats
 from aequitas.verify import compare, registry
 from aequitas.verify.second import SecondEvidence
 from aequitas.verify.second import prepare as prepare_reference
+
+
+def test_national_topology_verifies_zero_crossings_as_an_observed_empty_map() -> None:
+    stats = topology_stats(pd.DataFrame({"cross_aom": [False], "length_km": [1.2]}))
+    assert stats["n_cross_aom"] == 0
+    assert stats["cross_aom_by_region"] == {}
+    metric = next(m for m in registry.section_metrics("france") if m.key.endswith("$.cross_aom_by_region"))
+    actual = compare.SectionObservation(stats["cross_aom_by_region"])
+    assert compare.compare_section("a", metric, actual, compare.SectionObservation({})).status == "PASS"
+    assert compare.compare_section("a", metric, actual, compare.SectionObservation({"Corse": 1})).status == "FAIL"
 
 
 def _write_feed(path: Path) -> None:
@@ -101,13 +113,19 @@ def _raw_inputs(root: Path) -> Path:
     return raw
 
 
-def _read(
+def _observe(
     db: duckdb.DuckDBPyConnection, section: str, field: str, **filters: str
-) -> compare.JSONValue:
+) -> compare.SectionObservation:
     metric = next(m for m in registry.section_metrics("france") if m.key == f"{section}:$.{field}")
     for key, default in (("mode", "bus"), ("region", "all"), ("urban_rural", "all")):
         db.execute(f"SET VARIABLE verify_{key} = ?", [filters.get(key, default)])
-    return compare.query_section(db, metric.second, metric).value
+    return compare.query_section(db, metric.second, metric)
+
+
+def _read(
+    db: duckdb.DuckDBPyConnection, section: str, field: str, **filters: str
+) -> compare.JSONValue:
+    return _observe(db, section, field, **filters).value
 
 
 @pytest.fixture
@@ -149,7 +167,8 @@ def test_route_supply_from_calendar_shape_and_ordered_stops(
     assert _read(db, "a1_route_density", "national_routes_per_km2", urban_rural="rural") == 0.25
     regions = _read(db, "a1_route_density", "regions")
     assert sum(row["n_routes"] for row in regions) == 3
-    assert _read(db, "c2_stops_per_route", "mean") == 2.3333
+    # Unrounded: the published 4-decimal value is compared with a half-unit tolerance.
+    assert _read(db, "c2_stops_per_route", "mean") == pytest.approx(7 / 3, abs=1e-12)
     assert _read(db, "c2_stops_per_route", "median") == 2
     assert _read(db, "c1_route_length", "n_observed") == 3
     # R's corrupt shape must fall back to its 0.02-degree longitude chord.
@@ -178,16 +197,65 @@ def test_spatial_authority_counts_and_operator_concentration(
     mix = "c4_urban_rural_routes"
     assert [_read(db, mix, field) for field in ("n_urban", "n_rural", "n_mixed")] == [1, 1, 1]
     assert _read(db, mix, "n_cross_aom") == 1
-    assert _read(db, mix, "pct_cross_aom") == 33.3
+    assert _read(db, mix, "pct_cross_aom") == pytest.approx(100 / 3, abs=1e-12)
     assert _read(db, mix, "n_cross_aom", urban_rural="urban") == 0
     assert _read(db, "c7_network_topology", "cross_aom_by_region") == {"Corse": 1}
     assert _read(db, "c7_network_topology", "n_cross_aom", region="bretagne") == 0
-    assert _read(db, "c7_network_topology", "mean_length", region="bretagne") == 1.7
-    assert _read(db, "c3_operator_hhi", "hhi") == 5555.6
-    assert _read(db, "bsa2_operator_concentration", "hhi") == 5555.6
+    assert _read(db, "c7_network_topology", "mean_length", region="bretagne") == pytest.approx(
+        1.7, abs=0.05
+    )
+    assert _read(db, "c3_operator_hhi", "hhi") == pytest.approx(50000 / 9, abs=1e-9)
+    assert _read(db, "bsa2_operator_concentration", "hhi") == pytest.approx(50000 / 9, abs=1e-9)
     assert _read(db, "c3_operator_hhi", "hhi", mode="all") == 5000
     assert [row["hhi"] for row in _read(db, "c3_operator_hhi", "by_region")] == [10000, 5000]
     assert any(path.endswith("base-rt-2026.ods") for path in evidence.inputs)
+
+
+def test_correct_nulls_and_missing_scopes_carry_field_reasons(
+    prepared: tuple[duckdb.DuckDBPyConnection, SecondEvidence],
+) -> None:
+    db, _ = prepared
+    # Corse has two bus routes: a correlation needs three.
+    r = _observe(db, "c5_length_vs_frequency", "r", region="corse")
+    assert r.present and r.value is None and r.reason
+    assert _observe(db, "c5_length_vs_frequency", "n", region="corse").value == 2
+    # Normandie has no routes: every route section still has a row with reasoned nulls.
+    for section, field in (
+        ("b4_route_frequency", "n_routes"),
+        ("b4_route_frequency", "top_routes"),
+        ("c1_route_length", "mean"),
+        ("c2_stops_per_route", "groups"),
+        ("c3_operator_hhi", "hhi"),
+        ("bsa2_operator_concentration", "by_region"),
+        ("c4_urban_rural_routes", "n_cross_aom"),
+        ("c5_length_vs_frequency", "r"),
+        ("c7_network_topology", "pct_cross_aom"),
+    ):
+        missing = _observe(db, section, field, region="normandie")
+        assert missing.present and missing.value is None and missing.reason, (section, field)
+        metric = next(
+            m for m in registry.section_metrics("france") if m.key == f"{section}:$.{field}"
+        )
+        assert compare.compare_section("a", metric, missing, missing).status == "PASS"
+    # Reasons are written only beside null values.
+    for section, field in (("c3_operator_hhi", "hhi"), ("c5_length_vs_frequency", "r")):
+        observed = _observe(db, section, field)
+        assert observed.value is not None and observed.reason is None, (section, field)
+
+
+def test_rounded_route_values_pass_at_the_rounding_boundary() -> None:
+    for key, rounded, unrounded in (
+        ("c3_operator_hhi:$.hhi", 5555.6, 5555.55),
+        ("c4_urban_rural_routes:$.pct_cross_aom", 33.4, 33.35),
+        ("c7_network_topology:$.mean_length", 1.8, 1.75),
+        ("c2_stops_per_route:$.mean", 2.3334, 2.33335),
+        ("c5_length_vs_frequency:$.r", 0.9999, 0.99985),
+    ):
+        metric = next(m for m in registry.section_metrics("france") if m.key == key)
+        check = compare.compare_section(
+            "a", metric, compare.SectionObservation(rounded), compare.SectionObservation(unrounded)
+        )
+        assert check.status == "PASS", key
 
 
 def test_reference_prepares_routes_when_cerema_source_is_missing(tmp_path: Path) -> None:
@@ -197,7 +265,7 @@ def test_reference_prepares_routes_when_cerema_source_is_missing(tmp_path: Path)
         evidence = prepare_reference(db, "france", tmp_path)
         assert "Cerema source unavailable" in evidence.blocked["c7_network_topology:$.n_cross_aom"]
         assert "c3_operator_hhi:$.hhi" not in evidence.blocked
-        assert _read(db, "c3_operator_hhi", "hhi") == 5555.6
+        assert _read(db, "c3_operator_hhi", "hhi") == pytest.approx(50000 / 9, rel=1e-12)
 
 
 def test_frequency_rankings_deduplicate_mirror_feed_and_keep_disjoint_tails(tmp_path: Path) -> None:

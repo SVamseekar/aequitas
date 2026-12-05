@@ -199,7 +199,9 @@ FROM route_scopes s JOIN route_lines r ON s.mode = r.mode
     AND (s.region = 'all' OR s.region = r.region)
     AND (s.urban_rural = 'all' OR s.urban_rural = r.classification);
 
-CREATE TEMP TABLE route_section_stats AS
+-- Values are unrounded. SECTION_METRICS compares them with half a unit of the
+-- published decimal place, so a value at a rounding boundary cannot flip.
+CREATE TEMP TABLE route_computed AS
 WITH land AS (
     SELECT region, label, types.urban_rural, sum(area_km2) AS area_km2
     FROM route_land, (VALUES ('all'), ('urban'), ('rural')) types(urban_rural)
@@ -256,9 +258,9 @@ WITH land AS (
     FROM route_values GROUP BY mode, region, urban_rural, section_id, label
 ), box_rows AS (
     SELECT b.mode, b.region, b.urban_rural, b.section_id, b.label,
-           json_object('label', b.label, 'min', round(low, 2), 'max', round(high, 2),
-               'q1', round(q1, 2), 'median', round(median, 2), 'q3', round(q3, 2),
-               'outliers', coalesce(to_json(list(round(value, 2) ORDER BY feed, route_id)
+           json_object('label', b.label, 'min', low, 'max', high,
+               'q1', q1, 'median', median, 'q3', q3,
+               'outliers', coalesce(to_json(list(value ORDER BY feed, route_id)
                    FILTER (WHERE value < q1 - 1.5 * (q3 - q1) OR value > q3 + 1.5 * (q3 - q1))[:50]),
                    '[]'::JSON)) AS record
     FROM boxes b JOIN route_values USING (mode, region, urban_rural, section_id, label)
@@ -282,9 +284,9 @@ WITH land AS (
     SELECT mode, region, urban_rural, operator, count(*) AS n FROM route_scoped GROUP BY ALL
 ), hhi AS (
     SELECT mode, region, urban_rural,
-           round(10000 * sum(n::DOUBLE ^ 2) / sum(n)::DOUBLE ^ 2, 1) AS hhi,
+           10000 * sum(n::DOUBLE ^ 2) / sum(n)::DOUBLE ^ 2 AS hhi,
            first(operator ORDER BY n DESC, operator) AS top_operator,
-           round(100 * max(n) / sum(n), 1) AS top_operator_share
+           100 * max(n) / sum(n) AS top_operator_share
     FROM operator_counts GROUP BY mode, region, urban_rural
 ), hhi_regions AS (
     SELECT mode, urban_rural,
@@ -300,8 +302,8 @@ WITH land AS (
     GROUP BY mode, region
 ), topology AS (
     SELECT mode, region, urban_rural, count(*) FILTER (WHERE cross_aom) AS n_cross_aom,
-           round(100.0 * count(*) FILTER (WHERE cross_aom) / count(*), 1) AS pct_cross_aom,
-           round(avg(length_km), 1) AS mean_length
+           100.0 * count(*) FILTER (WHERE cross_aom) / count(*) AS pct_cross_aom,
+           avg(length_km) AS mean_length
     FROM route_scoped WHERE cross_aom IS NOT NULL GROUP BY mode, region, urban_rural
 ), corridors AS (
     SELECT mode, urban_rural, json_group_object(label, n) AS by_region
@@ -324,9 +326,9 @@ SELECT mode, region, urban_rural, 'b4_route_frequency',
 FROM frequency
 UNION ALL
 SELECT mode, region, urban_rural, section_id,
-    json_object('mean', round(mean, 4), 'median', round(median, 4), 'std', round(std, 4),
-        'cv', round(std / nullif(mean, 0), 4), 'iqr', round(q3 - q1, 4),
-        'p10', round(p10, 4), 'p90', round(p90, 4), 'n_outliers', n_outliers,
+    json_object('mean', mean, 'median', median, 'std', std,
+        'cv', std / nullif(mean, 0), 'iqr', q3 - q1,
+        'p10', p10, 'p90', p90, 'n_outliers', n_outliers,
         'n_observed', n_observed, 'groups', groups, 'bins', bins)
 FROM distribution
 JOIN extremes USING (mode, region, urban_rural, section_id)
@@ -344,11 +346,84 @@ FROM route_scopes s LEFT JOIN mix m USING (mode, region)
 LEFT JOIN topology t USING (mode, region, urban_rural)
 UNION ALL
 SELECT mode, region, urban_rural, 'c5_length_vs_frequency',
-    json_object('r', CASE WHEN n >= 3 AND isfinite(r) THEN round(r, 4) END, 'n', n)
+    json_object('r', CASE WHEN n >= 3 AND isfinite(r) THEN r END, 'n', n)
 FROM correlation
 UNION ALL
 SELECT t.mode, t.region, t.urban_rural, 'c7_network_topology',
     json_object('n_cross_aom', n_cross_aom, 'pct_cross_aom', pct_cross_aom,
-                'mean_length', mean_length, 'cross_aom_by_region', by_region)
+                'mean_length', mean_length,
+                -- Nationally, no crossing route is an observed empty map, not unknown.
+                'cross_aom_by_region', CASE WHEN t.region = 'all'
+                                            THEN coalesce(c.by_region, '{}'::JSON) END)
 FROM topology t LEFT JOIN corridors c ON t.mode = c.mode AND t.urban_rural = c.urban_rural
     AND t.region = 'all';
+
+-- One row per scope and route section. A field that is null, or holds a null
+-- entry, carries unavailable[field]; a scope with no computed row is emitted
+-- with every field null and its reason, instead of being absent.
+CREATE TEMP TABLE route_section_stats AS
+WITH fields(section_id, field, reason) AS (VALUES
+    ('a1_route_density', 'regions', 'No région with land area for this filter'),
+    ('a1_route_density', 'national_routes_per_km2', 'No région with land area for this filter'),
+    ('b4_route_frequency', 'n_routes', 'No route with weekday departures in this scope'),
+    ('b4_route_frequency', 'top_routes', 'No route with weekday departures in this scope'),
+    ('b4_route_frequency', 'bottom_routes', 'No route with weekday departures in this scope'),
+    ('c1_route_length', 'mean', 'No route with an observed length in this scope'),
+    ('c1_route_length', 'median', 'No route with an observed length in this scope'),
+    ('c1_route_length', 'std', 'Requires at least two routes with an observed length'),
+    ('c1_route_length', 'cv', 'Requires at least two routes and a positive mean length'),
+    ('c1_route_length', 'iqr', 'No route with an observed length in this scope'),
+    ('c1_route_length', 'p10', 'No route with an observed length in this scope'),
+    ('c1_route_length', 'p90', 'No route with an observed length in this scope'),
+    ('c1_route_length', 'n_outliers', 'No route with an observed length in this scope'),
+    ('c1_route_length', 'n_observed', 'No route with an observed length in this scope'),
+    ('c1_route_length', 'groups', 'No route with an observed length in this scope'),
+    ('c1_route_length', 'bins', 'No route with an observed length in this scope'),
+    ('c2_stops_per_route', 'mean', 'No route with observed stops in this scope'),
+    ('c2_stops_per_route', 'median', 'No route with observed stops in this scope'),
+    ('c2_stops_per_route', 'std', 'Requires at least two routes with observed stops'),
+    ('c2_stops_per_route', 'cv', 'Requires at least two routes and a positive mean stop count'),
+    ('c2_stops_per_route', 'iqr', 'No route with observed stops in this scope'),
+    ('c2_stops_per_route', 'p10', 'No route with observed stops in this scope'),
+    ('c2_stops_per_route', 'p90', 'No route with observed stops in this scope'),
+    ('c2_stops_per_route', 'n_outliers', 'No route with observed stops in this scope'),
+    ('c2_stops_per_route', 'n_observed', 'No route with observed stops in this scope'),
+    ('c2_stops_per_route', 'groups', 'No route with observed stops in this scope'),
+    ('c2_stops_per_route', 'bins', 'No route with observed stops in this scope'),
+    ('c3_operator_hhi', 'hhi', 'No route with an operator in this scope'),
+    ('c3_operator_hhi', 'by_region', 'No route with an operator in this scope'),
+    ('bsa2_operator_concentration', 'hhi', 'No route with an operator in this scope'),
+    ('bsa2_operator_concentration', 'by_region', 'No route with an operator in this scope'),
+    ('c4_urban_rural_routes', 'n_urban', 'No classified route in this région'),
+    ('c4_urban_rural_routes', 'n_rural', 'No classified route in this région'),
+    ('c4_urban_rural_routes', 'n_mixed', 'No classified route in this région'),
+    ('c4_urban_rural_routes', 'n_cross_aom', 'No route with stops in a Cerema AOM in this scope'),
+    ('c4_urban_rural_routes', 'pct_cross_aom', 'No route with stops in a Cerema AOM in this scope'),
+    ('c5_length_vs_frequency', 'r', 'Requires at least three routes with length and stop count'),
+    ('c5_length_vs_frequency', 'n', 'No route in this scope'),
+    ('c7_network_topology', 'n_cross_aom', 'No route with stops in a Cerema AOM in this scope'),
+    ('c7_network_topology', 'pct_cross_aom', 'No route with stops in a Cerema AOM in this scope'),
+    ('c7_network_topology', 'mean_length',
+     'No route with stops in a Cerema AOM and an observed length in this scope'),
+    ('c7_network_topology', 'cross_aom_by_region', 'Published for the national scope only')
+), cells AS (
+    SELECT s.mode, s.region, s.urban_rural, f.section_id, f.field, f.reason,
+           json_extract(c.payload, '$."' || f.field || '"') AS value
+    FROM route_scopes s CROSS JOIN fields f
+    LEFT JOIN route_computed c ON c.mode = s.mode AND c.region = s.region
+        AND c.urban_rural = s.urban_rural AND c.section_id = f.section_id
+), flagged AS (
+    SELECT *, coalesce(json_type(value), 'NULL') = 'NULL'
+              OR regexp_matches(value::VARCHAR, '(^|[\[:,])null([\],}]|$)') AS has_null
+    FROM cells
+), members AS (
+    SELECT mode, region, urban_rural, section_id, field, coalesce(value, 'null'::JSON) AS value
+    FROM flagged
+    UNION ALL
+    SELECT mode, region, urban_rural, section_id, 'unavailable',
+           coalesce(to_json(map_from_entries(list((field, reason)) FILTER (WHERE has_null))),
+                    '{}'::JSON)
+    FROM flagged GROUP BY mode, region, urban_rural, section_id
+)
+SELECT mode, region, urban_rural, section_id, json_group_object(field, value) AS payload
+FROM members GROUP BY mode, region, urban_rural, section_id;

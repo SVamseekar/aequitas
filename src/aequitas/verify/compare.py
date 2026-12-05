@@ -179,6 +179,16 @@ def _matches_json(actual: JSONValue, expected: JSONValue, tolerance: float) -> b
     return type(actual) is type(expected) and actual == expected
 
 
+def _has_null(value: JSONValue) -> bool:
+    if value is None:
+        return True
+    if isinstance(value, list):
+        return any(_has_null(item) for item in value)
+    if isinstance(value, dict):
+        return any(_has_null(item) for item in value.values())
+    return False
+
+
 def _members(values: JSONValue) -> set[tuple[bool, str | int | float]]:
     if not isinstance(values, list):
         raise ValueError("set comparison requires an array of non-null scalar IDs")
@@ -277,9 +287,20 @@ def compare_section(
                 raise ValueError("list comparison requires ordered arrays")
             if metric.compare == "matrix" and not (_is_matrix(lhs) and _is_matrix(rhs)):
                 raise ValueError("matrix comparison requires rectangular numeric arrays")
+            if metric.compare == "map" and not all(isinstance(x, dict) for x in (lhs, rhs)):
+                raise ValueError("map comparison requires JSON objects")
             if metric.compare == "scalar" and any(isinstance(x, (dict, list)) for x in (lhs, rhs)):
                 raise ValueError("scalar comparison requires scalar values")
             matches = _matches_json(lhs, rhs, metric.tolerance)
+            # A null list row or matrix cell is explained by the field reason (H6).
+            if matches and _has_null(lhs) and not (
+                (actual.reason or "").strip() and (expected.reason or "").strip()
+            ):
+                matches = False
+                detail = "Null entries require unavailable[field] on both sides"
+                examples.append(
+                    {"actual_reason": actual.reason, "expected_reason": expected.reason}
+                )
     except ValueError as exc:
         matches, detail = False, str(exc)
     if not matches and detail is None:

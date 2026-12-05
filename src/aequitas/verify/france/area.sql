@@ -261,6 +261,13 @@ WITH sfca AS (
 SELECT r.*, f.sfca_score_norm, coalesce(f.n_sfca_iris, 0) AS n_sfca_iris
 FROM reach_json r LEFT JOIN sfca f USING (mode, region, urban_rural);
 
+-- A reason is written only when the value is null or contains a null (a
+-- list row or matrix cell). Otherwise the field has no unavailable entry.
+CREATE TEMP MACRO area_why(observed, message) AS
+    CASE WHEN observed IS NULL
+              OR regexp_matches(to_json(observed)::VARCHAR, '(^|[\[:,])null([\],}]|$)')
+         THEN message END;
+
 -- Retain unknown values and an explicit per-field basis for nulls. V0 compares
 -- this JSON against the corresponding published stats path.
 CREATE TEMP TABLE area_section_stats AS
@@ -286,60 +293,82 @@ WITH basis AS (
             'pct_covered', b.pct_covered, 'pop_covered', b.pop_covered, 'pop_total', b.pop_total,
             'reach', b.reach, 'sfca_score_norm', b.sfca_score_norm, 'n_sfca_iris', b.n_sfca_iris,
             'unavailable', json_object(
-                'pct_covered', 'No positive population with observed proximity',
-                'pop_covered', 'No observed population and proximity',
-                'pop_total', 'No observed population and proximity',
-                'sfca_score_norm', 'No observed 2SFCA in this scope'))),
+                'pct_covered', area_why(b.pct_covered, 'No positive population with observed proximity'),
+                'pop_covered', area_why(b.pop_covered, 'No observed population and proximity'),
+                'pop_total', area_why(b.pop_total, 'No observed population and proximity'),
+                'sfca_score_norm', area_why(b.sfca_score_norm, 'No observed 2SFCA in this scope')))),
         ('a4_coverage_equity', json_object('gini', b.gini,
-            'unavailable', json_object('gini', 'Requires at least 30 observed IRIS and two F-EDI deciles'))),
+            'unavailable', json_object('gini', area_why(b.gini,
+                'Requires at least 30 observed IRIS and two F-EDI deciles')))),
         ('a5_service_deserts', json_object('pop_affected', b.pop_zero_access, 'n_desert_sas', b.n_deserts,
-            'unavailable', json_object('pop_affected', 'No observed population and proximity',
-                                       'n_desert_sas', 'No observed population and proximity'))),
+            'unavailable', json_object(
+                'pop_affected', area_why(b.pop_zero_access, 'No observed population and proximity'),
+                'n_desert_sas', area_why(b.n_deserts, 'No observed population and proximity')))),
         ('a6_urban_rural_gap', json_object(
             'urban_value', b.urban_value, 'rural_value', b.rural_value, 'gap_pp', b.gap_pp,
-            'unavailable', json_object('urban_value', 'No observed urban coverage',
-                'rural_value', 'No observed rural coverage', 'gap_pp', 'Both coverage rates are required'))),
+            'unavailable', json_object(
+                'urban_value', area_why(b.urban_value, 'No observed urban coverage'),
+                'rural_value', area_why(b.rural_value, 'No observed rural coverage'),
+                'gap_pp', area_why(b.gap_pp, 'Both coverage rates are required')))),
         ('a7_investment_gap', json_object(
             'target', b.target, 'gap_trips', b.gap_trips, 'mean_gap', b.mean_gap,
             'n_below', b.n_below, 'people_gap', b.people_gap,
-            'unavailable', json_object('target', 'Insufficient observed weekday service',
-                'gap_trips', 'Insufficient observed weekday service',
-                'mean_gap', 'No measured shortfall to the national median',
-                'n_below', 'Insufficient observed weekday service', 'people_gap', 'Missing coverage'))),
+            'unavailable', json_object(
+                'target', area_why(b.target, 'Insufficient observed weekday service'),
+                'gap_trips', area_why(b.gap_trips, 'Insufficient observed weekday service'),
+                'mean_gap', area_why(b.mean_gap, 'No measured shortfall to the national median'),
+                'n_below', area_why(b.n_below, 'Insufficient observed weekday service'),
+                'people_gap', area_why(b.people_gap, 'Missing coverage')))),
         ('b2_operating_hours', json_object(
             'pct_evening_isolated', 100.0 * n_evening_isolated / nullif(n_evening_observed, 0),
             'n_evening_isolated', n_evening_isolated, 'n_observed', coalesce(n_evening_observed, 0),
-            'unavailable', json_object('pct_evening_isolated', 'No observed weekday evening service',
-                                       'n_evening_isolated', 'No observed weekday evening service'))),
+            'unavailable', json_object(
+                'pct_evening_isolated', area_why(100.0 * n_evening_isolated / nullif(n_evening_observed, 0),
+                                                 'No observed weekday evening service'),
+                'n_evening_isolated', area_why(n_evening_isolated, 'No observed weekday evening service')))),
         ('b3_weekend_penalty', json_object(
             'pct_sunday_deserts', 100.0 * n_sunday_deserts / nullif(n_sunday_observed, 0),
             'n_sunday_deserts', n_sunday_deserts, 'n_observed', coalesce(n_sunday_observed, 0),
-            'unavailable', json_object('pct_sunday_deserts', 'No observed reference Sunday',
-                                       'n_sunday_deserts', 'No observed reference Sunday'))),
+            'unavailable', json_object(
+                'pct_sunday_deserts', area_why(100.0 * n_sunday_deserts / nullif(n_sunday_observed, 0),
+                                               'No observed reference Sunday'),
+                'n_sunday_deserts', area_why(n_sunday_deserts, 'No observed reference Sunday')))),
         ('d7_deprivation_urban_rural', json_object(
-            'n_with_fedi', coalesce(b.n_with_fedi, 0), 'values', b.matrix)),
+            'n_with_fedi', coalesce(b.n_with_fedi, 0), 'values', b.matrix,
+            'unavailable', json_object('values', area_why(b.matrix,
+                'A null cell has no observed IRIS for that decile and density class')))),
         ('f1_gini', json_object('gini', b.gini, 'palma', b.palma,
             'concentration_index', b.concentration_index, 'unavailable', json_object(
-                'gini', 'Requires at least 30 observed IRIS and two F-EDI deciles',
-                'palma', 'Requires two ranks and positive service in the most deprived 40%',
-                'concentration_index', 'Requires two ranks and positive weekday service'))),
+                'gini', area_why(b.gini, 'Requires at least 30 observed IRIS and two F-EDI deciles'),
+                'palma', area_why(b.palma,
+                    'Requires two ranks and positive service in the most deprived 40%'),
+                'concentration_index', area_why(b.concentration_index,
+                    'Requires two ranks and positive weekday service')))),
         ('f2_disparity_ratio', json_object('ratio', b.ratio, 'by_decile', b.by_decile,
-            'unavailable', json_object('ratio', 'Requires two ranks and positive service in the lowest decile',
-                                       'by_decile', 'Requires at least two observed deciles'))),
+            'unavailable', json_object(
+                'ratio', area_why(b.ratio,
+                    'Requires two ranks and positive service in the lowest decile'),
+                'by_decile', area_why(b.by_decile, 'Requires at least two observed deciles')))),
         ('f5_rural_penalty', json_object('penalty_pp', b.gap_pp,
-            'unavailable', json_object('penalty_pp', 'Both coverage rates are required')))
+            'unavailable', json_object('penalty_pp', area_why(b.gap_pp, 'Both coverage rates are required'))))
     ) j(section_id, stats)
+), rankings AS (
+    SELECT s.mode, s.region, s.urban_rural, k.field, k.local,
+           CASE WHEN s.n_iris > 0 AND (s.region = 'all' OR k.local IS NOT NULL)
+                THEN r.ranking END AS ranking,
+           CASE WHEN s.n_iris > 0 THEN r.labelled END AS labelled
+    FROM area_summary s CROSS JOIN LATERAL (VALUES
+        ('a2_stop_density', s.stop_density), ('b1_frequency', s.sqi),
+        ('f6_equitable_regions', s.pct_covered), ('j4_investment_priority', s.pop_zero_access)
+    ) k(field, local)
+    LEFT JOIN area_rankings r ON r.mode = s.mode AND r.urban_rural = s.urban_rural AND r.field = k.field
 )
 SELECT * FROM sections
 UNION ALL
-SELECT s.mode, s.region, s.urban_rural, k.field,
-       json_object('ranking', CASE WHEN s.n_iris > 0 AND (s.region = 'all' OR k.local IS NOT NULL)
-                                    THEN r.ranking END,
-                   'by_région', CASE WHEN s.n_iris > 0 THEN r.labelled END, 'value', k.local,
-                   'unavailable', json_object('ranking', 'No observed regional values',
-                       'by_région', 'No observed regional values', 'value', 'No observed weekday SQI'))
-FROM area_summary s CROSS JOIN LATERAL (VALUES
-    ('a2_stop_density', s.stop_density), ('b1_frequency', s.sqi),
-    ('f6_equitable_regions', s.pct_covered), ('j4_investment_priority', s.pop_zero_access)
-) k(field, local)
-LEFT JOIN area_rankings r ON r.mode = s.mode AND r.urban_rural = s.urban_rural AND r.field = k.field;
+SELECT mode, region, urban_rural, field,
+       json_object('ranking', ranking, 'by_région', labelled, 'value', local,
+                   'unavailable', json_object(
+                       'ranking', area_why(ranking, 'No observed regional values'),
+                       'by_région', area_why(labelled, 'A région has no observed value'),
+                       'value', area_why(local, 'No observed value in this scope')))
+FROM rankings;

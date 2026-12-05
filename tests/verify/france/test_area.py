@@ -12,7 +12,7 @@ import pytest
 from pyproj import Transformer
 from shapely.geometry import box
 
-from aequitas.verify.compare import SectionObservation, query_section
+from aequitas.verify.compare import SectionObservation, compare_section, query_section
 from aequitas.verify.registry import section_metrics
 from aequitas.verify.second import SecondEvidence
 from aequitas.verify.second import prepare as prepare_reference
@@ -248,6 +248,99 @@ def test_reach_means_and_stop_catchment_sfca(
     assert _metric(db, a3, "reach.gp.t_30.mean", "all", "corse").value == 3
     assert _metric(db, a3, "sfca_score_norm", "all").value == pytest.approx(0.375)
     assert _metric(db, a3, "sfca_score_norm").value == pytest.approx(0.375)
+
+
+def _registered(key: str):
+    return next(m for m in section_metrics("france") if m.key == key)
+
+
+@pytest.mark.parametrize(
+    "key",
+    [
+        "a3_walking_distance:$.pop_covered",
+        "a3_walking_distance:$.pop_total",
+        "a5_service_deserts:$.pop_affected",
+        "a7_investment_gap:$.gap_trips",
+        "a7_investment_gap:$.people_gap",
+        "j4_investment_priority:$.ranking",
+    ],
+)
+def test_population_sums_tolerate_summation_order_but_not_fractional_errors(key: str) -> None:
+    metric = _registered(key)
+    national = 65_432_109.123456
+    # Re-ordering ~50,000 fractional RP 2023 weights moves the sum by far more than 1e-7.
+    reordered = national + 3e-6
+    def observe(value: float) -> SectionObservation:
+        if metric.compare == "list":
+            return SectionObservation([{"code": "corse", "value": value}])
+        return SectionObservation(value)
+
+    same = compare_section("a", metric, observe(national), observe(reordered))
+    fractional = compare_section("a", metric, observe(national), observe(national + 0.4))
+    assert same.status == "PASS"
+    assert fractional.status == "FAIL"
+
+
+@pytest.mark.parametrize(
+    ("key", "rounded", "unrounded"),
+    [
+        ("f1_gini:$.gini", 0.1235, 0.12345),
+        ("a4_coverage_equity:$.gini", 0.1235, 0.12345),
+        ("f1_gini:$.palma", 1.235, 1.2345),
+        ("f1_gini:$.concentration_index", -0.1235, -0.12345),
+        ("f2_disparity_ratio:$.ratio", 2.35, 2.345),
+    ],
+)
+def test_rounded_equity_values_pass_exactly_at_the_rounding_boundary(
+    key: str, rounded: float, unrounded: float
+) -> None:
+    metric = _registered(key)
+    boundary = compare_section("a", metric, SectionObservation(rounded), SectionObservation(unrounded))
+    beyond = unrounded - 2 * (rounded - unrounded)
+    outside = compare_section("a", metric, SectionObservation(rounded), SectionObservation(beyond))
+    assert boundary.status == "PASS"
+    assert outside.status == "FAIL"
+
+
+def test_reasons_are_written_only_for_null_values(
+    prepared: tuple[duckdb.DuckDBPyConnection, SecondEvidence],
+) -> None:
+    db, _ = prepared
+    for section, field in (
+        ("a3_walking_distance", "pct_covered"),
+        ("a3_walking_distance", "pop_total"),
+        ("a5_service_deserts", "pop_affected"),
+        ("f1_gini", "gini"),
+        ("b3_weekend_penalty", "pct_sunday_deserts"),
+        ("a2_stop_density", "ranking"),
+    ):
+        observation = _metric(db, section, field)
+        assert observation.value is not None and observation.reason is None, (section, field)
+    # Empty urban or rural cells are explained once for the whole matrix.
+    matrix = _metric(db, "d7_deprivation_urban_rural", "values")
+    assert None in matrix.value[0] and matrix.reason
+
+
+def test_commune_geography_maps_delegated_and_associated_communes_to_parent(
+    tmp_path: Path,
+) -> None:
+    from aequitas.verify.france.area import COMMUNES
+
+    path = tmp_path / "cog.csv"
+    path.write_text(
+        "TYPECOM,COM,COMPARENT,REG\nCOM,01001,,84\nCOMD,01001,01001,\n"
+        "COMD,01002,01001,\nCOMA,01003,01001,84\nARM,75101,75056,\nCOM,75056,,11\n",
+        encoding="utf-8",
+    )
+    with closing(duckdb.connect()) as db:
+        rows = db.execute(f"{COMMUNES} ORDER BY COM", [str(path)]).fetchall()
+    assert rows == [
+        ("01001", "01001", "84"),
+        ("01002", "01001", "84"),
+        ("01003", "01001", "84"),
+        ("75056", "75056", "11"),
+        ("75101", "75056", "11"),
+    ]
 
 
 def test_missing_days_are_null_and_plugin_runs_without_legacy_inputs(tmp_path: Path) -> None:

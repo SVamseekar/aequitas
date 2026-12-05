@@ -53,6 +53,30 @@ ALL_TYPES = """
     OR route_type BETWEEN 700 AND 799 OR route_type BETWEEN 900 AND 999
 """
 PROJECT = Transformer.from_crs(4326, 2154, always_xy=True)
+# One COG row per code. Delegated (COMD) and associated (COMA) communes map to
+# their parent commune and its region, so an IRIS polygon keyed by such a code
+# is kept. A COMD sharing its parent's code is resolved to the COM row.
+COMMUNES = """
+    WITH cog AS (SELECT * FROM read_csv(?, all_varchar=true))
+    SELECT c.COM, coalesce(nullif(c.COMPARENT, ''), c.COM) AS parent,
+           coalesce(nullif(c.REG, ''), p.REG) AS region_code
+    FROM cog c LEFT JOIN cog p ON p.COM = nullif(c.COMPARENT, '') AND p.TYPECOM = 'COM'
+    WHERE c.TYPECOM IN ('COM', 'ARM', 'COMD', 'COMA')
+    QUALIFY row_number() OVER (PARTITION BY c.COM ORDER BY c.TYPECOM != 'COM') = 1
+"""
+# Pandas and DuckDB sum fractional RP 2023 weights in different orders. The
+# national-scale regression exercises 3e-6 of drift at 6.5e7 people. Allow that
+# drift with headroom while keeping these unrounded sums accurate to 1e-5.
+SUMMATION_DRIFT = 1e-5
+
+
+def _half(places: int) -> float:
+    """Half a unit in the last published decimal place, plus float headroom.
+
+    Production rounds these values. The reference is unrounded, so a value
+    exactly at a rounding boundary differs by half a unit plus binary error.
+    """
+    return 0.5 * 10**-places + 1e-9
 
 
 def _metric(
@@ -79,7 +103,11 @@ SECTION_METRICS = (
     _metric("a2_stop_density", "ranking", 1e-8, "list"),
     *(
         _metric("a3_walking_distance", field, 1e-7)
-        for field in ("pct_covered", "pop_covered", "pop_total", "sfca_score_norm")
+        for field in ("pct_covered", "sfca_score_norm")
+    ),
+    *(
+        _metric("a3_walking_distance", field, SUMMATION_DRIFT)
+        for field in ("pop_covered", "pop_total")
     ),
     _metric("a3_walking_distance", "n_sfca_iris"),
     *(
@@ -90,16 +118,17 @@ SECTION_METRICS = (
         for minutes in (15, 30, 45)
         for stat in ("mean", "n_observed")
     ),
-    _metric("a4_coverage_equity", "gini", 0.00005),
-    _metric("a5_service_deserts", "pop_affected", 1e-7),
+    _metric("a4_coverage_equity", "gini", _half(4)),
+    _metric("a5_service_deserts", "pop_affected", SUMMATION_DRIFT),
     _metric("a5_service_deserts", "n_desert_sas"),
     *(
         _metric("a6_urban_rural_gap", field, 1e-8)
         for field in ("urban_value", "rural_value", "gap_pp")
     ),
+    *(_metric("a7_investment_gap", field, 1e-7) for field in ("target", "mean_gap")),
     *(
-        _metric("a7_investment_gap", field, 1e-7)
-        for field in ("target", "gap_trips", "mean_gap", "people_gap")
+        _metric("a7_investment_gap", field, SUMMATION_DRIFT)
+        for field in ("gap_trips", "people_gap")
     ),
     _metric("a7_investment_gap", "n_below"),
     _metric("b1_frequency", "value", 1e-8),
@@ -114,14 +143,14 @@ SECTION_METRICS = (
     ),
     _metric("d7_deprivation_urban_rural", "n_with_fedi"),
     _metric("d7_deprivation_urban_rural", "values", 1e-8, "matrix", chart_data=True),
-    _metric("f1_gini", "gini", 0.00005),
-    _metric("f1_gini", "palma", 0.0005),
-    _metric("f1_gini", "concentration_index", 0.00005),
-    _metric("f2_disparity_ratio", "ratio", 0.005),
+    _metric("f1_gini", "gini", _half(4)),
+    _metric("f1_gini", "palma", _half(3)),
+    _metric("f1_gini", "concentration_index", _half(4)),
+    _metric("f2_disparity_ratio", "ratio", _half(2)),
     _metric("f2_disparity_ratio", "by_decile", 1e-8, "list"),
     _metric("f5_rural_penalty", "penalty_pp", 1e-8),
     _metric("f6_equitable_regions", "ranking", 1e-8, "list"),
-    _metric("j4_investment_priority", "ranking", 1e-7, "list"),
+    _metric("j4_investment_priority", "ranking", SUMMATION_DRIFT, "list"),
 )
 
 
@@ -275,12 +304,9 @@ def _geography(
     _project(points)
     db.register("area_origin_source", points)
     db.execute(
-        """
+        f"""
         CREATE TEMP TABLE area_geography AS
-        WITH cog AS (
-            SELECT COM, coalesce(nullif(COMPARENT, ''), COM) AS parent, REG AS region_code
-            FROM read_csv(?, all_varchar=true) WHERE TYPECOM IN ('COM', 'ARM')
-        ), density AS (
+        WITH cog AS ({COMMUNES}), density AS (
             SELECT lpad(upper(trim(CODGEO::VARCHAR)), 5, '0') AS commune,
                    try_cast(DENS7 AS DOUBLE) AS level
             FROM area_density_source WHERE CODGEO IS NOT NULL
