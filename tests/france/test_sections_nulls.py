@@ -175,3 +175,52 @@ def test_unavailable_route_sections_publish_reference_fields_with_reasons(region
         payload = rows[metric.section_id][key]
         assert payload[field] is None
         assert payload["unavailable"][field]
+
+
+@pytest.fixture(scope="module")
+def correlation_and_policy_scopes() -> dict[tuple[str, str], dict]:
+    areas = _base().assign(
+        com=["01001", "01002", "01003", "01004", "01005", "01006"],
+        hlm_share=[0.1, 0.2, None, None, None, None],
+        pm25_ug_m3=[5, 6, None, None, None, None],
+        pm25_commune_code=["01001", "01002", "01003", "01004", "01005", "01006"],
+    )
+    source = {"name": "INERIS", "year": 2024, "resolution": "commune"}
+    rows = precompute_france(areas, {**EXTRAS, "pm25_source": source})
+    return {
+        (row["region"], row["section_id"]): row["stats"]
+        for row in rows if row["urban_rural"] == "all"
+    }
+
+
+@pytest.mark.parametrize("region", ["all", "corse"])
+@pytest.mark.parametrize(("section", "nested", "field"), [
+    ("d9d_environment_access", None, "r"),
+    ("d9e_barriers_access", "social_housing", "r"),
+    ("ps1_freq_restoration", "scenario", "annual_additional_trips"),
+    ("ps1_freq_restoration", "scenario", "co2_saving_t_yr"),
+    ("bsa3_tier_distribution", None, "top_score"),
+])
+def test_france_correlation_and_policy_nulls_have_field_reasons(
+    correlation_and_policy_scopes: dict[tuple[str, str], dict],
+    region: str,
+    section: str,
+    nested: str | None,
+    field: str,
+) -> None:
+    stats = correlation_and_policy_scopes[region, section]
+    if nested:
+        stats = stats[nested]
+    assert stats[field] is None
+    assert stats["unavailable"][field]
+
+
+def test_empty_france_scope_keeps_all_correlation_fields(
+    correlation_and_policy_scopes: dict[tuple[str, str], dict],
+) -> None:
+    from aequitas.france.demographics import CORRELATIONS
+
+    for section in (*CORRELATIONS, "b5_frequency_deprivation", "c5_length_vs_frequency"):
+        stats = correlation_and_policy_scopes["corse", section]
+        assert stats["r"] is None, section
+        assert stats["unavailable"]["r"], section

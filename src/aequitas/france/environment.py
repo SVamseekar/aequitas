@@ -12,17 +12,19 @@ from affine import Affine
 from rasterio.crs import CRS
 from rasterio.io import DatasetReader
 
+from aequitas.france.constants import COG_GEOGRAPHY_YEAR
 from aequitas.france.demographics import CORRELATIONS, _correlation, zonal_pm25
 from aequitas.france.process import ARRONDISSEMENT_PARENT
 
 INERIS_YEAR = 2024
-IRIS_VINTAGE = "2023-01-01"
 PM25_SECTION = "d9d_environment_access"
 _COMMUNE_CODE = r"(?:[0-9]{5}|2[AB][0-9]{3})"
 _COG_COLUMNS = ["MOD", "DATE_EFF", "TYPECOM_AV", "COM_AV", "TYPECOM_AP", "COM_AP"]
 
 
-def read_cog_movements(path: Path) -> pd.DataFrame:
+def read_cog_movements(
+    path: Path, source_year: int = INERIS_YEAR, target_year: int = COG_GEOGRAPHY_YEAR,
+) -> pd.DataFrame:
     """Validate the INSEE movement schema and return events between the two vintages."""
     events = pd.read_csv(path, usecols=_COG_COLUMNS, dtype="string")
     dates = pd.to_datetime(events["DATE_EFF"], format="%Y-%m-%d", errors="raise")
@@ -36,7 +38,8 @@ def read_cog_movements(path: Path) -> pd.DataFrame:
         )
     if events.empty or not valid.all():
         raise ValueError("Invalid INSEE COG commune movement rows")
-    in_window = dates.gt(IRIS_VINTAGE) & dates.le(f"{INERIS_YEAR}-01-01")
+    start, end = pd.Timestamp(source_year, 1, 1), pd.Timestamp(target_year, 1, 1)
+    in_window = dates.gt(start) & dates.le(end)
     return events.assign(DATE_EFF=dates).loc[in_window]
 
 
@@ -152,11 +155,13 @@ def load_pm25_by_iris(
         from aequitas.france.environment_download import COG_DATASET, load_snapshot
 
         cog = load_snapshot(path.parents[2], COG_DATASET)
-        if cog is None:
+        if cog is None or cog[1]["year"] < COG_GEOGRAPHY_YEAR:
             source["cog_unavailable"] = True
             return pd.DataFrame({"iris_code": iris_codes, "pm25_ug_m3": np.nan})
         cog_path, source["commune_crosswalk"] = cog
-        crosswalk = _commune_successors(read_cog_movements(cog_path))
+        crosswalk = _commune_successors(
+            read_cog_movements(cog_path, source["year"], COG_GEOGRAPHY_YEAR)
+        )
         values = read_ineris_pm25(path)
         parents = iris_codes.astype("string").str.strip().str.upper().str[:5].replace(
             ARRONDISSEMENT_PARENT
@@ -253,7 +258,7 @@ def environment_result(
     stats["reason"] = (
         "No validated annual PM₂.₅ source snapshot."
         if source is None
-        else "No validated INSEE commune movements snapshot for the 2024 join."
+        else f"No validated INSEE commune movements snapshot through COG {COG_GEOGRAPHY_YEAR}."
         if source.get("cog_unavailable")
         else "Pearson r requires at least three matched communes and variation in both measures."
         if stats["r"] is None

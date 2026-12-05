@@ -152,18 +152,33 @@ def _archive_test_cog(raw: Path) -> None:
 
 
 def test_ineris_cog_maps_whole_mergers_and_masks_changed_boundaries(tmp_path: Path) -> None:
-    _archive_test_cog(tmp_path)
+    cog = tmp_path / "cog.csv"
+    cog.write_text(
+        COG_CSV.replace("COM,01008,COM,01002", "COM,01008,COM,01010")
+        + "21,2024-01-01,COM,60054,COM,60054\n"
+        + "21,2024-01-01,COM,60054,COM,60694\n"
+        + "32,2025-01-01,COM,01002,COM,01010\n"
+        + "21,2025-01-01,COM,01003,COM,01003\n"
+        + "21,2025-01-01,COM,01003,COM,01004\n"
+        + "32,2026-01-01,COM,01010,COM,01011\n"
+    )
+    D.archive_cog(tmp_path, cog, D.COG_DOWNLOAD)
     csv = tmp_path / "pm25.csv"
+    values = {"01002": 2, "01003": 3, "01004": 4, "01005": 5, "01009": 9,
+              "01010": 10, "01011": 11, "60054": 7.5}
     csv.write_text("date_mesure,geocode_commune,polluant,valeur\n" + "".join(
-        f"2024-01-01,010{i:02},PM2.5,{i}\n" for i in range(1, 10)
+        f"2024-01-01,{code},PM2.5,{value}\n" for code, value in values.items()
     ))
     D.archive_pm25(tmp_path, csv, "https://example.test", fallback_reason="EEA unavailable")
     path, source = D.load_snapshot(tmp_path, "pm25")
-    iris = pd.Series([f"010{i:02}0000" for i in range(1, 10)])
+    iris = pd.Series(["600540000", "010050000", "010020000", "010080000",
+                      "010100000", "010030000", "010040000", "010090000"])
     mapped = load_pm25_by_iris(path, source, iris, tmp_path / "unused")
-    assert mapped["pm25_ug_m3"].dropna().to_dict() == {0: 2, 1: 2, 6: 7, 7: 8}
-    assert mapped["pm25_commune_code"].iloc[:2].tolist() == ["01002", "01002"]
-    assert mapped["pm25_cog_unmatched"].sum() == 5
+    assert mapped["pm25_ug_m3"].dropna().to_dict() == {
+        0: 7.5, 1: 5, 2: 10, 3: 10, 4: 10, 7: 9,
+    }
+    assert mapped["pm25_commune_code"].iloc[2:5].tolist() == ["01010"] * 3
+    assert mapped["pm25_cog_unmatched"].sum() == 2
 
 
 def test_cog_refresh_validates_schema_and_sha256(
@@ -276,3 +291,25 @@ def test_ineris_rejects_invalid_concentration_or_duplicate(tmp_path: Path, rows:
     )
     with pytest.raises(ValueError):
         read_ineris_pm25(path)
+
+
+def test_pm25_pipeline_prefers_cog_matching_loaded_geography(tmp_path: Path) -> None:
+    from aequitas.france.pipeline import _load_pm25_concentrations
+
+    france = tmp_path / "france"
+    france.mkdir()
+    (france / "fr1_cog_movements_2025.csv").write_text(COG_CSV)
+    (france / "fr1_cog_movements_2026.csv").write_text(
+        COG_CSV.replace("COM,01008,COM,01002", "COM,01008,COM,01010")
+    )
+    _archive_test_cog(tmp_path)
+    pointer = france / D.COG_DATASET / "latest.json"
+    old = json.loads(pointer.read_text())
+    pointer.write_text(json.dumps({**old, "year": 2024}))
+    csv = tmp_path / "pm25.csv"
+    csv.write_text("date_mesure,geocode_commune,polluant,valeur\n2024-01-01,01002,PM2.5,7\n")
+    D.archive_pm25(tmp_path, csv, "https://example.test", fallback_reason="EEA unavailable")
+    path, source = D.load_snapshot(tmp_path, "pm25")
+    mapped = _load_pm25_concentrations(tmp_path, path, source, pd.Series(["010080000"]))
+    assert mapped["pm25_ug_m3"].tolist() == [7]
+    assert source["commune_crosswalk"]["year"] == 2025

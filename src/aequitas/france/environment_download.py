@@ -18,6 +18,7 @@ import requests
 from loguru import logger
 from rasterio.errors import RasterioIOError
 
+from aequitas.france.constants import COG_GEOGRAPHY_YEAR
 from aequitas.france.environment import (
     INERIS_YEAR,
     read_cog_movements,
@@ -52,8 +53,10 @@ INERIS_PAGE = f"https://www.data.gouv.fr/datasets/{INERIS_SLUG}"
 INERIS_API = f"https://www.data.gouv.fr/api/1/datasets/{INERIS_SLUG}/"
 INERIS_FILENAME = "concentration-de-polluants-dans-l-air-commune.csv"
 COG_DATASET = "cog_movements"
-COG_PAGE = "https://www.insee.fr/fr/information/7766585"
-COG_DOWNLOAD = "https://www.insee.fr/fr/statistiques/fichier/7766585/v_mvt_commune_2024.csv"
+COG_PAGE = "https://www.insee.fr/fr/information/8377162"
+COG_DOWNLOAD = (
+    f"https://www.insee.fr/fr/statistiques/fichier/8377162/v_mvt_commune_{COG_GEOGRAPHY_YEAR}.csv"
+)
 
 
 def parse_ademe(raw: bytes) -> dict[str, dict[str, Any]]:
@@ -187,7 +190,7 @@ def archive_cog(raw_dir: Path, path: Path, url: str) -> dict[str, Any]:
         {
             "name": "INSEE — Mouvements des communes",
             "url": COG_PAGE,
-            "year": INERIS_YEAR,
+            "year": COG_GEOGRAPHY_YEAR,
             "download_url": url,
             "licence": "Licence Ouverte",
         },

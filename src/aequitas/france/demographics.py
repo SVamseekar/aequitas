@@ -15,7 +15,8 @@ from affine import Affine
 from loguru import logger
 from scipy.spatial.distance import cdist
 
-from aequitas.france.constants import FR_REGIONS
+from aequitas.france.constants import COG_GEOGRAPHY_YEAR, FR_REGIONS
+from aequitas.france.process import ARRONDISSEMENT_PARENT
 from aequitas.intelligence.calculators import calculate_correlation
 from aequitas.intelligence.chart_data_builder import (
     build_horizontal_bar,
@@ -639,9 +640,8 @@ def read_bpe_counts(
 ) -> pd.DataFrame:
     """Sum published BPE facility counts per IRIS of ``universe`` (columns iris_code, com).
 
-    An IRIS with nothing listed has zero facilities. Equipment whose IRIS is undetermined
-    (published as ``<commune>_IND``) is added to a single-IRIS commune and otherwise leaves every
-    IRIS of that commune unknown (null), because the share belonging to each is not published.
+    Commune totals include equipment with an unknown IRIS, including equipment recorded
+    against a municipal arrondissement. IRIS counts require a known allocation.
     """
     with ZipFile(path) as archive, archive.open(_zip_csv(archive, ".csv")) as csv:
         source = pd.read_csv(
@@ -656,18 +656,37 @@ def read_bpe_counts(
         .groupby("iris_code")["value"]
         .sum()
     )
-    ind = (
+    unlocated_counts = (
         chosen.loc[unlocated]
-        .assign(com=lambda f: _codes(f["GEO"].str[:5], 5))
-        .groupby("com")["value"]
+        .assign(local_code=lambda f: _codes(f["GEO"].str.removesuffix("_IND"), 5))
+        .groupby("local_code")["value"]
         .sum()
     )
+    return _bpe_area_counts(universe, by_iris, unlocated_counts)
+
+
+def _bpe_area_counts(
+    universe: pd.DataFrame, located: pd.Series, unlocated: pd.Series,
+) -> pd.DataFrame:
     out = universe[["iris_code", "com"]].copy()
-    out["bpe_service_count"] = out["iris_code"].map(by_iris).fillna(0.0)
-    sizes = out.groupby("com")["iris_code"].transform("size")
-    extra = out["com"].map(ind).fillna(0.0)
-    out["bpe_service_count"] = (out["bpe_service_count"] + extra).where(extra.eq(0) | sizes.eq(1))
-    return out[["iris_code", "bpe_service_count"]]
+    local_codes = out["iris_code"].str[:5]
+    known = out["iris_code"].map(located).fillna(0)
+    # A commune-coded unknown location can belong to any of its arrondissements.
+    local_extra = local_codes.map(unlocated).fillna(0)
+    commune_only = out["com"].ne(local_codes)
+    parent_extra = out["com"].map(unlocated).fillna(0).where(commune_only, 0)
+    local_sizes = local_codes.map(local_codes.value_counts())
+    commune_sizes = out["com"].map(out["com"].value_counts())
+    allocated = (local_extra.eq(0) | local_sizes.eq(1)) & (
+        parent_extra.eq(0) | commune_sizes.eq(1)
+    )
+    out["bpe_service_count"] = (known + local_extra + parent_extra).where(allocated)
+
+    parent_codes = unlocated.index.to_series().replace(ARRONDISSEMENT_PARENT)
+    unknown_by_commune = unlocated.groupby(parent_codes).sum()
+    totals = known.groupby(out["com"]).sum().add(unknown_by_commune, fill_value=0)
+    out["bpe_commune_service_count"] = out["com"].map(totals)
+    return out.drop(columns="com")
 
 
 def read_apl(path: Path, sheet: str = "APL 2024") -> pd.DataFrame:
@@ -706,29 +725,18 @@ def count_bpe_services(
     service_types: Iterable[str] = BPE_ESSENTIAL_SERVICES,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Count listed equipment at each supported grain and flag uncertain IRIS allocation."""
-    units = geography[["iris_code", "com"]]
-    communes = units["com"].drop_duplicates()
-    service = records.loc[records["TYPEQU"].isin(service_types), ["iris_code", "com"]].copy()
-    service["iris_code"] = _codes(service["iris_code"], 9)
-    service["com"] = _codes(service["com"], 5)
-    iris_to_com = units.set_index("iris_code")["com"]
-    official_com = service["iris_code"].map(iris_to_com)
-    service["com"] = official_com.fillna(service["com"])
-    service = service.loc[service["com"].isin(communes)].copy()
-    service.loc[~service["iris_code"].isin(units["iris_code"]), "iris_code"] = pd.NA
-
-    sizes = units.groupby("com")["iris_code"].size()
-    sole = units.loc[units["com"].map(sizes).eq(1)].set_index("com")["iris_code"]
-    service["iris_code"] = service["iris_code"].fillna(service["com"].map(sole))
-    missing_location = service.loc[service["iris_code"].isna(), "com"].unique()
-    by_iris = units.copy()
-    by_iris["bpe_service_count"] = (
-        by_iris["iris_code"].map(service["iris_code"].value_counts()).fillna(0)
+    service = records.loc[records["TYPEQU"].isin(service_types)]
+    raw_iris = service["iris_code"].astype("string")
+    iris_codes = _codes(raw_iris, 9)
+    local_codes = _codes(service["com"], 5)
+    ind = raw_iris.str.endswith("_IND", na=False)
+    local_codes = local_codes.where(~ind, _codes(raw_iris.str.removesuffix("_IND"), 5))
+    located = iris_codes.isin(geography["iris_code"])
+    counts = _bpe_area_counts(
+        geography, iris_codes[located].value_counts(), local_codes[~located].value_counts()
     )
-    by_iris.loc[by_iris["com"].isin(missing_location), "bpe_service_count"] = np.nan
-    by_com = communes.to_frame()
-    by_com["bpe_service_count"] = by_com["com"].map(service["com"].value_counts()).fillna(0)
-    return by_iris.drop(columns="com"), by_com
+    communes = geography[["com"]].assign(bpe_service_count=counts["bpe_commune_service_count"])
+    return counts[["iris_code", "bpe_service_count"]], communes.drop_duplicates("com")
 
 
 def build_crime_rates(source: pd.DataFrame) -> pd.DataFrame:
@@ -943,6 +951,9 @@ def build_section_results(
     results = {ranking_id: {"stats": ranking, "chart_data": chart}}
 
     commune = _commune_service(iris)
+    if "bpe_commune_service_count" in iris:
+        bpe_counts = iris.groupby("com")["bpe_commune_service_count"].first()
+        commune["bpe_service_count"] = commune["com"].map(bpe_counts)
     if region != "all":
         commune = commune.loc[commune["com"].isin(scoped["com"])]
     if urban_rural != "all":
@@ -950,9 +961,9 @@ def build_section_results(
     for section, (x, y, x_label, title_y) in CORRELATIONS.items():
         y_label = STOP_LABEL if y == "stops_per_1k" else title_y
         key, frame, fallback = "iris_code", scoped, None
-        if section == "d9a_health_access" or section == "d9c_crime_access":
+        if section in ("d9a_health_access", "d9c_crime_access", "d9e_barriers_access"):
             key, frame = "com", commune
-            fallback = health if section == "d9a_health_access" else crime
+            fallback = {"d9a_health_access": health, "d9c_crime_access": crime}.get(section)
             if fallback is not None:
                 frame = frame.merge(fallback[[key, x]], on=key, how="left", validate="one_to_one")
         payload = _correlation(frame, key, x, y, x_label, y_label, f"{y_label} vs {x_label}")
@@ -997,7 +1008,7 @@ def run_france_demographics(
     chart_data), ``joins`` (per-source match counts) and ``totals`` (national sums).
     """
     folder = raw_dir / "france"
-    cog = pd.read_csv(folder / "fr1_cog_2025.csv", dtype=str)
+    cog = pd.read_csv(folder / f"fr1_cog_{COG_GEOGRAPHY_YEAR}.csv", dtype=str)
     shapes = gpd.read_parquet(folder / "fr1_iris_polygons_2154.parquet")
     geography = build_iris_geography(shapes, cog)
     sources = {
@@ -1054,7 +1065,7 @@ def evidence_report(root: Path) -> dict[str, Any]:
     wanted = {"TIME_PERIOD": "2023", "SEX": "_T", "AGE": "_T", "RP_MEASURE": "POP", "GEO_OBJECT": "COM"}
     for column, value in wanted.items():
         census = census.loc[census[column].eq(value)]
-    cog = pd.read_csv(raw / "france/fr1_cog_2025.csv", dtype=str)
+    cog = pd.read_csv(raw / "france" / f"fr1_cog_{COG_GEOGRAPHY_YEAR}.csv", dtype=str)
     metro = set(cog.loc[cog["TYPECOM"].eq("COM") & cog["REG"].isin(REGIONS), "COM"])
     communes = census.loc[census["GEO"].isin(metro)]
     out["totals"].update(

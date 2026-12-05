@@ -57,6 +57,9 @@ EEA_PM25_PAGE = (
 )
 GEOFABRIK_FRANCE_PBF = "https://download.geofabrik.de/europe/france-latest.osm.pbf"
 
+# COG release used by build_iris_geography in the production pack.
+COG_GEOGRAPHY_YEAR = 2025
+
 # 13 metropolitan régions. Slugs match france-geojson `nom` folded.
 FR_REGIONS: list[tuple[str, str, str]] = [
     ("auvergne-rhone-alpes", "Auvergne-Rhône-Alpes", "84"),

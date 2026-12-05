@@ -315,6 +315,8 @@ def _environment_exhibit(
     place: str,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     stats, chart = environment_result(areas, source, place)
+    if stats["r"] is None:
+        _add_null_reasons(stats, stats["reason"])
     source_note = (
         f"Source: {source['name']} {source['year']} annual mean PM₂.₅ "
         f"({source['resolution']}{', interim' if source.get('interim') else ''}). "
@@ -672,7 +674,13 @@ def _correlation_sections(areas: pd.DataFrame, region: str, ur: str, extras: dic
     for sid, item in results.items():
         stats, display = item["stats"], item["chart_data"]
         if "housing" in item:
-            stats["social_housing"] = item["housing"]["stats"]
+            housing = item["housing"]["stats"]
+            if housing["r"] is None:
+                _add_null_reasons(
+                    housing, "HLM household share and trips per capita need at least three "
+                    "matched, varying observations.",
+                )
+            stats["social_housing"] = housing
             if display:
                 display["social_housing"] = item["housing"]["chart_data"]
         if stats.get("r") is None:
@@ -1083,6 +1091,11 @@ def _missing_scope_sections(areas: pd.DataFrame, reason: str) -> dict:
     stats = policy.build_policy_section_stats(areas, areas, None, PolicyParameters())
     area_sections = _area_sections(areas, areas, areas, "all")
     stats.update({sid: item["stats"] for sid, item in area_sections.items()})
+    correlations = (*demographics.CORRELATIONS, "b5_frequency_deprivation")
+    stats.update({sid: {"r": None} for sid in correlations})
+    stats["d9e_barriers_access"]["social_housing"] = {
+        "r": None, "unavailable": {"r": reason},
+    }
     stats.update({sid: {"rf_r2_test": None, "r2": None} for sid in _COVERAGE_SECTIONS})
     stats.update(a4_coverage_equity={"gini": None},
                  f1_gini=dict.fromkeys(("gini", "palma", "concentration_index")))

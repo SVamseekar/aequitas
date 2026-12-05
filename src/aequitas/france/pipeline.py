@@ -26,6 +26,7 @@ from aequitas.core.gtfs_calendar import NATIONAL_REFERENCE_DATES, reference_date
 from aequitas.core.timing import StageTimer, run_timings
 from aequitas.france import demographics as demo
 from aequitas.france.constants import (
+    COG_GEOGRAPHY_YEAR,
     FR_MODES,
     REGION_NAME_BY_SLUG,
     REGION_SLUG_BY_CODE,
@@ -38,12 +39,13 @@ from aequitas.france.download import (
     download_iris_wfs,
     download_region_geojson,
 )
-from aequitas.france.environment import load_pm25_by_iris, read_cog_movements
+from aequitas.france.environment import load_pm25_by_iris
 from aequitas.france.environment_download import (
     ADEME_BUS_ID,
     ADEME_CAR_ID,
     COG_DATASET,
-    _publish_snapshot,
+    COG_DOWNLOAD,
+    archive_cog,
     load_snapshot,
     parse_ademe,
     refresh_environment_sources,
@@ -104,7 +106,7 @@ def _score_terms(df: pd.DataFrame) -> dict:
 
 def _load_demographics(raw: Path, processed: Path) -> tuple[pd.DataFrame, dict]:
     polygons = gpd.read_parquet(raw / "fr1_iris_polygons_2154.parquet")
-    cog = pd.read_csv(raw / "fr1_cog_2025.csv", dtype=str)
+    cog = pd.read_csv(raw / f"fr1_cog_{COG_GEOGRAPHY_YEAR}.csv", dtype=str)
     geography = demo.build_iris_geography(polygons, cog)
     sources = {
         theme: demo.read_census(raw / f"fr1_{theme}_2023_melodi.zip", theme)
@@ -242,41 +244,20 @@ def _load_pm25_concentrations(
 ) -> pd.DataFrame:
     france = raw / "france"
     polygons = france / "fr1_iris_polygons_2154.parquet"
-    if source["resolution"] != "commune" or (france / COG_DATASET / "latest.json").exists():
+    if source["resolution"] != "commune":
         return load_pm25_by_iris(path, source, codes, polygons)
-    older, newer = (france / f"fr1_cog_movements_{year}.csv" for year in (2025, 2026))
-    if not older.is_file() or not newer.is_file():
+    snapshot = load_snapshot(raw, COG_DATASET)
+    history = france / f"fr1_cog_movements_{COG_GEOGRAPHY_YEAR}.csv"
+    matching_snapshot = snapshot is not None and snapshot[1]["year"] == COG_GEOGRAPHY_YEAR
+    if matching_snapshot or not history.is_file():
         return load_pm25_by_iris(path, source, codes, polygons)
-    events = read_cog_movements(older)
-    keys = list(events.columns)
-    other = read_cog_movements(newer)
-    if (
-        not events.sort_values(keys)
-        .reset_index(drop=True)
-        .equals(other.sort_values(keys).reset_index(drop=True))
-    ):
-        logger.warning("Local INSEE movement releases disagree for the 2023–2024 PM₂.₅ join")
-        return load_pm25_by_iris(path, source, codes, polygons)
+    # Later COG releases can revise historical records. Prefer the release used by the pack.
     with TemporaryDirectory(prefix="aequitas-fr-cog-") as temporary:
-        staged = Path(temporary) / "france"
-        local_pm25 = staged / "pm25" / path.name
+        staged_raw = Path(temporary)
+        local_pm25 = staged_raw / "france" / "pm25" / path.name
         local_pm25.parent.mkdir(parents=True)
         local_pm25.symlink_to(path.resolve())
-        _publish_snapshot(
-            staged / COG_DATASET,
-            older,
-            {
-                "name": "INSEE — Mouvements des communes (2025 historical release)",
-                "url": "https://www.insee.fr/fr/information/8377162",
-                "download_url": (
-                    "https://www.insee.fr/fr/statistiques/fichier/8377162/v_mvt_commune_2025.csv"
-                ),
-                "year": 2025,
-                "licence": "Licence Ouverte",
-                "verified_against": "2026 history for the 2023–2024 join window",
-            },
-            ".csv",
-        )
+        archive_cog(staged_raw, history, COG_DOWNLOAD)
         return load_pm25_by_iris(local_pm25, source, codes, polygons)
 
 

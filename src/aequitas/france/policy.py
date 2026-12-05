@@ -566,6 +566,8 @@ def build_scenario(
     if pop is None:
         unavailable["population_affected"] = reason or "scope unavailable"
     unavailable.update(why)
+    if "co2_saved_tonnes" in why:
+        unavailable["co2_saving_t_yr"] = why["co2_saved_tonnes"]
     cost_eur = effects["annual_cost_eur"]
     return {
         "id": scenario_id,
@@ -1051,7 +1053,12 @@ def build_bsa3_stats(
 ) -> dict[str, Any]:
     """bsa3 tier_distribution.j2 stats; tiers are AOM governance tiers (not score bands)."""
     if readiness.empty:
-        return {"insufficient_data": True, "reason": "no AOM", "provenance": _official_sources(params, "cerema_aom")}
+        reason = "no AOM"
+        return {
+            "insufficient_data": True, "reason": reason, "top_score": None,
+            "unavailable": {"top_score": reason},
+            "provenance": _official_sources(params, "cerema_aom"),
+        }
     tiers = readiness["governance_tier"]
     counts = {t: int((tiers == t).sum()) for t in (1, 2, 3)}
     top_name = top_score = None
@@ -1060,7 +1067,7 @@ def build_bsa3_stats(
         best = scored.sort_values(["franchising_readiness", "aom_id"], ascending=[False, True]).iloc[0]
         top_name = str(best["aom_name"]) if pd.notna(best["aom_name"]) else str(best["aom_id"])
         top_score = float(best["franchising_readiness"])
-    return {
+    stats = {
         "n_total": int(len(readiness)),
         "n_tier1": counts[1],
         "n_tier2": counts[2],
@@ -1074,6 +1081,9 @@ def build_bsa3_stats(
         "insufficient_data": False,
         "provenance": _official_sources(params, "cerema_aom"),
     }
+    if top_score is None:
+        stats["unavailable"] = {"top_score": "No AOM readiness score is available."}
+    return stats
 
 
 # --------------------------------------------------------------------------- orchestration
@@ -1107,6 +1117,8 @@ def build_policy_section_stats(
         for alias, source_field in (
             ("estimated_annual_cost_m", "operating_cost"), ("annual_time_benefit", "time_benefit"),
             ("time_benefit_eur", "time_benefit"), ("co2_value_eur", "carbon_benefit"),
+            ("annual_additional_trips", "additional_trips"),
+            ("co2_saving_t_yr", "net_tonnes_saved"),
         ):
             if result[source_field] is None:
                 unavailable[alias] = unavailable[source_field]
@@ -1140,8 +1152,11 @@ def build_policy_section_stats(
         stats["bsa3_tier_distribution"] = build_bsa3_stats(readiness, params, urban_rural)
     else:
         reason = "Cerema AOM table (aom_id, forme_juridique) unavailable"
-        for sid in ("bsa1_franchising_readiness", "bsa3_tier_distribution"):
-            stats[sid] = {"insufficient_data": True, "reason": reason, "provenance": []}
+        missing_aom = {"insufficient_data": True, "reason": reason, "provenance": []}
+        stats["bsa1_franchising_readiness"] = missing_aom
+        stats["bsa3_tier_distribution"] = {
+            **missing_aom, "top_score": None, "unavailable": {"top_score": reason},
+        }
     stats["ps5_scenario_comparison"]["appraisal_method"] = "bus_scheme_v1"
     return stats
 

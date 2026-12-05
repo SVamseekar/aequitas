@@ -455,3 +455,49 @@ def test_stable_communes_exclude_both_ends_of_changes():
     assert stable_communes(moves, ["01001", "01002", "01003", "01004", "01005"], 2024, 2026) == {
         "01003"
     }
+
+
+def test_bpe_d9e_includes_unlocated_arrondissement_equipment_at_commune_grain(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "bpe.zip"
+    with ZipFile(path, "w") as archive:
+        archive.writestr(
+            "bpe.csv",
+            "GEO;FACILITY_TYPE;OBS_VALUE\n"
+            "751170101;D307;2\n75117_IND;D307;3\n"
+            "132010101;D307;1\n13201_IND;D307;6\n"
+            "693810101;D307;1\n69381_IND;D307;2\n",
+        )
+    areas = pd.DataFrame({
+        "iris_code": ["751170101", "751180101", "132010101", "132020101", "693810101"],
+        "com": ["75056", "75056", "13055", "13055", "69123"],
+        "region": ["test"] * 5,
+        "population": [100] * 5,
+        "weekday_trips": [20, 30, 30, 40, 30],
+        "stops_per_1k": [1] * 5,
+    })
+    counts = read_bpe_counts(path, areas)
+    assert counts["bpe_service_count"].tolist() == [5, 0, 7, 0, 3]
+    result = build_section_results(areas.merge(counts, on="iris_code"))["d9e_barriers_access"]
+    assert result["stats"]["geography_level"] == "commune"
+    assert [(row["id"], row["x"], row["y"]) for row in result["chart_data"]["data"]] == [
+        ("13055", 7, 0.35), ("69123", 3, 0.3), ("75056", 5, 0.25),
+    ]
+
+
+
+def test_bpe_record_counts_assign_unknown_iris_to_parent_communes() -> None:
+    geography = pd.DataFrame({
+        "iris_code": ["751170101", "751170102", "751180101"],
+        "com": ["75056"] * 3,
+    })
+    records = pd.DataFrame({
+        "iris_code": ["75117_IND", "751180101"],
+        "com": ["75117", "75118"],
+        "TYPEQU": ["D307", "D307"],
+    })
+    iris, commune = count_bpe_services(geography, records)
+    assert commune["bpe_service_count"].tolist() == [2]
+    assert iris["bpe_service_count"].iloc[:2].isna().all()
+    assert iris["bpe_service_count"].iloc[2] == 1
