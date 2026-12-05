@@ -6,11 +6,22 @@ Ground truth: R² = 0.472 on 33,755 LSOAs (Phase 0 audit).
 Top SHAP feature: nocar_pct.
 """
 
+import os
+
 import numpy as np
 import pandas as pd
 from sklearn.ensemble import RandomForestRegressor
 from sklearn.model_selection import train_test_split
 from sklearn.metrics import r2_score
+
+# Processes that run several fits at once set this to share the CPUs between them.
+SKLEARN_JOBS_ENV = "AEQUITAS_SKLEARN_N_JOBS"
+
+
+def fit_jobs() -> int:
+    """Threads for fitting a model: ``SKLEARN_JOBS_ENV`` when set, otherwise all CPUs."""
+    value = os.environ.get(SKLEARN_JOBS_ENV, "").strip()
+    return int(value) if value else -1
 
 
 def train_coverage_model(
@@ -47,10 +58,12 @@ def train_coverage_model(
         n_estimators=n_estimators,
         max_depth=max_depth,
         min_samples_leaf=min_samples_leaf,
-        n_jobs=-1,
+        n_jobs=fit_jobs(),
         random_state=random_state,
     )
     rf.fit(X_train, y_train)
+    # Threaded predict adds tree outputs in completion order; one thread keeps them exact.
+    rf.set_params(n_jobs=1)
 
     y_pred_train = rf.predict(X_train)
     y_pred_test = rf.predict(X_test)

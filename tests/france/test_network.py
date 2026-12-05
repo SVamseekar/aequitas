@@ -12,6 +12,7 @@ import pytest
 
 from aequitas.france import network as nw
 from aequitas.france import process as pr
+from aequitas.france.sections import _route_sections
 from aequitas.processing.route_geometry import _haversine_km
 
 NATIONAL = {"weekday": "2026-12-02", "saturday": "2026-12-05", "sunday": "2026-12-06"}
@@ -397,6 +398,26 @@ def test_section_stats_use_england_builders(feed_a: Path):
     dens = nw.section_stats(tables, area_km2_by_region={"Île-de-France": 12000.0, "Centre-Val de Loire": 39000.0})
     assert dens["a1_route_density"]["regions"][0]["routes_per_km2"] > 0
     assert set(stats["c5_length_vs_frequency"]) >= {"r"} or stats["c5_length_vs_frequency"] == {}
+
+
+@pytest.mark.parametrize(
+    ("section", "field", "count_field"),
+    [
+        ("c1_route_length", "std", "n_observed"),
+        ("c2_stops_per_route", "cv", "n_observed"),
+        ("c5_length_vs_frequency", "r", "n"),
+    ],
+)
+def test_single_route_keeps_observed_count_and_explains_undefined_stat(
+    feed_a: Path, section: str, field: str, count_field: str
+) -> None:
+    tables = nw.build_route_tables({"100": scan(feed_a)}, geography(), mode="bus")
+    route = tables.route_geometries.head(1)
+    areas = pd.DataFrame({"region": ["ile-de-france"], "area_km2": [10.0]})
+    stats = _route_sections(tables, route, areas, "all", "all", lambda *_: {})[section]["stats"]
+    assert stats[field] is None
+    assert stats["unavailable"][field]
+    assert stats[count_field] == 1
 
 
 def test_top_and_bottom_routes_do_not_overlap(tmp_path: Path):

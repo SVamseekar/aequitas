@@ -125,49 +125,54 @@ def test_netherlands_pack_records_stages(cfg, tmp_path, monkeypatch):
 def test_france_pack_records_stages(cfg, tmp_path, monkeypatch):
     import aequitas.france.pipeline as p
 
-    n = 20_000
-    cent = pd.DataFrame(
-        {
-            "iris_code": [f"{i:09d}" for i in range(1, n + 1)],
-            "com": "75056",
-            "region": ["ile-de-france", "occitanie"] * (n // 2),
-        }
-    )
     raw_fr = cfg.raw_dir / "france"
     raw_fr.mkdir(parents=True)
-    cent.to_parquet(raw_fr / "iris_centroids.parquet")
-    fedi = pd.DataFrame({"iris_code": cent["iris_code"], "fedi_score": np.linspace(0, 1, n)})
-    built = cent.assign(population=1.0, stop_count=1)
+    (raw_fr / "fr1_iris_polygons_2154.parquet").touch()
+    n = 20_000
+    areas = pd.DataFrame({
+        "iris_code": [f"{i:09d}" for i in range(n)],
+        "com": "75056",
+        "fedi_score": np.linspace(0, 1, n),
+    })
+    stops = pd.DataFrame({"stop_id": ["s"]})
+    service_info = {
+        "n_feeds": 1,
+        p.NATIONAL_REFERENCE_DATES: {},
+        "n_fallback_feeds": 0,
+        "n_undated_feeds": 0,
+    }
+    monkeypatch.setattr(p, "_load_demographics", lambda *args: (areas, {"density": pd.DataFrame()}))
+    monkeypatch.setattr(p.FrGeography, "from_tables", lambda *args: None)
+    monkeypatch.setattr(p, "_service_fingerprint", lambda *args: "fixture")
+    monkeypatch.setattr(p, "merge_nap_feeds", lambda *args, **kw: (stops, stops, service_info))
+    monkeypatch.setattr(p, "build_fr_areas", lambda **kw: areas.copy())
+    monkeypatch.setattr(p, "_save_service", lambda *args: None)
+    monkeypatch.setattr(p, "build_network", lambda *args, **kwargs: None)
+    monkeypatch.setattr(p, "_attach_environment_sources", lambda *args: None)
+    monkeypatch.setattr(p, "build_france_warehouse", lambda areas_by_mode, dest, **kw: dest)
 
-    monkeypatch.setattr(p, "_rebuild_from_processed", lambda c, d: None)
-    monkeypatch.setattr(p, "iris_text", lambda x: str(x))
-    monkeypatch.setattr(p, "_load_fedi", lambda path: fedi)
-    monkeypatch.setattr(p, "_load_density", lambda path: pd.DataFrame())
-    monkeypatch.setattr(p, "_load_iris_pop", lambda path: pd.DataFrame())
-    monkeypatch.setattr(p, "_load_filosofi", lambda path: pd.DataFrame())
-    monkeypatch.setattr(p, "merge_nap_feeds", lambda d, mode: (pd.DataFrame({"s": [1]}), pd.DataFrame({"s": [1, 2]}), {}))
-    monkeypatch.setattr(p, "build_fr_areas", lambda **kw: built.copy())
-    monkeypatch.setattr(p, "write_processed", lambda b, d, mode: None)
-    monkeypatch.setattr(p, "load_nap_network", lambda d, mode: {})
-    monkeypatch.setattr(p, "_missing_deps", lambda s, b: [])
-    monkeypatch.setattr(p, "_score_terms", lambda df: {})
-    scores = iter([10.0, 50.0])
-    monkeypatch.setattr(p, "compute_score", lambda terms: SimpleNamespace(score=next(scores)))
-    monkeypatch.setattr(p, "write_download_manifest", lambda raw, payload: None)
-    monkeypatch.setattr(p, "build_france_warehouse", lambda *a, **kw: tmp_path / "fr.duckdb")
-
-    p.run_france_pack(cfg, skip_download=True)
-    names, _ = _stages(tmp_path, "france")
+    dest = tmp_path / "fr.duckdb"
+    assert p.run_france_pack(cfg, skip_download=True, dest=dest) == dest
+    names, doc = _stages(tmp_path, "france")
     assert names == [
-        "rebuild_from_processed",
-        "load_geography_population_deprivation",
-        "load_gtfs[bus]",
-        "build_areas[bus]",
-        "write_processed[bus]",
-        "network[bus]",
-        "load_gtfs[all]",
-        "build_areas[all]",
-        "write_processed[all]",
-        "network[all]",
-        "warehouse",
+        "fr1_demographics",
+        "fr2_supply_fingerprint",
+        "fr2_service[bus]",
+        "fr2_routes[bus]",
+        "fr2_service[all]",
+        "fr2_routes[all]",
+        "fr6_warehouse",
     ]
+    assert all(stage["ok"] for stage in doc["stages"])
+    assert [stage["stage"] for stage in json.loads(dest.with_name("timings.json").read_text())[
+        "stages"
+    ]] == names
+
+
+def test_pipeline_config_redacts_api_key(monkeypatch, tmp_path):
+    key = "test-secret-canary"
+    monkeypatch.setenv("GEMINI_API_KEY", key)
+    config = PipelineConfig(project_root=tmp_path)
+    assert config.gemini_api_key.get_secret_value() == key
+    rendered = (repr(config), str(config), repr(vars(config)), str(config.gemini_api_key))
+    assert not any(key in text for text in rendered)

@@ -8,6 +8,8 @@ import pandas as pd
 import pytest
 
 from aequitas.france.sections import precompute_france
+from aequitas.verify.compare import ChartDataMetric
+from aequitas.verify.france.routes import SECTION_METRICS as ROUTE_METRICS
 
 EXTRAS = {"hhi": 896.0, "n_agencies": 2, "n_routes": 10, "agencies": []}
 
@@ -123,3 +125,53 @@ def test_bcr_unavailable_exhibit_does_not_show_stop_proximity() -> None:
     assert row["chart_data"]["empty_reason"].startswith("Appraisal unavailable:")
     assert row["stats"]["reason"] in row["chart_data"]["empty_reason"]
     assert "400 m" not in str(row["chart_data"])
+
+
+def test_scoped_heatmap_and_frequency_explain_null_cells_and_rows() -> None:
+    areas = _base()
+    areas.loc[areas["region"].eq("occitanie"), "sqi"] = None
+    rows = precompute_france(areas, EXTRAS)
+    urban = {
+        row["section_id"]: row for row in rows
+        if row["region"] == "all" and row["urban_rural"] == "urban"
+    }
+    heat = urban["d7_deprivation_urban_rural"]["chart_data"]
+    assert heat["values"][0] == [100.0, None]
+    assert heat["unavailable"]["values"]
+    frequency = urban["b1_frequency"]["stats"]
+    assert {row["name"]: row["value"] for row in frequency["by_région"]} == {
+        "Bretagne": 20.0, "Occitanie": None
+    }
+    assert frequency["unavailable"]["by_région"]
+    assert "value" not in frequency["unavailable"]
+
+
+def test_all_null_heatmap_keeps_the_reference_matrix_and_its_reason() -> None:
+    heat = _row(_base().assign(within_400m=None), "d7_deprivation_urban_rural")["chart_data"]
+    assert heat["values"] == [[None, None]] * 10
+    assert heat["empty_reason"] == heat["unavailable"]["values"]
+
+
+def test_small_scope_gini_has_field_reasons() -> None:
+    rows = precompute_france(_base(), EXTRAS)
+    for row in rows:
+        if row["section_id"] in ("a4_coverage_equity", "f1_gini"):
+            stats = row["stats"]
+            assert stats["gini"] is None
+            assert stats["unavailable"]["gini"]
+
+
+@pytest.mark.parametrize("region", ["all", "corse"])
+def test_unavailable_route_sections_publish_reference_fields_with_reasons(region: str) -> None:
+    rows = {
+        row["section_id"]: row for row in precompute_france(_base(), EXTRAS)
+        if row["region"] == region and row["urban_rural"] == "all"
+    }
+    for metric in ROUTE_METRICS:
+        if region != "all" and all(scope.region == "all" for scope in metric.scopes):
+            continue
+        field = metric.json_path.removeprefix("$.")
+        key = "chart_data" if isinstance(metric, ChartDataMetric) else "stats"
+        payload = rows[metric.section_id][key]
+        assert payload[field] is None
+        assert payload["unavailable"][field]

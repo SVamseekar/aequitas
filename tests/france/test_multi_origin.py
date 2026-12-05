@@ -295,7 +295,7 @@ def test_rebuild_from_processed_uses_processed_origins(
     _processed_origins(cfg, stale.iris_code)
     for mode in ("bus", "all"):
         stale.to_parquet(cfg.processed_dir / "france" / f"iris_table_{mode}.parquet")
-    monkeypatch.setattr(pipeline, "load_nap_network", lambda d, mode: {})
+    monkeypatch.setattr(pipeline, "load_nap_network", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(pipeline, "_score_terms", lambda df: {})
     monkeypatch.setattr(pipeline, "compute_score", lambda terms: SimpleNamespace(score=1.0))
     monkeypatch.setattr(pipeline, "load_schemes", lambda *args: [])

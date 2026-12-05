@@ -17,7 +17,7 @@ from sklearn.ensemble import RandomForestRegressor
 from sklearn.metrics import r2_score
 from sklearn.model_selection import KFold
 
-from aequitas.analytics.ml_prediction import compute_shap_importance
+from aequitas.analytics.ml_prediction import compute_shap_importance, fit_jobs
 
 TARGET = "trips_per_capita"
 FEATURES = (
@@ -156,9 +156,13 @@ def _fit(
     for fold_idx, (train_idx, val_idx) in enumerate(folds.split(X)):
         fold_forest = RandomForestRegressor(
             n_estimators=200, max_depth=10, min_samples_leaf=MIN_LEAF,
-            n_jobs=-1, random_state=random_state,
+            n_jobs=fit_jobs(), random_state=random_state,
         )
         fold_forest.fit(X.iloc[train_idx], y_log[train_idx])
+        # Fitting is exact under threads: every tree's seed is drawn before the work starts.
+        # Threaded predict adds tree outputs in completion order, so it runs on one thread
+        # to keep predictions, R² and SHAP bit-identical from run to run.
+        fold_forest.set_params(n_jobs=1)
         X_val = X.iloc[val_idx]
         predicted_log[val_idx] = fold_forest.predict(X_val)
         fold_shap = compute_shap_importance(

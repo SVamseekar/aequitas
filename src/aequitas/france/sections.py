@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Callable
+from contextlib import AbstractContextManager, nullcontext
 from dataclasses import replace
 from functools import partial
 from typing import Any
@@ -342,27 +343,50 @@ _COVERAGE_SECTIONS = {
     "a8_coverage_prediction", "d8_feature_importance", "g3_coverage_model", "g4_shap"
 }
 _HHI_SECTIONS = {"c3_operator_hhi", "bsa2_operator_concentration"}
-_ROUTE_SECTIONS = (
-    "a1_route_density",
-    "b4_route_frequency",
-    "c1_route_length",
-    "c2_stops_per_route",
-    "c3_operator_hhi",
-    "c4_urban_rural_routes",
-    "c5_length_vs_frequency",
-    "c7_network_topology",
-    "bsa2_operator_concentration",
-)
+_DISTRIBUTION_FIELDS = ("mean", "median", "std", "cv", "iqr", "p10", "p90", "n_outliers", "n_observed")
+_ROUTE_FIELDS = {
+    "a1_route_density": ("regions", "national_routes_per_km2"),
+    "b4_route_frequency": ("n_routes", "top_routes", "bottom_routes"),
+    "c1_route_length": _DISTRIBUTION_FIELDS,
+    "c2_stops_per_route": _DISTRIBUTION_FIELDS,
+    "c3_operator_hhi": ("hhi", "by_region"),
+    "c4_urban_rural_routes": ("n_urban", "n_rural", "n_mixed", "n_cross_aom", "pct_cross_aom"),
+    "c5_length_vs_frequency": ("r", "n"),
+    "c7_network_topology": ("n_cross_aom", "pct_cross_aom", "mean_length", "cross_aom_by_region"),
+    "bsa2_operator_concentration": ("hhi", "by_region"),
+}
+_ROUTE_CHART_FIELDS = {
+    "c1_route_length": ("groups", "bins"),
+    "c2_stops_per_route": ("groups", "bins"),
+}
 
 
 def _payload(stats: dict, exhibit: dict | None = None, narrative: str = "") -> dict:
     return {"stats": stats, "chart_data": exhibit or {}, "narrative": narrative}
 
 
+def _add_null_reasons(payload: dict, message: str, **nested_reasons: str) -> None:
+    reasons = {field: message for field, value in payload.items() if value is None}
+    existing = payload.get("unavailable")
+    if isinstance(existing, dict):
+        reasons.update(existing)
+    reasons.update(nested_reasons)
+    if reasons:
+        payload["unavailable"] = reasons
+
+
 def _unavailable(message: str, **stats: object) -> dict:
-    return _payload(
-        {**stats, "insufficient_data": True, "reason": message}, {"empty_reason": message}, message
-    )
+    stats.update(insufficient_data=True, reason=message)
+    _add_null_reasons(stats, message)
+    return _payload(stats, {"empty_reason": message}, message)
+
+
+def _unavailable_route(sid: str, message: str, **stats: object) -> dict:
+    result = _unavailable(message, **{**dict.fromkeys(_ROUTE_FIELDS[sid]), **stats})
+    exhibit = result["chart_data"]
+    exhibit.update(dict.fromkeys(_ROUTE_CHART_FIELDS.get(sid, ())))
+    _add_null_reasons(exhibit, message)
+    return result
 
 
 def _number(value: float | int | None) -> float | None:
@@ -544,16 +568,20 @@ def _area_sections(
         out[sid] = _ranking(sid, rows, region, metric, unit)
         if sid == "b1_frequency":
             value = _mean_sqi(areas)
-            out[sid]["stats"].update(
+            stats = out[sid]["stats"]
+            stats.update(
                 value=value,
                 by_région=[{"name": row["label"], "value": row["value"]} for row in rows],
             )
+            reason = "Mean weekday SQI is unavailable."
             if value is None:
-                out[sid]["stats"].update(
-                    national_avg=None, reason="Mean weekday SQI is unavailable."
-                )
+                stats.update(national_avg=None, reason=reason)
                 out[sid]["chart_data"] = _ranking_chart(rows, title=TITLES[sid], x_label=unit)
-                out[sid]["narrative"] = "Mean weekday SQI is unavailable."
+                out[sid]["narrative"] = reason
+            if any(row["value"] is None for row in rows):
+                _add_null_reasons(stats, reason, by_région="A région has no observed weekday SQI.")
+            else:
+                _add_null_reasons(stats, reason)
 
     for sid, flag, stem, reason in (
         ("b2_operating_hours", "evening_isolated", "evening_isolated", _EVENING_UNAVAILABLE),
@@ -597,27 +625,30 @@ def _area_sections(
     )
     labels = ("urban", "rural")
     values = [[_number(heat.get((d, ur), np.nan)) for ur in labels] for d in range(1, 11)]
-    out["d7_deprivation_urban_rural"] = (
-        _payload(
+    sid = "d7_deprivation_urban_rural"
+    stats = {
+        "index": "F-EDI 2021",
+        "n_with_fedi": int(areas["fedi_decile"].notna().sum()),
+        "n_without_fedi": int(areas["fedi_decile"].isna().sum()),
+    }
+    if heat.notna().any():
+        result = _payload(
+            stats,
             {
-                "index": "F-EDI 2021",
-                "n_with_fedi": int(areas["fedi_decile"].notna().sum()),
-                "n_without_fedi": int(areas["fedi_decile"].isna().sum()),
-            },
-            {
-                "type": "heatmap",
-                "title": TITLES["d7_deprivation_urban_rural"],
-                "values": values,
-                "z": values,
-                "x_labels": ["Urbain", "Rural"],
-                "y_labels": [f"D{d}" for d in range(1, 11)],
+                "type": "heatmap", "title": TITLES[sid], "values": values, "z": values,
+                "x_labels": ["Urbain", "Rural"], "y_labels": [f"D{d}" for d in range(1, 11)],
             },
             "The share of observed IRIS within 400 m of a stop is split by F-EDI decile "
             "and INSEE density.",
         )
-        if heat.notna().any()
-        else _unavailable("No IRIS with both F-EDI and observed stop proximity in this filter.")
-    )
+    else:
+        result = _unavailable("No IRIS with both F-EDI and observed stop proximity in this filter.", **stats)
+        result["chart_data"]["values"] = values
+    if any(value is None for row in values for value in row):
+        result["chart_data"]["unavailable"] = {
+            "values": result["chart_data"].get("empty_reason", "A cell has no observed IRIS stop proximity.")
+        }
+    out[sid] = result
     return out
 
 
@@ -762,8 +793,8 @@ def _route_sections(
 ) -> dict:
     if network is None or network.route_geometries.empty:
         return {
-            sid: _unavailable("FR-2 NAP route-level data is unavailable.")
-            for sid in _ROUTE_SECTIONS
+            sid: _unavailable_route(sid, "FR-2 NAP route-level data is unavailable.")
+            for sid in _ROUTE_FIELDS
         }
     name = _reg_name(region)
     # Match distributions, correlations and topology to the selected route classification.
@@ -800,6 +831,8 @@ def _route_sections(
     density["stats"]["national_routes_per_km2"] = (
         sum(row["n_routes"] for row in rows) / matched_area if matched_area else None
     )
+    if not rows:
+        density = _unavailable_route("a1_route_density", "No région with observed land area for this filter.")
     concentration = build_market_concentration_stats("c3_operator_hhi", scoped, name)
     if concentration:
         concentration["by_region"] = [
@@ -818,19 +851,27 @@ def _route_sections(
         }
     )
     results = {"a1_route_density": density}
-    for sid in _ROUTE_SECTIONS[1:]:
-        st = stats[sid]
+    route_reason = "Insufficient observed routes or route attributes for this filter."
+    for sid, st in stats.items():
+        if sid == "a1_route_density":
+            continue
         if sid in ("c1_route_length", "c2_stops_per_route") and st:
             field = "length_km" if sid == "c1_route_length" else "stop_count"
-            st.update(n_routes=len(scoped), n_observed=int(scoped[field].count()))
+            st["n_routes"] = len(scoped)
+            if n_observed := int(scoped[field].count()):
+                st.update(n_observed=n_observed, std=_number(st["std"]), cv=_number(st["cv"]))
+        if sid == "c5_length_vs_frequency":
+            if not scoped.empty and "n" not in st:
+                st["n"] = len(scoped[["length_km", "stop_count"]].dropna())
+            st["r"] = _number(st.get("r"))
+            if "p_value" in st:
+                st["p_value"] = _number(st["p_value"])
         if (
             not st
             or st.get("insufficient_data")
             or (sid == "c5_length_vs_frequency" and st.get("r") is None)
         ):
-            results[sid] = _unavailable(
-                "Insufficient observed routes or route attributes for this filter.", **st
-            )
+            results[sid] = _unavailable_route(sid, route_reason, **st)
             continue
         if sid == "c7_network_topology":
             regional = st.get("cross_aom_by_region", {})
@@ -886,6 +927,10 @@ def _route_sections(
                 finding = f"Route length and stop count have Pearson r = {st['r']:.3f}."
             if sid in _HHI_SECTIONS:
                 finding = f"Route-share HHI is {st['hhi']:.1f} out of 10,000."
+        for field in _ROUTE_FIELDS[sid]:
+            if field != "cross_aom_by_region" or region == "all":
+                st.setdefault(field, None)
+        _add_null_reasons(st, route_reason)
         results[sid] = _payload(st, exhibit, finding)
     return results
 
@@ -1036,11 +1081,21 @@ def _missing_scope_sections(areas: pd.DataFrame, reason: str) -> dict:
     area_sections = _area_sections(areas, areas, areas, "all")
     stats.update({sid: item["stats"] for sid, item in area_sections.items()})
     stats.update({sid: {"rf_r2_test": None, "r2": None} for sid in _COVERAGE_SECTIONS})
-    return {sid: _unavailable(reason, **stats.get(sid, {})) for sid in SECTION_REGISTRY}
+    stats.update(a4_coverage_equity={"gini": None},
+                 f1_gini=dict.fromkeys(("gini", "palma", "concentration_index")))
+    sections = {sid: _unavailable(reason, **stats.get(sid, {})) for sid in SECTION_REGISTRY}
+    sections.update({sid: _unavailable_route(sid, reason) for sid in _ROUTE_FIELDS})
+    sid = "d7_deprivation_urban_rural"
+    sections[sid]["chart_data"].update(values=area_sections[sid]["chart_data"]["values"],
+                                      unavailable={"values": reason})
+    return sections
 
 
 def precompute_france(
-    areas: pd.DataFrame, extras: dict[str, Any] | None = None
+    areas: pd.DataFrame,
+    extras: dict[str, Any] | None = None,
+    *,
+    measure: Callable[[str], AbstractContextManager] = nullcontext,
 ) -> list[dict[str, Any]]:
     extras = {"mode": "bus", **(extras or {})}
     mode = extras["mode"]
@@ -1086,13 +1141,14 @@ def precompute_france(
     # Route IDs and operator keys come from FR-2. Keep actual operator names for display.
     ml_payloads = extras.get("ml_results")
     if ml_payloads is None:
-        model_input = areas if mode == "all" else areas.assign(sfca_score_norm=np.nan)
-        prepared = ml.prepare_iris_features(model_input, reach if mode == "all" else None)
-        ml_payloads = {
-            **ml._route_sections(routes),
-            "d6_transport_poverty": ml._iris_clusters(prepared),
-            "g2_anomalies": ml._anomalies(prepared, random_state=42),
-        }
+        with measure("national_ml"):
+            model_input = areas if mode == "all" else areas.assign(sfca_score_norm=np.nan)
+            prepared = ml.prepare_iris_features(model_input, reach if mode == "all" else None)
+            ml_payloads = {
+                **ml._route_sections(routes),
+                "d6_transport_poverty": ml._iris_clusters(prepared),
+                "g2_anomalies": ml._anomalies(prepared, random_state=42),
+            }
     national_ml = {
         sid: _payload(
             {**item["stats"], "model_scope": "metropolitan France", "area_type_scope": "all"},
@@ -1104,7 +1160,8 @@ def precompute_france(
         if sid not in _COVERAGE_SECTIONS
     }
     aoms = extras.get("aoms")
-    readiness = policy.build_aom_readiness(aoms, areas) if aoms is not None else pd.DataFrame()
+    with measure("policy_sections"):
+        readiness = policy.build_aom_readiness(aoms, areas) if aoms is not None else pd.DataFrame()
     rows: list[dict[str, Any]] = []
     for ur in ("all", "urban", "rural"):
         typed = _filter_areas(areas, "all", ur)
@@ -1117,9 +1174,10 @@ def precompute_france(
             place = _filter_label(region, ur, mode)
 
             if scoped.empty:
-                sections = _missing_scope_sections(
-                    scoped, f"No IRIS input is available for {place}."
-                )
+                with measure("empty_scope"):
+                    sections = _missing_scope_sections(
+                        scoped, f"No IRIS input is available for {place}."
+                    )
             else:
                 shared_chart = partial(
                     build_chart_data,
@@ -1132,22 +1190,30 @@ def precompute_france(
                     lsoa_cds=scoped["iris_code"],
                 )
 
-                sections = _area_sections(scoped, typed, region_df, region)
-                _access_summary(
-                    sections["a3_walking_distance"], scoped, reach, extras.get("access_source", {})
-                )
-                sections.update(
-                    _equity_sections(
-                        equity.loc[equity["lsoa_cd"].isin(scoped["iris_code"])], shared_chart
+                with measure("area_sections"):
+                    sections = _area_sections(scoped, typed, region_df, region)
+                with measure("access_summary"):
+                    _access_summary(
+                        sections["a3_walking_distance"],
+                        scoped,
+                        reach,
+                        extras.get("access_source", {}),
                     )
-                )
-                sections.update(_correlation_sections(areas, region, ur, extras))
-                sections.update(
-                    _route_sections(network, routes_typed, typed, region, ur, shared_chart)
-                )
+                with measure("equity_sections"):
+                    sections.update(
+                        _equity_sections(
+                            equity.loc[equity["lsoa_cd"].isin(scoped["iris_code"])], shared_chart
+                        )
+                    )
+                with measure("correlation_sections"):
+                    sections.update(_correlation_sections(areas, region, ur, extras))
+                with measure("route_sections"):
+                    sections.update(
+                        _route_sections(network, routes_typed, typed, region, ur, shared_chart)
+                    )
                 sections.update(national_ml)
                 # Keep the fitter's joblib work inside the warehouse mode worker.
-                with parallel_config(backend="threading"):
+                with measure("coverage_fit"), parallel_config(backend="threading"):
                     fit = ml.build_filtered_coverage_sections(scoped)
                 for sid, item in fit.items():
                     stats = {**item["stats"], "model_scope": name, "area_type_scope": ur}
@@ -1157,15 +1223,16 @@ def precompute_france(
                         item["chart_data"] or {"empty_reason": reason},
                         reason or f"{TITLES[sid]} uses out-of-fold predictions for {place}.",
                     )
-                sections.update(
-                    _policy_sections(scoped, areas, readiness, region, ur, extras, shared_chart)
-                )
-                for sid, exhibit in (
-                    (PM25_SECTION, _environment_exhibit(scoped, extras.get("pm25_source"), place)),
-                    ("j3_carbon", _carbon_exhibit(scoped, region, ur, mode, place, extras)),
-                ):
-                    stats, display, narrative = exhibit
-                    sections[sid] = _payload(stats, display, narrative)
+                with measure("policy_sections"):
+                    sections.update(
+                        _policy_sections(scoped, areas, readiness, region, ur, extras, shared_chart)
+                    )
+                with measure("environment"):
+                    environment = _environment_exhibit(scoped, extras.get("pm25_source"), place)
+                with measure("carbon"):
+                    carbon = _carbon_exhibit(scoped, region, ur, mode, place, extras)
+                sections[PM25_SECTION] = _payload(*environment)
+                sections["j3_carbon"] = _payload(*carbon)
             if set(sections) != set(SECTION_REGISTRY):
                 mismatch = sorted(set(sections) ^ set(SECTION_REGISTRY))
                 raise ValueError(f"France section coverage mismatch: {mismatch}")

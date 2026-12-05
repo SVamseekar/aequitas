@@ -35,16 +35,21 @@ counted (see ``process.deduplicate_trips``).
 
 from __future__ import annotations
 
+import fcntl
 import hashlib
 import json
+import os
 import re
 import unicodedata
 import zipfile
 from collections.abc import Iterator, Mapping
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from dataclasses import dataclass, field
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from time import perf_counter
+from uuid import uuid4
 from xml.etree import ElementTree
 
 import numpy as np
@@ -68,13 +73,18 @@ from aequitas.france.constants import (
     REGION_NAME_BY_SLUG,
     URBAN_DENSITY_MAX,
 )
+from aequitas.france.destinations import atomic_json, atomic_parquet
+from aequitas.france.nap_harvest import sha256_file
 from aequitas.france.process import (
-    ARRONDISSEMENT_PARENT,
     _CALENDAR_COLUMNS,
+    ARRONDISSEMENT_PARENT,
     DAY_TYPES,
     _l93_xy,
     calendar_view,
     deduplicate_trips,
+    feed_sha256,
+    mark_cache_used,
+    nap_cache_version,
     national_reference_dates,
     off_date_feeds,
     route_types_for,
@@ -221,8 +231,8 @@ def load_commune_aom(ods_path: Path, cache_dir: Path | None = None) -> pd.DataFr
     """commune INSEE -> AOM (Cerema Base nationale des AOM, composition communale)."""
     cache = None
     if cache_dir is not None:
-        st = ods_path.stat()
-        cache = cache_dir / f"commune_aom_{st.st_size}_{st.st_mtime_ns}.parquet"
+        key = f"{nap_cache_version()}:{sha256_file(ods_path)}"
+        cache = cache_dir / f"commune_aom_{hashlib.sha256(key.encode()).hexdigest()}.parquet"
         if cache.exists():
             return pd.read_parquet(cache)
     raw = read_ods_sheet(
@@ -233,8 +243,7 @@ def load_commune_aom(ods_path: Path, cache_dir: Path | None = None) -> pd.DataFr
     raw = raw[raw["com"].str.match(r"^[0-9AB]{5}$") & raw["aom_id"].str.strip().ne("")]
     out = raw.assign(aom_id=raw["aom_id"].str.strip()).drop_duplicates("com").reset_index(drop=True)
     if cache is not None:
-        cache_dir.mkdir(parents=True, exist_ok=True)
-        out.to_parquet(cache, index=False)
+        atomic_parquet(out, cache)
     logger.info("Cerema AOM: {} communes, {} AOM", len(out), out["aom_id"].nunique())
     return out
 
@@ -583,9 +592,19 @@ def _scan_feed(
 def _cache_path(
     cache_dir: Path, zip_path: Path, national_dates: Mapping[str, str | None], mode: str = "all",
 ) -> Path:
-    st = zip_path.stat()
-    token = json.dumps([SCAN_VERSION, mode, st.st_size, st.st_mtime_ns, sorted(national_dates.items())])
-    return cache_dir / "scan" / f"{zip_path.stem}_{hashlib.sha1(token.encode()).hexdigest()[:12]}"
+    token = json.dumps(
+        [
+            SCAN_VERSION,
+            nap_cache_version(),
+            mode,
+            zip_path.name,
+            feed_sha256(zip_path),
+            dict(national_dates),
+            reference_date_overrides(zip_path.name),
+        ],
+        sort_keys=True,
+    )
+    return cache_dir / "scan" / hashlib.sha256(token.encode()).hexdigest()
 
 
 def scan_feed(
@@ -594,6 +613,7 @@ def scan_feed(
     """Scan one GTFS zip into compact route / trip / route-stop frames (disk-cached, per mode set)."""
     folder = _cache_path(cache_dir, zip_path, national_dates, mode) if cache_dir else None
     if folder is not None and (folder / "meta.json").exists():
+        mark_cache_used(folder)
         meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
         out = {"feed": zip_path.stem, "status": meta["status"], "meta": meta["meta"], "cached": True}
         for name in ("routes", "trips", "route_stops"):
@@ -610,13 +630,22 @@ def scan_feed(
             logger.warning("scan {} failed: {}", zip_path.name, exc2)
             return {"feed": zip_path.stem, "status": f"error:{type(exc2).__name__}"}
     if folder is not None and out["status"] in {"ok", "no-active-trips", "no-stop-times", "no-fixed-stops"}:
-        folder.mkdir(parents=True, exist_ok=True)
-        for name in ("routes", "trips", "route_stops"):
-            frame = out.get(name)
-            if frame is not None and len(frame):
-                frame.to_parquet(folder / f"{name}.parquet", index=False)
-        (folder / "meta.json").write_text(
-            json.dumps({"status": out["status"], "meta": out.get("meta", {})}), encoding="utf-8")
+        folder.parent.mkdir(parents=True, exist_ok=True)
+        with TemporaryDirectory(dir=folder.parent) as temporary:
+            staged = Path(temporary)
+            for name in ("routes", "trips", "route_stops"):
+                frame = out.get(name)
+                if frame is not None and len(frame):
+                    frame.to_parquet(staged / f"{name}.parquet", index=False)
+            (staged / "meta.json").write_text(
+                json.dumps({"status": out["status"], "meta": out.get("meta", {})}),
+                encoding="utf-8",
+            )
+            try:
+                staged.rename(folder)
+            except OSError:
+                if not (folder / "meta.json").is_file():
+                    raise
     return out
 
 
@@ -912,12 +941,17 @@ def topology_stats(rg: pd.DataFrame, region: str = "all", region_name: str = "Fr
     if not lengths.empty:
         stats["mean_length"] = round(float(lengths.mean()), 1)
         stats["median_length"] = round(float(lengths.median()), 1)
-    if region == "all" and not cross.empty:
-        by_region = cross.groupby("primary_region").size()
-        if len(by_region):
-            stats["densest_corridor"] = str(by_region.idxmax())
-            stats["densest_count"] = int(by_region.loc[by_region.idxmax()])
-            stats["cross_aom_by_region"] = {str(k): int(v) for k, v in by_region.sort_values(ascending=False).items()}
+    if region == "all":
+        stats["cross_aom_by_region"] = {}
+        if not cross.empty:
+            by_region = cross.groupby("primary_region").size()
+            if not by_region.empty:
+                densest = by_region.idxmax()
+                stats["densest_corridor"] = str(densest)
+                stats["densest_count"] = int(by_region[densest])
+                stats["cross_aom_by_region"] = {
+                    str(r): int(n) for r, n in by_region.sort_values(ascending=False).items()
+                }
     return stats
 
 
@@ -994,6 +1028,22 @@ def default_cache_dir(gtfs_dir: Path) -> Path:
     return gtfs_dir / ".nap_cache"
 
 
+@contextmanager
+def nap_build_lock(cache_dir: Path) -> Iterator[None]:
+    """Take the exclusive lock shared by pack builds and the network CLI."""
+    cache_dir.mkdir(parents=True, exist_ok=True)
+    # Keep the lock file in place so every process locks the same inode.
+    with (cache_dir / ".lock").open("a") as lock:
+        try:
+            fcntl.flock(lock, fcntl.LOCK_EX | fcntl.LOCK_NB)
+        except BlockingIOError as exc:
+            raise RuntimeError(f"NAP cache {cache_dir} already has a running France build") from exc
+        try:
+            yield
+        finally:
+            fcntl.flock(lock, fcntl.LOCK_UN)
+
+
 def build_network(
     gtfs_dir: Path, *, mode: str = "bus", geo: FrGeography | None = None,
     cache_dir: Path | None = None, workers: int = 1, zips: list[Path] | None = None,
@@ -1059,16 +1109,81 @@ def load_nap_network(
     return ex
 
 
-def write_route_tables(tables: NetworkTables, processed_dir: Path, *, mode: str) -> dict[str, Path]:
-    """Persist the three England-contract intermediates beside the IRIS tables."""
+def route_tables_key_path(processed_dir: Path, mode: str) -> Path:
+    """Sidecar naming the content key the saved route tables were built from."""
+    return Path(processed_dir) / "france" / f"route_tables_{mode}.key.json"
+
+
+ROUTE_TABLES = ("route_geometries", "route_trip_frequency", "route_urban_rural")
+# Stored in each route parquet's pandas attrs and in the sidecar key.
+ROUTE_GENERATION_ATTR = "aequitas_route_generation"
+
+
+def route_table_paths(processed_dir: Path, mode: str) -> dict[str, Path]:
+    folder = Path(processed_dir) / "france"
+    return {name: folder / f"{name}_{mode}.parquet" for name in ROUTE_TABLES}
+
+
+def write_route_tables(
+    tables: NetworkTables, processed_dir: Path, *, mode: str, fingerprint: str | None = None
+) -> dict[str, Path]:
+    """Persist the three England-contract intermediates beside the IRIS tables.
+
+    ``fingerprint`` is the content key of the feeds, areas and code they came from.
+    The three files are one generation: each is written to a temporary file, then
+    all are renamed into place, and the sidecar key (fingerprint and generation id)
+    is written last. Each parquet carries the generation id, so a reader can detect
+    files from different writes. The old key is removed first, so tables written
+    without one (or by an interrupted write) are never reused.
+    """
+    paths = route_table_paths(processed_dir, mode)
     folder = Path(processed_dir) / "france"
     folder.mkdir(parents=True, exist_ok=True)
-    paths = {}
-    for name in ("route_geometries", "route_trip_frequency", "route_urban_rural"):
-        path = folder / f"{name}_{mode}.parquet"
-        getattr(tables, name).to_parquet(path, index=False)
-        paths[name] = path
+    key = route_tables_key_path(processed_dir, mode)
+    key.unlink(missing_ok=True)
+    generation = uuid4().hex
+    staged: dict[str, Path] = {}
+    try:
+        for name, path in paths.items():
+            frame = getattr(tables, name).copy(deep=False)
+            frame.attrs = {**frame.attrs, ROUTE_GENERATION_ATTR: generation}
+            temp = folder / f".{path.name}.{generation}.tmp"
+            staged[name] = temp
+            frame.to_parquet(temp, index=False)
+        for name, temp in staged.items():
+            os.replace(temp, paths[name])
+    finally:
+        for temp in staged.values():
+            temp.unlink(missing_ok=True)
+    if fingerprint is not None:
+        atomic_json({"fingerprint": fingerprint, "generation": generation}, key)
     return paths
+
+
+def read_route_tables(processed_dir: Path, mode: str, fingerprint: str) -> NetworkTables | None:
+    """Saved route tables built under ``fingerprint``, or None.
+
+    None when the sidecar names another fingerprint, has no generation id, or any
+    parquet is missing, unreadable or from another generation than the sidecar.
+    """
+    try:
+        saved = json.loads(route_tables_key_path(processed_dir, mode).read_text(encoding="utf-8"))
+    except (OSError, ValueError):
+        return None
+    generation = saved.get("generation") if isinstance(saved, dict) else None
+    if not generation or saved.get("fingerprint") != fingerprint:
+        return None
+    frames = []
+    for path in route_table_paths(processed_dir, mode).values():
+        try:
+            frame = pd.read_parquet(path)
+        except (OSError, ValueError) as exc:
+            logger.warning("Saved route table {} unreadable: {}", path, exc)
+            return None
+        if frame.attrs.pop(ROUTE_GENERATION_ATTR, None) != generation:
+            return None
+        frames.append(frame)
+    return NetworkTables(*frames, extras={})
 
 
 def summarise(extras: dict) -> dict:
@@ -1095,16 +1210,18 @@ def main() -> None:
     ap.add_argument("--out", type=Path, default=None, help="write the JSON summary here")
     args = ap.parse_args()
     gtfs_dir = args.raw_dir / "france" / "nap_gtfs"
-    result = {}
-    for mode in (("bus", "all") if args.mode == "both" else (args.mode,)):
-        t0 = perf_counter()
-        extras = load_nap_network(gtfs_dir, mode=mode, workers=args.workers)
-        extras["timings_s"] = {**extras.get("timings_s", {}), "total": round(perf_counter() - t0, 1)}
-        result[mode] = summarise(extras)
-    text = json.dumps(result, indent=1, ensure_ascii=False, default=str)
-    if args.out:
-        args.out.write_text(text, encoding="utf-8")
-    print(text)
+    cache_dir = default_cache_dir(gtfs_dir)
+    with nap_build_lock(cache_dir):
+        result = {}
+        for mode in (("bus", "all") if args.mode == "both" else (args.mode,)):
+            t0 = perf_counter()
+            extras = load_nap_network(gtfs_dir, mode=mode, workers=args.workers, cache_dir=cache_dir)
+            extras["timings_s"] = {**extras.get("timings_s", {}), "total": round(perf_counter() - t0, 1)}
+            result[mode] = summarise(extras)
+        text = json.dumps(result, indent=1, ensure_ascii=False, default=str)
+        if args.out:
+            args.out.write_text(text, encoding="utf-8")
+        print(text)
 
 
 if __name__ == "__main__":

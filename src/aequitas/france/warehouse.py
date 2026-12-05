@@ -4,11 +4,15 @@ from __future__ import annotations
 
 import json
 import math
+import os
+from collections.abc import Iterator
 from concurrent.futures import ProcessPoolExecutor
+from contextlib import contextmanager
 from datetime import UTC, datetime
 from multiprocessing import get_context
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
+from time import perf_counter, process_time
 from typing import Any
 
 import duckdb
@@ -17,8 +21,10 @@ import pandas as pd
 from loguru import logger
 
 from aequitas.analytics.equity import CI_FORMULA, PALMA_FORMULA
+from aequitas.analytics.ml_prediction import SKLEARN_JOBS_ENV
 from aequitas.analytics.score import compute_score, terms_from_section_stats
 from aequitas.core.datastore import data_dir
+from aequitas.core.timing import _peak_rss_mb, record_stage
 from aequitas.france.bands import france_service_bands
 from aequitas.france.constants import DENSITY_NOTE, FR_EVENING_NOTE, FR_MODES, FR_REGIONS
 from aequitas.france.process import apply_warehouse_aliases
@@ -45,6 +51,33 @@ def _json_safe(obj: object) -> str:
 
 def france_warehouse_path(project_root: Path) -> Path:
     return data_dir(project_root) / "aequitas_france.duckdb"
+
+
+def _limit_sklearn_jobs(n_jobs: int) -> None:
+    """Section child initializer: cap forest threads so all children fit the CPU count."""
+    os.environ[SKLEARN_JOBS_ENV] = str(n_jobs)
+
+
+def _precompute_mode(
+    areas: pd.DataFrame, extras: dict[str, Any]
+) -> tuple[list[dict[str, Any]], dict[str, tuple[float, float, float]]]:
+    timings: dict[str, tuple[float, float, float]] = {}
+
+    @contextmanager
+    def measure(stage: str) -> Iterator[None]:
+        wall_start, cpu_start = perf_counter(), process_time()
+        try:
+            yield
+        finally:
+            wall = perf_counter() - wall_start
+            cpu = process_time() - cpu_start
+            previous_wall, previous_cpu, _ = timings.get(stage, (0.0, 0.0, 0.0))
+            # RSS is the process-lifetime peak so far. Wall and CPU sum across scopes.
+            timings[stage] = (previous_wall + wall, previous_cpu + cpu, _peak_rss_mb())
+
+    with measure("sections"):
+        rows = precompute_france(areas, extras, measure=measure)
+    return rows, timings
 
 
 def _write_rows(conn: duckdb.DuckDBPyConnection, rows_by_mode: dict[str, list[dict]]) -> None:
@@ -230,7 +263,6 @@ def build_france_warehouse(
     default_extras = extras_by_mode.get(default_mode, {})
     with TemporaryDirectory(prefix=f".{dest.stem}-", dir=dest.parent) as staging:
         tmp = Path(staging) / dest.name
-        national: dict[str, dict] = {}
         regional_scores = {}
         with duckdb.connect(str(tmp), config={"threads": 2}) as conn:
             conn.execute(
@@ -242,36 +274,58 @@ def build_france_warehouse(
                 )
                 """
             )
+            # Keep native FR-4 work isolated from the Arrow/DuckDB writer on macOS.
+            # RF predictions and SHAP run on one thread, so outputs are bit-identical to the
+            # serial baseline; compare with scripts/warehouse_table_hash.py (exact by default).
+            # The children run at once, so they share the CPUs for forest fitting.
             rows_by_mode = {}
-            for mode in FR_MODES:
-                areas = areas_by_mode.get(mode, default_areas.iloc[:0])
-                extras = {**extras_by_mode.get(mode, {}), "mode": mode}
-                # Isolate native FR-4 work from Arrow/DuckDB writes on macOS
-                # and use a fresh process for each national network mode.
-                with ProcessPoolExecutor(
-                    max_workers=1, mp_context=get_context("spawn")
-                ) as section_worker:
-                    rows = section_worker.submit(precompute_france, areas, extras).result()
-                rows_by_mode[mode] = rows
-                if mode == default_mode:
-                    national = {
+            with ProcessPoolExecutor(
+                max_workers=len(FR_MODES),
+                mp_context=get_context("spawn"),
+                max_tasks_per_child=1,
+                initializer=_limit_sklearn_jobs,
+                initargs=(max(1, (os.cpu_count() or 1) // len(FR_MODES)),),
+            ) as section_workers:
+                pending = {
+                    mode: section_workers.submit(
+                        _precompute_mode,
+                        areas_by_mode.get(mode, default_areas.iloc[:0]),
+                        {**extras_by_mode.get(mode, {}), "mode": mode},
+                    )
+                    for mode in FR_MODES
+                }
+                for mode, future in pending.items():
+                    rows, timings = future.result()
+                    rows_by_mode[mode] = rows
+                    for family, (wall, cpu, rss) in timings.items():
+                        record_stage(
+                            "france",
+                            f"fr6_{family}[{mode}]",
+                            wall,
+                            cpu_s=round(cpu, 3),
+                            peak_rss_mb=rss,
+                            source="section_child",
+                        )
+            rows = rows_by_mode.get(default_mode, [])
+            national = {
+                r["section_id"]: r["stats"]
+                for r in rows
+                if r["region"] == "all" and r["urban_rural"] == "all"
+            }
+            if rows:
+                for slug in ("ile-de-france", "occitanie"):
+                    scoped = {
                         r["section_id"]: r["stats"]
                         for r in rows
-                        if r["region"] == "all" and r["urban_rural"] == "all"
+                        if r["region"] == slug and r["urban_rural"] == "all"
                     }
-                    for slug in ("ile-de-france", "occitanie"):
-                        scoped = {
-                            r["section_id"]: r["stats"]
-                            for r in rows
-                            if r["region"] == slug and r["urban_rural"] == "all"
-                        }
-                        terms, n_areas = terms_from_section_stats(
-                            scoped.get("a3_walking_distance"),
-                            scoped.get("b2_operating_hours"),
-                            scoped.get("b1_frequency"),
-                            scoped.get("d1_coverage_deprivation"),
-                        )
-                        regional_scores[slug] = compute_score(terms, n_areas=n_areas).score
+                    terms, n_areas = terms_from_section_stats(
+                        scoped.get("a3_walking_distance"),
+                        scoped.get("b2_operating_hours"),
+                        scoped.get("b1_frequency"),
+                        scoped.get("d1_coverage_deprivation"),
+                    )
+                    regional_scores[slug] = compute_score(terms, n_areas=n_areas).score
             _write_rows(conn, rows_by_mode)
             _write_mode_tables(conn, areas_by_mode, extras_by_mode, stops_by_mode or {})
 

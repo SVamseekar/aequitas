@@ -3,6 +3,12 @@
 from __future__ import annotations
 
 import json
+import os
+import shutil
+import time
+from collections.abc import Sequence
+from contextlib import ExitStack
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import ZipFile
@@ -16,7 +22,7 @@ from aequitas.analytics.appraisal import load_schemes
 from aequitas.analytics.score import compute_score
 from aequitas.core.config import PipelineConfig
 from aequitas.core.datastore import data_dir
-from aequitas.core.gtfs_calendar import NATIONAL_REFERENCE_DATES
+from aequitas.core.gtfs_calendar import NATIONAL_REFERENCE_DATES, reference_date_overrides
 from aequitas.core.timing import StageTimer, run_timings
 from aequitas.france import demographics as demo
 from aequitas.france.constants import (
@@ -26,6 +32,7 @@ from aequitas.france.constants import (
     iris_text,
     region_from_insee_reg,
 )
+from aequitas.france.destinations import atomic_json
 from aequitas.france.download import (
     download_fr1_sources,
     download_iris_wfs,
@@ -41,14 +48,17 @@ from aequitas.france.environment_download import (
     parse_ademe,
     refresh_environment_sources,
 )
-from aequitas.france.nap_harvest import harvest
+from aequitas.france.nap_harvest import MANIFEST_NAME, harvest, sha256_file
 from aequitas.france.network import (
     FrGeography,
     NetworkTables,
     build_network,
     load_commune_aom,
     load_nap_network,
+    nap_build_lock,
     read_ods_sheet,
+    read_route_tables,
+    route_table_paths,
     write_route_tables,
 )
 from aequitas.france.policy import PolicyParameters
@@ -56,27 +66,17 @@ from aequitas.france.policy_sources import download_cerema_aom
 from aequitas.france.process import (
     build_fr_areas,
     fedi_decile_from_score,
+    feed_sha256,
+    mark_cache_used,
     merge_nap_feeds,
+    nap_cache_version,
+    select_feed_zips,
     write_processed,
 )
 from aequitas.france.reach import load_national_reach, regional_reach_paths
 from aequitas.france.warehouse import build_france_warehouse, france_warehouse_path
 
 _C = "france"
-_ROUTE_TABLES = ("route_geometries", "route_trip_frequency", "route_urban_rural")
-_SERVICE_COLUMNS = (
-    "stop_count",
-    "nearest_stop_m",
-    "within_400m",
-    "weekday_trips",
-    "evening_trips",
-    "sunday_trips",
-    "sqi",
-    "evening_isolated",
-    "sunday_desert",
-    "no_service",
-    "fallback_feed_share",
-)
 
 
 def _score_terms(df: pd.DataFrame) -> dict:
@@ -320,15 +320,154 @@ def _attach_environment_sources(
 
 
 def _network_tables(
-    cfg: PipelineConfig, mode: str, geography: FrGeography, cache: Path, refresh: bool
-) -> NetworkTables:
-    processed = cfg.processed_dir / "france"
-    paths = [processed / f"{name}_{mode}.parquet" for name in _ROUTE_TABLES]
-    if not refresh and all(path.is_file() for path in paths):
-        return NetworkTables(*(pd.read_parquet(path) for path in paths), extras={})
-    return build_network(
-        cfg.raw_dir / "france" / "nap_gtfs", mode=mode, geo=geography, cache_dir=cache
+    cfg: PipelineConfig,
+    mode: str,
+    geography: FrGeography,
+    cache: Path,
+    refresh: bool,
+    fingerprint: str,
+    feeds: Path | None = None,
+) -> tuple[NetworkTables, bool]:
+    """Load the current route generation, or rebuild it and report a cache miss."""
+    if not refresh:
+        saved = read_route_tables(cfg.processed_dir, mode, fingerprint)
+        if saved is not None:
+            return saved, False
+        if any(path.is_file() for path in route_table_paths(cfg.processed_dir, mode).values()):
+            logger.warning(
+                "Saved {} route tables do not match the current feeds, areas or code,"
+                " or mix generations; rebuilding",
+                mode,
+            )
+    if feeds is None:
+        feeds = cfg.raw_dir / "france" / "nap_gtfs"
+    return build_network(feeds, mode=mode, geo=geography, cache_dir=cache), True
+
+
+_EVICTABLE_CACHE = ("service", "scan", "ref_counts")
+
+
+def _evict_nap_cache(cache_dir: Path, used_since: float, kinds: Sequence[str]) -> None:
+    """Delete unused entries of the given kinds while the build lock is held."""
+    for kind in kinds:
+        folder = cache_dir / kind
+        if not folder.is_dir():
+            continue
+        for entry in folder.iterdir():
+            try:
+                if entry.stat().st_mtime >= used_since:
+                    continue
+                if entry.is_dir():
+                    shutil.rmtree(entry)
+                else:
+                    entry.unlink()
+            except OSError as exc:
+                logger.warning("NAP cache entry {} not evicted: {}", entry, exc)
+
+
+def _pin_feed(source: Path, target: Path) -> None:
+    """Make ``target`` show the bytes ``source`` holds now, whatever later replaces it."""
+    resolved = source.resolve(strict=True)
+    if os.statvfs(resolved).f_flag & os.ST_RDONLY:
+        # A file on a read-only filesystem (an attached Kaggle dataset) cannot change.
+        target.symlink_to(resolved)
+        return
+    try:
+        # A refresh renames a new file over the catalog entry; the link keeps the old one.
+        os.link(resolved, target)
+    except OSError:
+        shutil.copy2(resolved, target)
+
+
+class _FeedSnapshot:
+    """The current catalog's ZIPs pinned in a private folder for one build.
+
+    The fingerprint and the build read the same bytes: a ZIP that a concurrent
+    refresh replaces keeps its old content here. ``verify`` refuses a ZIP rewritten
+    in place (through a shared hard link) after it was hashed, before anything
+    built from it is published.
+    """
+
+    def __init__(self, feeds: Path) -> None:
+        self.feeds = Path(feeds)
+        self.digests: dict[str, str] = {}
+
+    def __enter__(self) -> _FeedSnapshot:
+        parent = self.feeds.parent
+        writable = parent.is_dir() and os.access(parent, os.W_OK)
+        self._temporary = TemporaryDirectory(
+            prefix=".aequitas-feeds-", dir=parent if writable else None
+        )
+        try:
+            self.folder = Path(self._temporary.name) / self.feeds.name
+            self.folder.mkdir()
+            for source in select_feed_zips(self.feeds):
+                _pin_feed(source, self.folder / source.name)
+            self.digests = {
+                path.name: feed_sha256(path) for path in sorted(self.folder.glob("*.zip"))
+            }
+        except BaseException:
+            self._temporary.cleanup()
+            raise
+        return self
+
+    def __exit__(self, *_exc: object) -> None:
+        self._temporary.cleanup()
+
+    def verify(self) -> None:
+        for name, digest in self.digests.items():
+            if feed_sha256(self.folder / name) != digest:
+                raise RuntimeError(
+                    f"NAP feed {name} changed in place during the build; nothing was cached"
+                    " from it. Rerun once the refresh has finished."
+                )
+
+
+def _service_fingerprint(feeds: Path, base: pd.DataFrame, density: pd.DataFrame) -> str:
+    inputs = {
+        "code": [nap_cache_version(), sha256_file(Path(__file__))],
+        "feeds": [
+            [zip_path.name, feed_sha256(zip_path), reference_date_overrides(zip_path.name)]
+            for zip_path in select_feed_zips(feeds)
+        ],
+        "areas": sha256(base.to_parquet(index=True)).hexdigest(),
+        "density": sha256(density.to_parquet(index=True)).hexdigest(),
+    }
+    return sha256(json.dumps(inputs, sort_keys=True).encode()).hexdigest()
+
+
+def _save_service(path: Path, areas: pd.DataFrame, stops: pd.DataFrame) -> None:
+    # Publish the two tables together. A hit must preserve the stop table as well as IRIS service.
+    path.parent.mkdir(parents=True, exist_ok=True)
+    with TemporaryDirectory(dir=path.parent) as temporary:
+        staged = Path(temporary)
+        object_columns = {}
+        for name, frame in (("iris", areas), ("stops", stops)):
+            frame.to_parquet(staged / f"{name}.parquet", index=True)
+            object_columns[name] = [
+                column
+                for column, dtype in frame.dtypes.items()
+                if pd.api.types.is_object_dtype(dtype)
+            ]
+        (staged / "object_columns.json").write_text(json.dumps(object_columns), encoding="utf-8")
+        try:
+            staged.rename(path)
+        except OSError:
+            if not path.is_dir():
+                raise
+
+
+def _read_service(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
+    mark_cache_used(path)
+    # Pandas can infer string dtypes on read even when the source column was object.
+    object_columns = json.loads((path / "object_columns.json").read_text(encoding="utf-8"))
+    areas = pd.read_parquet(path / "iris.parquet").astype(
+        dict.fromkeys(object_columns["iris"], object)
     )
+    stops = pd.read_parquet(path / "stops.parquet").astype(
+        dict.fromkeys(object_columns["stops"], object)
+    )
+    return areas, stops
 
 
 def _build_pack(
@@ -339,8 +478,11 @@ def _build_pack(
     cache_dir: Path,
     workers: int = 1,
 ) -> Path:
+    """Assemble a pack while the caller holds the NAP build lock."""
     processed = cfg.processed_dir / "france"
     raw = cfg.raw_dir / "france"
+    # Two seconds of slack for filesystems with coarse timestamps.
+    cache_used_since = time.time() - 2
     with StageTimer(_C, "fr1_demographics"):
         base, inputs = _load_demographics(raw, processed)
     base, aoms = _load_aoms(raw, base, cache_dir)
@@ -350,65 +492,64 @@ def _build_pack(
         base, inputs["density"], base.reindex(columns=["com", "aom_id", "aom_name"]).dropna()
     )
     areas_by_mode, extras_by_mode, stops_by_mode = {}, {}, {}
-    for mode in FR_MODES:
-        service_path = processed / f"iris_table_{mode}.parquet"
-        service = pd.read_parquet(service_path) if not refresh and service_path.is_file() else None
-        with StageTimer(_C, f"fr2_service[{mode}]"):
-            if (
-                service is not None
-                and service.attrs.get("fr6_service_inputs")
-                and (
-                    base.set_index("iris_code")[["lat", "lon"]]
-                    .sort_index()
-                    .equals(service.set_index("iris_code")[["lat", "lon"]].sort_index())
-                )
-            ):
-                built = base.merge(
-                    service[["iris_code", *_SERVICE_COLUMNS]],
-                    on="iris_code",
-                    how="left",
-                    validate="one_to_one",
-                )
-                positive_pop = built["population"].where(built["population"].gt(0))
-                built["trips_per_capita"] = built["weekday_trips"].astype(float) / positive_pop
-                built["stops_per_1k"] = built["stop_count"].astype(float) / positive_pop * 1000
-                built["fedi_decile"] = fedi_decile_from_score(built["fedi_score"])
-                built.attrs.update(service.attrs)
-            else:
-                stops, departures, service_info = merge_nap_feeds(
-                    raw / "nap_gtfs",
-                    mode=mode,
-                    cache_dir=cache_dir,
-                    workers=workers,
-                )
-                if stops.empty:
-                    logger.warning("No metropolitan France NAP stops for {}", mode)
-                    continue
-                built = build_fr_areas(
-                    areas=base, stops=stops, stop_times=departures, density=inputs["density"]
-                )
-                built.attrs["fr6_service_inputs"] = {
-                    "n_feeds": service_info["n_feeds"],
-                    "national_reference_dates": service_info[NATIONAL_REFERENCE_DATES],
-                    "n_fallback_feeds": service_info["n_fallback_feeds"],
-                    "n_undated_feeds": service_info["n_undated_feeds"],
-                }
+    routes_rebuilt = []
+    with ExitStack() as stack:
+        with StageTimer(_C, "fr2_supply_fingerprint"):
+            # Hash and build from the same pinned bytes, whatever a refresh does meanwhile.
+            snapshot = stack.enter_context(_FeedSnapshot(raw / "nap_gtfs"))
+            feeds = snapshot.folder
+            service_fingerprint = _service_fingerprint(feeds, base, inputs["density"])
+        for mode in FR_MODES:
+            service_key = f"{mode}-{service_fingerprint}"
+            service_path = cache_dir / "service" / service_key
+            with StageTimer(_C, f"fr2_service[{mode}]"):
+                cached = _read_service(service_path) if service_path.is_dir() else None
+                if cached is not None:
+                    built, stops = cached
+                else:
+                    stops, departures, service_info = merge_nap_feeds(
+                        feeds,
+                        mode=mode,
+                        cache_dir=cache_dir,
+                        workers=workers,
+                    )
+                    if stops.empty:
+                        logger.warning("No metropolitan France NAP stops for {}", mode)
+                        continue
+                    built = build_fr_areas(
+                        areas=base, stops=stops, stop_times=departures, density=inputs["density"]
+                    )
+                    built.attrs["fr6_service_inputs"] = {
+                        "n_feeds": service_info["n_feeds"],
+                        "national_reference_dates": service_info[NATIONAL_REFERENCE_DATES],
+                        "n_fallback_feeds": service_info["n_fallback_feeds"],
+                        "n_undated_feeds": service_info["n_undated_feeds"],
+                    }
+                    snapshot.verify()
+                    _save_service(service_path, built, stops)
                 stops_by_mode[mode] = stops
-        built = _join_access(built, sfca)
-        with StageTimer(_C, f"fr2_routes[{mode}]"):
-            network = _network_tables(cfg, mode, geo, cache_dir, refresh)
-        if refresh:
-            write_processed(built, cfg.processed_dir, mode=mode)
-            write_route_tables(network, cfg.processed_dir, mode=mode)
-        areas_by_mode[mode] = built
-        extras_by_mode[mode] = {
-            **inputs,
-            "network": network,
-            "aoms": aoms,
-            "reach": reach,
-            "access_source": access_source,
-            "bus_appraisals": studies,
-        }
+            built = _join_access(built, sfca)
+            with StageTimer(_C, f"fr2_routes[{mode}]"):
+                network, rebuilt = _network_tables(
+                    cfg, mode, geo, cache_dir, refresh, service_fingerprint, feeds
+                )
+            routes_rebuilt.append(rebuilt)
+            if rebuilt:
+                snapshot.verify()
+            if refresh:
+                write_processed(built, cfg.processed_dir, mode=mode)
+                write_route_tables(
+                    network, cfg.processed_dir, mode=mode, fingerprint=service_fingerprint
+                )
+            areas_by_mode[mode] = built
+            extras_by_mode[mode] = {
+                **inputs,
+                "network": network,
+                "aoms": aoms,
+                "reach": reach,
+                "access_source": access_source,
+                "bus_appraisals": studies,
+            }
     default_areas = areas_by_mode.get("bus", areas_by_mode.get("all", pd.DataFrame()))
     n_iris = len(default_areas)
     if n_iris < 20_000:
@@ -426,13 +567,20 @@ def _build_pack(
         "n_without_index": str(n_iris - n_with),
     }
     with StageTimer(_C, "fr6_warehouse"):
-        return build_france_warehouse(
+        result = build_france_warehouse(
             areas_by_mode,
             dest,
             extras_by_mode=extras_by_mode,
             vintages=vintages,
             stops_by_mode=stops_by_mode,
         )
+    # Scans and reference counts for every current feed are only read when every mode
+    # rebuilt its routes; otherwise unread entries may still be current, so keep them.
+    full_rebuild = len(routes_rebuilt) == len(FR_MODES) and all(routes_rebuilt)
+    _evict_nap_cache(
+        cache_dir, cache_used_since, _EVICTABLE_CACHE if full_rebuild else ("service",)
+    )
+    return result
 
 
 def _rebuild_from_processed(
@@ -440,17 +588,24 @@ def _rebuild_from_processed(
     dest: Path,
     *,
     cache_dir: Path | None = None,
-    workers: int = 1,
+    workers: int | None = None,
 ) -> Path:
     """Build from local snapshots, leaving processed routing and service inputs in place."""
-    if not (cfg.raw_dir / "france" / "fr1_iris_polygons_2154.parquet").is_file():
-        if (cfg.processed_dir / "france" / "iris_table_bus.parquet").is_file():
+    raw = cfg.raw_dir / "france"
+    if not (raw / "fr1_iris_polygons_2154.parquet").is_file():
+        local_catalogue = (raw / "nap_gtfs").exists() or (raw / MANIFEST_NAME).exists()
+        legacy_service = cfg.processed_dir / "france" / "iris_table_bus.parquet"
+        if not local_catalogue and legacy_service.is_file():
             return _rebuild_legacy_processed(cfg, dest)
         return _build_legacy_raw(cfg, dest)
-    if cache_dir is not None:
-        return _build_pack(cfg, dest, cache_dir=cache_dir, workers=workers)
-    with TemporaryDirectory(prefix="aequitas-fr-nap-") as cache:
-        return _build_pack(cfg, dest, cache_dir=Path(cache), workers=workers)
+    if cache_dir is None:
+        cache_dir = cfg.processed_dir / "france" / "nap_cache"
+    return _build_pack(
+        cfg,
+        dest,
+        cache_dir=cache_dir,
+        workers=workers if workers is not None else (os.cpu_count() or 1),
+    )
 
 
 def run_france_pack(
@@ -461,26 +616,37 @@ def run_france_pack(
 ) -> Path:
     cfg = cfg or PipelineConfig()
     dest = dest or france_warehouse_path(cfg.project_root)
-    with run_timings(_C):
+    cache_dir = cfg.processed_dir / "france" / "nap_cache"
+    with nap_build_lock(cache_dir), run_timings(_C) as timings:
         if skip_download:
-            return _rebuild_from_processed(cfg, dest)
-        with StageTimer(_C, "download"):
-            download_fr1_sources(cfg.raw_dir, refresh_grid=False)
-            download_iris_wfs(cfg.raw_dir, refresh_grid=False)
-            download_region_geojson(
-                cfg.raw_dir,
-                public_boundaries=cfg.project_root
-                / "frontend"
-                / "public"
-                / "boundaries"
-                / "france_regions.geojson",
+            result = _rebuild_from_processed(cfg, dest)
+        else:
+            with StageTimer(_C, "download"):
+                download_fr1_sources(cfg.raw_dir, refresh_grid=False)
+                download_iris_wfs(cfg.raw_dir, refresh_grid=False)
+                download_region_geojson(
+                    cfg.raw_dir,
+                    public_boundaries=cfg.project_root
+                    / "frontend"
+                    / "public"
+                    / "boundaries"
+                    / "france_regions.geojson",
+                )
+                harvest(cfg.raw_dir, refresh_stale=True)
+                download_cerema_aom(cfg.raw_dir)
+                refresh_environment_sources(cfg.raw_dir)
+            result = _build_pack(
+                cfg,
+                dest,
+                refresh=True,
+                cache_dir=cache_dir,
+                workers=os.cpu_count() or 1,
             )
-            harvest(cfg.raw_dir, refresh_stale=True)
-            download_cerema_aom(cfg.raw_dir)
-            refresh_environment_sources(cfg.raw_dir)
-        return _build_pack(
-            cfg, dest, refresh=True, cache_dir=cfg.processed_dir / "france" / "nap_cache"
-        )
+        try:
+            atomic_json(timings.to_dict(), dest.with_name("timings.json"))
+        except (OSError, ValueError) as exc:
+            logger.warning("France timing JSON not written: {}", exc)
+        return result
 
 
 # Compatibility for the pre-FR-1 raw and processed pack schemas.
@@ -648,13 +814,14 @@ def _rebuild_legacy_processed(cfg: PipelineConfig, dest: Path) -> Path:
     areas_by_mode = {"bus": bus}
     extras_by_mode: dict[str, dict] = {}
     gtfs_dir = cfg.raw_dir / "france" / "nap_gtfs"
-    extras_by_mode["bus"] = load_nap_network(gtfs_dir, mode="bus")
+    cache_dir = cfg.processed_dir / "france" / "nap_cache"
+    extras_by_mode["bus"] = load_nap_network(gtfs_dir, mode="bus", cache_dir=cache_dir)
     if all_p.exists():
         areas_by_mode["all"] = _join_access(
             demo.apply_processed_origins(pd.read_parquet(all_p), cfg.processed_dir / "france"),
             pd.DataFrame(),
         )
-        extras_by_mode["all"] = load_nap_network(gtfs_dir, mode="all")
+        extras_by_mode["all"] = load_nap_network(gtfs_dir, mode="all", cache_dir=cache_dir)
     terms_idf = _score_terms(bus[bus["region"] == "ile-de-france"])
     terms_occ = _score_terms(bus[bus["region"] == "occitanie"])
     score_idf = compute_score(terms_idf).score

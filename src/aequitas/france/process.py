@@ -8,13 +8,19 @@ de-duplication (``deduplicate_trips``).
 from __future__ import annotations
 
 import math
-from collections.abc import Iterator, Mapping
+import os
+import platform
+from collections.abc import Collection, Iterator, Mapping
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
+from functools import cache
+from hashlib import sha256
+from importlib.metadata import version
 from io import BytesIO
 from json import dumps, loads
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from time import time_ns
 from zipfile import ZipFile
 
 import numpy as np
@@ -42,6 +48,8 @@ from aequitas.france.constants import (
     URBAN_DENSITY_MAX,
     in_fr_bbox,
 )
+from aequitas.france.destinations import atomic_parquet
+from aequitas.france.nap_harvest import sha256_file
 
 WALK_M = 400.0
 DAY_TYPES = ("weekday", "saturday", "sunday")
@@ -117,19 +125,25 @@ _CALENDAR_COLUMNS = {
 
 
 @contextmanager
-def calendar_view(zf: ZipFile) -> Iterator[tuple[ZipFile, list[str]]]:
-    """``zf`` itself, or a calendar-only copy that leaves out calendar tables with missing columns.
+def calendar_view(
+    zf: ZipFile, *, ignored: Collection[str] = ()
+) -> Iterator[tuple[ZipFile, list[str]]]:
+    """``zf`` itself, or a calendar-only copy without the unusable calendar tables.
 
     ``core.gtfs_calendar`` needs the exact GTFS columns. A few publishers ship an empty
     ``calendar_dates.txt`` with no header, or a ``calendar.txt`` without ``end_date``; one such
     file used to make the whole feed unreadable. The unusable table is ignored (its rows
     cannot be interpreted); the other calendar table still drives service. The ignored
-    table names are yielded so the caller can record them. ``frequencies.txt`` is copied across.
+    table names are yielded so the caller can record them. The caller can also supply
+    tables it rejected during validation. ``frequencies.txt`` is copied across.
     """
     names = {Path(n).name.lower(): n for n in zf.namelist()}
     unusable: list[str] = []
     for table, required in _CALENDAR_COLUMNS.items():
         if table not in names:
+            continue
+        if table in ignored:
+            unusable.append(table)
             continue
         try:
             with zf.open(names[table]) as fh:
@@ -141,7 +155,7 @@ def calendar_view(zf: ZipFile) -> Iterator[tuple[ZipFile, list[str]]]:
     if not unusable:
         yield zf, []
         return
-    logger.warning("{}: ignoring calendar tables with missing columns: {}", Path(str(zf.filename)).name, unusable)
+    logger.warning("{}: ignoring unusable calendar tables: {}", Path(str(zf.filename)).name, unusable)
     with TemporaryDirectory() as folder:
         view = Path(folder) / Path(str(zf.filename)).name
         with ZipFile(view, "w") as out:
@@ -197,18 +211,72 @@ def select_feed_zips(gtfs_dir: Path) -> list[Path]:
     return [z for z in zips if z.name in usable]
 
 
+@cache
+def nap_cache_version() -> str:
+    """Fingerprint the code and libraries that interpret NAP inputs."""
+    root = Path(__file__).resolve().parents[1]
+    sources = (
+        "france/process.py",
+        "france/network.py",
+        "france/constants.py",
+        "core/gtfs_calendar.py",
+        "core/gtfs_tables.py",
+        "processing/route_geometry.py",
+    )
+    dependencies = ("pandas", "pyarrow", "duckdb", "numpy", "scipy", "pyproj")
+    token = [
+        platform.python_implementation(),
+        platform.python_version(),
+        *(sha256_file(root / source) for source in sources),
+        *(version(package) for package in dependencies),
+    ]
+    return sha256(dumps(token).encode()).hexdigest()
+
+
+_FEED_SHA256: dict[tuple, str] = {}
+# A file changed this close to its hashing is not memoised: on a coarse filesystem clock
+# a second rewrite could keep the same change time (git's "racy" timestamp rule).
+_RACY_NS = 2_000_000_000
+
+
+def feed_sha256(path: Path) -> str:
+    """SHA-256 of a feed zip, hashed once per process while the file is unchanged.
+
+    The memo key includes the inode and the change time, which every write updates
+    and which ``os.utime`` cannot set back, so an in-place rewrite is always rehashed.
+    """
+    st = path.stat()
+    key = (str(path.resolve()), st.st_dev, st.st_ino, st.st_size, st.st_mtime_ns, st.st_ctime_ns)
+    digest = _FEED_SHA256.get(key)
+    if digest is None:
+        started = time_ns()
+        digest = sha256_file(path)
+        if st.st_ctime_ns < started - _RACY_NS:
+            _FEED_SHA256[key] = digest
+    return digest
+
+
+def mark_cache_used(path: Path) -> None:
+    """Refresh a cache entry's mtime on a hit so eviction keeps it."""
+    try:
+        os.utime(path)
+    except OSError as exc:
+        logger.debug("Cache entry {} not marked as used: {}", path, exc)
+
+
 def _counts_cached(zip_path: Path, cache_dir: Path | None, mode: str = "all") -> pd.Series:
     cache = None
     if cache_dir is not None:
-        st = zip_path.stat()
-        cache = Path(cache_dir) / "ref_counts" / f"{zip_path.stem}_{mode}_{st.st_size}_{st.st_mtime_ns}.parquet"
+        token = f"{nap_cache_version()}:{mode}:{zip_path.name}:{feed_sha256(zip_path)}"
+        cache = Path(cache_dir) / "ref_counts" / f"{sha256(token.encode()).hexdigest()}.parquet"
         if cache.exists():
+            mark_cache_used(cache)
             frame = pd.read_parquet(cache)
-            return pd.Series(frame["n"].to_numpy(), index=pd.DatetimeIndex(frame["date"]), dtype="int64")
+            dates = pd.DatetimeIndex(frame["date"].array)
+            return pd.Series(frame["n"].to_numpy(), index=dates, dtype="int64")
     counts = _nap_reference_counts(zip_path, mode)
     if cache is not None:
-        cache.parent.mkdir(parents=True, exist_ok=True)
-        pd.DataFrame({"date": counts.index, "n": counts.to_numpy()}).to_parquet(cache, index=False)
+        atomic_parquet(pd.DataFrame({"date": counts.index, "n": counts.to_numpy()}), cache)
     return counts
 
 
