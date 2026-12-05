@@ -39,7 +39,9 @@ def warehouse_data(tmp_path: Path) -> Path:
         regional = processed / "reach" / region
         regional.mkdir(parents=True)
         (regional / "reach_france.parquet").write_text(region)
-    for name in ("reach_france.parquet", "iris_2sfca.parquet", "bus_appraisals.yaml"):
+    for name in (
+        "reach_france.parquet", "iris_2sfca.parquet", "bus_appraisals.yaml", "schemes.parquet",
+    ):
         (processed / name).write_text(name)
     return tmp_path
 
@@ -108,9 +110,32 @@ def test_warehouse_bundle_resolves_verified_reuse_and_excludes_unrelated_files(
     assert revision == subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     assert links[Path("raw/france/nap_gtfs/kept.zip")] == p2 / "kept.zip.bin"
     assert links[Path("processed/france/reach/corse/reach_france.parquet")].read_text() == "corse"
+    assert (
+        links[Path("processed/france/schemes.parquet")].resolve() == processed / "schemes.parquet"
+    )
     (p2 / "kept.zip.bin").unlink()
     with pytest.raises(ValueError, match="Checksum mismatch: shared/kept.zip.bin"):
         run_reach.verify_warehouse(stage, mounts)
+
+
+def test_warehouse_requires_schemes_unless_cli_explicitly_allows_missing(
+    warehouse_data: Path, monkeypatch: pytest.MonkeyPatch, capsys: pytest.CaptureFixture,
+) -> None:
+    (warehouse_data / "processed/france/schemes.parquet").unlink()
+    stage = warehouse_data / "stage"
+    args = ["build_bundle", "--warehouse", "--out", str(stage), "--manifest-only"]
+    monkeypatch.setattr(build_bundle, "data_dir", lambda: warehouse_data)
+    monkeypatch.setattr(sys, "argv", args)
+    with pytest.raises(SystemExit, match="1"):
+        build_bundle.main()
+    assert "schemes.parquet" in capsys.readouterr().err
+    assert not stage.exists()
+    monkeypatch.setattr(sys, "argv", [*args, "--allow-missing-schemes"])
+    build_bundle.main()
+    assert "scheme screen not built" in capsys.readouterr().err
+    spec = json.loads((stage / run_reach.WAREHOUSE_FILE).read_text())
+    assert spec["scheme_screen_unavailable_reason"] == "scheme screen not built"
+    assert "schemes.parquet" not in spec["inputs"]
 
 
 def test_warehouse_skips_gtfs_for_both_current_service_and_route_caches(

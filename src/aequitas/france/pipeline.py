@@ -18,7 +18,6 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
-from aequitas.analytics.appraisal import load_schemes
 from aequitas.analytics.score import compute_score
 from aequitas.core.config import PipelineConfig
 from aequitas.core.datastore import data_dir
@@ -79,6 +78,7 @@ from aequitas.france.process import (
     write_processed,
 )
 from aequitas.france.reach import load_national_reach, regional_reach_paths
+from aequitas.france.schemes import load_france_scheme_data
 from aequitas.france.warehouse import build_france_warehouse, france_warehouse_path
 
 _C = "france"
@@ -481,7 +481,7 @@ def _build_pack(
         base, inputs = _load_demographics(raw, processed)
     base, aoms = _load_aoms(raw, base, cache_dir)
     sfca, reach, access_source = _load_access(processed)
-    studies = load_schemes(cfg.processed_dir, "france")
+    scheme_data = load_france_scheme_data(cfg.processed_dir)
     geo = FrGeography.from_tables(
         base, inputs["density"], base.reindex(columns=["com", "aom_id", "aom_name"]).dropna()
     )
@@ -542,7 +542,7 @@ def _build_pack(
                 "aoms": aoms,
                 "reach": reach,
                 "access_source": access_source,
-                "bus_appraisals": studies,
+                **scheme_data,
             }
     default_areas = areas_by_mode.get("bus", areas_by_mode.get("all", pd.DataFrame()))
     n_iris = len(default_areas)
@@ -840,8 +840,9 @@ def _rebuild_legacy_processed(cfg: PipelineConfig, dest: Path) -> Path:
         "n_with_index": str(n_with),
         "n_without_index": str(len(bus) - n_with),
     }
+    scheme_data = load_france_scheme_data(cfg.processed_dir)
     for extra in extras_by_mode.values():
-        extra["bus_appraisals"] = load_schemes(cfg.processed_dir, "france")
+        extra.update(scheme_data)
     _attach_environment_sources(cfg.raw_dir, areas_by_mode, extras_by_mode)
     return build_france_warehouse(
         areas_by_mode, dest, extras_by_mode=extras_by_mode, vintages=vintages, stops_by_mode=None
@@ -906,13 +907,14 @@ def _build_legacy_raw(cfg: PipelineConfig, dest: Path) -> Path:
         areas["fedi_decile"] = np.nan
 
     areas_by_mode, stops_by_mode, extras_by_mode = {}, {}, {}
+    scheme_data = load_france_scheme_data(cfg.processed_dir)
     for mode in FR_MODES:
         stops, stop_times, _ = merge_nap_feeds(raw / "france" / "nap_gtfs", mode=mode)
         areas_by_mode[mode] = build_fr_areas(
             areas=areas, stops=stops, stop_times=stop_times, density=dens
         )
         stops_by_mode[mode] = stops
-        extras_by_mode[mode] = {"bus_appraisals": load_schemes(cfg.processed_dir, "france")}
+        extras_by_mode[mode] = scheme_data.copy()
     _attach_environment_sources(raw, areas_by_mode, extras_by_mode)
     return build_france_warehouse(
         areas_by_mode,

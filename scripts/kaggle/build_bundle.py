@@ -118,7 +118,7 @@ def archive_code(
     return size, digest.hexdigest()
 
 
-def warehouse_inputs(data: Path) -> dict[str, Path]:
+def warehouse_inputs(data: Path, *, allow_missing_schemes: bool = False) -> dict[str, Path]:
     """Select the inputs of the FR-6 processed rebuild, including its NAP fallback."""
     raw, processed = data / "raw/france", data / "processed/france"
     inputs: dict[str, Path] = {}
@@ -132,6 +132,15 @@ def warehouse_inputs(data: Path) -> dict[str, Path]:
         if not path.is_file():
             raise FileNotFoundError(f"Missing France warehouse input: {path}")
         inputs[filename] = path
+
+    schemes = processed / "schemes.parquet"
+    if schemes.is_file():
+        add(schemes)
+    elif not allow_missing_schemes:
+        raise FileNotFoundError(
+            f"Missing France warehouse input: {schemes} (scheme screen not built). "
+            "Build it or pass --allow-missing-schemes."
+        )
 
     for name in WAREHOUSE_RAW:
         add(raw / name)
@@ -208,12 +217,12 @@ def warehouse_inputs(data: Path) -> dict[str, Path]:
 
 def build_warehouse_bundle(
     repo: Path, data: Path, out: Path, *, dry_run: bool = False, manifest_only: bool = False,
-    reuse: bool = False, datasets: list[str] | None = None,
+    reuse: bool = False, datasets: list[str] | None = None, allow_missing_schemes: bool = False,
 ) -> None:
     revision = subprocess.check_output(
         ["git", "rev-parse", "HEAD"], cwd=repo, text=True,
     ).strip()
-    inputs = warehouse_inputs(data)
+    inputs = warehouse_inputs(data, allow_missing_schemes=allow_missing_schemes)
     hashes = {name: sha256(path) for name, path in inputs.items()}
     sizes = {name: path.stat().st_size for name, path in inputs.items()}
     shared: dict[str, str] = {}
@@ -229,6 +238,10 @@ def build_warehouse_bundle(
                    for name, path in sorted(inputs.items())},
         "datasets": sorted(set(shared.values())),
     }
+    if "schemes.parquet" not in inputs:
+        reason = "scheme screen not built"
+        spec["scheme_screen_unavailable_reason"] = reason
+        print(f"France warehouse staging without schemes.parquet ({reason}).", file=sys.stderr)
     spec_bytes = (json.dumps(spec, indent=2) + "\n").encode()
 
     def manifest(code_hash: str) -> str:
@@ -368,6 +381,10 @@ def main() -> None:
     mode.add_argument("--rerun", action="store_true",
                       help="stage current processed inputs and code; reuse GTFS and PBF")
     mode.add_argument("--warehouse", action="store_true", help="stage a France warehouse rebuild")
+    parser.add_argument(
+        "--allow-missing-schemes", action="store_true",
+        help="allow warehouse staging without schemes.parquet and record why",
+    )
     parser.add_argument("--reuse", action="store_true", help="check existing KAGGLE_OWNER datasets")
     parser.add_argument(
         "--dataset", action="append", default=[], help="additional SHA reuse candidate",
@@ -378,8 +395,8 @@ def main() -> None:
     if args.warehouse:
         if args.regions or args.include_missing:
             parser.error("--warehouse builds all France without --regions or --include-missing")
-    elif not args.regions or args.reuse or args.dataset:
-        parser.error("Reach mode needs --regions; --reuse and --dataset require --warehouse")
+    elif not args.regions or args.reuse or args.dataset or args.allow_missing_schemes:
+        parser.error("Reach mode needs --regions; warehouse options require --warehouse")
     regions = list(dict.fromkeys(args.regions or []))
     if "all" in regions:
         regions = list(reach.REGION_NAME_BY_SLUG)
@@ -387,7 +404,8 @@ def main() -> None:
         if args.warehouse:
             build_warehouse_bundle(ROOT, data_dir(), args.out.expanduser(), dry_run=args.dry_run,
                                    manifest_only=args.manifest_only, reuse=args.reuse,
-                                   datasets=args.dataset)
+                                   datasets=args.dataset,
+                                   allow_missing_schemes=args.allow_missing_schemes)
         else:
             build_bundle(
                 ROOT, data_dir(), regions, args.out.expanduser(), args.dry_run, args.shared,

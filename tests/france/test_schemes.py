@@ -10,6 +10,7 @@ import shapely
 
 from aequitas.analytics.appraisal import parameters
 from aequitas.france.schemes import (
+    IrisLocator,
     build,
     calibrate_outturn,
     frequency_screen,
@@ -238,7 +239,8 @@ def test_real_entry_point_conserves_mileage_and_writes_null_section_reasons(
     assert rejected["aom_id"] == "987654321"
     assert "bus split" in rejected["calibration_reason"]
     for exhibit in ("j1", "j3"):
-        stat = rows.loc[rows["section_id"].eq(exhibit) & rows["region"].eq("all"), "stats_json"].iloc[0]
+        scoped = rows["section_id"].eq(exhibit) & rows["region"].eq("all")
+        stat = rows.loc[scoped, "stats_json"].iloc[0]
         assert rejected in json.loads(stat)["aom_outturn"]
 
 
@@ -275,9 +277,8 @@ def test_feed_without_calendar_is_null_and_listed(tmp_path: Path) -> None:
     assert pd.isna(mileage.loc[mileage["iris_code"].eq("123450000"), "scheduled_km"].item())
 
 
-def _one_iris_locator():
+def _one_iris_locator() -> IrisLocator:
     from aequitas.france.network import _l93_xy
-    from aequitas.france.schemes import IrisLocator
 
     x, y = _l93_xy([48.0], [2.0])[0]
     return IrisLocator(
@@ -544,7 +545,13 @@ def test_money_has_one_price_year(tmp_path: Path) -> None:
     assert study.annual.local_fare_per_trip == 0
     parquet = pq.read_table(folder / "schemes.parquet").to_pandas()
     assert parquet["price_year"].eq(base).all()
-    for row in data["scheme_screens"].values():
+    for key, row in data["scheme_screens"].items():
+        if key in {
+            ("bretagne", "all", "bus", section) for section in ("ps1", "j1", "j2", "j3")
+        }:
+            assert "price_year" not in row
+            assert row["unavailable"]["value"] == "scheme screen predates the reviewed appraisal"
+            continue
         assert row["price_year"] == base
         for field in ("value", "opex_low_eur", "opex_high_eur", "benchmark_low", "benchmark_high"):
             if field in row and row[field] is None:
@@ -684,7 +691,9 @@ def test_gtfs_frequency_effect_uses_boardable_same_service_intervals(tmp_path: P
         pd.DataFrame({"stop_id": ["x", "y", "z"], "iris_code": ["A", "B", "C"]}),
         pd.DataFrame({"trip_row": [0, 1, 2, 3], "annual": [1] * 4, "reference": [True] * 4}),
         pd.DataFrame({"route_id": ["r"], "aom_id": ["123456789"]}),
-        catchments=pd.DataFrame({"stop_id": ["x", "x", "y", "z"], "iris_code": ["A", "B", "B", "C"]}),
+        catchments=pd.DataFrame(
+            {"stop_id": ["x", "x", "y", "z"], "iris_code": ["A", "B", "B", "C"]},
+        ),
     )
     # Both stop patterns serve A and B via x. Last stops and pickup_type 1 do not serve riders.
     assert set(patterns["iris_code"]) == {"A", "B"}
@@ -770,7 +779,7 @@ def outturn_provenance_scope(report: pd.DataFrame) -> dict:
     return {aom: item["scope"] for aom, item in outturn_provenance(report).items()}
 
 
-def _scheme_areas(**columns) -> pd.DataFrame:
+def _scheme_areas(**columns: list) -> pd.DataFrame:
     base = {
         "iris_code": ["a", "b", "c"],
         "fedi_decile": [1, 2, 3],
@@ -923,9 +932,9 @@ def test_feed_supply_caps_its_duckdb_connection(
     seen: list[dict] = []
     real = duckdb.connect
 
-    def connect(*args, **kwargs):
-        seen.append(kwargs.get("config") or {})
-        return real(*args, **kwargs)
+    def connect(*, config: dict) -> duckdb.DuckDBPyConnection:
+        seen.append(config)
+        return real(config=config)
 
     path = tmp_path / "sample.zip"
     with ZipFile(path, "w") as feed:

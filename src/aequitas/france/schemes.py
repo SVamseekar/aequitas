@@ -22,6 +22,7 @@ from loguru import logger
 from scipy.spatial import cKDTree
 
 from aequitas.analytics.appraisal import (
+    REASONS,
     AnnualInputs,
     Evidence,
     Scheme,
@@ -96,6 +97,11 @@ MIXED_OUTTURN_REASON = (
 A7_PATTERN_KEYS = ["feed", "route_id", "pattern"]
 A7_TARGET_METHOD = (
     "National population-weighted median of bus trips per capita over IRIS with population > 0"
+)
+PS1_COST_RANGE_REASON = "Cerema publishes a range of EUR per bus vehicle-km."
+PS1_COST_INPUTS_REASON = (
+    "Needs timed weekday headways in minutes and annual bus vehicle-km "
+    "in below-target F-EDI decile-1 IRIS."
 )
 SOURCE_NOT_STORED = "source not stored locally"
 # The in-memory supply join expands every stop list. Cap it and let it spill.
@@ -185,7 +191,8 @@ def load_france_scheme_data(directory: Path) -> dict:
     path = directory / "france" / "schemes.parquet"
     studies: dict[SchemeKey, Scheme] = {}
     screens: dict[ScreenKey, dict] = {}
-    if path.is_file():
+    built = path.is_file()
+    if built:
         rows = pd.read_parquet(
             path, filters=[("record_type", "in", ["section", "appraisal_input"])]
         )
@@ -205,16 +212,42 @@ def load_france_scheme_data(directory: Path) -> dict:
                     raise ValueError(f"Wrong price year or duplicate France scheme screen: {key}")
                 screens[key] = {
                     **json.loads(row.stats_json),
+                    "unit": row.unit,
                     "value": None if pd.isna(row.value) else float(row.value),
                     "reason": None if pd.isna(row.reason) else row.reason,
                     "price_year": int(row.price_year),
                     "opening_year": int(row.opening_year),
                 }
-    studies.update(
-        (key, _common_price_scheme(study))
-        for key, study in load_schemes(directory, "france").items()
-    )
-    return {"bus_appraisals": studies, "scheme_screens": screens}
+                if row.section_id == "ps1":
+                    _frequency_effect_reasons(screens[key]["unavailable"])
+    overrides: dict[tuple[str, str, str], dict[str, Scheme]] = {}
+    for key, study in load_schemes(directory, "france").items():
+        study = _common_price_scheme(study)
+        embedded = studies.get(key)
+        if embedded != study:
+            # Screens built before this review may use an older study or scheduled supply.
+            scope, scenario = key[:3], key[3]
+            dependent = ("ps1", "j1", "j2", "j3") if scenario == "ps1" else (scenario,)
+            reason = (
+                "scheme screen uses a superseded reviewed appraisal" if embedded is not None
+                else "scheme screen predates the reviewed appraisal"
+            )
+            for section in dependent:
+                screen_key = (*scope, section)
+                if screen_key in screens:
+                    screens[screen_key] = {
+                        "value": None, "reason": reason, "unavailable": {"value": reason},
+                    }
+            overrides.setdefault(scope, {})[scenario] = study
+        studies[key] = study
+    for key, screen in screens.items():
+        if key[3] == "ps5":
+            _refresh_comparison(screen, overrides.get(key[:3], {}))
+    return {
+        "bus_appraisals": studies,
+        "scheme_screens": screens,
+        "scheme_screens_built": built,
+    }
 
 
 def sample_week(reference_date: str) -> pd.DatetimeIndex:
@@ -319,10 +352,10 @@ def _stop_visits(
                first(lon ORDER BY seq, stop_id, seconds, boardable) AS first_lon,
                last(lat ORDER BY seq, stop_id, seconds, boardable) AS last_lat,
                last(lon ORDER BY seq, stop_id, seconds, boardable) AS last_lon,
-               first(seconds ORDER BY seq, stop_id, seconds, boardable) FILTER (WHERE seconds IS NOT NULL)
-                   AS anchor,
-               last(seconds ORDER BY seq, stop_id, seconds, boardable) FILTER (WHERE seconds IS NOT NULL)
-                   AS last_clock,
+               first(seconds ORDER BY seq, stop_id, seconds, boardable)
+                   FILTER (WHERE seconds IS NOT NULL) AS anchor,
+               last(seconds ORDER BY seq, stop_id, seconds, boardable)
+                   FILTER (WHERE seconds IS NOT NULL) AS last_clock,
                CASE WHEN count(*) = count(lat) AND count(*) = count(lon)
                      AND count(*) = count(DISTINCT CASE WHEN isfinite(seq) THEN seq END)
                     THEN sum(CASE WHEN prev_lat IS NOT NULL THEN {_HAVERSINE} END)
@@ -916,7 +949,9 @@ def collect_supply(
         if not patterns.empty:
             boarding_patterns.append(patterns.assign(feed=feed))
         if index % 50 == 0:
-            logger.info("Measured supply for {}/{} active NAP archives", index, weights["feed"].nunique())
+            logger.info(
+                "Measured supply for {}/{} active NAP archives", index, weights["feed"].nunique()
+            )
     measured = (
         _sum_supply(pd.concat(supply), GEO_COLUMNS)
         if supply
@@ -1546,7 +1581,9 @@ def _a7_gap(
     serving = patterns.loc[patterns["iris_code"].isin(by_iris.index)].copy()
     serving["scheduled_departures"] = serving["weekday_runs"] * serving["boardable_stops"]
     local_departures = serving.groupby("iris_code")["scheduled_departures"].transform("sum")
-    departure_gaps = serving["iris_code"].map(by_iris) * serving["scheduled_departures"] / local_departures
+    departure_gaps = (
+        serving["iris_code"].map(by_iris) * serving["scheduled_departures"] / local_departures
+    )
     # Each additional run delivers a call at every boardable stop on the
     # pattern. The largest assigned requirement sets the pattern's uplift.
     serving["runs_needed"] = departure_gaps / serving["boardable_stops"]
@@ -1610,6 +1647,88 @@ def rank_annual_costs(rows: list[dict], year: int) -> list[dict]:
             }
         )
     return sorted(ranked, key=lambda row: (row["rank_low"], row["rank_high"], row["section_id"]))
+
+
+def _ranked_cost_summary(
+    rows: list[dict], year: int,
+) -> tuple[list[dict], float | None, float | None]:
+    ranking = rank_annual_costs(rows, year)
+    ranked_ids = {row["section_id"] for row in ranking}
+    ranked_costs = [row for row in rows if row["section_id"] in ranked_ids]
+    return (
+        ranking,
+        min((row["low"] for row in ranked_costs), default=None),
+        min((row["high"] for row in ranked_costs), default=None),
+    )
+
+
+def _refresh_comparison(screen: dict, overrides: dict[str, Scheme]) -> None:
+    rows = screen["rows"]
+    for index, row in enumerate(rows):
+        scenario = row["section_id"]
+        study = overrides.get(scenario)
+        if study is not None:
+            result = appraise("france", study.scenario, study)
+            cost = result["operating_cost"]
+            reason = result["unavailable"].get("operating_cost")
+            if scenario == "ps4":
+                row = {
+                    "section_id": scenario, "operating_cost_change_eur": cost,
+                    "operating_cost_opening_year": study.opening_year,
+                    "price_year": study.price_year,
+                    "reason": reason, "appraisal_source": study.url,
+                }
+            else:
+                costs = [
+                    case["operating_cost"] for case in result["sensitivity"].values()
+                    if case["operating_cost"] is not None
+                ]
+                row = {
+                    "section_id": scenario, "low": min(costs, default=None),
+                    "high": max(costs, default=None), "unit": "EUR/year",
+                    "price_year": study.price_year, "opening_year": study.opening_year,
+                    "comparable": bool(costs), "basis": "annual incremental operating cost",
+                    "aom_outturn": [], "reason": None if costs else reason,
+                    "appraisal_source": study.url,
+                }
+            rows[index] = row
+        if all(row.get(field) is None for field in ("low", "high", "operating_cost_change_eur")):
+            row["price_year"] = None
+            row.setdefault("unavailable", {})["price_year"] = (
+                row.get("unavailable", {}).get("procurement_low_eur")
+                or "No operating cost with a documented price year is available for this scenario."
+            )
+    if overrides:
+        annual_rows = [row for row in rows if row["section_id"] != "ps4"]
+        ranking, low, high = _ranked_cost_summary(annual_rows, screen["opening_year"])
+        reason = (
+            "A ranking needs at least two comparable scoped annual costs." if not ranking
+            else "Annual costs are reported as scenario-specific intervals." if low != high
+            else None
+        )
+        screen.update(
+            ranking=ranking, lowest_annual_cost_low_eur=low, lowest_annual_cost_high_eur=high,
+            value=low if low == high else None, reason=reason,
+        )
+        for field in ("lowest_annual_cost_low_eur", "lowest_annual_cost_high_eur", "value"):
+            if screen[field] is None:
+                screen["unavailable"][field] = reason
+            else:
+                screen["unavailable"].pop(field, None)
+
+
+def _frequency_effect_reasons(unavailable: dict) -> None:
+    # Older Parquet screens reused the section's operating-cost reason for these effects.
+    for field, effect in (
+        ("additional_trips", "additional_trips"),
+        ("covered_additional_trips", "additional_trips"),
+        ("annual_time_benefit_eur", "time_benefit"),
+        ("covered_annual_time_benefit_eur", "time_benefit"),
+        ("net_tonnes_saved", "net_tonnes_saved"),
+        ("annual_carbon_benefit_eur", "carbon_benefit"),
+    ):
+        if unavailable.get(field) in (PS1_COST_RANGE_REASON, PS1_COST_INPUTS_REASON):
+            unavailable[field] = REASONS[effect]
 
 
 def section_rows(
@@ -1712,10 +1831,8 @@ def section_rows(
                 "study in the selected IRIS, plus annual bus boardings for the opening year."
             )
             ps1_reason = (
-                "Cerema publishes a range of EUR per bus vehicle-km."
-                if screen["opex_low_eur"] is not None
-                else "Needs timed weekday headways in minutes and annual bus vehicle-km "
-                "in below-target F-EDI decile-1 IRIS."
+                PS1_COST_RANGE_REASON if screen["opex_low_eur"] is not None
+                else PS1_COST_INPUTS_REASON
             )
             ps2_reason = (
                 "The after-19:00 cohort needs annual incremental vehicle-km by bus mode "
@@ -1867,11 +1984,7 @@ def section_rows(
                         "reason": reason if low is None else None,
                     }
                 )
-            ranking = rank_annual_costs(annual_costs, year)
-            ranked_ids = {row["section_id"] for row in ranking}
-            ranked_costs = [row for row in annual_costs if row["section_id"] in ranked_ids]
-            cheapest_low = min((row["low"] for row in ranked_costs), default=None)
-            cheapest_high = min((row["high"] for row in ranked_costs), default=None)
+            ranking, cheapest_low, cheapest_high = _ranked_cost_summary(annual_costs, year)
             results["ps5"] = (
                 cheapest_low if cheapest_low == cheapest_high else None,
                 "EUR/year",
@@ -1932,6 +2045,8 @@ def section_rows(
                 missing = {field: reason for field, amount in stats.items() if amount is None}
                 if section == "ps1" and ps1_scope_reason:
                     missing.update(dict.fromkeys(missing, ps1_scope_reason))
+                if section == "ps1":
+                    _frequency_effect_reasons(missing)
                 if section == "ps2" and ps2_scope_reason:
                     missing["scoped_iris"] = ps2_scope_reason
                 if section == "ps3" and ps3_scope_reason:

@@ -224,6 +224,47 @@ def _brief(key: str, so_what: str, caveat: str) -> str:
     return f"**Key finding.** {key}\n\n**So what.** {so_what}\n\n**Caveat.** {caveat}"
 
 
+def _scheme_screen(extras: dict, scope: tuple[str, str, str], section: str) -> dict:
+    screen = extras.get("scheme_screens", {}).get((*scope, section))
+    if screen is not None:
+        return screen
+    reason = (
+        "No scheme screen for this filter."
+        if extras.get("scheme_screens_built")
+        else "scheme screen not built"
+    )
+    return {"value": None, "reason": reason, "unavailable": {"value": reason}}
+
+
+def _screen_metrics(stats: dict, screen: dict, *fields: str) -> None:
+    for field in fields:
+        _screen_metric(stats, field, screen, field)
+
+
+def _screen_metric(
+    stats: dict, field: str, screen: dict, key: str = "value", *, divisor: int = 1,
+    reviewed: bool = False, use_screen_reason: bool = True,
+) -> None:
+    unavailable = stats.setdefault("unavailable", {})
+    if stats.get(field) is not None:
+        unavailable.pop(field, None)
+        return
+    value = screen.get(key)
+    if value is not None:
+        stats[field] = value if divisor == 1 else value / divisor
+        unavailable.pop(field, None)
+    else:
+        stats[field] = None
+        reason = screen["unavailable"].get(key)
+        if not use_screen_reason and reason == screen["reason"]:
+            reason = None
+        if not reviewed or not unavailable.get(field):
+            unavailable[field] = (
+                reason or (screen["reason"] if use_screen_reason else None)
+                or unavailable.get(field) or "This field is unavailable in the scheme screen."
+            )
+
+
 def _carbon_exhibit(
     areas: pd.DataFrame,
     region: str,
@@ -237,14 +278,25 @@ def _carbon_exhibit(
     studies = extras.get("bus_appraisals", {})
     scheme = studies.get((region, urban_rural, mode, "ps1"))
     stats = build_j3_stats(areas if scheme else areas.iloc[:0], params, place, scheme=scheme)
-    if scheme is None:
-        reason = (
-            "No France frequency-restoration appraisal supplies displaced car trips "
-            "for this filter."
-        )
-        stats["unavailable"].update(
-            dict.fromkeys(("co2_saving_tonnes", "co2_value_k", "modal_shift_trips"), reason)
-        )
+    screen = _scheme_screen(extras, (region, urban_rural, mode), "j3")
+    stats["scheme_screen"] = screen
+    _screen_metrics(
+        stats, screen, "diversion_label", "diversion_caveat",
+        "net_tonnes_saved_low", "net_tonnes_saved_high",
+        "net_carbon_value_low_eur", "net_carbon_value_high_eur",
+    )
+    _screen_metric(stats, "co2_saving_tonnes", screen, reviewed=scheme is not None)
+    _screen_metric(
+        stats, "co2_value_k", screen, "annual_carbon_benefit_eur", divisor=1000,
+        reviewed=scheme is not None,
+    )
+    _screen_metric(
+        stats, "modal_shift_trips", screen, "car_trips_replaced", reviewed=scheme is not None,
+    )
+    stats["insufficient_data"] = stats["co2_saving_tonnes"] is None
+    if scheme is None and stats["co2_value_k"] is not None:
+        stats["price_year"] = screen["price_year"]
+        stats["carbon_valuation_year"] = screen["opening_year"]
     stats["reason"] = stats["unavailable"].get("co2_saving_tonnes")
     stats["source"] = source
     if source:
@@ -254,12 +306,14 @@ def _carbon_exhibit(
     if region == "all":
         for slug in REGION_NAME_BY_SLUG:
             regional = studies.get((slug, urban_rural, mode, "ps1"))
-            if regional is not None:
-                value = build_j3_stats(areas, params, _reg_name(slug), scheme=regional)[
-                    "co2_saving_tonnes"
-                ]
-                if value is not None:
-                    stats["by_region"].append({"name": _reg_name(slug), "value": value})
+            value = (
+                build_j3_stats(areas, params, _reg_name(slug), scheme=regional)["co2_saving_tonnes"]
+                if regional is not None else None
+            )
+            if value is None:
+                value = _scheme_screen(extras, (slug, urban_rural, mode), "j3")["value"]
+            if value is not None:
+                stats["by_region"].append({"name": _reg_name(slug), "value": value})
 
     annual = stats["co2_saving_tonnes"]
     chart = policy_chart("j3_carbon", stats)
@@ -281,7 +335,7 @@ def _carbon_exhibit(
     finding = (
         stats["reason"]
         if annual is None
-        else f"Appraised annual net CO₂e savings from frequency restoration in {place} "
+        else f"Annual net CO₂e savings from frequency restoration in {place} "
         f"are {annual:,.2f} tonnes."
     )
     factors = stats["factors_g_per_pkm"]
@@ -303,7 +357,11 @@ def _carbon_exhibit(
     )
     narrative = _brief(
         finding,
-        "Carbon compares avoided car emissions with bus emissions for displaced passengers.",
+        (
+            "Carbon compares avoided car emissions with bus emissions for displaced passengers."
+            if scheme
+            else "The screen compares avoided car emissions with emissions from added bus service."
+        ),
         source_note + value_note,
     )
     return stats, chart, narrative
@@ -345,7 +403,9 @@ _COVERAGE_SECTIONS = {
     "a8_coverage_prediction", "d8_feature_importance", "g3_coverage_model", "g4_shap"
 }
 _HHI_SECTIONS = {"c3_operator_hhi", "bsa2_operator_concentration"}
-_DISTRIBUTION_FIELDS = ("mean", "median", "std", "cv", "iqr", "p10", "p90", "n_outliers", "n_observed")
+_DISTRIBUTION_FIELDS = (
+    "mean", "median", "std", "cv", "iqr", "p10", "p90", "n_outliers", "n_observed",
+)
 _ROUTE_FIELDS = {
     "a1_route_density": ("regions", "national_routes_per_km2"),
     "b4_route_frequency": ("n_routes", "top_routes", "bottom_routes"),
@@ -644,11 +704,15 @@ def _area_sections(
             "and INSEE density.",
         )
     else:
-        result = _unavailable("No IRIS with both F-EDI and observed stop proximity in this filter.", **stats)
+        result = _unavailable(
+            "No IRIS with both F-EDI and observed stop proximity in this filter.", **stats,
+        )
         result["chart_data"]["values"] = values
     if any(value is None for row in values for value in row):
         result["chart_data"]["unavailable"] = {
-            "values": result["chart_data"].get("empty_reason", "A cell has no observed IRIS stop proximity.")
+            "values": result["chart_data"].get(
+                "empty_reason", "A cell has no observed IRIS stop proximity."
+            )
         }
     out[sid] = result
     return out
@@ -946,6 +1010,64 @@ def _route_sections(
     return results
 
 
+def _a7_scheme_stats(stats: dict, screen: dict, areas: pd.DataFrame) -> None:
+    stats["scheme_screen"] = screen
+    # The screen prices added weekday departures. Use its target for the resident
+    # cohort and regional bars as well, rather than the legacy stop-proximity gap.
+    target = screen.get("target_trips_per_capita")
+    stats.update(
+        target=target, chart_rows=[], gap_trips=None, total_annual_cost_m=None,
+        people_gap=None, n_below=None, n_iris_scored=None, n_iris_null_tpc=None,
+        pct_below=None, mean_gap=None, price_year=screen.get("price_year"),
+        people_gap_label="Residents in IRIS below the national median weekday bus service",
+    )
+    _screen_metric(stats, "gap_trips", screen, "weekday_departure_gap")
+    _screen_metrics(
+        stats, screen, "opex_low_eur", "opex_high_eur",
+        "covered_opex_low_eur", "covered_opex_high_eur",
+    )
+    if target is not None and stats["gap_trips"] is not None:
+        tpc = pd.to_numeric(areas["trips_per_capita"], errors="coerce")
+        population = pd.to_numeric(areas["population"], errors="coerce")
+        observed = tpc.notna() & population.notna()
+        n_observed = int(observed.sum())
+        if n_observed:
+            below = observed & tpc.lt(target)
+            stats.update(
+                people_gap=float(population[below].sum()),
+                n_below=int(below.sum()),
+                n_iris_scored=n_observed,
+                n_iris_null_tpc=len(areas) - n_observed,
+                pct_below=float(below.sum() * 100 / n_observed),
+                mean_gap=_number((target - tpc[below]).mean()),
+            )
+            known_region = observed & areas["region"].isin(REGION_NAME_BY_SLUG)
+            local_gap = (target - tpc[known_region]).clip(lower=0) * population[known_region]
+            deficits = local_gap.groupby(areas.loc[known_region, "region"], observed=True).sum()
+            stats["chart_rows"] = [
+                {"label": _reg_name(slug), "value": float(gap)}
+                for slug, gap in deficits.sort_values(ascending=False).items()
+            ]
+    unavailable = stats["unavailable"]
+    cohort_fields = (
+        "people_gap", "n_below", "n_iris_scored", "n_iris_null_tpc", "pct_below", "mean_gap",
+    )
+    for field in cohort_fields:
+        if stats[field] is not None:
+            unavailable.pop(field, None)
+        else:
+            unavailable[field] = (
+                unavailable.get("gap_trips") or "No observed IRIS below the weekday service target."
+            )
+    unavailable["total_annual_cost_m"] = (
+        "The operating cost screen is per reference weekday."
+        if screen.get("opex_low_eur") is not None
+        else screen["reason"] or "No scoped annual cost is available."
+    )
+    stats["reason"] = screen["reason"]
+    stats["insufficient_data"] = stats["gap_trips"] is None
+
+
 def _policy_sections(
     areas: pd.DataFrame,
     national: pd.DataFrame,
@@ -957,7 +1079,7 @@ def _policy_sections(
 ) -> dict:
     mode = extras["mode"]
     name = _reg_name(region)
-    aoms = extras.get("aoms")
+    aoms = extras.get("aoms") if not areas.empty else None
     params = extras.get("carbon_parameters") or PolicyParameters()
     schemes = {
         sid: study
@@ -984,10 +1106,115 @@ def _policy_sections(
             area_type_scope="all",
         )
         stats["bsa3_tier_distribution"] = policy.build_bsa3_stats(current, params, ur)
-    comparison = stats["ps5_scenario_comparison"]
-    for index, (section, short_id) in enumerate(SCENARIOS.items()):
+    screens = {
+        sid: _scheme_screen(extras, (region, ur, mode), sid)
+        for sid in ("a7", "j1", "j2", "j3", "ps1", "ps2", "ps3", "ps4", "ps5")
+    }
+    _a7_scheme_stats(stats["a7_investment_gap"], screens["a7"], areas)
+    for section, short_id, field in (
+        ("j1_economic_value", "j1", "annual_benefit"), ("j2_bcr", "j2", "bcr"),
+    ):
+        st = stats[section]
+        screen = st["scheme_screen"] = screens[short_id]
+        reviewed = "ps1" in schemes
+        _screen_metric(st, field, screen, reviewed=reviewed)
+        if short_id == "j1":
+            _screen_metric(st, "time_benefit", screen, reviewed=reviewed)
+            _screen_metrics(
+                st, screen, "covered_annual_time_benefit_eur", "generalised_time_change_min",
+            )
+        else:
+            for pv in ("pv_benefits", "pv_costs", "pv_net_public_expenditure"):
+                _screen_metric(st, pv, screen, pv, reviewed=reviewed)
+            _screen_metrics(st, screen, "bcr_low", "bcr_high")
+            _screen_metric(
+                st, "investment_m", screen, "pv_costs", divisor=1_000_000, reviewed=reviewed,
+            )
+            st["omit_euro"] = st["bcr"] is None
+        st["reason"] = st["unavailable"].get(field)
+        if not reviewed and st[field] is not None:
+            st.update(price_year=screen["price_year"], opening_year=screen["opening_year"])
+
+    scenarios = {}
+    for section, short_id in SCENARIOS.items():
         scenario = stats[section]["scenario"]
+        screen = stats[section]["scheme_screen"] = screens[short_id]
+        reviewed = short_id in schemes
+        _screen_metric(
+            scenario, "estimated_annual_cost_m", screen,
+            "operating_cost_change_eur" if short_id == "ps4" else "value",
+            divisor=1_000_000, reviewed=reviewed,
+        )
+        if not reviewed and scenario["estimated_annual_cost_m"] is None:
+            scenario["appraisal"]["unavailable"]["operating_cost"] = scenario["unavailable"][
+                "estimated_annual_cost_m"
+            ]
+        if short_id != "ps4":
+            cost_fields = ("opex_low_eur", "opex_high_eur")
+            if reviewed:
+                costs = [
+                    case["operating_cost"] for case in scenario["appraisal"]["sensitivity"].values()
+                    if case["operating_cost"] is not None
+                ]
+                if costs:
+                    scenario.update(opex_low_eur=min(costs), opex_high_eur=max(costs))
+                else:
+                    for field in cost_fields:
+                        scenario["unavailable"][field] = scenario["unavailable"]["operating_cost"]
+            for field in cost_fields:
+                _screen_metric(scenario, field, screen, field, reviewed=reviewed)
+        if short_id == "ps1":
+            _screen_metric(scenario, "bcr", screens["j2"], reviewed=reviewed)
+        if short_id == "ps3":
+            _screen_metrics(scenario, screen, "benchmark", "benchmark_low", "benchmark_high")
+        if short_id == "ps4":
+            scenario["operating_cost_change_eur"] = scenario["appraisal"]["operating_cost"]
+            if reviewed and scenario["operating_cost_change_eur"] is None:
+                scenario["unavailable"]["operating_cost_change_eur"] = scenario["unavailable"][
+                    "operating_cost"
+                ]
+            _screen_metric(
+                scenario, "operating_cost_change_eur", screen, "operating_cost_change_eur",
+                reviewed=reviewed,
+            )
+        _screen_metric(
+            scenario, "annual_additional_trips", screen,
+            "additional_trips" if short_id == "ps1" else "annual_additional_trips",
+            reviewed=reviewed, use_screen_reason=False,
+        )
+        time_screen = screens["j1"] if short_id == "ps1" else screen
+        time_key = "value" if short_id == "ps1" else "annual_time_benefit_eur"
+        for field in ("time_benefit_eur", "annual_time_benefit"):
+            _screen_metric(
+                scenario, field, time_screen, time_key, reviewed=reviewed,
+                use_screen_reason=short_id == "ps1" and "price_year" in time_screen,
+            )
+        carbon_screen = screens["j3"] if short_id == "ps1" else screen
+        _screen_metric(
+            scenario, "co2_saving_t_yr", carbon_screen,
+            "value" if short_id == "ps1" else "net_tonnes_saved", reviewed=reviewed,
+            use_screen_reason=short_id == "ps1" and "price_year" in carbon_screen,
+        )
+        _screen_metric(
+            scenario, "co2_value_eur", carbon_screen, "annual_carbon_benefit_eur",
+            reviewed=reviewed, use_screen_reason=False,
+        )
         unavailable = scenario["unavailable"]
+        money_fields = (
+            "estimated_annual_cost_m", "opex_low_eur", "opex_high_eur", "time_benefit_eur",
+            "co2_value_eur", "benchmark_low", "benchmark_high",
+        )
+        if any(scenario.get(field) is not None for field in money_fields):
+            scenario["price_year"] = scenario["price_year"] or screen.get("price_year")
+        else:
+            scenario["price_year"] = None
+        if scenario["price_year"] is None:
+            unavailable["price_year"] = (
+                unavailable.get("benchmark_low") if short_id == "ps3" and scenario.get("benchmark")
+                else screen["unavailable"].get("procurement_low_eur") if short_id == "ps4"
+                else None
+            ) or "No monetary value with a documented price year is available for this scenario."
+        stats[section]["price_year"] = scenario["price_year"]
         # Keep the original population scopes. The shared appraisal supplies only
         # the exact-scope scheme effects; it cannot replace the FR-5 populations.
         if (
@@ -997,9 +1224,23 @@ def _policy_sections(
             scenario["population_affected"] = None
             unavailable["population_affected"] = _EVENING_UNAVAILABLE
         scenario["people"] = scenario["population_affected"]
-        comparison["scenarios"][index]["population"] = scenario["population_affected"]
         stats[section]["insufficient_data"] = scenario["population_affected"] is None
         stats[section]["euro"] = scenario.get("time_benefit_eur")
+        scenarios[short_id] = scenario
+    comparison = stats["ps5_scenario_comparison"]
+    comparison.update(policy.build_ps5_stats(scenarios, params), scheme_screen=screens["ps5"])
+    for row in comparison["scenarios"]:
+        if row["cost_m"] is None or row["price_year"] is None:
+            row["price_year"] = None
+            row["unavailable"] = {
+                "price_year": scenarios[row["id"]]["unavailable"].get("price_year")
+                or "No single annual operating cost with a documented price year is available."
+            }
+    _screen_metrics(
+        comparison, screens["ps5"], "lowest_annual_cost_low_eur", "lowest_annual_cost_high_eur",
+    )
+    for sid in ("bsa1_franchising_readiness", "bsa3_tier_distribution"):
+        stats[sid]["scheme_screen"] = screens["ps4"]
     out = {}
     for sid, st in stats.items():
         if sid == "j3_carbon":
@@ -1045,7 +1286,9 @@ def _policy_sections(
                 )
             else:
                 finding = st.get("reason") or TITLES[sid]
-        if not exhibit and st.get("reason"):
+        if areas.empty:
+            exhibit = {"empty_reason": st.get("reason") or "No IRIS input for this filter."}
+        elif not exhibit and st.get("reason"):
             exhibit = {"empty_reason": st["reason"]}
         out[sid] = _payload(st, exhibit, finding)
     return out
@@ -1087,10 +1330,9 @@ def _chart_sources(equity: pd.DataFrame, routes: pd.DataFrame, route_mix: pd.Dat
 
 
 def _missing_scope_sections(areas: pd.DataFrame, reason: str) -> dict:
-    # Preserve service, appraisal and model fields in exports for unavailable scopes.
-    stats = policy.build_policy_section_stats(areas, areas, None, PolicyParameters())
+    # Preserve service and model fields in exports for unavailable scopes.
     area_sections = _area_sections(areas, areas, areas, "all")
-    stats.update({sid: item["stats"] for sid, item in area_sections.items()})
+    stats = {sid: item["stats"] for sid, item in area_sections.items()}
     correlations = (*demographics.CORRELATIONS, "b5_frequency_deprivation")
     stats.update({sid: {"r": None} for sid in correlations})
     stats["d9e_barriers_access"]["social_housing"] = {
@@ -1188,6 +1430,16 @@ def precompute_france(
             scoped = _filter_areas(typed, region, "all")
             region_df = _filter_areas(areas, region, "all")
             place = _filter_label(region, ur, mode)
+            shared_chart = partial(
+                build_chart_data,
+                region=region,
+                region_name=name,
+                urban_rural=ur,
+                filtered=scoped,
+                region_df=region_df,
+                sources=sources,
+                lsoa_cds=scoped["iris_code"],
+            )
 
             if scoped.empty:
                 with measure("empty_scope"):
@@ -1195,17 +1447,6 @@ def precompute_france(
                         scoped, f"No IRIS input is available for {place}."
                     )
             else:
-                shared_chart = partial(
-                    build_chart_data,
-                    region=region,
-                    region_name=name,
-                    urban_rural=ur,
-                    filtered=scoped,
-                    region_df=region_df,
-                    sources=sources,
-                    lsoa_cds=scoped["iris_code"],
-                )
-
                 with measure("area_sections"):
                     sections = _area_sections(scoped, typed, region_df, region)
                 with measure("access_summary"):
@@ -1239,16 +1480,22 @@ def precompute_france(
                         item["chart_data"] or {"empty_reason": reason},
                         reason or f"{TITLES[sid]} uses out-of-fold predictions for {place}.",
                     )
-                with measure("policy_sections"):
-                    sections.update(
-                        _policy_sections(scoped, areas, readiness, region, ur, extras, shared_chart)
-                    )
                 with measure("environment"):
                     environment = _environment_exhibit(scoped, extras.get("pm25_source"), place)
-                with measure("carbon"):
-                    carbon = _carbon_exhibit(scoped, region, ur, mode, place, extras)
                 sections[PM25_SECTION] = _payload(*environment)
-                sections["j3_carbon"] = _payload(*carbon)
+            with measure("policy_sections"):
+                sections.update(
+                    _policy_sections(scoped, areas, readiness, region, ur, extras, shared_chart)
+                )
+            with measure("carbon"):
+                sections["j3_carbon"] = _payload(
+                    *_carbon_exhibit(scoped, region, ur, mode, place, extras)
+                )
+            concentration = sections["bsa2_operator_concentration"]
+            concentration["stats"] = {
+                **concentration["stats"],
+                "scheme_screen": sections["ps4_franchise"]["stats"]["scheme_screen"],
+            }
             if set(sections) != set(SECTION_REGISTRY):
                 mismatch = sorted(set(sections) ^ set(SECTION_REGISTRY))
                 raise ValueError(f"France section coverage mismatch: {mismatch}")

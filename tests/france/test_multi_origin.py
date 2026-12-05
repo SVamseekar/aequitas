@@ -298,7 +298,6 @@ def test_rebuild_from_processed_uses_processed_origins(
     monkeypatch.setattr(pipeline, "load_nap_network", lambda *_args, **_kwargs: {})
     monkeypatch.setattr(pipeline, "_score_terms", lambda df: {})
     monkeypatch.setattr(pipeline, "compute_score", lambda terms: SimpleNamespace(score=1.0))
-    monkeypatch.setattr(pipeline, "load_schemes", lambda *args: [])
     monkeypatch.setattr(pipeline, "_attach_environment_sources", lambda *args: None)
     seen = {}
     monkeypatch.setattr(
