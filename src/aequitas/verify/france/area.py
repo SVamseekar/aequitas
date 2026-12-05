@@ -7,6 +7,8 @@ import json
 import os
 import posixpath
 import shutil
+from collections import defaultdict
+from dataclasses import dataclass
 from datetime import date
 from io import TextIOWrapper
 from pathlib import Path
@@ -347,17 +349,30 @@ def _geography(
 
 
 def _archives(root: Path, raw: Path, evidence: SecondEvidence) -> list[Path]:
-    zips = sorted((raw / "nap_gtfs").glob("*.zip"))
+    for name in ("nap_gtfs_catalog.json", "nap_gtfs_manifest.json"):
+        path = raw / name
+        if path.is_file():
+            _input(root, path, evidence)
+    return sorted(
+        p for p in (raw / "nap_gtfs").glob("*.zip") if p.stem not in {"84305", "84306", "81943"}
+    )
+
+
+def _current_catalogue(raw: Path) -> set[str]:
+    catalogue = raw / "nap_gtfs_catalog.json"
     manifest = raw / "nap_gtfs_manifest.json"
-    if not manifest.is_file():
-        return zips
-    receipts = json.loads(_input(root, manifest, evidence).read_text(encoding="utf-8"))
-    admitted = {
-        Path(feed["path"]).name
-        for feed in receipts["feeds"]
-        if feed.get("status") in {"present", "recovered", "refreshed"} and feed.get("path")
-    }
-    return [path for path in zips if path.name in admitted]
+    if catalogue.is_file():
+        rows = json.loads(catalogue.read_text(encoding="utf-8"))
+        return {str(row["resource_id"]) for row in rows if row.get("is_available") is not False}
+    if manifest.is_file():
+        receipts = json.loads(manifest.read_text(encoding="utf-8"))
+        return {
+            str(row.get("resource_id") or Path(row["path"]).stem)
+            for row in receipts.get("feeds", [])
+            if (row.get("resource_id") or row.get("path"))
+            and row.get("status") != "orphan" and row.get("nap_is_available") is not False
+        }
+    return set()
 
 
 def _overrides(path: Path, config: dict) -> dict[str, date]:
@@ -377,32 +392,207 @@ def _overrides(path: Path, config: dict) -> dict[str, date]:
     return result
 
 
-def _check_stop_header(path: Path) -> None:
-    # GTFS Flex can supply booking windows at a location group without a fixed
-    # stop ID. Such a feed cannot supply dated fixed-stop departure counts.
+type Points = tuple[tuple[float, float], ...]
+type RouteLabels = tuple[tuple[str, float, str, str], ...]
+
+
+@dataclass(frozen=True)
+class _ArchiveIndex:
+    timetable: tuple[tuple[str, int, int], ...]
+    stops: Points
+    routes: RouteLabels | None
+
+
+def _members(archive: ZipFile) -> dict[str, str]:
+    return {
+        Path(name).name.lower(): name for name in archive.namelist()
+        if not name.startswith("__MACOSX/")
+    }
+
+
+def _rows(archive: ZipFile, member: str) -> list[dict[str, str]]:
+    with archive.open(member) as source, TextIOWrapper(source, encoding="utf-8-sig") as stream:
+        return list(csv.DictReader(stream))
+
+
+def _archive_index(path: Path, used_routes: set[str]) -> _ArchiveIndex:
     with ZipFile(path) as archive:
-        member = next(
-            (name for name in archive.namelist() if Path(name).name.lower() == "stop_times.txt"),
-            None,
+        members = _members(archive)
+        with archive.open(members["stop_times.txt"]) as source, TextIOWrapper(
+            source, encoding="utf-8-sig",
+        ) as stream:
+            columns = set(next(csv.reader(stream), ()))
+        if not {"trip_id", "stop_id", "departure_time"} <= columns:
+            raise ValueError("stop_times.txt has no fixed stop IDs and departure times")
+        stops = {}
+        for row in _rows(archive, members["stops.txt"]):
+            stop = row["stop_id"]
+            if not stop.strip():
+                continue
+            point = row["stop_lat"], row["stop_lon"]
+            if stops.setdefault(stop, point) != point:
+                raise ValueError("conflicting duplicate stop_id in stops.txt")
+        points = set()
+        for latitude, longitude in stops.values():
+            try:
+                lat, lon = float(latitude), float(longitude)
+            except (TypeError, ValueError):
+                continue
+            if 41.30 <= lat <= 51.20 and -5.20 <= lon <= 9.70:
+                points.add((round(lat, 5), round(lon, 5)))
+        if not points:
+            raise ValueError("no usable metropolitan stops")
+        tables = {
+            "routes.txt", "trips.txt", "stops.txt", "stop_times.txt", "calendar.txt",
+            "calendar_dates.txt", "frequencies.txt", "shapes.txt",
+        }
+        signature = tuple(
+            (name, entry.CRC, entry.file_size)
+            for name in sorted(tables & members.keys()) if (entry := archive.getinfo(members[name]))
         )
+        agency = _rows(archive, members["agency.txt"]) if "agency.txt" in members else []
+        routes = _rows(archive, members["routes.txt"])
+        seen_routes = {}
+        for row in routes:
+            route = row["route_id"]
+            if not route.strip() or not _public_route_type(row["route_type"]):
+                continue
+            identity = row["route_type"], row.get("route_short_name"), row.get("route_long_name")
+            if seen_routes.setdefault(route, identity) != identity:
+                raise ValueError("conflicting duplicate route_id in routes.txt")
+        labels = _route_labels(agency, routes, used_routes)
+        return _ArchiveIndex(signature, tuple(sorted(points)), labels)
+
+
+def _public_route_type(value: str) -> bool:
+    try:
+        number = float(value)
+    except (TypeError, ValueError):
+        return False
+    extended = ((100, 299), (400, 499), (700, 799), (900, 999))
+    return number.is_integer() and (
+        number in {0, 1, 2, 3, 4, 5, 6, 7, 11, 12}
+        or any(start <= number <= end for start, end in extended)
+    )
+
+
+def _route_labels(
+    agencies: list[dict[str, str]], routes: list[dict[str, str]], used: set[str],
+) -> RouteLabels | None:
+    def normalize(value: str | None) -> str:
+        return " ".join((value or "").casefold().split())
+
+    names = {row.get("agency_id"): normalize(row.get("agency_name")) for row in agencies}
+    if len(names) != len(agencies):
+        return None
+    labels = []
+    for row in routes:
+        if row["route_id"] not in used:
+            continue
+        agency = names.get(row.get("agency_id"))
+        if len(agencies) == 1:
+            agency = next(iter(names.values()))
+        if not agency:
+            return None
+        short, long = normalize(row.get("route_short_name")), normalize(row.get("route_long_name"))
+        if not short and not long:
+            short = normalize(row["route_id"])
+        labels.append((agency, float(row["route_type"]), short, long))
+    return tuple(sorted(labels)) or None
+
+
+def _shape_geometry(path: Path) -> frozenset[Points] | tuple[int, int] | None:
+    with ZipFile(path) as archive:
+        member = _members(archive).get("shapes.txt")
         if member is None:
-            raise ValueError("missing stop_times.txt")
-        with archive.open(member) as source, TextIOWrapper(source, encoding="utf-8-sig") as stream:
-            columns = next(csv.reader(stream), ())
-        if not {"trip_id", "stop_id"} <= set(columns):
-            raise ValueError("stop_times.txt has no fixed stop IDs for scheduled calls")
+            return None
+        shapes = defaultdict(list)
+        try:
+            for row in _rows(archive, member):
+                lat, lon = float(row["shape_pt_lat"]), float(row["shape_pt_lon"])
+                point = round(lat, 5), round(lon, 5)
+                shapes[row["shape_id"]].append((float(row["shape_pt_sequence"]), point))
+        except (KeyError, TypeError, ValueError):
+            info = archive.getinfo(member)
+            return info.CRC, info.file_size
+        return frozenset(
+            tuple(point for _, point in sorted(shape, key=lambda row: row[0]))
+            for shape in shapes.values()
+        ) or None
+
+
+def _extract_archive(
+    db: duckdb.DuckDBPyConnection, path: Path, scratch: Path, *, calendar_only: bool,
+) -> None:
+    from aequitas.verify.second import CALENDAR_MEMBERS, CSV_COLUMNS, _csv_view
+
+    with ZipFile(path) as archive:
+        members = _members(archive)
+        for required in ("routes.txt", "trips.txt", "stops.txt", "stop_times.txt"):
+            if required not in members:
+                raise ValueError(f"missing {required}")
+        for table in CALENDAR_MEMBERS if calendar_only else CSV_COLUMNS:
+            name = f"{table}.txt"
+            if name in members:
+                with archive.open(members[name]) as source, (scratch / name).open("wb") as target:
+                    shutil.copyfileobj(source, target)
+            if table == "trips":
+                # Publishers can leave unescaped quotes in unused free-text fields.
+                db.execute("""
+                    CREATE OR REPLACE TEMP TABLE area_clean_trips AS
+                    SELECT trip_id, min(route_id) AS route_id, min(service_id) AS service_id
+                    FROM read_csv(
+                        ?, all_varchar=true, header=true, delim=',', quote='"', escape='"',
+                        strict_mode=false
+                    )
+                    GROUP BY trip_id
+                    HAVING nullif(trim(trip_id), '') IS NOT NULL
+                       AND count(DISTINCT (route_id, service_id)) = 1
+                """, [str(scratch / name)])
+                db.execute(
+                    "CREATE OR REPLACE TEMP VIEW raw_trips AS SELECT * FROM area_clean_trips"
+                )
+            else:
+                alias = "exceptions" if table == "calendar_dates" else table
+                _csv_view(db, scratch, table, f"feed_{alias}")
+
+
+def _repaired_calendar(db: duckdb.DuckDBPyConnection) -> None:
+    """Independently keep unambiguous trips and the intersection of calendar rules."""
+    from aequitas.verify.second import _calendar
+
+    db.execute("""
+        CREATE OR REPLACE TEMP TABLE area_clean_calendar AS
+        SELECT service_id, max(start_date) AS start_date, min(end_date) AS end_date,
+               min(monday) AS monday, min(tuesday) AS tuesday, min(wednesday) AS wednesday,
+               min(thursday) AS thursday, min(friday) AS friday, min(saturday) AS saturday,
+               min(sunday) AS sunday
+        FROM feed_calendar
+        WHERE regexp_full_match(start_date, '[0-9]{8}') AND regexp_full_match(end_date, '[0-9]{8}')
+          AND start_date >= '18500101' AND end_date <= '22001231'
+          AND try_strptime(start_date, '%Y%m%d') <= try_strptime(end_date, '%Y%m%d')
+        GROUP BY service_id;
+        CREATE OR REPLACE TEMP TABLE area_clean_exceptions AS
+        SELECT service_id, "date", max(exception_type) AS exception_type FROM feed_exceptions
+        WHERE exception_type IN ('1', '2') GROUP BY service_id, "date";
+        CREATE OR REPLACE TEMP VIEW feed_calendar AS SELECT * FROM area_clean_calendar;
+        CREATE OR REPLACE TEMP VIEW feed_exceptions AS SELECT * FROM area_clean_exceptions;
+    """)
+    _calendar(db, "france")
 
 
 def _calendar_index(
-    db: duckdb.DuckDBPyConnection, paths: list[Path], evidence: SecondEvidence
+    db: duckdb.DuckDBPyConnection, paths: list[Path], evidence: SecondEvidence,
 ) -> list[Path]:
-    from aequitas.verify.second import _calendar, _extract, _run
+    from aequitas.verify.second import _run
 
     db.execute("""
         CREATE TEMP TABLE area_feed_days (
             feed VARCHAR, mode VARCHAR, day DATE, kind VARCHAR, trips BIGINT, holiday BOOLEAN
         );
         CREATE TEMP TABLE area_overrides (feed VARCHAR, kind VARCHAR, day DATE);
+        CREATE TEMP TABLE area_archive_candidates (feed VARCHAR, in_catalogue BOOLEAN);
+        CREATE TEMP TABLE area_admitted (feed VARCHAR);
         CREATE OR REPLACE TEMP TABLE excluded_holidays (day DATE);
         CREATE OR REPLACE TEMP MACRO is_public_holiday(d) AS
             d IN (SELECT day FROM excluded_holidays);
@@ -410,14 +600,23 @@ def _calendar_index(
         SET VARIABLE bus_only = true;
     """)
     config = json.loads(os.environ.get("AEQUITAS_GTFS_REFERENCE_DATES", "{}"))
-    readable = []
-    for path in paths:
+    current = _current_catalogue(paths[0].parent.parent) if paths else set()
+    indexed: dict[Path, _ArchiveIndex] = {}
+    signatures = set()
+    for path in sorted(paths, key=lambda p: (p.stem not in current, p.name)):
         try:
             overrides = _overrides(path, config)
-            _check_stop_header(path)
             with TemporaryDirectory(prefix="verify-fr-area-") as scratch:
-                _extract(db, path, Path(scratch), calendar_only=True)
-                _calendar(db, "france")
+                _extract_archive(db, path, Path(scratch), calendar_only=True)
+                _repaired_calendar(db)
+                used = db.sql(f"""
+                    SELECT DISTINCT t.route_id FROM feed_trips t JOIN (
+                        SELECT route_id, mode AS route_type FROM route_modes
+                    ) r USING (route_id) WHERE {ALL_TYPES}
+                """).fetchall()
+                archive = _archive_index(path, {route for (route,) in used})
+                if archive.timetable in signatures:
+                    continue
                 db.execute(
                     """
                     INSERT INTO area_feed_days
@@ -444,37 +643,80 @@ def _calendar_index(
                     db.execute(
                         "INSERT INTO area_overrides VALUES (?, ?, ?)", [path.name, kind, day]
                     )
-            readable.append(path)
-        except (duckdb.Error, OSError, TypeError, ValueError, BadZipFile, csv.Error) as exc:
+                db.execute(
+                    "INSERT INTO area_archive_candidates VALUES (?, ?)",
+                    [path.name, path.stem in current],
+                )
+            indexed[path] = archive
+            signatures.add(archive.timetable)
+        except (
+            BadZipFile, duckdb.Error, OSError, TypeError, ValueError, KeyError, csv.Error,
+        ) as err:
             db.execute("DELETE FROM area_feed_days WHERE feed = ?", [path.name])
-            evidence.notes.append(f"A-AREA {path.name} (calendar): {str(exc).splitlines()[0]}")
+            message = str(err).splitlines()[0]
+            evidence.notes.append(f"A-AREA {path.name} (calendar): {message}")
+    db.execute("""
+        CREATE TEMP TABLE area_weekday AS
+        WITH eligible AS (
+            SELECT d.day, d.trips, in_catalogue FROM area_feed_days d
+            JOIN area_archive_candidates USING (feed)
+            WHERE mode = 'all' AND kind = 'weekday' AND NOT holiday AND NOT EXISTS (
+                SELECT 1 FROM area_overrides o
+                WHERE d.feed = o.feed AND o.kind = 'weekday' AND d.day != o.day
+            )
+        )
+        SELECT day FROM eligible WHERE in_catalogue OR NOT EXISTS (
+            SELECT 1 FROM eligible WHERE in_catalogue
+        ) GROUP BY day ORDER BY count(*) DESC, sum(trips) DESC, day LIMIT 1;
+    """)
+    active = {name for (name,) in db.sql("""
+        SELECT feed FROM area_feed_days d JOIN area_weekday USING (day) WHERE mode = 'all'
+          AND NOT EXISTS (SELECT 1 FROM area_overrides o
+                          WHERE d.feed = o.feed AND o.kind = 'weekday' AND d.day != o.day)
+    """).fetchall()}
+    readable = []
+    owners = defaultdict(list)
+    for path, archive in indexed.items():
+        if path.name not in active:
+            continue
+        if archive.routes is not None:
+            matches = owners[archive.routes, archive.stops]
+            if path.stem not in current and matches:
+                geometry = _shape_geometry(path)
+                if any(geometry == _shape_geometry(p) for p in matches):
+                    continue
+            matches.append(path)
+        db.execute("INSERT INTO area_admitted VALUES (?)", [path.name])
+        readable.append(path)
     db.execute("""
         CREATE TEMP TABLE area_national_days AS
         SELECT mode, kind, first(day ORDER BY n_feeds DESC, trips DESC, day) AS day
         FROM (
             SELECT mode, kind, day, count(*) AS n_feeds, sum(trips) AS trips
-            FROM area_feed_days d WHERE kind IS NOT NULL AND NOT holiday AND NOT EXISTS (
-                SELECT 1 FROM area_overrides o
-                WHERE d.feed = o.feed AND d.kind = o.kind AND d.day != o.day
-            ) GROUP BY mode, kind, day
-        ) GROUP BY mode, kind;
+            FROM area_feed_days d SEMI JOIN area_admitted USING (feed)
+            WHERE kind IN ('saturday', 'sunday') AND NOT holiday GROUP BY mode, kind, day
+        ) GROUP BY mode, kind
+        UNION ALL
+        SELECT mode, 'weekday', day FROM area_weekday CROSS JOIN (VALUES ('all'), ('bus')) m(mode);
         CREATE TEMP TABLE area_feed_dates AS
         WITH best AS (
             SELECT feed, mode, kind, first(day ORDER BY trips DESC, day) AS day
             FROM area_feed_days WHERE kind IS NOT NULL AND NOT holiday GROUP BY feed, mode, kind
         )
-        SELECT f.feed, f.mode, k.kind, n.day AS national_day,
-               CASE WHEN o.day IS NOT NULL THEN exact.day
-                    ELSE coalesce(shared.day, b.day) END AS day
-        FROM (SELECT DISTINCT feed, mode FROM area_feed_days) f
+        SELECT f.feed, m.mode, k.kind, n.day AS national_day,
+               CASE WHEN k.kind = 'weekday' THEN n.day
+                    WHEN shared.day IS NOT NULL AND NOT shared.holiday THEN shared.day
+                    WHEN o.day IS NOT NULL THEN exact.day
+                    ELSE b.day END AS day
+        FROM area_admitted f CROSS JOIN (VALUES ('all'), ('bus')) m(mode)
         CROSS JOIN (VALUES ('weekday'), ('saturday'), ('sunday')) k(kind)
         LEFT JOIN area_overrides o ON o.feed = f.feed AND o.kind = k.kind
         LEFT JOIN area_feed_days exact
-          ON exact.feed = f.feed AND exact.mode = f.mode AND exact.day = o.day
-        LEFT JOIN area_national_days n ON n.mode = f.mode AND n.kind = k.kind
+          ON exact.feed = f.feed AND exact.mode = m.mode AND exact.day = o.day
+        LEFT JOIN area_national_days n ON n.mode = m.mode AND n.kind = k.kind
         LEFT JOIN area_feed_days shared
-          ON shared.feed = f.feed AND shared.mode = f.mode AND shared.day = n.day
-        LEFT JOIN best b ON b.feed = f.feed AND b.mode = f.mode AND b.kind = k.kind;
+          ON shared.feed = f.feed AND shared.mode = m.mode AND shared.day = n.day
+        LEFT JOIN best b ON b.feed = f.feed AND b.mode = m.mode AND b.kind = k.kind;
     """)
     for mode, kind, day in db.execute(
         "SELECT * FROM area_national_days ORDER BY mode, kind"
@@ -484,10 +726,8 @@ def _calendar_index(
 
 
 def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> None:
-    from aequitas.verify.second import _calendar, _extract
-
-    _extract(db, path, scratch, calendar_only=False)
-    _calendar(db, "france")
+    _extract_archive(db, path, scratch, calendar_only=False)
+    _repaired_calendar(db)
     db.execute("SET VARIABLE area_feed = ?", [path.name])
     for member, key, columns in (
         ("stops", "stop_id", ("stop_name",)),

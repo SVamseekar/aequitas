@@ -1,7 +1,7 @@
 """Join NAP stops to IRIS; 400 m; evening; Sunday; F-EDI; INSEE density.
 
 Also the feed-level rules every NAP count shares: which feeds are in the
-current catalog, the one national reference date, and the cross-feed trip
+dated local inputs, the national reference dates, and the cross-feed trip
 de-duplication (``deduplicate_trips``).
 """
 
@@ -10,14 +10,14 @@ from __future__ import annotations
 import math
 import os
 import platform
-from collections.abc import Collection, Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from functools import cache
 from hashlib import sha256
 from importlib.metadata import version
 from io import BytesIO
-from json import dumps, loads
+from json import dumps
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from time import time_ns
@@ -49,6 +49,9 @@ from aequitas.france.constants import (
     in_fr_bbox,
 )
 from aequitas.france.destinations import atomic_parquet
+from aequitas.france.feed_selection import FeedSelection, select_nap_feeds
+from aequitas.france.gtfs_repair import ScheduleFeed
+from aequitas.france.nap_harvest import MANIFEST_NAME as MANIFEST_NAME
 from aequitas.france.nap_harvest import sha256_file
 
 WALK_M = 400.0
@@ -60,7 +63,6 @@ SERVICE_COLUMNS = ("weekday", "evening", "sunday", "weekday_fallback")
 # keep different stops apart. A trip missing any key is never matched (kept).
 DEDUP_COORD_DECIMALS = 3
 _FINGERPRINT_COLUMNS = ("route_type", "first_lat", "first_lon", "last_lat", "last_lon", "first_dep_min")
-MANIFEST_NAME = "nap_gtfs_manifest.json"
 # Per feed and day type: the feed's own date when it is not the national one (per-feed date map
 # for reach.py, which must apply the same rule).
 FALLBACK_FEEDS = "gtfs_fallback_feeds"
@@ -172,11 +174,7 @@ def route_types_for(mode: str) -> frozenset[int]:
 
 
 def _nap_reference_counts(zip_path: Path, mode: str = "all") -> pd.Series:
-    """Calendar totals of the mode's trips, in a first pass that does not read stop_times.txt.
-
-    Each mode set picks its own reference dates: a rail trip on a day must not make that day
-    the feed's bus date, or its bus service would be dropped as inactive.
-    """
+    """Calendar totals by mode for weekend date selection, without reading stop times."""
     try:
         with ZipFile(zip_path) as zf:
             names = {Path(n).name.lower(): n for n in zf.namelist()}
@@ -195,20 +193,8 @@ def _nap_reference_counts(zip_path: Path, mode: str = "all") -> pd.Series:
 
 
 def select_feed_zips(gtfs_dir: Path) -> list[Path]:
-    """Zips of the current NAP catalog.
-
-    With a harvest manifest (``nap_harvest``), only feeds it lists as present or
-    recovered: zips whose resource left the catalog (``orphan``) are stale
-    copies of withdrawn or superseded resources and would double count. Without
-    a manifest every zip in the folder is used.
-    """
-    zips = sorted(Path(gtfs_dir).glob("*.zip"))
-    manifest = Path(gtfs_dir).parent / MANIFEST_NAME
-    if not manifest.exists():
-        return zips
-    feeds = loads(manifest.read_text(encoding="utf-8")).get("feeds", [])
-    usable = {Path(f["path"]).name for f in feeds if f.get("status") in {"present", "recovered", "refreshed"} and f.get("path")}
-    return [z for z in zips if z.name in usable]
+    """Return the local ZIPs admitted by the shared France calendar selection."""
+    return list(select_nap_feeds(gtfs_dir).paths)
 
 
 @cache
@@ -218,6 +204,8 @@ def nap_cache_version() -> str:
     sources = (
         "france/process.py",
         "france/network.py",
+        "france/feed_selection.py",
+        "france/gtfs_repair.py",
         "france/constants.py",
         "core/gtfs_calendar.py",
         "core/gtfs_tables.py",
@@ -285,13 +273,9 @@ def _counts_job(args: tuple[Path, Path | None, str]) -> pd.Series:
 
 
 def national_reference_dates(
-    zips: list[Path], *, cache_dir: Path | None = None, workers: int = 1, mode: str = "all",
+    zips: Sequence[Path], *, cache_dir: Path | None = None, workers: int = 1, mode: str = "all",
 ) -> dict[str, str | None]:
-    """The one weekday / Saturday / Sunday every feed is counted on (``gtfs_calendar`` rule).
-
-    Chosen from the ``mode`` set's own activity: the bus date follows bus trips, the all-PT
-    date follows all public transport.
-    """
+    """Elect the national Saturday and Sunday from the admitted feeds' mode activity."""
     if len(zips) <= 1:
         return dict.fromkeys(DAY_TYPES)
     jobs = [(z, cache_dir, mode) for z in zips]
@@ -300,7 +284,37 @@ def national_reference_dates(
             counts = list(pool.map(_counts_job, jobs, chunksize=4))
     else:
         counts = [_counts_job(j) for j in jobs]
-    return choose_national_reference_dates(counts)
+    weekends = (series[series.index.dayofweek >= 5] for series in counts if not series.empty)
+    return choose_national_reference_dates(weekends)
+
+
+def supply_reference_dates(
+    selection: FeedSelection, *, cache_dir: Path | None, workers: int, mode: str,
+) -> dict[str, str | None]:
+    dates = national_reference_dates(
+        selection.paths, cache_dir=cache_dir, workers=workers, mode=mode,
+    )
+    dates["weekday"] = selection.weekday
+    return dates
+
+
+def supply_trip_flags(
+    feed: ZipFile, trips: pd.DataFrame, overrides: Mapping[str, str],
+    national_dates: Mapping[str, str | None] | None,
+) -> pd.DataFrame:
+    flags = load_trip_flags(
+        feed, trips, country="france", reference_dates=overrides, national_dates=national_dates,
+    )
+    weekday = national_dates.get("weekday") if national_dates else None
+    dates = flags.attrs[REFERENCE_DATES][Path(feed.filename).name]
+    if weekday and dates["weekday"] != weekday:
+        # This mode may have no service that day even though the feed qualified on all modes.
+        flags["weekday"] = False
+        dates["weekday"] = weekday
+        flags.attrs[REFERENCE_DATE_REASONS][Path(feed.filename).name]["weekday"] = (
+            "no_service_on_shared_reference_weekday"
+        )
+    return flags
 
 
 def _fingerprints(trips: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
@@ -425,6 +439,7 @@ def deduplicate_trips(
 def feed_duplicates(
     gtfs_dir: Path, *, cache_dir: Path | None = None, workers: int = 1, mode: str = "all",
     national: Mapping[str, str | None] | None = None,
+    selection: FeedSelection | None = None,
 ) -> tuple[dict[str, dict[str, set[str]]], dict]:
     """Duplicate trip ids per feed and day type for the current catalog, plus the report.
 
@@ -434,10 +449,17 @@ def feed_duplicates(
     from aequitas.france import network
 
     cache_dir = cache_dir if cache_dir is not None else network.default_cache_dir(gtfs_dir)
-    zips = select_feed_zips(gtfs_dir)
+    selection = selection if selection is not None else select_nap_feeds(gtfs_dir)
     if national is None:
-        national = national_reference_dates(zips, cache_dir=cache_dir, workers=workers, mode=mode)
-    scans = network.scan_network(zips, national, cache_dir, workers=workers, mode=mode)
+        national = supply_reference_dates(
+            selection, cache_dir=cache_dir, workers=workers, mode=mode,
+        )
+    else:
+        national = {**national, "weekday": selection.weekday}
+    scans = network.scan_network(
+        selection.paths, national, cache_dir,
+        workers=workers, mode=mode, repaired_feeds=selection.repaired_feeds,
+    )
     ok = [s["trips"] for s in scans.values() if s.get("status") == "ok" and len(s.get("trips", ()))]
     if not ok:
         return {}, {}
@@ -479,6 +501,7 @@ def harvest_one_gtfs(
     zip_path: Path, prefix: str, *, mode: str,
     national_dates: Mapping[str, str | None] | None = None,
     duplicates: Mapping[str, set[str]] | None = None,
+    repair: bool = False,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """Stops + per-stop service for one NAP zip. Calendar may be dates-only.
 
@@ -491,7 +514,9 @@ def harvest_one_gtfs(
     meta = {"agencies": [], "n_routes": 0, "prefix": prefix}
     overrides = reference_date_overrides(zip_path.name)
     try:
-        with ZipFile(zip_path) as zf:
+        with ScheduleFeed(zip_path) as zf:
+            if repair:
+                zf.repair()
             names = {Path(n).name.lower(): n for n in zf.namelist()}
             if "stops.txt" not in names or "routes.txt" not in names:
                 return empty_stops, empty_svc, meta
@@ -518,9 +543,8 @@ def harvest_one_gtfs(
                         flags.attrs[REFERENCE_DATES] = {zip_path.name: dict.fromkeys(DAY_TYPES)}
                         flags.attrs[REFERENCE_DATE_REASONS] = {zip_path.name: dict.fromkeys(DAY_TYPES, "no_calendar")}
                     else:
-                        flags = load_trip_flags(
-                            cal, mode_trips, country="france",
-                            reference_dates=overrides, national_dates=national_dates,
+                        flags = supply_trip_flags(
+                            cal, mode_trips, overrides, national_dates,
                         )
                 if ignored:
                     meta["calendar_tables_ignored"] = ignored
@@ -574,8 +598,10 @@ def _clean_stop_name(value: object) -> str:
 
 
 def _harvest_job(args: tuple) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
-    zp, prefix, mode, national_dates, duplicates = args
-    return harvest_one_gtfs(zp, prefix, mode=mode, national_dates=national_dates, duplicates=duplicates)
+    zp, prefix, mode, national_dates, duplicates, repair = args
+    return harvest_one_gtfs(
+        zp, prefix, mode=mode, national_dates=national_dates, duplicates=duplicates, repair=repair,
+    )
 
 
 def collapse_cross_feed_stops(stops: pd.DataFrame, svc: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
@@ -617,20 +643,26 @@ def collapse_cross_feed_stops(stops: pd.DataFrame, svc: pd.DataFrame) -> tuple[p
 
 def merge_nap_feeds(
     gtfs_dir: Path, *, mode: str, dedup: bool = True, workers: int = 1,
-    cache_dir: Path | None = None,
+    cache_dir: Path | None = None, selection: FeedSelection | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
-    """Stops and per-stop service of the current NAP catalog, one national reference date.
+    """Stops and per-stop service from the dated local NAP inputs.
 
     ``dedup`` removes trips (and cross-feed stop copies) that a narrower feed already
     publishes, so overlapping AOM/regional feeds do not double count departures.
     """
     from aequitas.france import network
 
-    zips = select_feed_zips(gtfs_dir)
+    selection = selection if selection is not None else select_nap_feeds(gtfs_dir)
+    zips = selection.paths
     cache_dir = cache_dir if cache_dir is not None else network.default_cache_dir(gtfs_dir)
-    national_dates = national_reference_dates(zips, cache_dir=cache_dir, workers=workers, mode=mode)
+    national_dates = supply_reference_dates(
+        selection, cache_dir=cache_dir, workers=workers, mode=mode,
+    )
     dups, dedup_report = (
-        feed_duplicates(gtfs_dir, cache_dir=cache_dir, workers=workers, mode=mode, national=national_dates)
+        feed_duplicates(
+            gtfs_dir, cache_dir=cache_dir, workers=workers, mode=mode,
+            national=national_dates, selection=selection,
+        )
         if dedup else ({}, {})
     )
     stop_frames: list[pd.DataFrame] = []
@@ -640,7 +672,11 @@ def merge_nap_feeds(
     reasons: dict[str, dict[str, str]] = {}
     fallbacks: dict[str, dict[str, dict[str, str | None]]] = {}
     n_routes = 0
-    jobs = [(zp, zp.stem, mode, national_dates, dups.get(zp.stem)) for zp in zips]
+    repaired_feeds = selection.repaired_feeds
+    jobs = [
+        (zp, zp.stem, mode, national_dates, dups.get(zp.stem), zp.name in repaired_feeds)
+        for zp in zips
+    ]
     if workers > 1 and len(jobs) > 1:  # feeds are independent: count them in parallel
         with ProcessPoolExecutor(max_workers=workers) as pool:
             harvested = list(pool.map(_harvest_job, jobs, chunksize=2))
@@ -659,6 +695,7 @@ def merge_nap_feeds(
         n_routes += int(meta.get("n_routes") or 0)
     if len(zips) == 1:
         national_dates.update(reference_dates.get(zips[0].name, {}))
+        national_dates["weekday"] = selection.weekday
     stops = pd.concat(stop_frames, ignore_index=True) if stop_frames else pd.DataFrame(
         columns=["stop_id", "stop_lat", "stop_lon"]
     )
@@ -692,6 +729,7 @@ def merge_nap_feeds(
         "unavailable_day_types": sorted(unavailable),
         "n_fallback_feeds": len(fallbacks),
         "n_undated_feeds": sum(1 for _s, _v, m in harvested if m.get("undated")),
+        "feed_selection": selection.catalogue_provenance,
     }
     logger.info("NAP merge {}: {} stops, {} service rows, {} feeds", mode, len(stops), len(svc), len(zips))
     return stops, svc, extras

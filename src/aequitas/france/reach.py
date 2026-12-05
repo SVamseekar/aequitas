@@ -37,7 +37,7 @@ from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Protocol
-from zipfile import BadZipFile, ZipFile
+from zipfile import ZipFile
 
 import numpy as np
 import pandas as pd
@@ -68,7 +68,11 @@ from aequitas.france.destinations import (
     metropolitan,
     sha256,
 )
-from aequitas.france.gtfs_repair import Audit, ScheduleFeed, catalogue_agency_url
+from aequitas.france.feed_selection import FeedSelection, select_nap_feeds
+from aequitas.france.feed_selection import keyed as _keyed
+from aequitas.france.feed_selection import nap_catalogue as _nap_catalogue
+from aequitas.france.feed_selection import services as _services
+from aequitas.france.gtfs_repair import ScheduleFeed, catalogue_agency_url
 
 if TYPE_CHECKING:
     import geopandas as gpd
@@ -87,7 +91,6 @@ class Router(Protocol):
 
 
 COUNT_COLS = [f"t_{minutes}" for minutes in CUTOFFS_MIN]
-GTFS_REQUIRED = {"routes.txt", "trips.txt", "stops.txt", "stop_times.txt"}
 CATCHMENT_M = 400
 MAX_OD_PAIRS = 2_000_000
 REGIONAL_BATCH_SIZE = 256
@@ -102,7 +105,7 @@ MAX_TRAVEL_MINUTES = 45
 CACHED_UNREACHABLE = 255
 SITE_COORDS = ["lon", "lat"]
 # Bump when GTFS repair or event extraction changes feed admission or departures.
-GTFS_EVENT_VERSION = 3
+GTFS_EVENT_VERSION = 5
 GTFS_CLIP_VERSION = 10
 OSM_CUT_VERSION = 3
 MOTOR_ONLY_HIGHWAYS = frozenset({"motorway", "motorway_link"})
@@ -110,104 +113,9 @@ CLOSED_ACCESS = frozenset({"private", "no"})
 FOOT_ALLOWED = frozenset({"yes", "designated", "permissive"})
 
 
-def _keyed(frame: pd.DataFrame, key: str, name: str) -> pd.DataFrame:
-    """Drop blank keys and exact repeats. Conflicting repeats make the feed unusable."""
-    frame = frame.loc[frame[key].str.strip().ne("")].drop_duplicates()
-    if frame[key].duplicated().any():
-        raise ValueError(f"conflicting duplicate {key} in {name}")
-    return frame
-
-
-def _services(feed: ScheduleFeed) -> pd.DataFrame:
-    routes = feed.table("routes.txt").filter(
-        items=["route_id", "route_type", "route_short_name", "route_long_name"]
-    )
-    routes = routes.loc[pd.to_numeric(routes.route_type, errors="coerce").isin(ALL_PT_ROUTE_TYPES)]
-    trips = feed.table("trips.txt")[["trip_id", "route_id", "service_id"]]
-    trips = _keyed(trips, "trip_id", "trips.txt")
-    return trips.merge(
-        _keyed(routes, "route_id", "routes.txt"), on="route_id", validate="many_to_one"
-    )
-
-
-def _nap_catalogue(raw: Path) -> dict[str, dict]:
-    catalog = json.loads((raw / "nap_gtfs_catalog.json").read_text(encoding="utf-8"))
-    return {str(entry["resource_id"]): entry for entry in catalog}
-
-
 def _calendar_index(raw: Path) -> tuple[str, dict]:
-    """Pin local catalog resources and use the shared national weekday selection."""
-    import duckdb
-
-    info = _nap_catalogue(raw)
-    dates, records, seen = {}, {}, {}
-    for path in sorted((raw / "nap_gtfs").glob("*.zip")):
-        detail = info.get(path.stem, {})
-        row = records[path.name] = {"url": detail.get("url"), "sha256": sha256(path)}
-        if detail.get("page_url"):
-            row["page_url"] = detail["page_url"]
-        if not detail or detail.get("is_available") is False:
-            row["reason"] = "outside_current_available_catalog"
-            continue
-        # IDFM and TCL also distribute modified copies of the same service.
-        if path.stem in {"84305", "84306", "81943"}:
-            row["reason"] = "modified_copy_of_publisher_timetable"
-            continue
-        repairs: Audit = {}
-        try:
-            with ScheduleFeed(path) as feed:
-                members = feed.members
-                if not members.keys() >= GTFS_REQUIRED:
-                    row["reason"] = "incomplete_gtfs"
-                    continue
-                with feed.open(members["stop_times.txt"]) as times:
-                    columns = pd.read_csv(times, nrows=0).columns
-                if not {"trip_id", "stop_id", "departure_time"} <= set(columns):
-                    row["reason"] = "no_fixed_stop_departure_timetable"
-                    continue
-                signature = tuple(
-                    (k, feed.getinfo(members[k]).CRC, feed.getinfo(members[k]).file_size)
-                    for k in sorted(
-                        GTFS_REQUIRED
-                        | (
-                            {"calendar.txt", "calendar_dates.txt", "frequencies.txt"}
-                            & members.keys()
-                        )
-                    )
-                )
-                if signature in seen:
-                    row["reason"] = "same_timetable_as_" + seen[signature]
-                    continue
-                feed.repair(repairs, agency_url=catalogue_agency_url(detail))
-                trips = _services(feed)
-                _keyed(
-                    feed.table("stops.txt")[["stop_lat", "stop_lon", "stop_id"]],
-                    "stop_id",
-                    "stops.txt",
-                )
-                counts = calendar.eligible_trip_counts(feed, trips, country="france")
-                overrides = calendar.reference_date_overrides(path.name)
-                if "weekday" in overrides:
-                    counts = counts.loc[counts.index == pd.Timestamp(overrides["weekday"])]
-                dates[path.name] = counts
-                seen[signature] = path.name
-        except (
-            BadZipFile,
-            ValueError,
-            KeyError,
-            pd.errors.ParserError,
-            duckdb.BinderException,  # a calendar table lacks a required column
-        ) as exc:
-            row["reason"] = f"invalid_gtfs: {exc}"
-        if repairs:
-            row["repairs"] = repairs
-    day = calendar.choose_national_reference_dates(dates.values())["weekday"]
-    if day is None:
-        raise ValueError("No active French reference weekday in NAP feeds")
-    for name, counts in dates.items():
-        if pd.Timestamp(day) not in counts.index:
-            records[name]["reason"] = "inactive_on_shared_reference_weekday"
-    return day, records
+    selection = select_nap_feeds(raw / "nap_gtfs")
+    return selection.require_weekday(), selection.records
 
 
 def _events(path: Path, day: str, target: Path) -> None:
@@ -307,18 +215,21 @@ def sfca_scores(origins: pd.DataFrame, supply: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def prepare_supply(raw: Path, processed: Path, origins: pd.DataFrame) -> dict:
+def prepare_supply(
+    raw: Path, processed: Path, origins: pd.DataFrame, *, selection: FeedSelection | None = None,
+) -> dict:
     import duckdb
 
     cache = processed / "fr3_cache"
     with StageTimer("france", "fr3.calendar"):
-        day, records = _calendar_index(raw)
+        selection = selection if selection is not None else select_nap_feeds(raw / "nap_gtfs")
+        day = selection.require_weekday()
+        records = {name: row.copy() for name, row in selection.records.items()}
     paths = []
     with StageTimer("france", "fr3.stop_departures"):
-        for name, row in records.items():
-            if "reason" in row:
-                continue
-            path = raw / "nap_gtfs" / name
+        for path in selection.paths:
+            name = path.name
+            row = records[name]
             target = cache / f"events-v{GTFS_EVENT_VERSION}" / day / (row["sha256"] + ".parquet")
             if not target.exists():
                 _events(path, day, target)
@@ -958,6 +869,10 @@ def regional_feed_keys_for_clip(feed: Path, checked: dict[Path, str]) -> tuple[s
     return feed.name, checked[feed]
 
 
+def _clip_catalogue_entry(row: dict) -> dict:
+    return {"page_url": row.get("page_url"), "url": row.get("catalogue_url", row.get("url"))}
+
+
 def regional_feed_keys(
     raw: Path, bounds: Bounds, schedule: dict, checked: dict[Path, str]
 ) -> list[tuple[Path, str]]:
@@ -976,7 +891,7 @@ def regional_feed_keys(
             raise ValueError(f"Changed GTFS {name}. Re-run --supply-only.")
         recipe = [
             digest, schedule["weekday"], bounds, GTFS_EVENT_VERSION, GTFS_CLIP_VERSION,
-            catalogue_agency_url(row),
+            catalogue_agency_url(_clip_catalogue_entry(row)),
         ]
         clip_key = hashlib.sha256(json.dumps(recipe).encode()).hexdigest()
         # r5py's working-copy cache keys files by basename across all networks.
@@ -999,7 +914,7 @@ def regional_gtfs(
                 repairs: dict[str, int] = {}
                 clipped = clip_gtfs(
                     path, bounds, staged, schedule["weekday"], excluded=reasons, repairs=repairs,
-                    catalog_entry=schedule["feeds"][path.name],
+                    catalog_entry=_clip_catalogue_entry(schedule["feeds"][path.name]),
                 )
                 if sha256(path) != checked[path]:
                     raise ValueError(

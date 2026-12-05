@@ -1,5 +1,7 @@
 """Hand-calculated France A-AREA fixtures. No warehouse or external services."""
 
+import json
+import shutil
 from collections.abc import Iterator
 from contextlib import closing
 from pathlib import Path
@@ -354,14 +356,14 @@ def test_missing_days_are_null_and_plugin_runs_without_legacy_inputs(tmp_path: P
         sunday = _metric(db, "b3_weekend_penalty", "pct_sunday_deserts")
         assert sunday.value is None and sunday.reason
         assert _metric(db, "b3_weekend_penalty", "n_observed").value == 0
-        assert _metric(db, "b2_operating_hours", "n_observed").value == 45
-        assert _metric(db, "a3_walking_distance", "pop_covered").value == 4500
+        assert _metric(db, "b2_operating_hours", "n_observed").value == 60
+        assert _metric(db, "a3_walking_distance", "pop_covered").value == 3000
         assert _metric(db, "a3_walking_distance", "reach.gp.t_15.mean", "all").value is None
         assert "total_population" in evidence.blocked
         assert not any(key.startswith("a3_walking_distance") for key in evidence.blocked)
 
 
-def test_reference_days_are_selected_per_mode_and_use_calendar_exceptions(tmp_path: Path) -> None:
+def test_modes_share_one_weekday_selected_using_calendar_exceptions(tmp_path: Path) -> None:
     from aequitas.verify.france.area import prepare
 
     with closing(duckdb.connect()) as db:
@@ -397,12 +399,71 @@ def test_reference_days_are_selected_per_mode_and_use_calendar_exceptions(tmp_pa
         evidence = SecondEvidence()
         prepare(db, tmp_path, evidence)
         assert any("flex.zip" in note and "fixed stop" in note for note in evidence.notes)
-        assert evidence.reference_dates["area/bus/different-dates.zip"]["weekday"] == "2026-12-08"
+        assert evidence.reference_dates["area/bus/different-dates.zip"]["weekday"] == "2026-12-09"
         assert evidence.reference_dates["area/all/different-dates.zip"]["weekday"] == "2026-12-09"
         assert db.execute("""
             SELECT mode, weekday, evening FROM area_service WHERE iris_code = '2A0010001'
             ORDER BY mode
-        """).fetchall() == [("all", 2, 2), ("bus", 1, 1)]
+        """).fetchall() == [("all", 2, 2), ("bus", 0, 0)]
+
+
+def test_active_local_archives_follow_dated_geographic_admission(tmp_path: Path) -> None:
+    from aequitas.verify.france.area import _gtfs
+
+    raw = tmp_path / "data/raw/france"
+    feeds = raw / "nap_gtfs"
+    feeds.mkdir(parents=True)
+
+    def write(
+        name: str, *, day: str = "20261208", coords: str = "42.1,9.1", trip: str = "t",
+        extra_routes: str = "", headsign: str = "Centre", service: str = "w",
+    ) -> None:
+        with ZipFile(feeds / f"{name}.zip", "w") as archive:
+            archive.writestr("agency.txt", "agency_name\nFixture\n")
+            archive.writestr(
+                "routes.txt", "route_id,route_type,route_short_name\nb,3,1\n" + extra_routes,
+            )
+            archive.writestr(
+                "trips.txt", "trip_id,route_id,service_id,trip_headsign\n"
+                f"{trip},b,{service},{headsign}\n",
+            )
+            archive.writestr("stops.txt", f"stop_id,stop_lat,stop_lon\nx,{coords}\n")
+            archive.writestr(
+                "calendar_dates.txt", f"service_id,date,exception_type\n{service},{day},1\n",
+            )
+            archive.writestr(
+                "stop_times.txt", f"trip_id,stop_id,departure_time\n{trip},x,08:00:00\n",
+            )
+
+    write("current")
+    write("other-date", day="20261209")
+    write("local", coords="42.2,9.2", headsign='"Service "Centre" Annex"', service="local")
+    write("relabelled-copy", trip="other-id")
+    write("blank", coords=",")
+    write("conflicting-routes", extra_routes="b,3,2\n")
+    shutil.copyfile(feeds / "current.zip", feeds / "flagged.zip")
+    shutil.copyfile(feeds / "current.zip", feeds / "available-copy.zip")
+    (raw / "nap_gtfs_manifest.json").write_text(json.dumps({"feeds": [
+        {"path": f"{name}.zip", "status": "present"}
+        for name in ("current", "other-date", "blank")
+    ] + [{"path": "local.zip", "status": "orphan"}]}))
+    (raw / "nap_gtfs_catalog.json").write_text(json.dumps([
+        {"resource_id": name, "is_available": name != "flagged"}
+        for name in (
+            "current", "other-date", "blank", "flagged", "available-copy", "conflicting-routes",
+        )
+    ]))
+
+    with closing(duckdb.connect()) as db:
+        evidence = SecondEvidence()
+        _gtfs(db, tmp_path, raw, evidence)
+        assert evidence.reference_dates == {
+            f"area/{mode}/{name}.zip": {"weekday": "2026-12-08", "saturday": None, "sunday": None}
+            for mode in ("all", "bus") for name in ("available-copy", "local")
+        }
+        assert db.sql("SELECT lat, departures FROM area_sfca_supply ORDER BY lat").fetchall() == [
+            (42.1, 1.0), (42.2, 1.0),
+        ]
 
 
 def test_copied_stops_and_trips_keep_the_largest_publisher_multiplicity(tmp_path: Path) -> None:

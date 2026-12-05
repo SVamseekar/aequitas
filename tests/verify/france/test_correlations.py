@@ -246,6 +246,23 @@ def _payload(
     return json.loads(text)
 
 
+def _publish(
+    db: duckdb.DuckDBPyConnection, scope: Scope, section: str, payload: dict,
+) -> None:
+    db.execute("""
+        CREATE TABLE section_results (
+            mode VARCHAR, region VARCHAR, urban_rural VARCHAR, section_id VARCHAR, stats JSON
+        )
+    """)
+    db.execute(
+        "INSERT INTO section_results VALUES (?, ?, ?, ?, ?)",
+        [scope.mode, scope.region, scope.urban_rural, section, json.dumps(payload)],
+    )
+    warehouse.prepare_sections(db)
+    for name in ("mode", "region", "urban_rural"):
+        db.execute(f"SET VARIABLE verify_{name} = ?", [getattr(scope, name)])
+
+
 def _pearson(xs: list, ys: list) -> tuple[int, float]:
     pairs = [(x, y) for x, y in zip(xs, ys, strict=True) if x is not None and y is not None]
     x, y = np.array(pairs, dtype=float).T
@@ -394,7 +411,9 @@ def test_pm25_uses_2025_geography_and_keeps_60054(tmp_path: Path) -> None:
     raw = _raw(tmp_path)
     with (raw / "fr1_cog_movements_2025.csv").open("a") as movements:
         movements.write("32,2025-01-01,COM,35002,B,COM,35001,A\n")
+        movements.write("32,2025-01-01,COM,35001,A,COM,35001,A\n")
         movements.write("21,2024-06-01,COM,2A004,C,COM,2A004,C\n")
+    _area_weights(raw, "35001,3\n35002,1\n")
     # The later history is unnecessary for PM2.5. It may revise older movements.
     (raw / "fr1_cog_movements_2026.csv").unlink()
     folder = raw / "cog_movements"
@@ -418,7 +437,7 @@ def test_pm25_uses_2025_geography_and_keeps_60054(tmp_path: Path) -> None:
             WHERE iris_code IN ('600540000', '350020000', '2A0040000') ORDER BY iris_code
         """).fetchall()
     assert values == [
-        ("2A0040000", None, None), ("350020000", "35001", 9.0), ("600540000", "60054", 7.5),
+        ("2A0040000", None, None), ("350020000", "35001", 8.75), ("600540000", "60054", 7.5),
     ]
     assert "data/raw/france/fr1_cog_movements_2025.csv" in evidence.inputs
 
@@ -476,6 +495,7 @@ def test_pm25_cog_release_validates_snapshot_contents(tmp_path: Path) -> None:
         prepare(db, tmp_path, evidence)
     assert set(evidence.blocked) == {
         "d9d_environment_access:$.r", "d9d_environment_access:$.n_communes",
+        "d9d_environment_access:$.pm25_unavailable_reasons",
     }
     for reason in evidence.blocked.values():
         assert path.name in reason and "2025-01-01" in reason and "2026-01-01" in reason
@@ -491,11 +511,7 @@ def test_stability_windows_include_changes_on_2026_release_day(
     """).fetchall() == [("apl", "35077"), ("apl", "35078"), ("crime", "35077"), ("crime", "35078")]
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="PM2.5 merger values: the retained commune's pre-merger value is not a merged value.",
-)
-def test_pm25_merger_does_not_use_the_retained_communes_old_value(tmp_path: Path) -> None:
+def _merger_inputs(tmp_path: Path, absorbed_pm25: float | None) -> Path:
     raw = _raw(tmp_path)
     with (raw / "fr1_cog_movements_2025.csv").open("a") as movements:
         movements.write("32,2025-01-01,COM,01187,Haut Valromey,COM,01187,Haut Valromey\n")
@@ -505,34 +521,145 @@ def test_pm25_merger_does_not_use_the_retained_communes_old_value(tmp_path: Path
     source = json.loads(receipt.read_text())
     snapshot = folder / source["file"]
     with snapshot.open("a") as stream:
-        stream.write("01187,2024-01-01,PM2.5,8\n01330,2024-01-01,PM2.5,12\n")
+        stream.write("01187,2024-01-01,PM2.5,8\n")
+        if absorbed_pm25 is not None:
+            stream.write(f"01330,2024-01-01,PM2.5,{absorbed_pm25}\n")
     source["sha256"] = hashlib.sha256(snapshot.read_bytes()).hexdigest()
     receipt.write_text(json.dumps(source))
-    with duckdb.connect() as db:
-        _service(db)
-        db.execute("""
-            INSERT INTO area_service VALUES
-                ('bus', '011870000', '01187', 'auvergne-rhone-alpes', 'rural',
-                 100, 0, 1, 1, 40, 100)
-        """)
-        correlations._tables(db)
-        correlations._pm25(db, tmp_path, raw, SecondEvidence())
-        (value,) = db.execute(
-            "SELECT value FROM corr_pm25 WHERE iris_code = '011870000'"
-        ).fetchone()
-    assert value is None
+    return raw
 
 
-@pytest.mark.xfail(
-    strict=True, raises=AssertionError,
-    reason="Production empty scopes omit n, n_communes and social_housing.n (sections.py).",
+def _merger_service(db: duckdb.DuckDBPyConnection) -> None:
+    _service(db)
+    db.execute("""
+        INSERT INTO area_service VALUES
+            ('bus', '011870000', '01187', 'auvergne-rhone-alpes', 'rural',
+             100, 0, 1, 1, 40, 100),
+            ('bus', '013300000', '01330', 'auvergne-rhone-alpes', 'rural',
+             100, 0, 1, 1, 60, 100)
+    """)
+
+
+def _area_weights(raw: Path, rows: str) -> Path:
+    path = raw / "fr1_commune_areas_2024.csv"
+    path.write_text(f"CODGEO,SUPERF\n{rows}")
+    receipt = raw / "commune_areas/latest.json"
+    receipt.parent.mkdir()
+    receipt.write_text(json.dumps({
+        "csv_file": path.name, "csv_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+    }))
+    return path
+
+
+@pytest.mark.parametrize(
+    ("populations", "areas", "absorbed_pm25", "expected", "reason"),
+    [
+        ([("01187", 100), ("01330", 300)], "01187,3\n01330,1\n", 12, 11, None),
+        ([("01187", 100)], "01187,3\n01330,1\n", 12, 9, None),
+        (None, "01187,3\n01330,1\n", 12, 9, None),
+        ([("01187", 100), ("01330", 0)], "01187,3\n01330,1\n", 12, 8, None),
+        ([("01187", 0), ("01330", 0)], "01187,3\n01330,1\n", 12, 9, None),
+        ([("01187", 100), ("01187", 200), ("01330", 300)], "01187,3\n01330,1\n", 12, 9, None),
+        ([], "01330,1\n", 12, None,
+         "Complete pre-merger population or area weights are unavailable."),
+        ([("01187", 100), ("01330", 0)], "01187,3\n01330,1\n", None, None,
+         "INERIS PM₂.₅ is missing at least one predecessor concentration."),
+    ],
 )
+def test_pm25_merger_requires_complete_predecessor_inputs(
+    tmp_path: Path, populations: list[tuple[str, int]] | None, areas: str,
+    absorbed_pm25: float | None, expected: float | None, reason: str | None,
+) -> None:
+    raw = _merger_inputs(tmp_path, absorbed_pm25)
+    if populations or populations is None:
+        rows = (
+            [("CODGEO", "PMUN21"), *populations]
+            if populations is not None else [("CODGEO", "DENS7"), ("01187", 5)]
+        )
+        _workbook(
+            raw / "grille_densite_7_niveaux_2024.xlsx", "Grille_Densite",
+            [("",)] * 4 + rows,
+        )
+    _area_weights(raw, areas)
+    with duckdb.connect() as db:
+        _merger_service(db)
+        evidence = SecondEvidence()
+        prepare(db, tmp_path, evidence)
+        rows = db.execute("""
+            SELECT iris_code, commune, value, reason FROM corr_pm25
+            WHERE iris_code IN ('011870000', '013300000') ORDER BY iris_code
+        """).fetchall()
+        assert rows == [(iris, "01187", expected, reason) for iris in ("011870000", "013300000")]
+        environment = _payload(db, correlations.D9D)
+        assert environment["n_communes"] == (4 if expected is None else 5)
+        assert environment["pm25_unavailable_reasons"] == ({reason: 2} if reason else {})
+        if reason:
+            scope = Scope("bus", "all", "all")
+            metric = next(
+                m for m in correlations.SECTION_METRICS
+                if m.key == f"{correlations.D9D}:$.pm25_unavailable_reasons"
+            )
+            _publish(db, scope, correlations.D9D, {"pm25_unavailable_reasons": {reason: 2}})
+            reference = query_section(db, metric.second, metric)
+            actual = warehouse.section_observation(db, metric, scope)
+            assert compare_section("a", metric, actual, reference, scope=scope).status == "PASS"
+            db.execute(
+                "UPDATE section_results SET stats = ?",
+                [json.dumps({"pm25_unavailable_reasons": {}})],
+            )
+            actual = warehouse.section_observation(db, metric, scope)
+            assert compare_section("a", metric, actual, reference, scope=scope).status == "FAIL"
+
+
+def test_pm25_verifier_rejects_a_single_predecessor_reading(tmp_path: Path) -> None:
+    raw = _merger_inputs(tmp_path, 12)
+    _area_weights(raw, "01187,1\n01330,3\n")
+    section = correlations.D9D
+    metric = next(m for m in correlations.SECTION_METRICS if m.key == f"{section}:$.r")
+    scope = Scope("bus", "all", "all")
+    xs = [PM25[code] for code in COMMUNE_SQI]
+    ys = [*COMMUNE_SQI.values(), 50]
+    with duckdb.connect() as db:
+        _merger_service(db)
+        prepare(db, tmp_path, SecondEvidence())
+        _, r = _pearson([*xs, 11], ys)
+        _publish(db, scope, section, {"r": round(r, 4)})
+        expected = query_section(db, metric.second, metric)
+        actual = warehouse.section_observation(db, metric, scope)
+        assert compare_section("a", metric, actual, expected, scope=scope).status == "PASS"
+        for single_predecessor in (8, 12):
+            _, r = _pearson([*xs, single_predecessor], ys)
+            db.execute("UPDATE section_results SET stats = ?", [json.dumps({"r": round(r, 4)})])
+            actual = warehouse.section_observation(db, metric, scope)
+            assert compare_section("a", metric, actual, expected, scope=scope).status == "FAIL"
+
+
+@pytest.mark.parametrize("integrity", ["tampered", "no receipt"])
+def test_pm25_verifier_blocks_unverified_area_weights(tmp_path: Path, integrity: str) -> None:
+    raw = _merger_inputs(tmp_path, 12)
+    area_csv = _area_weights(raw, "01187,3\n01330,1\n")
+    if integrity == "tampered":
+        area_csv.write_text("CODGEO,SUPERF\n01187,1\n01330,3\n")
+    else:
+        (raw / "commune_areas/latest.json").unlink()
+    with duckdb.connect() as db:
+        _merger_service(db)
+        evidence = SecondEvidence()
+        prepare(db, tmp_path, evidence)
+        assert db.execute("SELECT count(*) FROM corr_pm25").fetchone() == (0,)
+    assert set(evidence.blocked) == {
+        f"{correlations.D9D}:$.{field}" for field in ("r", "n_communes", "pm25_unavailable_reasons")
+    }
+    for reason in evidence.blocked.values():
+        assert ("SHA-256" if integrity == "tampered" else "latest.json") in reason
+
+
 @pytest.mark.parametrize(
     ("section", "field", "published"),
     [
-        ("d1_coverage_deprivation", "n", {"r": None}),
-        ("d9d_environment_access", "n_communes", {"r": None}),
-        ("d9e_barriers_access", "social_housing.n", {"r": None, "social_housing": {"r": None}}),
+        ("d1_coverage_deprivation", "n", {"r": None, "n": 0}),
+        ("d9d_environment_access", "n_communes", {"r": None, "n_communes": 0}),
+        ("d9e_barriers_access", "social_housing.n", {"social_housing": {"r": None, "n": 0}}),
     ],
 )
 def test_empty_scope_published_counts_match_reference_zero(
@@ -542,22 +669,16 @@ def test_empty_scope_published_counts_match_reference_zero(
     db, _ = prepared
     scope = Scope("bus", "normandie", "all")
     metric = next(m for m in correlations.SECTION_METRICS if m.key == f"{section}:$.{field}")
-    for name in ("mode", "region", "urban_rural"):
-        db.execute(f"SET VARIABLE verify_{name} = ?", [getattr(scope, name)])
+    _publish(db, scope, section, published)
     expected = query_section(db, metric.second, metric)
     assert expected.present and expected.value == 0
-    db.execute("""
-        CREATE TABLE section_results (
-            mode VARCHAR, region VARCHAR, urban_rural VARCHAR, section_id VARCHAR, stats JSON
-        )
-    """)
-    db.execute(
-        "INSERT INTO section_results VALUES (?, ?, ?, ?, ?)",
-        [scope.mode, scope.region, scope.urban_rural, section, json.dumps(published)],
-    )
-    warehouse.prepare_sections(db)
     actual = warehouse.section_observation(db, metric, scope)
     assert compare_section("a", metric, actual, expected, scope=scope).status == "PASS"
+    db.execute("UPDATE section_results SET stats = json_merge_patch(stats, ?)", [json.dumps(
+        {"social_housing": {"n": None}} if field == "social_housing.n" else {field: None}
+    )])
+    actual = warehouse.section_observation(db, metric, scope)
+    assert compare_section("a", metric, actual, expected, scope=scope).status == "FAIL"
 
 
 @pytest.mark.parametrize(
@@ -745,6 +866,18 @@ def test_successors_drop_a_merger_into_a_blocked_commune() -> None:
     assert commune_successors(events) == {"C": None, "D": None}
 
 
+def test_merger_lineage_follows_original_communes_through_new_codes() -> None:
+    first_day, second_day = date(2024, 7, 1), date(2025, 1, 1)
+    successors, lineage = correlations._commune_lineage([
+        (first_day, "32", "COM", "01001", "COM", "01010"),
+        (first_day, "32", "COM", "01002", "COM", "01010"),
+        (second_day, "32", "COM", "01010", "COM", "01020"),
+        (second_day, "32", "COM", "01003", "COM", "01020"),
+    ])
+    assert set(successors.values()) == {"01020"}
+    assert lineage["01020"] == {"01001", "01002", "01003"}
+
+
 @pytest.mark.requires_data
 def test_real_raw_readers() -> None:
     root = Path(__file__).resolve().parents[3]
@@ -767,7 +900,7 @@ def test_real_raw_readers() -> None:
             "SELECT sum(value) FROM corr_census WHERE measure = 'population'"
         ).fetchone()
         evidence = SecondEvidence()
-        crosswalk = correlations._pm25_crosswalk(db, root, raw, evidence, 2024)
+        crosswalk, _ = correlations._pm25_crosswalk(db, root, raw, evidence, 2024)
     assert apl[0] > 30_000 and apl[1] > 30_000
     assert crime[0] > 30_000 and crime[1] > 1_000
     # RP 2023 IRIS file covers France including the overseas departments.

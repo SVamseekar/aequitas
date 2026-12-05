@@ -1,3 +1,4 @@
+import hashlib
 import json
 from pathlib import Path
 from typing import Any
@@ -151,12 +152,95 @@ def _archive_test_cog(raw: Path) -> None:
     D.archive_cog(raw, csv, D.COG_DOWNLOAD)
 
 
+def _write_premerger_population(raw: Path, populations: dict[str, int] | None) -> None:
+    data = (
+        {"CODGEO": populations.keys(), "PMUN21": populations.values()}
+        if populations is not None else {"CODGEO": ["01187"], "DENS7": [5]}
+    )
+    with pd.ExcelWriter(raw / "france" / "grille_densite_7_niveaux_2024.xlsx") as workbook:
+        pd.DataFrame(data).to_excel(
+            workbook, sheet_name="Grille_Densite", startrow=4, index=False,
+        )
+
+
+@pytest.mark.parametrize(("populations", "areas", "integrity", "ruffieu", "expected", "reason"), [
+    ({"01187": 100, "01330": 300}, {"01187": 3, "01330": 1}, "valid", 12, 10.0, None),
+    ({"01187": 100, "01330": 300}, {}, "valid", 12, 10.0, None),
+    ({"01187": 100}, {"01187": 3, "01330": 1}, "valid", 12, 6.0, None),
+    (None, {"01187": 3, "01330": 1}, "valid", 12, 6.0, None),
+    ({"01187": 100}, {"01187": 3, "01330": 1}, "tampered", 12, None, "SHA-256"),
+    ({}, {"01187": 3, "01330": 1}, "no receipt", 12, None, "receipt"),
+    ({"01187": 100}, {"01330": 1}, "valid", 12, None, "population or area weights"),
+    ({}, {}, "valid", 12, None, "population or area weights"),
+    ({"01187": 100, "01330": 300}, {}, "valid", None, None, "predecessor concentration"),
+])
+def test_pm25_pipeline_requires_complete_merger_inputs(
+    tmp_path: Path, populations: dict[str, int] | None, areas: dict[str, int], integrity: str,
+    ruffieu: int | None, expected: float | None, reason: str | None,
+) -> None:
+    from aequitas.france.environment import environment_result
+    from aequitas.france.pipeline import _load_pm25_concentrations
+
+    france = tmp_path / "france"
+    france.mkdir()
+    # Exercise the raw COG history path, which stages a temporary copy of the PM2.5 path.
+    (france / "fr1_cog_movements_2025.csv").write_text(
+        COG_CSV.splitlines()[0] + "\n"
+        "32,2025-01-01,COM,01187,COM,01187\n"
+        "32,2025-01-01,COM,01330,COM,01187\n"
+        "32,2025-01-01,COM,01330,COMD,01330\n"
+    )
+    if populations or populations is None:
+        _write_premerger_population(tmp_path, populations)
+    if areas:
+        area_csv = france / D.COMMUNE_AREAS_FILENAME
+        pd.DataFrame({"CODGEO": areas.keys(), "SUPERF": areas.values()}).to_csv(
+            area_csv, index=False,
+        )
+        if integrity != "no receipt":
+            receipt = france / "commune_areas/latest.json"
+            receipt.parent.mkdir()
+            receipt.write_text(json.dumps({
+                "csv_file": area_csv.name,
+                "csv_sha256": hashlib.sha256(area_csv.read_bytes()).hexdigest(),
+            }))
+        if integrity == "tampered":
+            area_csv.write_text("CODGEO,SUPERF\n01187,1\n01330,3\n")
+    csv = tmp_path / "pm25.csv"
+    values = "2024-01-01,01187,PM2.5,4\n2024-01-01,01050,PM2.5,9\n"
+    if ruffieu is not None:
+        values += f"2024-01-01,01330,PM2.5,{ruffieu}\n"
+    csv.write_text("date_mesure,geocode_commune,polluant,valeur\n" + values)
+    D.archive_pm25(tmp_path, csv, "https://example.test", fallback_reason="EEA unavailable")
+    path, source = D.load_snapshot(tmp_path, "pm25")
+    mapped = _load_pm25_concentrations(
+        tmp_path, path, source, pd.Series(["011870101", "013300000", "010500000"]),
+    )
+    assert mapped["pm25_commune_code"].tolist() == ["01187", "01187", "01050"]
+    for field in ("pm25_ug_m3", "pm25_commune_ug_m3"):
+        assert mapped[field].iloc[2] == 9
+        if expected is None:
+            assert mapped[field].iloc[:2].isna().all()
+        else:
+            assert mapped[field].iloc[:2].tolist() == [expected, expected]
+    assert mapped["pm25_cog_unmatched"].tolist() == [reason is not None] * 2 + [False]
+    if reason:
+        field_reason = mapped["pm25_ug_m3_reason"].iloc[0]
+        assert reason in field_reason
+        stats, _ = environment_result(mapped.assign(population=10, sqi=2), source, "France")
+        assert stats["pm25_unavailable_reasons"][field_reason] == 2
+    else:
+        assert mapped["pm25_ug_m3_reason"].isna().all()
+
+
 def test_ineris_cog_maps_whole_mergers_and_masks_changed_boundaries(tmp_path: Path) -> None:
     cog = tmp_path / "cog.csv"
     cog.write_text(
-        COG_CSV.replace("COM,01008,COM,01002", "COM,01008,COM,01010")
+        COG_CSV.replace("32,2025-01-01,COM,01008,COM,01002\n", "")
         + "21,2024-01-01,COM,60054,COM,60054\n"
         + "21,2024-01-01,COM,60054,COM,60694\n"
+        + "32,2024-07-01,COM,01002,COM,01002\n"
+        + "32,2024-07-01,COM,01008,COM,01002\n"
         + "32,2025-01-01,COM,01002,COM,01010\n"
         + "21,2025-01-01,COM,01003,COM,01003\n"
         + "21,2025-01-01,COM,01003,COM,01004\n"
@@ -164,18 +248,21 @@ def test_ineris_cog_maps_whole_mergers_and_masks_changed_boundaries(tmp_path: Pa
     )
     D.archive_cog(tmp_path, cog, D.COG_DOWNLOAD)
     csv = tmp_path / "pm25.csv"
-    values = {"01002": 2, "01003": 3, "01004": 4, "01005": 5, "01009": 9,
-              "01010": 10, "01011": 11, "60054": 7.5}
+    values = {
+        "01002": 2, "01003": 3, "01004": 4, "01005": 5, "01008": 8,
+        "01009": 9, "01010": 10, "01011": 11, "60054": 7.5,
+    }
     csv.write_text("date_mesure,geocode_commune,polluant,valeur\n" + "".join(
         f"2024-01-01,{code},PM2.5,{value}\n" for code, value in values.items()
     ))
     D.archive_pm25(tmp_path, csv, "https://example.test", fallback_reason="EEA unavailable")
     path, source = D.load_snapshot(tmp_path, "pm25")
+    _write_premerger_population(tmp_path, {"01002": 1, "01008": 2})
     iris = pd.Series(["600540000", "010050000", "010020000", "010080000",
                       "010100000", "010030000", "010040000", "010090000"])
-    mapped = load_pm25_by_iris(path, source, iris, tmp_path / "unused")
+    mapped = load_pm25_by_iris(path, source, iris, tmp_path / "france" / "unused")
     assert mapped["pm25_ug_m3"].dropna().to_dict() == {
-        0: 7.5, 1: 5, 2: 10, 3: 10, 4: 10, 7: 9,
+        0: 7.5, 1: 5, 2: 6, 3: 6, 4: 6, 7: 9,
     }
     assert mapped["pm25_commune_code"].iloc[2:5].tolist() == ["01010"] * 3
     assert mapped["pm25_cog_unmatched"].sum() == 2
@@ -298,7 +385,9 @@ def test_pm25_pipeline_prefers_cog_matching_loaded_geography(tmp_path: Path) -> 
 
     france = tmp_path / "france"
     france.mkdir()
-    (france / "fr1_cog_movements_2025.csv").write_text(COG_CSV)
+    (france / "fr1_cog_movements_2025.csv").write_text(
+        COG_CSV + "32,2025-01-01,COM,01002,COM,01002\n"
+    )
     (france / "fr1_cog_movements_2026.csv").write_text(
         COG_CSV.replace("COM,01008,COM,01002", "COM,01008,COM,01010")
     )
@@ -307,9 +396,11 @@ def test_pm25_pipeline_prefers_cog_matching_loaded_geography(tmp_path: Path) -> 
     old = json.loads(pointer.read_text())
     pointer.write_text(json.dumps({**old, "year": 2024}))
     csv = tmp_path / "pm25.csv"
-    csv.write_text("date_mesure,geocode_commune,polluant,valeur\n2024-01-01,01002,PM2.5,7\n")
+    csv.write_text("date_mesure,geocode_commune,polluant,valeur\n"
+                   "2024-01-01,01002,PM2.5,7\n2024-01-01,01008,PM2.5,9\n")
     D.archive_pm25(tmp_path, csv, "https://example.test", fallback_reason="EEA unavailable")
     path, source = D.load_snapshot(tmp_path, "pm25")
+    _write_premerger_population(tmp_path, {"01002": 100, "01008": 100})
     mapped = _load_pm25_concentrations(tmp_path, path, source, pd.Series(["010080000"]))
-    assert mapped["pm25_ug_m3"].tolist() == [7]
+    assert mapped["pm25_ug_m3"].tolist() == [8]
     assert source["commune_crosswalk"]["year"] == 2025

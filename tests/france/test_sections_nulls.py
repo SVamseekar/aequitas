@@ -53,7 +53,10 @@ def _with(flag: str, values: list) -> pd.DataFrame:
 
 def _row(areas: pd.DataFrame, section: str) -> dict:
     rows = precompute_france(areas, EXTRAS)
-    return next(r for r in rows if r["section_id"] == section and r["region"] == "all" and r["urban_rural"] == "all")
+    return next(
+        r for r in rows
+        if r["section_id"] == section and r["region"] == "all" and r["urban_rural"] == "all"
+    )
 
 
 def test_all_null_sunday_is_none_with_reason() -> None:
@@ -222,5 +225,9 @@ def test_empty_france_scope_keeps_all_correlation_fields(
 
     for section in (*CORRELATIONS, "b5_frequency_deprivation", "c5_length_vs_frequency"):
         stats = correlation_and_policy_scopes["corse", section]
+        if section != "c5_length_vs_frequency":
+            assert stats["n"] == 0, section
         assert stats["r"] is None, section
         assert stats["unavailable"]["r"], section
+    assert correlation_and_policy_scopes["corse", "d9d_environment_access"]["n_communes"] == 0
+    assert correlation_and_policy_scopes["corse", "d9e_barriers_access"]["social_housing"]["n"] == 0

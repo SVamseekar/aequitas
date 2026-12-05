@@ -7,6 +7,7 @@ import csv
 import hashlib
 import json
 import shutil
+from collections.abc import Sequence
 from dataclasses import dataclass
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -39,7 +40,9 @@ from aequitas.core.gtfs_calendar import (
 )
 from aequitas.core.gtfs_tables import CLOCK_PATTERN, FeedTables, feed_tables
 from aequitas.france.environment_download import load_snapshot, parse_ademe
+from aequitas.france.feed_selection import CATALOGUE_NAME, FeedSelection, select_nap_feeds
 from aequitas.france.gtfs_repair import Audit, ScheduleFeed
+from aequitas.france.nap_harvest import MANIFEST_NAME
 from aequitas.france.network import (
     AOM_FILE_URL,
     SHAPE_MAX_RATIO,
@@ -63,7 +66,6 @@ from aequitas.france.process import (
     calendar_view,
     deduplicate_trips,
     route_types_for,
-    select_feed_zips,
 )
 
 NAP_URL = "https://transport.data.gouv.fr/"
@@ -822,7 +824,7 @@ def read_route_lengths(path: Path) -> dict[str, pd.DataFrame]:
 
 
 def collect_supply(
-    paths: list[Path],
+    paths: Sequence[Path],
     locator: IrisLocator,
     route_scope: pd.DataFrame,
     week: pd.DatetimeIndex,
@@ -2103,25 +2105,25 @@ def build(
     processed: Path,
     output: Path,
     *,
-    reference_date: str,
     year: int,
     scratch: Path,
+    selection: FeedSelection | None = None,
 ) -> None:
+    selection = selection if selection is not None else select_nap_feeds(raw / "nap_gtfs")
+    reference_date = selection.require_weekday()
     week = sample_week(reference_date)
     sources = raw / "schemes"
     outturn, routes = read_outturn(sources, processed)
-    paths = select_feed_zips(raw / "nap_gtfs")
     polygons = raw / "fr1_iris_polygons_2154.parquet"
     aom_path = raw / "cerema_aom_2026" / "base-rt-2026.ods"
     areas_path = processed / "iris_table_bus.parquet"
-    manifest = raw / "nap_gtfs_manifest.json"
     routes_path = processed / "route_geometries_bus.parquet"
     if not routes_path.is_file():
         routes_path = processed / "route_geometries_all.parquet"
     locator = IrisLocator.load(polygons)
     area_data = pd.read_parquet(areas_path)
     supply, gaps, boarding_patterns, coverage = collect_supply(
-        paths,
+        selection.paths,
         locator,
         routes,
         week,
@@ -2251,6 +2253,7 @@ def build(
         combined[column] = pd.to_numeric(combined[column], errors="raise").astype(float)
     metadata = {
         **coverage,
+        "feed_selection": selection.catalogue_provenance,
         "reference_date": reference_date,
         "sample_week": week.strftime("%Y-%m-%d").tolist(),
         "outturn_scope": OUTTURN_SCOPE,
@@ -2266,7 +2269,8 @@ def build(
         "source_files": {
             p.name: _sha256(p)
             for p in (
-                manifest,
+                raw / MANIFEST_NAME,
+                raw / CATALOGUE_NAME,
                 polygons,
                 areas_path,
                 routes_path,
@@ -2307,7 +2311,6 @@ def main() -> None:
     parser.add_argument(
         "--output", type=Path, default=Path("data/processed/france/schemes.parquet")
     )
-    parser.add_argument("--reference-date", required=True)
     parser.add_argument("--opening-year", type=int, required=True)
     args = parser.parse_args()
     with TemporaryDirectory(prefix="france-schemes-") as temp:
@@ -2315,7 +2318,6 @@ def main() -> None:
             args.raw,
             args.processed,
             args.output,
-            reference_date=args.reference_date,
             year=args.opening_year,
             scratch=Path(temp),
         )

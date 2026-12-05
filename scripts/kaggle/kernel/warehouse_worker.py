@@ -63,7 +63,7 @@ def build_warehouse(out: Path, revision: str) -> None:
         for module, name, stage in (
             (pipeline, "_load_aoms", "fr1_aoms"),
             (pipeline, "_load_access", "fr3_access"),
-            (pipeline, "load_schemes", "fr6_appraisals"),
+            (pipeline, "load_france_scheme_data", "fr6_appraisals"),
             (pipeline, "_join_access", "fr3_join_access"),
             (pipeline, "_attach_environment_sources", "fr6_environment"),
             (warehouse, "_write_rows", "fr6_write_sections"),

@@ -49,6 +49,7 @@ from aequitas.france.environment_download import (
     parse_ademe,
     refresh_environment_sources,
 )
+from aequitas.france.feed_selection import CATALOGUE_NAME, FeedSelection, select_nap_feeds
 from aequitas.france.nap_harvest import MANIFEST_NAME, harvest, sha256_file
 from aequitas.france.network import (
     NAP_CACHE_TOMBSTONE_PREFIX,
@@ -74,7 +75,6 @@ from aequitas.france.process import (
     mark_cache_used,
     merge_nap_feeds,
     nap_cache_version,
-    select_feed_zips,
     write_processed,
 )
 from aequitas.france.reach import load_national_reach, regional_reach_paths
@@ -311,6 +311,7 @@ def _network_tables(
     refresh: bool,
     fingerprint: str,
     feeds: Path | None = None,
+    selection: FeedSelection | None = None,
 ) -> tuple[NetworkTables, bool]:
     """Load the current route generation, or rebuild it and report a cache miss."""
     if not refresh:
@@ -325,7 +326,8 @@ def _network_tables(
             )
     if feeds is None:
         feeds = cfg.raw_dir / "france" / "nap_gtfs"
-    return build_network(feeds, mode=mode, geo=geography, cache_dir=cache), True
+    tables = build_network(feeds, mode=mode, geo=geography, cache_dir=cache, selection=selection)
+    return tables, True
 
 
 _EVICTABLE_CACHE = ("service", "scan", "ref_counts")
@@ -376,7 +378,7 @@ def _pin_feed(source: Path, target: Path) -> None:
 
 
 class _FeedSnapshot:
-    """The current catalog's ZIPs pinned in a private folder for one build.
+    """The local ZIPs and catalogue pinned in a private folder for one build.
 
     The fingerprint and the build read the same bytes: a ZIP that a concurrent
     refresh replaces keeps its old content here. ``verify`` refuses a ZIP rewritten
@@ -397,11 +399,20 @@ class _FeedSnapshot:
         try:
             self.folder = Path(self._temporary.name) / self.feeds.name
             self.folder.mkdir()
-            for source in select_feed_zips(self.feeds):
+            for name in (CATALOGUE_NAME, MANIFEST_NAME):
+                try:
+                    metadata = (parent / name).read_bytes()
+                except FileNotFoundError:
+                    continue
+                (self.folder.parent / name).write_bytes(metadata)
+            for source in sorted(self.feeds.glob("*.zip")):
                 _pin_feed(source, self.folder / source.name)
-            self.digests = {
-                path.name: feed_sha256(path) for path in sorted(self.folder.glob("*.zip"))
-            }
+            self.selection = select_nap_feeds(self.folder)
+            self.digests = (
+                {name: row["sha256"] for name, row in self.selection.records.items()}
+                if self.selection.records else
+                {path.name: feed_sha256(path) for path in self.selection.paths}
+            )
         except BaseException:
             self._temporary.cleanup()
             raise
@@ -419,13 +430,18 @@ class _FeedSnapshot:
                 )
 
 
-def _service_fingerprint(feeds: Path, base: pd.DataFrame, density: pd.DataFrame) -> str:
+def _service_fingerprint(
+    feeds: Path, base: pd.DataFrame, density: pd.DataFrame, selection: FeedSelection | None = None,
+) -> str:
+    selection = selection if selection is not None else select_nap_feeds(feeds)
     inputs = {
         "code": [nap_cache_version(), sha256_file(Path(__file__))],
         "feeds": [
             [zip_path.name, feed_sha256(zip_path), reference_date_overrides(zip_path.name)]
-            for zip_path in select_feed_zips(feeds)
+            for zip_path in selection.paths
         ],
+        "selection": selection.records,
+        "weekday": selection.weekday,
         "areas": sha256(base.to_parquet(index=True)).hexdigest(),
         "density": sha256(density.to_parquet(index=True)).hexdigest(),
     }
@@ -492,7 +508,9 @@ def _build_pack(
             # Hash and build from the same pinned bytes, whatever a refresh does meanwhile.
             snapshot = stack.enter_context(_FeedSnapshot(raw / "nap_gtfs"))
             feeds = snapshot.folder
-            service_fingerprint = _service_fingerprint(feeds, base, inputs["density"])
+            service_fingerprint = _service_fingerprint(
+                feeds, base, inputs["density"], snapshot.selection,
+            )
         for mode in FR_MODES:
             service_key = f"{mode}-{service_fingerprint}"
             service_path = cache_dir / "service" / service_key
@@ -506,6 +524,7 @@ def _build_pack(
                         mode=mode,
                         cache_dir=cache_dir,
                         workers=workers,
+                        selection=snapshot.selection,
                     )
                     if stops.empty:
                         logger.warning("No metropolitan France NAP stops for {}", mode)
@@ -518,6 +537,7 @@ def _build_pack(
                         "national_reference_dates": service_info[NATIONAL_REFERENCE_DATES],
                         "n_fallback_feeds": service_info["n_fallback_feeds"],
                         "n_undated_feeds": service_info["n_undated_feeds"],
+                        "feed_selection": service_info["feed_selection"],
                     }
                     snapshot.verify()
                     _save_service(service_path, built, stops)
@@ -525,7 +545,8 @@ def _build_pack(
             built = _join_access(built, sfca)
             with StageTimer(_C, f"fr2_routes[{mode}]"):
                 network, rebuilt = _network_tables(
-                    cfg, mode, geo, cache_dir, refresh, service_fingerprint, feeds
+                    cfg, mode, geo, cache_dir, refresh, service_fingerprint,
+                    feeds, snapshot.selection,
                 )
             routes_rebuilt.append(rebuilt)
             if rebuilt:

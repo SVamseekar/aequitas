@@ -101,6 +101,12 @@ def test_route_inventory_enumerates_only_bus_routes_with_trips(tmp_path: Path) -
         feed.writestr(
             "trips.txt", "route_id,service_id,trip_id\nr,s,a\nschool,s,b\nu,s,c\ntram,s,d\n"
         )
+        feed.writestr("calendar_dates.txt", "service_id,date,exception_type\ns,20261208,1\n")
+        feed.writestr("stops.txt", "stop_id,stop_lat,stop_lon\nx,43.60,1.44\n")
+        feed.writestr(
+            "stop_times.txt", "trip_id,stop_id,departure_time\n"
+            + "".join(f"{trip},x,08:00:00\n" for trip in "abcd"),
+        )
     rows = route_inventory(tmp_path)
     assert [r["route_id"] for r in rows] == ["r", "school", "u"]
     assert rows[0]["aom_id"] == "253100986"

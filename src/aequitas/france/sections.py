@@ -1334,9 +1334,10 @@ def _missing_scope_sections(areas: pd.DataFrame, reason: str) -> dict:
     area_sections = _area_sections(areas, areas, areas, "all")
     stats = {sid: item["stats"] for sid, item in area_sections.items()}
     correlations = (*demographics.CORRELATIONS, "b5_frequency_deprivation")
-    stats.update({sid: {"r": None} for sid in correlations})
+    stats.update({sid: {"r": None, "n": 0} for sid in correlations})
+    stats[PM25_SECTION]["n_communes"] = 0
     stats["d9e_barriers_access"]["social_housing"] = {
-        "r": None, "unavailable": {"r": reason},
+        "r": None, "n": 0, "unavailable": {"r": reason},
     }
     stats.update({sid: {"rf_r2_test": None, "r2": None} for sid in _COVERAGE_SECTIONS})
     stats.update(a4_coverage_equity={"gini": None},

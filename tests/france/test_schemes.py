@@ -187,7 +187,9 @@ def test_real_entry_point_conserves_mileage_and_writes_null_section_reasons(
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     output = tmp_path / "schemes.parquet"
-    build(raw, tmp_path, output, reference_date="2026-12-02", year=2027, scratch=scratch)
+    build(raw, tmp_path, output, year=2027, scratch=scratch)
+    metadata = json.loads(pq.read_metadata(output).metadata[b"aequitas_france_schemes"])
+    assert metadata["reference_date"] == "2026-12-02"
     rows = pd.read_parquet(output)
     mileage = rows[rows["record_type"].eq("iris_mileage")]
     assert len(mileage) == 2
@@ -221,7 +223,7 @@ def test_real_entry_point_conserves_mileage_and_writes_null_section_reasons(
     (tmp_path / "bus_route_scope.csv").write_text(
         "feed,route_id,aom_id,scope,scope_reason\na,r,123456789,urban_regular_bus_commercial,\n"
     )
-    build(raw, tmp_path, output, reference_date="2026-12-02", year=2027, scratch=scratch)
+    build(raw, tmp_path, output, year=2027, scratch=scratch)
     rows = pd.read_parquet(output)
     mileage = rows[rows["record_type"].eq("iris_mileage")]
     assert mileage["calibrated_km"].sum() == pytest.approx(120.0)

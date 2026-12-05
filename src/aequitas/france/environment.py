@@ -2,6 +2,9 @@
 
 from __future__ import annotations
 
+import hashlib
+import json
+from io import BytesIO
 from pathlib import Path
 from typing import Any
 from zipfile import ZipFile, is_zipfile
@@ -20,6 +23,7 @@ INERIS_YEAR = 2024
 PM25_SECTION = "d9d_environment_access"
 _COMMUNE_CODE = r"(?:[0-9]{5}|2[AB][0-9]{3})"
 _COG_COLUMNS = ["MOD", "DATE_EFF", "TYPECOM_AV", "COM_AV", "TYPECOM_AP", "COM_AP"]
+_INCOMPARABLE_BOUNDARIES = "COG movements do not identify comparable whole communes."
 
 
 def read_cog_movements(
@@ -43,9 +47,12 @@ def read_cog_movements(
     return events.assign(DATE_EFF=dates).loc[in_window]
 
 
-def _commune_successors(events: pd.DataFrame) -> dict[str, str | None]:
-    """Carry whole communes through mergers and suppress other changed boundaries."""
+def _commune_successors(
+    events: pd.DataFrame,
+) -> tuple[dict[str, str | None], dict[str, tuple[str, ...] | None]]:
+    """Return the successor codes and the original whole communes behind each merger."""
     crosswalk: dict[str, str | None] = {}
+    predecessors: dict[str, tuple[str, ...] | None] = {}
     for _, day in events.groupby("DATE_EFF", sort=True):
         names = day["MOD"].eq("10") & day["COM_AV"].eq(day["COM_AP"]).fillna(False)
         administrative = day["MOD"].isin(["34", "35", "70", "71"])
@@ -56,20 +63,109 @@ def _commune_successors(events: pd.DataFrame) -> dict[str, str | None]:
         blocked.update(retired_subdivisions.dropna())
 
         whole = day.loc[merges & day["TYPECOM_AV"].eq("COM") & day["TYPECOM_AP"].eq("COM")]
+        destinations_by_code = whole.groupby("COM_AV")["COM_AP"].unique()
+        for code, destinations in destinations_by_code.items():
+            if len(destinations) != 1:
+                blocked.add(code)
+                blocked.update(destinations)
         changes: dict[str, str | None] = dict.fromkeys(blocked)
-        for code, rows in whole.groupby("COM_AV"):
-            destinations = rows["COM_AP"].dropna().unique()
+        for code, destinations in destinations_by_code.items():
             target = destinations[0] if len(destinations) == 1 else None
             changes[code] = target if code not in blocked and target not in blocked else None
-        # Touch retained successor codes too, so their value must come from the merged commune.
-        for target in whole["COM_AP"].dropna().unique():
+        day_predecessors: dict[str, tuple[str, ...] | None] = dict.fromkeys(blocked)
+        for target, rows in whole.groupby("COM_AP"):
+            # A new successor contributes territory only if COG lists it as a predecessor.
             changes.setdefault(target, target)
+            incoming: set[str] = set()
+            for code in rows["COM_AV"].unique():
+                parts = predecessors.get(code, (code,))
+                if changes[code] != target or parts is None:
+                    day_predecessors[target] = None
+                    break
+                incoming.update(parts)
+            else:
+                day_predecessors[target] = tuple(sorted(incoming))
         for code in day.loc[merges & day["TYPECOM_AV"].eq("COM"), "COM_AV"].dropna():
             changes.setdefault(code, None)
+        predecessors.update(day_predecessors)
         current_codes = {code: code for code in changes}
         current_codes.update(crosswalk)
         crosswalk = {code: changes.get(current, current) for code, current in current_codes.items()}
-    return crosswalk
+    return crosswalk, predecessors
+
+
+def _commune_weights(frame: pd.DataFrame, column: str) -> pd.Series:
+    codes = frame["CODGEO"].str.strip().str.upper()
+    weights = pd.to_numeric(frame[column], errors="coerce").astype(float)
+    valid = codes.str.fullmatch(_COMMUNE_CODE, na=False) & ~codes.duplicated(keep=False)
+    return pd.Series(weights[valid].to_numpy(), index=codes[valid])
+
+
+def _area_weights(raw_france: Path) -> tuple[pd.Series, str | None]:
+    from aequitas.france.environment_download import COMMUNE_AREAS_DATASET, COMMUNE_AREAS_FILENAME
+
+    empty = pd.Series(dtype=float)
+    try:
+        payload = (raw_france / COMMUNE_AREAS_FILENAME).read_bytes()
+    except FileNotFoundError:
+        return empty, None
+    try:
+        receipt = json.loads(
+            (raw_france / COMMUNE_AREAS_DATASET / "latest.json").read_text(encoding="utf-8")
+        )
+    except (OSError, ValueError):
+        return empty, "The INSEE pre-merger area CSV receipt is missing or unreadable."
+    digest = hashlib.sha256(payload).hexdigest()
+    if not isinstance(receipt, dict) or receipt.get("csv_sha256") != digest:
+        return empty, "The INSEE pre-merger area CSV SHA-256 does not match its receipt."
+    rows = pd.read_csv(BytesIO(payload), usecols=["CODGEO", "SUPERF"], dtype={"CODGEO": "string"})
+    return _commune_weights(rows, "SUPERF"), None
+
+
+def _merged_pm25(
+    predecessors: dict[str, tuple[str, ...] | None],
+    values: pd.Series,
+    raw_france: Path,
+) -> tuple[dict[str, float], dict[str, str]]:
+    concentrations: dict[str, float] = {}
+    reasons: dict[str, str] = {}
+    population_columns = {"CODGEO", "PMUN21"}
+    populations = areas = None
+    area_reason = None
+    for target, codes in predecessors.items():
+        if codes is None:
+            reasons[target] = _INCOMPARABLE_BOUNDARIES
+            continue
+        observations = values.reindex(codes)
+        if observations.isna().any():
+            reasons[target] = "INERIS PM₂.₅ is missing at least one predecessor concentration."
+            continue
+        if len(codes) == 1:
+            concentrations[target] = float(observations.iloc[0])
+            continue
+        if populations is None:
+            path = raw_france / "grille_densite_7_niveaux_2024.xlsx"
+            populations = pd.Series(dtype=float)
+            if path.is_file():
+                rows = pd.read_excel(
+                    path, sheet_name="Grille_Densite", header=4,
+                    usecols=lambda name: name in population_columns,
+                    dtype={"CODGEO": "string"},
+                )
+                if population_columns.issubset(rows.columns):
+                    populations = _commune_weights(rows, "PMUN21")
+        weights = populations.reindex(codes)
+        if not (np.isfinite(weights).all() and weights.ge(0).all() and weights.sum() > 0):
+            if areas is None:
+                areas, area_reason = _area_weights(raw_france)
+            weights = areas.reindex(codes)
+            if not (np.isfinite(weights).all() and weights.gt(0).all()):
+                reasons[target] = (
+                    area_reason or "Complete pre-merger population or area weights are unavailable."
+                )
+                continue
+        concentrations[target] = float(np.average(observations, weights=weights))
+    return concentrations, reasons
 
 
 def read_ineris_pm25(path: Path) -> pd.Series:
@@ -159,7 +255,7 @@ def load_pm25_by_iris(
             source["cog_unavailable"] = True
             return pd.DataFrame({"iris_code": iris_codes, "pm25_ug_m3": np.nan})
         cog_path, source["commune_crosswalk"] = cog
-        crosswalk = _commune_successors(
+        crosswalk, predecessors = _commune_successors(
             read_cog_movements(cog_path, source["year"], COG_GEOGRAPHY_YEAR)
         )
         values = read_ineris_pm25(path)
@@ -168,14 +264,27 @@ def load_pm25_by_iris(
         )
         changed = parents.isin(crosswalk)
         communes = parents.where(~changed, parents.map(crosswalk))
-        commune_values = communes.map(values)
+        targets = communes[changed].dropna().unique()
+        # The polygon path still points to the France inputs when the COG archive is staged.
+        merged, reasons = _merged_pm25(
+            {target: predecessors.get(target) for target in targets}, values, polygons.parent,
+        )
+        commune_values = communes.map(values).where(~changed, communes.map(merged))
+        iris_values = commune_pm25(iris_codes, values).where(~changed, commune_values)
+        cog_unmatched = changed & commune_values.isna()
+        iris_reasons = communes.map(reasons).mask(
+            cog_unmatched & communes.isna(), _INCOMPARABLE_BOUNDARIES,
+        )
         return pd.DataFrame(
             {
                 "iris_code": iris_codes,
-                "pm25_ug_m3": commune_pm25(iris_codes, values).where(~changed, commune_values),
+                "pm25_ug_m3": iris_values,
+                "pm25_ug_m3_reason": iris_reasons.mask(
+                    iris_values.isna() & ~changed, "No INERIS PM₂.₅ value for this commune."
+                ),
                 "pm25_commune_code": communes,
                 "pm25_commune_ug_m3": commune_values,
-                "pm25_cog_unmatched": changed & commune_values.isna(),
+                "pm25_cog_unmatched": cog_unmatched,
             }
         )
 
@@ -227,6 +336,8 @@ def environment_result(
         n_iris_with_pm25=int(frame[x].count()),
         n_iris_unmatched_cog=int(cog_unmatched.sum()) if cog_unmatched is not None else None,
     )
+    if commune_source and "pm25_ug_m3_reason" in areas:
+        stats["pm25_unavailable_reasons"] = areas["pm25_ug_m3_reason"].value_counts().to_dict()
     deciles = frame.groupby("fedi_decile")[x].agg(["count", "median"]).reindex(range(1, 11))
     stats["median_pm25_by_decile"] = [
         {

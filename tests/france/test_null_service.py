@@ -36,7 +36,7 @@ def _feed(
     return path
 
 
-def test_calendarless_feed_stays_null_not_zero_after_merge(tmp_path: Path) -> None:
+def test_calendarless_feed_is_excluded_from_dated_merge(tmp_path: Path) -> None:
     gtfs = tmp_path / "gtfs"
     gtfs.mkdir()
     _feed(gtfs / "100.zip", {"S1": (48.80, 2.30), "S2": (48.81, 2.31)}, calendar=True)  # weekdays only
@@ -47,12 +47,13 @@ def test_calendarless_feed_stays_null_not_zero_after_merge(tmp_path: Path) -> No
     assert meta["undated"] is True
     assert undated_svc[["weekday", "evening", "sunday"]].isna().all().all()
 
-    stops, svc, _ = pr.merge_nap_feeds(gtfs, mode="bus", dedup=False)
+    stops, svc, extras = pr.merge_nap_feeds(gtfs, mode="bus", dedup=False)
     by = svc.set_index("stop_id")
     # Sunday has a reference date (feed 300), so feed 100 not running Sundays is a real 0
     assert by.loc["100:S1", "weekday"] == 1 and by.loc["100:S1", "sunday"] == 0
     assert by.loc["300:S6", "sunday"] == 1
-    assert by.loc["200:S4", ["weekday", "evening", "sunday"]].isna().all()  # undated feed: NULL, not 0
+    assert "200:S4" not in by.index
+    assert extras["feed_selection"]["200.zip"]["reason"] == "missing_service_calendar"
 
     areas = pd.DataFrame({
         "iris_code": ["a", "b"], "com": ["1", "2"], "lat": [48.80, 47.00], "lon": [2.30, 1.00],
@@ -60,6 +61,4 @@ def test_calendarless_feed_stays_null_not_zero_after_merge(tmp_path: Path) -> No
     })
     out = pr.attach_service_flags(areas, svc, stops).set_index("iris_code")
     assert out.loc["a", "weekday_trips"] == 1 and bool(out.loc["a", "sunday_desert"])  # observed 0 Sunday
-    for col in ("weekday_trips", "evening_trips", "sunday_trips", "no_service", "evening_isolated", "sunday_desert"):
-        assert pd.isna(out.loc["b", col]), col  # only an undated feed serves it: unknown, never 0 / desert
-    assert pd.isna(out.loc["b", "sqi"])
+    assert out.loc["b", "weekday_trips"] == 0 and bool(out.loc["b", "no_service"])

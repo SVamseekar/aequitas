@@ -5,12 +5,16 @@ import sys
 import tarfile
 import time
 from pathlib import Path
+from zipfile import ZipFile
 
+import duckdb
 import pandas as pd
 import pytest
 
+from aequitas.france import pipeline
+from aequitas.france.feed_selection import select_nap_feeds
 from scripts.kaggle import build_bundle, rerun
-from scripts.kaggle.kernel import run_reach
+from scripts.kaggle.kernel import run_reach, warehouse_worker
 
 
 @pytest.fixture
@@ -25,8 +29,8 @@ def warehouse_data(tmp_path: Path) -> Path:
         {"status": "present", "path": "kept.zip"},
         {"status": "orphan", "path": "orphan.zip"},
     ]}))
-    for name in ("kept.zip", "orphan.zip"):
-        (feeds / name).write_text(name)
+    _write_bus_feed(feeds / "kept.zip")
+    _write_bus_feed(feeds / "orphan.zip", dates=())
     processed = tmp_path / "processed/france"
     processed.mkdir(parents=True)
     origin = pd.DataFrame({"iris_code": ["123"], "lat": [48.0], "lon": [2.0], "origin_rank": [0]})
@@ -138,22 +142,145 @@ def test_warehouse_requires_schemes_unless_cli_explicitly_allows_missing(
     assert "schemes.parquet" not in spec["inputs"]
 
 
-def test_warehouse_skips_gtfs_for_both_current_service_and_route_caches(
-    warehouse_data: Path,
+def _write_bus_feed(
+    path: Path, *, dates: tuple[str, ...] = ("20261202",), arrival: str = "08:10:00",
 ) -> None:
+    with ZipFile(path, "w") as feed:
+        feed.writestr(
+            "agency.txt",
+            "agency_name,agency_url,agency_timezone\nTest,https://example.test,Europe/Paris\n",
+        )
+        feed.writestr("routes.txt", "route_id,route_type\nR,3\n")
+        feed.writestr("trips.txt", "route_id,service_id,trip_id\nR,SV,T\n")
+        feed.writestr(
+            "stops.txt", "stop_id,stop_name,stop_lat,stop_lon\nS1,One,48,2\nS2,Two,48.01,2\n",
+        )
+        feed.writestr(
+            "stop_times.txt",
+            "trip_id,stop_sequence,stop_id,arrival_time,departure_time\n"
+            f"T,1,S1,08:00:00,08:00:00\nT,2,S2,{arrival},{arrival}\n",
+        )
+        if dates:
+            feed.writestr(
+                "calendar_dates.txt", "service_id,date,exception_type\n"
+                + "".join(f"SV,{day},1\n" for day in dates),
+            )
+
+
+def _warehouse_mount(data: Path) -> tuple[Path, str]:
+    stage = data / "mounts/bundle"
+    build_bundle.build_warehouse_bundle(build_bundle.ROOT, data, stage)
+    _, revision, links = run_reach.verify_warehouse(stage, stage.parent)
+    worker_data = data / "worker"
+    for relative, source in links.items():
+        target = worker_data / relative
+        target.parent.mkdir(parents=True, exist_ok=True)
+        target.symlink_to(source)
+    return worker_data, revision
+
+
+def test_warehouse_worker_selects_catalogue_feeds_like_local(warehouse_data: Path) -> None:
+    raw = warehouse_data / "raw/france"
+    feeds = raw / "nap_gtfs"
+    _write_bus_feed(feeds / "orphan.zip", arrival="08:15:00")
+    (raw / "nap_gtfs_catalog.json").write_text(json.dumps([
+        {"resource_id": "kept", "is_available": True},
+        {"resource_id": "orphan", "is_available": True},
+    ]))
+    local = select_nap_feeds(feeds)
+    assert [path.name for path in local.paths] == ["kept.zip", "orphan.zip"]
+    worker_data, _ = _warehouse_mount(warehouse_data)
+    worker = select_nap_feeds(worker_data / "raw/france/nap_gtfs")
+    assert [path.name for path in worker.paths] == [path.name for path in local.paths]
+    assert worker.weekday == local.weekday
+
+
+def test_warehouse_worker_keeps_weekday_votes_from_rejected_feeds(warehouse_data: Path) -> None:
+    raw = warehouse_data / "raw/france"
+    feeds = raw / "nap_gtfs"
+    (raw / "nap_gtfs_catalog.json").write_text("[]")
+    _write_bus_feed(feeds / "kept.zip", dates=("20261201", "20261202"))
+    _write_bus_feed(feeds / "orphan.zip", arrival="08:15:00")
+    local = select_nap_feeds(feeds)
+    assert [path.name for path in local.paths] == ["kept.zip"]
+    assert local.weekday == "2026-12-02"
+    worker_data, _ = _warehouse_mount(warehouse_data)
+    worker = select_nap_feeds(worker_data / "raw/france/nap_gtfs")
+    assert [path.name for path in worker.paths] == ["kept.zip"]
+    assert worker.weekday == local.weekday
+
+
+def test_warehouse_fresh_worker_passes_iris_guard_with_processed_cache_hit(
+    warehouse_data: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    (warehouse_data / "raw/france/cerema_aom_2026.bin").unlink()
     processed = warehouse_data / "processed/france"
+    base = pd.DataFrame({
+        "iris_code": [f"75056{i:04d}" for i in range(20_000)],
+        "com": "75056", "region": "ile-de-france", "lat": 48.0, "lon": 2.0,
+        "population": 100, "fedi_score": 1.0, "density_level": 1.0,
+    })
+    coords = base[["iris_code", "lat", "lon"]]
+    coords.assign(origin_rank=0).to_parquet(processed / "iris_origins.parquet")
+    coords.attrs["fr6_service_inputs"] = {"n_feeds": 1}
     for mode in ("bus", "all"):
-        service = processed / f"iris_table_{mode}.parquet"
-        frame = pd.read_parquet(service)
-        frame.attrs["fr6_service_inputs"] = {"n_feeds": 1}
-        frame.to_parquet(service)
+        coords.to_parquet(processed / f"iris_table_{mode}.parquet")
+
+    worker_data, revision = _warehouse_mount(warehouse_data)
+    assert not (worker_data / "processed/france/nap_cache").exists()
+    monkeypatch.setenv("AEQUITAS_DATA_DIR", str(worker_data))
+    density = base[["com", "density_level"]].drop_duplicates()
+    monkeypatch.setattr(pipeline, "_load_demographics", lambda *_: (base, {"density": density}))
+    monkeypatch.setattr(pipeline, "_load_access", lambda *_: (pd.DataFrame(), pd.DataFrame(), {}))
+    monkeypatch.setattr(pipeline, "load_france_scheme_data", lambda *_: {})
+
+    def write_warehouse(
+        areas_by_mode: dict[str, pd.DataFrame], dest: Path, *,
+        stops_by_mode: dict[str, pd.DataFrame], **_: object,
+    ) -> Path:
+        assert set(areas_by_mode) == {"bus", "all"}
+        assert len(areas_by_mode["bus"]) == 20_000
+        assert len(stops_by_mode["bus"]) == 2
+        with duckdb.connect(str(dest)) as db:
+            db.execute("CREATE TABLE iris_access_bands AS SELECT 'bus' AS mode, 'IRIS' AS lsoa")
+        return dest
+
+    monkeypatch.setattr(pipeline, "build_france_warehouse", write_warehouse)
+    out = warehouse_data / "out"
+    out.mkdir()
+    warehouse_worker.build_warehouse(out, revision)
+    assert (out / run_reach.WAREHOUSE_NAME).is_file()
+
+
+def test_warehouse_inputs_include_pm25_merger_weights(warehouse_data: Path) -> None:
+    weights = {
+        name: warehouse_data / "raw/france" / name
+        for name in ("grille_densite_7_niveaux_2024.xlsx", "fr1_commune_areas_2024.csv")
+    }
+    for path in weights.values():
+        path.write_text(path.name)
+    receipt = warehouse_data / "raw/france/commune_areas/latest.json"
+    receipt.parent.mkdir()
+    receipt.write_text(json.dumps({
+        "csv_sha256": run_reach.sha256(weights["fr1_commune_areas_2024.csv"]),
+    }))
+
     inputs = build_bundle.warehouse_inputs(warehouse_data)
-    assert "kept.zip.bin" not in inputs
-    assert "nap_gtfs_manifest.json" not in inputs
-    (processed / "route_geometries_all.parquet").unlink()
-    inputs = build_bundle.warehouse_inputs(warehouse_data)
-    assert "kept.zip.bin" in inputs
-    assert "route_trip_frequency_all.parquet" not in inputs
+    assert {name: inputs.get(name) for name in weights} == weights
+    worker_data, _ = _warehouse_mount(warehouse_data)
+    worker_receipt = worker_data / "raw/france/commune_areas/latest.json"
+    assert worker_receipt.read_bytes() == receipt.read_bytes()
+
+
+@pytest.mark.parametrize("missing", [
+    "grille_densite_7_niveaux_2024.xlsx", "fr1_commune_areas_2024.csv",
+])
+def test_warehouse_merger_weights_are_optional(warehouse_data: Path, missing: str) -> None:
+    weights = {"grille_densite_7_niveaux_2024.xlsx", "fr1_commune_areas_2024.csv"}
+    for name in weights - {missing}:
+        (warehouse_data / "raw/france" / name).touch()
+    (warehouse_data / "raw/france" / missing).unlink(missing_ok=True)
+    assert build_bundle.warehouse_inputs(warehouse_data).keys() & weights == weights - {missing}
 
 
 def test_warehouse_push_uses_private_pinned_kernel_and_waits_for_all_shards(
@@ -217,6 +344,24 @@ def test_warehouse_push_uses_private_pinned_kernel_and_waits_for_all_shards(
     assert len(run_log.read_text().splitlines()) == 5
 
 
+def test_warehouse_worker_instrumentation_targets_exist(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aequitas.france import pipeline
+
+    class PackReached(Exception):
+        pass
+
+    def stop_before_build(*args: object, **kwargs: object) -> None:
+        raise PackReached
+
+    monkeypatch.setenv("AEQUITAS_DATA_DIR", str(tmp_path))
+    monkeypatch.setattr(pipeline, "run_france_pack", stop_before_build)
+    # The worker resolves every instrumentation target before calling the pack.
+    with pytest.raises(PackReached):
+        warehouse_worker.build_warehouse(tmp_path, "test-revision")
+
+
 def test_warehouse_worker_exports_pipeline_stages_and_bands(warehouse_data: Path) -> None:
     mounts = warehouse_data / "mounts"
     stage = mounts / "bundle"
@@ -247,6 +392,7 @@ from fixture_section import precompute
 def fixture_build(cfg, *, skip_download, dest):
     assert skip_download and (cfg.raw_dir / "france/nap_gtfs/kept.zip").is_symlink()
     pipeline._load_access(cfg.processed_dir / "absent")
+    pipeline.load_france_scheme_data(cfg.processed_dir / "absent")
     with warehouse.ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as pool:
         assert pool.submit(precompute, ["IRIS"], {"mode": "bus"}).result() == 1
     with duckdb.connect(str(dest)) as conn:
@@ -267,7 +413,7 @@ pipeline.run_france_pack = fixture_build
     timings = json.loads((out / "timings.json").read_text())
     assert timings["git"] == {"rev": revision, "dirty": False}
     assert [stage["stage"] for stage in timings["stages"]] == [
-        "fr3_access", "fr6_sections[bus]", "france_pack", "france_bands_export",
+        "fr3_access", "fr6_appraisals", "fr6_sections[bus]", "france_pack", "france_bands_export",
     ]
     assert (out / run_reach.WAREHOUSE_NAME).stat().st_size > 0
     bands = pd.read_parquet(out / "iris_access_bands.parquet")

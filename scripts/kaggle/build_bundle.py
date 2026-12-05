@@ -13,14 +13,16 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import BinaryIO
 
-import pandas as pd
-
 from aequitas.core.datastore import data_dir
 from aequitas.france import reach
 from aequitas.france.constants import FR_MODES
 from aequitas.france.demographics import ORIGINS_FILE
-from aequitas.france.environment_download import COG_DATASET
-from aequitas.france.process import select_feed_zips
+from aequitas.france.environment_download import (
+    COG_DATASET,
+    COMMUNE_AREAS_DATASET,
+    COMMUNE_AREAS_FILENAME,
+)
+from aequitas.france.feed_selection import CATALOGUE_NAME, MANIFEST_NAME, select_nap_feeds
 
 ROOT = Path(__file__).resolve().parents[2]
 if not __package__:
@@ -144,6 +146,12 @@ def warehouse_inputs(data: Path, *, allow_missing_schemes: bool = False) -> dict
 
     for name in WAREHOUSE_RAW:
         add(raw / name)
+    for name in ("grille_densite_7_niveaux_2024.xlsx", COMMUNE_AREAS_FILENAME):
+        if (raw / name).is_file():
+            add(raw / name)
+    area_receipt = raw / COMMUNE_AREAS_DATASET / "latest.json"
+    if COMMUNE_AREAS_FILENAME in inputs and area_receipt.is_file():
+        add(area_receipt, name=f"{COMMUNE_AREAS_DATASET}-latest.json")
     movements = sorted(raw.glob("fr1_cog_movements_*.csv"))
     if not movements:
         raise FileNotFoundError(f"Missing INSEE commune movements under {raw}")
@@ -179,39 +187,31 @@ def warehouse_inputs(data: Path, *, allow_missing_schemes: bool = False) -> dict
     if not regional_reach and "reach_france.parquet" not in inputs and legacy_reach.is_file():
         add(legacy_reach)
 
-    coordinates = ["lat", "lon"]
-    origins = pd.read_parquet(
-        processed / ORIGINS_FILE, columns=["iris_code", "origin_rank", *coordinates],
-    ).set_index("iris_code")
-    rank_zero = origins.loc[origins.origin_rank.eq(0), coordinates].sort_index()
-    needs_gtfs = False
     for mode in FR_MODES:
         service = processed / f"iris_table_{mode}.parquet"
         if service.is_file():
             add(service)
-            frame = pd.read_parquet(service, columns=["iris_code", *coordinates])
-            cached = bool(frame.attrs.get("fr6_service_inputs")) and (
-                frame.set_index("iris_code")[coordinates].sort_index().equals(rank_zero)
-            )
-        else:
-            cached = False
         routes = [processed / f"{name}_{mode}.parquet" for name in ROUTE_TABLES]
-        routes_cached = all(path.is_file() for path in routes)
-        if routes_cached:
+        if all(path.is_file() for path in routes):
             for path in routes:
                 add(path)
-        needs_gtfs |= not (cached and routes_cached)
-    if needs_gtfs:
-        gtfs = raw / "nap_gtfs"
-        feeds = select_feed_zips(gtfs)
-        if not feeds:
-            raise FileNotFoundError(
-                f"France service/network fallback has no active feeds under {gtfs}"
-            )
-        if (raw / "nap_gtfs_manifest.json").is_file():
-            add(raw / "nap_gtfs_manifest.json")
-        for feed in feeds:
-            add(feed)
+
+    # A fresh worker builds service and stops from GTFS in its own nap_cache.
+    gtfs = raw / "nap_gtfs"
+    selection = select_nap_feeds(gtfs)
+    if not selection.paths:
+        raise FileNotFoundError(f"France service/network build has no active feeds under {gtfs}")
+    for name in (CATALOGUE_NAME, MANIFEST_NAME):
+        if (raw / name).is_file():
+            add(raw / name)
+    # Some dated candidates contribute to the weekday vote before being rejected.
+    feeds = {path.name for path in selection.paths}
+    feeds.update(
+        name for name, row in selection.records.items()
+        if row["reference_day_departures"] is not None
+    )
+    for name in sorted(feeds):
+        add(gtfs / name)
     return inputs
 
 

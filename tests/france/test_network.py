@@ -561,16 +561,40 @@ def test_apply_warehouse_aliases_is_explicit_and_marked():
     assert "imd_score" not in base.columns  # source frame untouched
 
 
-def test_select_feed_zips_uses_manifest_and_drops_orphans(tmp_path: Path):
+def test_select_feed_zips_uses_manifest_and_checks_local_orphans(tmp_path: Path) -> None:
     folder = tmp_path / "france" / "nap_gtfs"
     folder.mkdir(parents=True)
-    for n in ("1", "2", "3"):
-        (folder / f"{n}.zip").write_bytes(b"x")
+    for n in (1, 2, 3):
+        write_feed(
+            folder / f"{n}.zip", routes=[("R", 3, str(n), "A1")],
+            trips=[("T", "R", "")], stop_times=[("T", 1, "S1", "08:00:00")],
+        )
+    (folder / "4.zip").write_bytes(b"x")
     assert [p.name for p in pr.select_feed_zips(folder)] == ["1.zip", "2.zip", "3.zip"]
     (tmp_path / "france" / pr.MANIFEST_NAME).write_text(
         '{"feeds":[{"status":"present","path":"a/1.zip"},{"status":"recovered","path":"a/2.zip"},'
-        '{"status":"orphan","path":"a/3.zip"}]}')
-    assert [p.name for p in pr.select_feed_zips(folder)] == ["1.zip", "2.zip"]
+        '{"status":"orphan","path":"a/3.zip"},{"status":"orphan","path":"a/4.zip"}]}')
+    assert [p.name for p in pr.select_feed_zips(folder)] == ["1.zip", "2.zip", "3.zip"]
+
+
+def test_copied_loop_does_not_double_supply_or_network(tmp_path: Path) -> None:
+    feeds = tmp_path / "nap_gtfs"
+    feeds.mkdir()
+    source = write_feed(
+        feeds / "1.zip", routes=[("R", 3, "1", "A1")], trips=[("T", "R", "")],
+        stop_times=[("T", 1, "S1", "08:00:00"), ("T", 2, "S2", "08:10:00"),
+                    ("T", 3, "S1", "08:20:00")],
+    )
+    with zipfile.ZipFile(source) as original, zipfile.ZipFile(feeds / "2.zip", "w") as copy:
+        for member in reversed(original.namelist()):
+            copy.writestr(member, original.read(member))
+    (tmp_path / "nap_gtfs_catalog.json").write_text('[{"resource_id":1},{"resource_id":2}]')
+
+    _, service, extras = pr.merge_nap_feeds(feeds, mode="bus")
+    assert service["weekday"].sum() == 3
+    network = nw.build_network(feeds, mode="bus")
+    assert network.route_geometries["n_trips_per_day"].tolist() == [1]
+    assert network.extras[pr.NATIONAL_REFERENCE_DATES] == extras[pr.NATIONAL_REFERENCE_DATES]
 
 
 def test_collapse_cross_feed_stops_sums_service_and_keeps_same_feed_stops():
@@ -637,18 +661,18 @@ def rail_blocks_bus(tmp_path: Path) -> Path:
     )
 
 
-def test_reference_dates_follow_the_mode_set(rail_blocks_bus: Path):
+def test_bus_does_not_fall_back_to_its_own_weekday(rail_blocks_bus: Path) -> None:
     bus = pr._nap_reference_counts(rail_blocks_bus, "bus")
     both = pr._nap_reference_counts(rail_blocks_bus, "all")
     assert [d.date().isoformat() for d in bus.index] == ["2027-01-07"]
     assert {d.date().isoformat() for d in both.index} == {"2027-01-07", "2027-01-08"}
-    # the national date (set by other feeds) is Fri 8 Jan: the bus service is not dropped, it falls back
+    # Bus operates on Thursday only. A Friday observation has zero bus departures.
     nat = {"weekday": "2027-01-08", "saturday": None, "sunday": None}
-    stops, svc, meta = pr.harvest_one_gtfs(rail_blocks_bus, "7", mode="bus", national_dates=nat)
-    assert int(svc["weekday"].sum()) == 20  # 10 bus trips x 2 stops, on the feed's own bus date
-    assert meta[pr.FALLBACK_FEEDS]["7.zip"]["weekday"]["feed_date"] == "2027-01-07"
-    assert meta[pr.FALLBACK_FEEDS]["7.zip"]["weekday"]["national_date"] == "2027-01-08"
-    assert int(svc["weekday_fallback"].sum()) == 20
+    _, svc, meta = pr.harvest_one_gtfs(rail_blocks_bus, "7", mode="bus", national_dates=nat)
+    assert int(svc["weekday"].sum()) == 0
+    assert meta[pr.REFERENCE_DATES]["7.zip"]["weekday"] == "2027-01-08"
+    assert meta[pr.FALLBACK_FEEDS] == {}
+    assert int(svc["weekday_fallback"].sum()) == 0
 
 
 def test_fallback_feed_share_per_iris_and_null_unavailable_day_types():

@@ -12,20 +12,24 @@ from datetime import UTC, date, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile, TemporaryDirectory
 from typing import Any
-from zipfile import BadZipFile, is_zipfile
+from zipfile import BadZipFile, ZipFile, is_zipfile
 
+import pandas as pd
 import requests
 from loguru import logger
 from rasterio.errors import RasterioIOError
 
+from aequitas.core.datastore import _directory_lock
 from aequitas.france.constants import COG_GEOGRAPHY_YEAR
 from aequitas.france.environment import (
+    _COMMUNE_CODE,
     INERIS_YEAR,
     read_cog_movements,
     read_eea_pm25,
     read_ineris_pm25,
 )
 from aequitas.france.policy_sources import ADEME_BASE_CARBONE_PAGE
+from aequitas.france.process import ARRONDISSEMENT_PARENT
 
 ADEME_API = "https://data.ademe.fr/data-fair/api/v1/datasets/base-carboner/lines"
 ADEME_ID = "Identifiant_de_l'élément"
@@ -57,6 +61,12 @@ COG_PAGE = "https://www.insee.fr/fr/information/8377162"
 COG_DOWNLOAD = (
     f"https://www.insee.fr/fr/statistiques/fichier/8377162/v_mvt_commune_{COG_GEOGRAPHY_YEAR}.csv"
 )
+COMMUNE_AREAS_PAGE = "https://www.insee.fr/fr/statistiques/8205247"
+COMMUNE_AREAS_DOWNLOAD = (
+    "https://www.insee.fr/fr/statistiques/fichier/8205247/base-cc-serie-historique-2021_csv.zip"
+)
+COMMUNE_AREAS_DATASET = "commune_areas"
+COMMUNE_AREAS_FILENAME = "fr1_commune_areas_2024.csv"
 
 
 def parse_ademe(raw: bytes) -> dict[str, dict[str, Any]]:
@@ -112,7 +122,8 @@ def _sha256(path: Path) -> str:
 
 
 def _publish_snapshot(
-    folder: Path, path: Path, source: dict[str, Any], suffix: str
+    folder: Path, path: Path, source: dict[str, Any], suffix: str, *,
+    derived_csv: Path | None = None,
 ) -> dict[str, Any]:
     """Publish the pointer only after the complete validated payload has been archived."""
     fetched_at = datetime.now(UTC).isoformat()
@@ -126,6 +137,8 @@ def _publish_snapshot(
         manifest = {**source, "fetched_at": fetched_at, "sha256": digest, "file": name}
         tmp = Path(staging) / "latest.json"
         tmp.write_text(json.dumps(manifest, ensure_ascii=False, indent=2), encoding="utf-8")
+        if derived_csv is not None:
+            derived_csv.replace(folder.parent / derived_csv.name)
         tmp.replace(folder / "latest.json")
     logger.info("Archived {} {} (sha256={})", source["name"], fetched_at, digest)
     return manifest
@@ -198,6 +211,48 @@ def archive_cog(raw_dir: Path, path: Path, url: str) -> dict[str, Any]:
     )
 
 
+def archive_commune_areas(raw_dir: Path, path: Path, url: str) -> dict[str, Any]:
+    """Archive the official ZIP and atomically replace the CSV used for merger weights."""
+    columns = ["CODGEO", "SUPERF"]
+    with ZipFile(path) as archive, archive.open("base-cc-serie-historique-2021.CSV") as stream:
+        rows = pd.read_csv(stream, sep=";", usecols=columns, dtype="string")
+    rows = rows.loc[~rows["CODGEO"].isin(ARRONDISSEMENT_PARENT)]
+    codes = rows["CODGEO"]
+    areas = pd.to_numeric(rows["SUPERF"], errors="coerce")
+    if (
+        rows.empty
+        or not codes.str.fullmatch(_COMMUNE_CODE, na=False).all()
+        or codes.duplicated().any()
+        or not areas.between(0, math.inf, inclusive="neither").fillna(False).all()
+    ):
+        raise ValueError("Invalid INSEE commune areas")
+
+    folder = raw_dir / "france"
+    snapshots = folder / COMMUNE_AREAS_DATASET
+    with _directory_lock(snapshots), TemporaryDirectory(dir=folder) as staging:
+        csv = Path(staging) / COMMUNE_AREAS_FILENAME
+        rows.to_csv(csv, columns=columns, index=False)
+        manifest = _publish_snapshot(
+            snapshots,
+            path,
+            {
+                "name": "INSEE — Séries historiques en 2021",
+                "url": COMMUNE_AREAS_PAGE,
+                "download_url": url,
+                "licence": "Licence Ouverte v2.0",
+                "year": 2024,
+                "geography_date": "2024-01-01",
+                "unit": "km²",
+                "csv_file": COMMUNE_AREAS_FILENAME,
+                "csv_sha256": _sha256(csv),
+                "row_count": len(rows),
+            },
+            ".zip",
+            derived_csv=csv,
+        )
+    return manifest
+
+
 def load_snapshot(raw_dir: Path, dataset: str) -> tuple[Path, dict[str, Any]] | None:
     folder = raw_dir / "france" / dataset
     pointer = folder / "latest.json"
@@ -238,6 +293,14 @@ def download_cog(raw_dir: Path, session: requests.Session) -> dict[str, Any]:
             return archive_cog(raw_dir, path, response.url)
 
 
+def download_commune_areas(raw_dir: Path, session: requests.Session) -> dict[str, Any]:
+    with TemporaryDirectory() as staged:
+        path = Path(staged) / "commune-areas.zip"
+        with session.get(COMMUNE_AREAS_DOWNLOAD, stream=True, timeout=(15, 60)) as response:
+            _stream(response, path)
+            return archive_commune_areas(raw_dir, path, response.url)
+
+
 def download_pm25(raw_dir: Path, session: requests.Session) -> dict[str, Any]:
     with TemporaryDirectory() as staged:
         path = Path(staged) / "annual-pm25"
@@ -273,7 +336,7 @@ def download_pm25(raw_dir: Path, session: requests.Session) -> dict[str, Any]:
 def refresh_environment_sources(raw_dir: Path) -> None:
     """Refresh the optional exhibit inputs independently during the France pack download."""
     with requests.Session() as session:
-        for downloader in (download_ademe, download_cog, download_pm25):
+        for downloader in (download_ademe, download_cog, download_commune_areas, download_pm25):
             try:
                 downloader(raw_dir, session)
             except (
@@ -292,7 +355,12 @@ def refresh_environment_sources(raw_dir: Path) -> None:
 
 def main() -> None:
     parser = argparse.ArgumentParser(description=__doc__)
-    downloaders = {"ademe": download_ademe, "cog": download_cog, "pm25": download_pm25}
+    downloaders = {
+        "ademe": download_ademe,
+        "cog": download_cog,
+        "commune-areas": download_commune_areas,
+        "pm25": download_pm25,
+    }
     parser.add_argument("source", choices=downloaders)
     parser.add_argument("--raw-dir", type=Path, default=Path("data/raw"))
     args = parser.parse_args()

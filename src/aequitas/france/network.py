@@ -43,7 +43,7 @@ import re
 import shutil
 import unicodedata
 import zipfile
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -62,7 +62,6 @@ from aequitas.core.gtfs_calendar import (
     REFERENCE_DATE_REASONS,
     REFERENCE_DATES,
     departure_minutes,
-    load_trip_flags,
     read_frequencies,
     reference_date_overrides,
     trip_departure_counts,
@@ -75,6 +74,8 @@ from aequitas.france.constants import (
     URBAN_DENSITY_MAX,
 )
 from aequitas.france.destinations import atomic_json, atomic_parquet
+from aequitas.france.feed_selection import FeedSelection, select_nap_feeds
+from aequitas.france.gtfs_repair import ScheduleFeed
 from aequitas.france.nap_harvest import sha256_file
 from aequitas.france.process import (
     _CALENDAR_COLUMNS,
@@ -86,10 +87,10 @@ from aequitas.france.process import (
     feed_sha256,
     mark_cache_used,
     nap_cache_version,
-    national_reference_dates,
     off_date_feeds,
     route_types_for,
-    select_feed_zips,
+    supply_reference_dates,
+    supply_trip_flags,
 )
 from aequitas.processing.route_geometry import _haversine_km
 
@@ -412,10 +413,13 @@ def operator_key(name: str) -> str:
 
 def _scan_feed(
     zip_path: Path, national_dates: Mapping[str, str | None], use_arrow: bool, mode: str = "all",
+    repair: bool = False,
 ) -> dict:
     t0 = perf_counter()
     feed = zip_path.stem
-    with zipfile.ZipFile(zip_path) as zf:
+    with ScheduleFeed(zip_path) as zf:
+        if repair:
+            zf.repair()
         names = {Path(n).name.lower(): n for n in zf.namelist()}
         # stops.txt is optional here: without it routes keep their stop counts but have no
         # coordinates (length null, no geography), they are not dropped.
@@ -463,9 +467,9 @@ def _scan_feed(
                 flags.attrs[REFERENCE_DATE_REASONS] = {zip_path.name: dict.fromkeys(DAY_TYPES, "no_calendar")}
                 frequencies = {}
             else:
-                flags = load_trip_flags(
-                    cal, trips[["trip_id", "route_id", "service_id"]], country="france",
-                    reference_dates=reference_date_overrides(zip_path.name), national_dates=national_dates,
+                flags = supply_trip_flags(
+                    cal, trips[["trip_id", "route_id", "service_id"]],
+                    reference_date_overrides(zip_path.name), national_dates,
                 )
                 frequencies = read_frequencies(cal)
         weights = trip_departure_counts(flags.index, frequencies)
@@ -592,6 +596,7 @@ def _scan_feed(
 
 def _cache_path(
     cache_dir: Path, zip_path: Path, national_dates: Mapping[str, str | None], mode: str = "all",
+    repair: bool = False,
 ) -> Path:
     token = json.dumps(
         [
@@ -602,6 +607,7 @@ def _cache_path(
             feed_sha256(zip_path),
             dict(national_dates),
             reference_date_overrides(zip_path.name),
+            repair,
         ],
         sort_keys=True,
     )
@@ -645,9 +651,10 @@ def publish_nap_cache_entry(staged: Path, path: Path) -> None:
 
 def scan_feed(
     zip_path: Path, national_dates: Mapping[str, str | None], cache_dir: Path | None, mode: str = "all",
+    repair: bool = False,
 ) -> dict:
     """Scan one GTFS zip into compact route / trip / route-stop frames (disk-cached, per mode set)."""
-    folder = _cache_path(cache_dir, zip_path, national_dates, mode) if cache_dir else None
+    folder = _cache_path(cache_dir, zip_path, national_dates, mode, repair) if cache_dir else None
     if folder is not None:
         try:
             meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
@@ -658,11 +665,11 @@ def scan_feed(
             mark_cache_used(folder)
             return {"feed": zip_path.stem, **meta, **frames, "cached": True}
     try:
-        out = _scan_feed(zip_path, national_dates, True, mode)
+        out = _scan_feed(zip_path, national_dates, True, mode, repair)
     except Exception as exc:  # noqa: BLE001 - retry once on the slower, more tolerant reader
         logger.warning("scan {} arrow failed ({}); retrying with pandas", zip_path.name, exc)
         try:
-            out = _scan_feed(zip_path, national_dates, False, mode)
+            out = _scan_feed(zip_path, national_dates, False, mode, repair)
         except Exception as exc2:  # noqa: BLE001
             logger.warning("scan {} failed: {}", zip_path.name, exc2)
             return {"feed": zip_path.stem, "status": f"error:{type(exc2).__name__}"}
@@ -685,11 +692,11 @@ def _scan_job(args: tuple) -> dict:
 
 
 def scan_network(
-    zips: list[Path], national_dates: Mapping[str, str | None], cache_dir: Path | None,
-    *, workers: int = 1, mode: str = "all",
+    zips: Sequence[Path], national_dates: Mapping[str, str | None], cache_dir: Path | None,
+    *, workers: int = 1, mode: str = "all", repaired_feeds: Collection[str] = (),
 ) -> dict[str, dict]:
     """Scan every feed (parallel across feeds when ``workers`` > 1)."""
-    jobs = [(z, dict(national_dates), cache_dir, mode) for z in zips]
+    jobs = [(z, dict(national_dates), cache_dir, mode, z.name in repaired_feeds) for z in zips]
     if workers > 1 and len(jobs) > 1:
         with ProcessPoolExecutor(max_workers=workers) as pool:
             results = list(pool.map(_scan_job, jobs, chunksize=1))
@@ -1077,17 +1084,22 @@ def nap_build_lock(cache_dir: Path) -> Iterator[None]:
 
 def build_network(
     gtfs_dir: Path, *, mode: str = "bus", geo: FrGeography | None = None,
-    cache_dir: Path | None = None, workers: int = 1, zips: list[Path] | None = None,
+    cache_dir: Path | None = None, workers: int = 1,
+    selection: FeedSelection | None = None,
 ) -> NetworkTables:
     cache_dir = cache_dir if cache_dir is not None else default_cache_dir(gtfs_dir)
-    zips = zips if zips is not None else select_feed_zips(gtfs_dir)
+    selection = selection if selection is not None else select_nap_feeds(gtfs_dir)
     t0 = perf_counter()
-    national = national_reference_dates(zips, cache_dir=cache_dir, workers=workers, mode=mode)
+    national = supply_reference_dates(selection, cache_dir=cache_dir, workers=workers, mode=mode)
     t1 = perf_counter()
-    scans = scan_network(zips, national, cache_dir, workers=workers, mode=mode)
+    scans = scan_network(
+        selection.paths, national, cache_dir,
+        workers=workers, mode=mode, repaired_feeds=selection.repaired_feeds,
+    )
     t2 = perf_counter()
     tables = build_route_tables(scans, geo, mode=mode, national=national)
     tables.extras[NATIONAL_REFERENCE_DATES] = national
+    tables.extras["feed_selection"] = selection.catalogue_provenance
     tables.extras["timings_s"] = {
         "reference_dates": round(t1 - t0, 1), "scan": round(t2 - t1, 1),
         "assemble": tables.extras.pop("seconds_assemble", None),

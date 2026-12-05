@@ -5,10 +5,10 @@ F-EDI score) comes from A-AREA's ``area_service`` table. The harness prepares
 that dependency before A-CORR. Every socio-economic input is read here from
 the raw INSEE, DREES, SSMSI and INERIS files. APL and crime pairs require
 stable communes across their comparison windows. PM2.5 follows INSEE commune
-successors between the INERIS release and the COG 2025 geography. Pearson r comes from
-DuckDB ``corr()``. The two-sided p-value comes from the t distribution of r
-with n - 2 degrees of freedom, through the regularised incomplete beta
-function. Nothing is imported from ``aequitas.france`` or ``aequitas.analytics``.
+successors to COG 2025, combining predecessor readings with INSEE population
+or area weights. Pearson r comes from DuckDB ``corr()``. The two-sided p-value comes
+from the t distribution of r with n - 2 degrees of freedom, through the regularised
+incomplete beta function. Nothing is imported from ``aequitas.france`` or ``aequitas.analytics``.
 """
 
 from __future__ import annotations
@@ -16,11 +16,12 @@ from __future__ import annotations
 import hashlib
 import json
 import shutil
-from collections import defaultdict
+from collections import Counter, defaultdict
 from collections.abc import Callable, Collection, Iterable
 from datetime import date
 from functools import partial
-from math import isfinite
+from io import BytesIO
+from math import fsum, isfinite, sumprod
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import TYPE_CHECKING, Any
@@ -32,7 +33,7 @@ import pandas as pd
 from scipy.special import betainc
 
 from aequitas.verify.france.area import RP_MEMBER, _half, _input, _xlsx
-from aequitas.verify.registry import FRANCE_SCOPES, SectionMetric
+from aequitas.verify.registry import FRANCE_SCOPES, CompareKind, Scope, SectionMetric
 
 if TYPE_CHECKING:
     from aequitas.verify.second import SecondEvidence
@@ -63,9 +64,16 @@ P_TOLERANCE = _half(6)
 UNAVAILABLE = (
     "Pearson r needs at least three matched observations that vary in both measures."
 )
+PM25_BOUNDARY_REASON = "COG movements do not identify comparable whole communes."
+PM25_PREDECESSOR_REASON = "INERIS PM₂.₅ is missing at least one predecessor concentration."
+PM25_WEIGHT_REASON = "Complete pre-merger population or area weights are unavailable."
+PM25_READING_REASON = "No INERIS PM₂.₅ value for this commune."
 
 
-def _metric(section: str, field: str, tolerance: float = 0) -> SectionMetric:
+def _metric(
+    section: str, field: str, tolerance: float = 0, *,
+    compare: CompareKind = "scalar", scopes: tuple[Scope, ...] = FRANCE_SCOPES,
+) -> SectionMetric:
     """Use the harness's sibling unavailable[field] contract, including nested stats."""
     return SectionMetric(
         section,
@@ -74,6 +82,8 @@ def _metric(section: str, field: str, tolerance: float = 0) -> SectionMetric:
             AND mode = getvariable('verify_mode') AND region = getvariable('verify_region')
             AND urban_rural = getvariable('verify_urban_rural')""",
         tolerance,
+        compare,
+        scopes,
     )
 
 
@@ -94,6 +104,10 @@ SECTION_METRICS = (
     ),
     _metric(D9D, "r", R_TOLERANCE),
     _metric(D9D, "n_communes"),
+    # The reason breakdown is a property of the commune source, omitted for zero-IRIS scopes.
+    _metric(D9D, "pm25_unavailable_reasons", compare="map", scopes=tuple(
+        scope for scope in FRANCE_SCOPES if scope.region == scope.urban_rural == "all"
+    )),
     _metric(D9E, "social_housing.r", R_TOLERANCE),
     _metric(D9E, "social_housing.n"),
 )
@@ -196,7 +210,9 @@ TABLES = """
     CREATE OR REPLACE TEMP TABLE corr_apl (commune VARCHAR, gp_apl DOUBLE);
     CREATE OR REPLACE TEMP TABLE corr_crime (commune VARCHAR, crime_per_1k DOUBLE);
     CREATE OR REPLACE TEMP TABLE corr_affected (period VARCHAR, code VARCHAR);
-    CREATE OR REPLACE TEMP TABLE corr_pm25 (iris_code VARCHAR, commune VARCHAR, value DOUBLE);
+    CREATE OR REPLACE TEMP TABLE corr_pm25 (
+        iris_code VARCHAR, commune VARCHAR, value DOUBLE, reason VARCHAR
+    );
 """
 
 MOVES = """
@@ -335,26 +351,29 @@ def p_value(r: float, n: int) -> float | None:
     return float(betainc(freedom / 2, 0.5, max(0.0, 1.0 - r * r)))
 
 
-def commune_successors(
-    events: Iterable[tuple[date, str, str | None, str | None, str | None, str | None]],
-) -> dict[str, str | None]:
-    """Map changed commune codes to the commune that holds their territory.
+type Movement = tuple[date, str, str | None, str | None, str | None, str | None]
 
-    Events are (day, MOD, TYPECOM_AV, COM_AV, TYPECOM_AP, COM_AP) rows. A whole
-    commune merged into one commune maps to it (chains are followed). Renames
-    keep the code. Any other change to the territory maps to None, because the
-    value of a changed area is not comparable. Codes absent from the result
-    are unchanged.
-    """
-    by_day: dict[date, list[tuple[Any, ...]]] = defaultdict(list)
-    for day, *event in events:
-        by_day[day].append(tuple(event))
+
+def commune_successors(events: Iterable[Movement]) -> dict[str, str | None]:
+    """Map changed commune codes to their comparable destination, if any."""
+    successors, _ = _commune_lineage(events)
+    return successors
+
+
+def _commune_lineage(
+    events: Iterable[Movement],
+) -> tuple[dict[str, str | None], dict[str, frozenset[str]]]:
+    """Track original source-year commune codes through dated whole-commune mergers."""
+    by_day: dict[date, list[Movement]] = defaultdict(list)
+    for event in events:
+        by_day[event[0]].append(event)
     crosswalk: dict[str, str | None] = {}
+    lineage: dict[str, frozenset[str]] = {}
     for day in sorted(by_day):
         blocked: set[str] = set()
         whole: dict[str, set[str]] = {}
         absorbed: set[str] = set()
-        for change, type_before, before, type_after, after in by_day[day]:
+        for _, change, type_before, before, type_after, after in by_day[day]:
             if change == RENAME and before is not None and before == after:
                 continue
             if change in ADMINISTRATIVE:
@@ -369,20 +388,32 @@ def commune_successors(
                             destinations.add(after)
             else:
                 blocked.update(code for code in (before, after) if code is not None)
+        for code, destinations in whole.items():
+            if len(destinations) > 1:
+                blocked.add(code)
+                blocked.update(destinations)
         changes: dict[str, str | None] = dict.fromkeys(blocked)
+        incoming: dict[str, set[str]] = defaultdict(set)
         for code, destinations in whole.items():
             target = next(iter(destinations)) if len(destinations) == 1 else None
             changes[code] = target if code not in blocked and target not in blocked else None
-        for destinations in whole.values():
-            for target in sorted(destinations):
-                changes.setdefault(target, target)
-        for code in sorted(absorbed):
+            for destination in destinations:
+                incoming[destination].add(code)
+        # Read every source's pre-event lineage before updating any destination on this day.
+        updated: dict[str, frozenset[str]] = dict.fromkeys(blocked, frozenset())
+        for destination, sources in incoming.items():
+            changes.setdefault(destination, destination)
+            origins = [lineage.get(code, frozenset({code})) for code in sources]
+            comparable = all(changes[code] == destination for code in sources) and all(origins)
+            updated[destination] = frozenset().union(*origins) if comparable else frozenset()
+        lineage.update(updated)
+        for code in absorbed:
             changes.setdefault(code, None)
         current: dict[str, str | None] = {code: code for code in changes} | crosswalk
         crosswalk = {
             code: None if now is None else changes.get(now, now) for code, now in current.items()
         }
-    return crosswalk
+    return crosswalk, lineage
 
 
 def _owner(metric: SectionMetric) -> str:
@@ -666,7 +697,7 @@ def _snapshot(root: Path, folder: Path, source: dict[str, Any], evidence: Second
 
 def _pm25_crosswalk(
     db: duckdb.DuckDBPyConnection, root: Path, raw: Path, evidence: SecondEvidence, year: int
-) -> dict[str, str | None]:
+) -> tuple[dict[str, str | None], dict[str, frozenset[str]]]:
     """Read the COG movements after the INERIS vintage and through the geography vintage."""
     pointer = raw / "cog_movements/latest.json"
     local = raw / f"fr1_cog_movements_{GEOGRAPHY_YEAR}.csv"
@@ -691,7 +722,97 @@ def _pm25_crosswalk(
         f"SELECT * FROM ({MOVES}) WHERE day > ? AND day <= ?",
         [str(path), date(year, 1, 1), date(GEOGRAPHY_YEAR, 1, 1)],
     ).fetchall()
-    return commune_successors(events)
+    return _commune_lineage(events)
+
+
+def _weights(
+    rows: Iterable[tuple[str | None, str | None]], *, allow_zero: bool,
+) -> dict[str, float]:
+    """Keep one finite, usable weight per commune code."""
+    records = [(code.strip().upper(), text) for code, text in rows if code is not None]
+    counts = Counter(code for code, _ in records)
+    weights = {}
+    for code, text in records:
+        if counts[code] != 1 or text is None:
+            continue
+        try:
+            weight = float(text)
+        except ValueError:
+            continue
+        if isfinite(weight) and (weight > 0 or (allow_zero and weight == 0)):
+            weights[code] = weight
+    return weights
+
+
+def _weighted_reading(readings: dict[str, float], weights: dict[str, float]) -> float | None:
+    if readings.keys() - weights.keys():
+        return None
+    selected = [weights[code] for code in readings]
+    total = fsum(selected)
+    if total == 0:
+        return None
+    return sumprod(readings.values(), (weight / total for weight in selected))
+
+
+def _area_weights(
+    db: duckdb.DuckDBPyConnection, root: Path, path: Path, evidence: SecondEvidence,
+) -> dict[str, float]:
+    pointer = _input(root, path.parent / "commune_areas/latest.json", evidence)
+    receipt = json.loads(pointer.read_text(encoding="utf-8"))
+    payload = _input(root, path, evidence).read_bytes()
+    digest = hashlib.sha256(payload).hexdigest()
+    if not isinstance(receipt, dict) or digest != receipt.get("csv_sha256"):
+        raise ValueError(f"{path.name}: SHA-256 differs from its latest.json receipt")
+    rows = db.read_csv(
+        BytesIO(payload), delimiter=",", header=True, all_varchar=True,
+    ).project("CODGEO, SUPERF").fetchall()
+    return _weights(rows, allow_zero=False)
+
+
+def _merger_readings(
+    db: duckdb.DuckDBPyConnection, root: Path, raw: Path, evidence: SecondEvidence,
+    targets: Collection[str], lineage: dict[str, frozenset[str]], values: dict[str, float | None],
+) -> dict[str, tuple[float | None, str | None]]:
+    population_path = raw / "grille_densite_7_niveaux_2024.xlsx"
+    area_path = raw / "fr1_commune_areas_2024.csv"
+    populations = areas = None
+    results = {}
+    for target in sorted(targets):
+        origins = lineage.get(target)
+        if not origins:
+            results[target] = (None, PM25_BOUNDARY_REASON)
+            continue
+        readings = {
+            code: value for code in sorted(origins) if (value := values.get(code)) is not None
+        }
+        if len(readings) != len(origins):
+            results[target] = (None, PM25_PREDECESSOR_REASON)
+            continue
+        if len(readings) == 1:
+            results[target] = (next(iter(readings.values())), None)
+            continue
+        if populations is None:
+            populations = {}
+            if population_path.is_file():
+                try:
+                    data = _xlsx(
+                        _input(root, population_path, evidence), "Grille_Densite", 5,
+                        ("CODGEO", "PMUN21"),
+                    )
+                except ValueError as exc:
+                    if not str(exc).startswith(f"{population_path.name}: missing columns "):
+                        raise
+                else:
+                    populations = _weights(
+                        data.itertuples(index=False, name=None), allow_zero=True,
+                    )
+        value = _weighted_reading(readings, populations)
+        if value is None:
+            if areas is None:
+                areas = _area_weights(db, root, area_path, evidence) if area_path.is_file() else {}
+            value = _weighted_reading(readings, areas)
+        results[target] = (value, PM25_WEIGHT_REASON if value is None else None)
+    return results
 
 
 def _pm25(db: duckdb.DuckDBPyConnection, root: Path, raw: Path, evidence: SecondEvidence) -> None:
@@ -722,18 +843,31 @@ def _pm25(db: duckdb.DuckDBPyConnection, root: Path, raw: Path, evidence: Second
     if not any(value is not None for value in values.values()):
         raise ValueError(f"{path.name}: no {year} PM2.5 annual means")
     evidence.notes.append(f"A-CORR PM2.5: INERIS {year}, {len(values)} communes")
-    crosswalk = _pm25_crosswalk(db, root, raw, evidence, year)
+    crosswalk, lineage = _pm25_crosswalk(db, root, raw, evidence, year)
+    parents = {
+        iris: ARRONDISSEMENTS.get(iris[:5], iris[:5])
+        for (iris,) in db.execute("SELECT DISTINCT iris_code FROM area_service").fetchall()
+    }
+    targets = {code for parent in parents.values() if (code := crosswalk.get(parent)) is not None}
+    merged = _merger_readings(db, root, raw, evidence, targets, lineage, values)
     rows = []
-    for (iris,) in db.execute("SELECT DISTINCT iris_code FROM area_service").fetchall():
-        parent = ARRONDISSEMENTS.get(iris[:5], iris[:5])
+    for iris, parent in parents.items():
         commune = crosswalk.get(parent, parent)
-        rows.append((iris, commune, values.get(commune) if commune else None))
-    db.register("corr_pm25_source", pd.DataFrame(rows, columns=["iris_code", "commune", "value"]))
+        if parent not in crosswalk:
+            value = values.get(parent)
+            reason = PM25_READING_REASON if values.get(iris[:5], value) is None else None
+        elif commune is None:
+            value, reason = None, PM25_BOUNDARY_REASON
+        else:
+            value, reason = merged[commune]
+        rows.append((iris, commune, value, reason))
+    db.register(
+        "corr_pm25_source", pd.DataFrame(rows, columns=["iris_code", "commune", "value", "reason"])
+    )
     try:
         db.execute("""
             INSERT INTO corr_pm25
-            SELECT iris_code, commune, CASE WHEN isfinite(value) THEN value END
-            FROM corr_pm25_source
+            SELECT iris_code, commune, value, reason FROM corr_pm25_source
         """)
     finally:
         db.unregister("corr_pm25_source")
@@ -758,6 +892,13 @@ def _payloads(db: duckdb.DuckDBPyConnection) -> pd.DataFrame:
     summaries = {
         tuple(row[:4]): tuple(row[4:]) for row in db.execute(SUMMARY).fetchall()
     }
+    pm25_reasons: dict[tuple[str, str, str], dict[str, int]] = defaultdict(dict)
+    for mode, region, scope_type, reason, count in db.execute("""
+        SELECT m.mode, m.scope_region, m.scope_type, p.reason, count(*)
+        FROM corr_members m JOIN corr_pm25 p USING (iris_code)
+        WHERE p.reason IS NOT NULL GROUP BY ALL
+    """).fetchall():
+        pm25_reasons[mode, region, scope_type][reason] = count
     rows = []
     for scope in FRANCE_SCOPES:
         key = (scope.mode, scope.region, scope.urban_rural)
@@ -772,6 +913,7 @@ def _payloads(db: duckdb.DuckDBPyConnection) -> pd.DataFrame:
             rows.append((*key, section, json.dumps(payload)))
         environment = stats(D9D, with_p=False)
         environment["n_communes"] = environment.pop("n")
+        environment["pm25_unavailable_reasons"] = pm25_reasons.get(key, {})
         rows.append((*key, D9D, json.dumps(environment)))
     return pd.DataFrame(rows, columns=["mode", "region", "urban_rural", "section_id", "payload"])
 

@@ -20,9 +20,107 @@ from conftest import FakeRouter, make_feed, run_small_reach
 from pyproj import Transformer
 
 from aequitas.france import destinations as dest
-from aequitas.france import reach
+from aequitas.france import network, process, reach
+from aequitas.france.feed_selection import select_nap_feeds
 
 DAY = "2026-08-19"
+
+
+def test_catalogue_exceptions_share_repaired_weekday_selection(tmp_path: Path) -> None:
+    folder = tmp_path / "nap_gtfs"
+
+    def feed(
+        resource: int, trips: int, *, agency: str = "Test", route: str = "12",
+        exceptions: str = "w,20260819,1\n", stops: str | None = None,
+        shape: str | None = None,
+    ) -> None:
+        original = folder / "source.zip"
+        make_feed(original, trips)
+        overrides = {
+            "agency.txt": "agency_name,agency_url,agency_timezone\n"
+            f"{agency},https://example.test,Europe/Paris\n",
+            "routes.txt": f"route_id,route_type,route_short_name\nr,3,{route}\n",
+            "calendar_dates.txt": "service_id,date,exception_type\n" + exceptions,
+        }
+        if stops is not None:
+            overrides["stops.txt"] = "stop_id,stop_lat,stop_lon\n" + stops
+        if shape is not None:
+            overrides["shapes.txt"] = (
+                "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence\n" + shape
+            )
+        with ZipFile(original) as source, ZipFile(folder / f"{resource}.zip", "w") as target:
+            for name in source.namelist():
+                target.writestr(name, overrides.pop(name, source.read(name)))
+            for name, contents in overrides.items():
+                target.writestr(name, contents)
+        original.unlink()
+
+    feed(100, 2)
+    feed(1, 1)  # Same agency, routes and stops, but not an exact timetable copy.
+    feed(2, 3, route="15")
+    feed(3, 4, agency="Other", exceptions="w,20260819,1\nw,20260819,1\n")
+    feed(4, 5, route="42", exceptions="w,20260819,1\nw,20260819,2\n")
+    feed(5, 6, route="11", exceptions="w,20260820,1\n")
+    feed(6, 7, route="13", exceptions="w,20260820,1\n")
+    feed(7, 2, route="18", stops="a,4.7,-52.3\nb,4.8,-52.4\n")
+    feed(8, 2, route="18", stops="a,,\nb,nan,inf\n")
+    feed(9, 2, stops="a,47,3\nb,47.1,3.1\n")  # Same labels, different geography.
+    feed(10, 5, shape="x,48.8,2.3,1\nx,48.81,2.31,2\n")
+    feed(101, 1, route="20", exceptions="w,20260818,1\n")
+    for copy in (102, 103, 104):
+        shutil.copyfile(folder / "100.zip", folder / f"{copy}.zip")
+    feed(84305, 7, route="44")
+    (tmp_path / "nap_gtfs_catalog.json").write_text(json.dumps([
+        {"resource_id": 100, "is_available": True, "url": "https://example.test/current"},
+        {"resource_id": 101, "is_available": True},
+        {"resource_id": 102, "is_available": True},
+        {"resource_id": 103, "is_available": False},
+        {"resource_id": 3, "is_available": False, "updated": "2026-08-18"},
+    ]))
+    (tmp_path / process.MANIFEST_NAME).write_text(json.dumps({"feeds": [
+        {"status": "present", "path": "100.zip", "source_url": "https://example.test/download",
+         "sha256": dest.sha256(folder / "100.zip")},
+        {"status": "orphan", "path": "2.zip"},
+    ]}))
+
+    day, feeds = reach._calendar_index(tmp_path)
+    selection = select_nap_feeds(folder)
+    assert feeds is selection.records
+    assert day == DAY
+    assert {name for name, row in feeds.items() if "reason" not in row} == {
+        "100.zip", "2.zip", "3.zip", "9.zip", "10.zip",
+    }
+    assert feeds["1.zip"]["reason"].endswith("_as_100.zip")
+    for copy in (102, 103, 104):
+        assert feeds[f"{copy}.zip"]["reason"] == "same_timetable_as_100.zip"
+    assert feeds["100.zip"]["url"] == "https://example.test/download"
+    assert feeds["84305.zip"]["reason"] == "modified_copy_of_publisher_timetable"
+    for name in ("4.zip", "5.zip", "6.zip"):
+        assert feeds[name]["reason"] == "inactive_on_shared_reference_weekday"
+        assert feeds[name]["reference_day_departures"] == 0
+    assert feeds["2.zip"]["catalogue_status"] == "missing"
+    assert feeds["2.zip"]["last_catalogue_update"] is None
+    assert feeds["2.zip"]["url"] is None
+    assert feeds["2.zip"]["url_reason"] == "harvest_receipt_missing_download_url"
+    assert feeds["2.zip"]["reference_day_departures"] == 3
+    assert feeds["3.zip"]["catalogue_status"] == "flagged_unavailable"
+    assert feeds["3.zip"]["last_catalogue_update"] == "2026-08-18"
+    assert feeds["3.zip"]["reference_day_departures"] == 4
+    assert feeds["7.zip"]["reason"] == "no_metropolitan_stops"
+    assert feeds["8.zip"]["reason"] == "no_metropolitan_stops"
+    assert feeds["8.zip"]["reference_day_departures"] is None
+    assert {path.name for path in process.select_feed_zips(folder)} == {
+        "100.zip", "2.zip", "3.zip", "9.zip", "10.zip",
+    }
+    _, service, extras = process.merge_nap_feeds(folder, mode="all", dedup=False)
+    assert service.loc[service.stop_id.eq("3:a"), "weekday"].item() == 4
+    assert extras[reach.calendar.NATIONAL_REFERENCE_DATES]["weekday"] == DAY
+    assert extras["feed_selection"]["2.zip"]["reference_day_departures"] == 3
+    tables = network.build_network(folder, mode="all")
+    assert set(tables.extras[reach.calendar.REFERENCE_DATES]) == {
+        "100.zip", "2.zip", "3.zip", "9.zip", "10.zip",
+    }
+    assert tables.extras[reach.calendar.NATIONAL_REFERENCE_DATES]["weekday"] == DAY
 
 
 def origins() -> pd.DataFrame:
