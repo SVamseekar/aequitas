@@ -9,6 +9,12 @@ import pandas as pd
 import pytest
 
 from aequitas.france import reach
+from aequitas.france.demographics import BUS_SERVICE_FILE
+
+
+def write_iris_inputs(processed: Path, areas: pd.DataFrame) -> None:
+    areas.to_parquet(processed / "iris_table.parquet")
+    areas.to_parquet(processed / BUS_SERVICE_FILE)
 
 
 def make_feed(path: Path, trips: int) -> None:
@@ -101,7 +107,7 @@ def run_small_reach(
         )
         (raw / "france-latest.osm.pbf").write_bytes(b"synthetic OSM")
         processed.mkdir()
-        origins.to_parquet(processed / "iris_table.parquet")
+        write_iris_inputs(processed, origins)
         reach.prepare_supply(raw, processed, origins)
         for i, kind in enumerate(reach.DEST_TYPES):
             pd.DataFrame(

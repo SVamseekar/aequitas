@@ -77,7 +77,7 @@ from aequitas.france.process import (
     nap_cache_version,
     write_processed,
 )
-from aequitas.france.reach import load_national_reach, regional_reach_paths
+from aequitas.france.reach import load_national_reach, regional_reach_paths, verify_sfca_snapshot
 from aequitas.france.schemes import load_france_scheme_data
 from aequitas.france.warehouse import build_france_warehouse, france_warehouse_path
 
@@ -206,8 +206,19 @@ def _load_access(processed: Path) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
             sfca = (
                 sfca.drop_duplicates().set_index("iris_code", verify_integrity=True).reset_index()
             )
+        elif not sfca.empty:
+            # Regional routing checkpoints can predate a demand-only 2SFCA recompute.
+            fields = ["sfca_score", "sfca_score_norm", "sfca_reason"]
+            keys = ["iris_code", "reference_date"]
+            reach = reach.drop(columns=fields, errors="ignore").merge(
+                sfca.reindex(columns=[*keys, *fields]), on=keys, how="left", validate="many_to_one",
+            )
+            no_score = reach["sfca_score_norm"].isna() & reach["sfca_reason"].isna()
+            reach.loc[no_score, "sfca_reason"] = "missing_matching_2sfca_snapshot"
     source = {
         "2sfca": scores.name if scores.is_file() else None,
+        "2sfca_demand_sha256": sfca.attrs.get("demand_sha256"),
+        "2sfca_population": demo.POPULATION_VINTAGE if sfca.attrs.get("demand_sha256") else None,
         "2sfca_reference_dates": sorted(
             str(x) for x in sfca.get("reference_date", pd.Series(dtype=str)).dropna().unique()
         ),
@@ -497,7 +508,6 @@ def _build_pack(
         base, inputs = _load_demographics(raw, processed)
     base, aoms = _load_aoms(raw, base, cache_dir)
     sfca, reach, access_source = _load_access(processed)
-    scheme_data = load_france_scheme_data(cfg.processed_dir)
     geo = FrGeography.from_tables(
         base, inputs["density"], base.reindex(columns=["com", "aom_id", "aom_name"]).dropna()
     )
@@ -563,16 +573,22 @@ def _build_pack(
                 "aoms": aoms,
                 "reach": reach,
                 "access_source": access_source,
-                **scheme_data,
             }
     default_areas = areas_by_mode.get("bus", areas_by_mode.get("all", pd.DataFrame()))
     n_iris = len(default_areas)
     if n_iris < 20_000:
         raise RuntimeError(f"France warehouse is not IRIS-scale (n={n_iris})")
+    if not sfca.empty or access_source.get("2sfca"):
+        verify_sfca_snapshot(sfca, default_areas, snapshot.selection)
+    scheme_data = load_france_scheme_data(
+        cfg.processed_dir, areas=default_areas, selection=snapshot.selection,
+    )
+    for extras in extras_by_mode.values():
+        extras.update(scheme_data)
     _attach_environment_sources(cfg.raw_dir, areas_by_mode, extras_by_mode)
     n_with = int(default_areas["fedi_score"].notna().sum())
     vintages = {
-        "population": "INSEE RP 2023 (Mélodi)",
+        "population": demo.POPULATION_VINTAGE,
         "density": "INSEE grille communale de densité à sept niveaux 2025",
         "small_areas": "IGN CONTOURS-IRIS / INSEE COG 2025",
         "income": "INSEE Filosofi 2021, median disposable income by consumption unit",
@@ -861,7 +877,7 @@ def _rebuild_legacy_processed(cfg: PipelineConfig, dest: Path) -> Path:
         "n_with_index": str(n_with),
         "n_without_index": str(len(bus) - n_with),
     }
-    scheme_data = load_france_scheme_data(cfg.processed_dir)
+    scheme_data = load_france_scheme_data(cfg.processed_dir, areas=bus)
     for extra in extras_by_mode.values():
         extra.update(scheme_data)
     _attach_environment_sources(cfg.raw_dir, areas_by_mode, extras_by_mode)
@@ -927,15 +943,15 @@ def _build_legacy_raw(cfg: PipelineConfig, dest: Path) -> Path:
     else:
         areas["fedi_decile"] = np.nan
 
-    areas_by_mode, stops_by_mode, extras_by_mode = {}, {}, {}
-    scheme_data = load_france_scheme_data(cfg.processed_dir)
+    areas_by_mode, stops_by_mode = {}, {}
     for mode in FR_MODES:
         stops, stop_times, _ = merge_nap_feeds(raw / "france" / "nap_gtfs", mode=mode)
         areas_by_mode[mode] = build_fr_areas(
             areas=areas, stops=stops, stop_times=stop_times, density=dens
         )
         stops_by_mode[mode] = stops
-        extras_by_mode[mode] = scheme_data.copy()
+    scheme_data = load_france_scheme_data(cfg.processed_dir, areas=areas_by_mode["bus"])
+    extras_by_mode = {mode: scheme_data.copy() for mode in areas_by_mode}
     _attach_environment_sources(raw, areas_by_mode, extras_by_mode)
     return build_france_warehouse(
         areas_by_mode,

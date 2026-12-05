@@ -7,6 +7,7 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 import pytest
+from conftest import write_iris_inputs
 from shapely.geometry import box
 from test_demographics import _origin_case
 from test_reach import DAY, points, tiny_gtfs
@@ -172,7 +173,7 @@ def test_run_reach_routes_every_origin_and_publishes_one_row_per_iris(
     tiny_gtfs(raw / "nap_gtfs/1.zip")
     (raw / "nap_gtfs_catalog.json").write_text('[{"resource_id":1,"url":"fixture"}]')
     (raw / "france-latest.osm.pbf").write_bytes(b"placeholder")
-    areas().to_parquet(processed / "iris_table.parquet")
+    write_iris_inputs(processed, areas())
     origin_table().to_parquet(processed / "iris_origins.parquet")
     reach.prepare_supply(raw, processed, areas())
     for kind, frame in points().groupby("dest_type"):

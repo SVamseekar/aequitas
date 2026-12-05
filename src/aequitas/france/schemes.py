@@ -9,6 +9,7 @@ import json
 import shutil
 from collections.abc import Sequence
 from dataclasses import dataclass
+from io import BytesIO
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZipFile
@@ -39,6 +40,7 @@ from aequitas.core.gtfs_calendar import (
     read_frequencies,
 )
 from aequitas.core.gtfs_tables import CLOCK_PATTERN, FeedTables, feed_tables
+from aequitas.france.demographics import BUS_SERVICE_FILE, iris_snapshot_sha256
 from aequitas.france.environment_download import load_snapshot, parse_ademe
 from aequitas.france.feed_selection import CATALOGUE_NAME, FeedSelection, select_nap_feeds
 from aequitas.france.gtfs_repair import Audit, ScheduleFeed
@@ -97,6 +99,7 @@ MIXED_OUTTURN_REASON = (
     "services) and the source publishes no bus split. Needs bus-only boardings and bus-km."
 )
 A7_PATTERN_KEYS = ["feed", "route_id", "pattern"]
+SCHEME_METADATA = b"aequitas_france_schemes"
 A7_TARGET_METHOD = (
     "National population-weighted median of bus trips per capita over IRIS with population > 0"
 )
@@ -188,16 +191,54 @@ def _common_price_scheme(study: Scheme) -> Scheme:
     )
 
 
-def load_france_scheme_data(directory: Path) -> dict:
+def scheme_service_sha256(areas: pd.DataFrame) -> str:
+    return iris_snapshot_sha256(
+        areas,
+        text=("com", "region", "urban_rural", "aom_id", "aom_name", "is_idfm"),
+        numeric=(
+            "lat", "lon", "population", "weekday_trips", "trips_per_capita",
+            "density_level", "elderly_share", "fedi_decile",
+        ),
+    )
+
+
+def verify_scheme_snapshot(
+    path: Path, *, areas: pd.DataFrame, selection: FeedSelection | None = None,
+) -> None:
+    _verify_scheme_metadata(pq.read_metadata(path), path, areas, selection)
+
+
+def _verify_scheme_metadata(
+    parquet: pq.FileMetaData, path: Path, areas: pd.DataFrame, selection: FeedSelection | None,
+) -> None:
+    metadata = json.loads((parquet.metadata or {}).get(SCHEME_METADATA, b"{}"))
+    expected = metadata.get("bus_service_sha256")
+    service_changed = (
+        selection is not None and metadata.get("service_snapshot") != selection.service_snapshot()
+    )
+    if expected != scheme_service_sha256(areas) or service_changed:
+        raise ValueError(
+            f"Stale France scheme service snapshot in {path}. Rebuild schemes.parquet "
+            "from the matching warehouse bus service and NAP feeds."
+        )
+
+
+def load_france_scheme_data(
+    directory: Path, *, areas: pd.DataFrame | None = None, selection: FeedSelection | None = None,
+) -> dict:
     """Read exact-scope screens and reviewed Scheme records for France precompute."""
     path = directory / "france" / "schemes.parquet"
     studies: dict[SchemeKey, Scheme] = {}
     screens: dict[ScreenKey, dict] = {}
     built = path.is_file()
     if built:
-        rows = pd.read_parquet(
-            path, filters=[("record_type", "in", ["section", "appraisal_input"])]
-        )
+        with path.open("rb") as source:
+            if areas is not None:
+                _verify_scheme_metadata(pq.read_metadata(source), path, areas, selection)
+                source.seek(0)
+            rows = pd.read_parquet(
+                source, filters=[("record_type", "in", ["section", "appraisal_input"])]
+            )
         for row in rows.itertuples(index=False):
             key = (row.region, row.urban_rural, row.mode, row.section_id)
             if row.record_type == "appraisal_input":
@@ -2116,12 +2157,13 @@ def build(
     outturn, routes = read_outturn(sources, processed)
     polygons = raw / "fr1_iris_polygons_2154.parquet"
     aom_path = raw / "cerema_aom_2026" / "base-rt-2026.ods"
-    areas_path = processed / "iris_table_bus.parquet"
+    areas_path = processed / BUS_SERVICE_FILE
     routes_path = processed / "route_geometries_bus.parquet"
     if not routes_path.is_file():
         routes_path = processed / "route_geometries_all.parquet"
     locator = IrisLocator.load(polygons)
-    area_data = pd.read_parquet(areas_path)
+    area_bytes = areas_path.read_bytes()
+    area_data = pd.read_parquet(BytesIO(area_bytes))
     supply, gaps, boarding_patterns, coverage = collect_supply(
         selection.paths,
         locator,
@@ -2255,6 +2297,8 @@ def build(
         **coverage,
         "feed_selection": selection.catalogue_provenance,
         "reference_date": reference_date,
+        "service_snapshot": selection.service_snapshot(),
+        "bus_service_sha256": scheme_service_sha256(area_data),
         "sample_week": week.strftime("%Y-%m-%d").tolist(),
         "outturn_scope": OUTTURN_SCOPE,
         "outturn_rows": len(outturn),
@@ -2272,7 +2316,6 @@ def build(
                 raw / MANIFEST_NAME,
                 raw / CATALOGUE_NAME,
                 polygons,
-                areas_path,
                 routes_path,
                 aom_path,
                 sources / "SOURCES.txt",
@@ -2280,14 +2323,14 @@ def build(
                 processed / "bus_route_scope.csv",
             )
             if p.exists()
-        },
+        } | {BUS_SERVICE_FILE: hashlib.sha256(area_bytes).hexdigest()},
         "source_urls": {"nap": NAP_URL, "aom": AOM_FILE_URL},
     }
     table = pa.Table.from_pandas(combined, preserve_index=False)
     table = table.replace_schema_metadata(
         {
             **(table.schema.metadata or {}),
-            b"aequitas_france_schemes": json.dumps(metadata).encode(),
+            SCHEME_METADATA: json.dumps(metadata).encode(),
         },
     )
     if shutil.disk_usage(output.parent).free < MIN_FREE_BYTES:

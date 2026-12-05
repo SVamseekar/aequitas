@@ -16,7 +16,7 @@ import joblib
 import numpy as np
 import pandas as pd
 import pytest
-from conftest import FakeRouter, make_feed, run_small_reach
+from conftest import FakeRouter, make_feed, run_small_reach, write_iris_inputs
 from pyproj import Transformer
 
 from aequitas.france import destinations as dest
@@ -1080,7 +1080,7 @@ def test_regional_clip_reports_last_quarantined_regional_trip(
         trips="route_id,service_id,trip_id\nr,w,t\nr,other,t\nr,w,u\n",
     )
     areas = origins()
-    areas.to_parquet(tmp_path / "iris_table.parquet")
+    write_iris_inputs(tmp_path, areas)
     schedule = reach.prepare_supply(tmp_path, tmp_path, areas)
     assert "bounds" in schedule["feeds"][source.name]
 
@@ -1120,12 +1120,36 @@ def test_real_calendar_and_gtfs_clip(tmp_path: Path) -> None:
         assert times.stop_id.tolist() == ["a", "b"]
         assert times.departure_time.tolist() == ["08:00:00", "08:15:00"]
     areas = origins()
-    areas.to_parquet(tmp_path / "iris_table.parquet")
+    write_iris_inputs(tmp_path, areas)
     snap = reach.prepare_supply(tmp_path, tmp_path, areas)
     assert snap["weekday"] == DAY
     assert snap["feeds"]["1.zip"]["bounds"] == [2.3, 45.5, 4.2, 48.8]
     scores = pd.read_parquet(tmp_path / "iris_2sfca.parquet")
     assert scores.loc[3, "sfca_reason"] == "missing_or_invalid_origin"
+
+
+def test_supply_scores_use_warehouse_population_and_reject_drift(tmp_path: Path) -> None:
+    feed = tmp_path / "nap_gtfs/1.zip"
+    make_feed(feed, trips=2)
+    routing = pd.DataFrame({
+        "iris_code": ["341721403", "341721404", "341721405"],
+        "region": "corse", "lat": 42.2, "lon": [9.1, 9.101, 9.15],
+        "population": [100, 100, 100],
+    })
+    write_iris_inputs(tmp_path, routing)
+    warehouse = routing.assign(population=[np.nan, 1_000, 50])
+    warehouse.to_parquet(tmp_path / reach.BUS_SERVICE_FILE)
+    selection = select_nap_feeds(feed.parent)
+
+    reach.prepare_supply(tmp_path, tmp_path, routing, selection=selection)
+    scores = pd.read_parquet(tmp_path / "iris_2sfca.parquet").set_index("iris_code")
+    reach.verify_sfca_snapshot(scores, warehouse, selection)
+    assert scores.loc["341721403", ["sfca_score", "sfca_score_norm"]].isna().all()
+    assert scores.at["341721403", "sfca_reason"] == "unknown_catchment_population"
+    assert scores.at["341721404", "sfca_reason"] == "unknown_catchment_population"
+    assert scores.at["341721405", "sfca_score"] == pytest.approx(2 / 50)
+    with pytest.raises(ValueError, match="Stale France 2SFCA snapshot"):
+        reach.verify_sfca_snapshot(scores, routing, selection)
 
 
 def test_clip_drops_exact_repeated_rows(tmp_path: Path) -> None:
@@ -1390,7 +1414,7 @@ def test_run_reach_end_to_end_nulls_and_resume(
     (raw / "nap_gtfs_catalog.json").write_text('[{"resource_id":1,"url":"fixture"}]')
     (raw / "france-latest.osm.pbf").write_bytes(b"placeholder")
     areas = origins()
-    areas.to_parquet(processed / "iris_table.parquet")
+    write_iris_inputs(processed, areas)
     reach.prepare_supply(raw, processed, areas)
     for kind, frame in points().groupby("dest_type"):
         frame.to_parquet(processed / f"destinations_{kind}.parquet")
@@ -1653,7 +1677,7 @@ def test_missing_agency_url_uses_own_catalogue_entry(
         {"resource_id": 1, "url": resource, **({"page_url": page} if has_page else {})},
     ]))
     areas = origins()
-    areas.to_parquet(tmp_path / "iris_table.parquet")
+    write_iris_inputs(tmp_path, areas)
 
     schedule = reach.prepare_supply(tmp_path, tmp_path, areas)
     persisted = json.loads((tmp_path / "fr3_cache/schedule.json").read_text())
@@ -1792,7 +1816,7 @@ def test_pirajoux_shape_keeps_unambiguous_trips_in_supply_and_clip(tmp_path: Pat
         frequencies="trip_id,start_time,end_time,headway_secs\n61151,08:00:00,08:30:00,600\n",
     )
     areas = origins()
-    areas.to_parquet(tmp_path / "iris_table.parquet")
+    write_iris_inputs(tmp_path, areas)
 
     result = reach.prepare_supply(tmp_path, tmp_path, areas)
     assert result["weekday"] == DAY

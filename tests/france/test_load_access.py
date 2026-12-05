@@ -115,6 +115,26 @@ def test_reach_rejects_unvalidated_national_and_mixed_dates(
         _load_access(processed)
 
 
+def test_load_access_uses_recomputed_scores_in_routing_rows(
+    tmp_path: Path, regional_reach: dict[str, Path],
+) -> None:
+    processed = tmp_path / "processed/france"
+    path = regional_reach["bretagne"]
+    old = pd.read_parquet(path)
+    old.assign(sfca_score=0.25, sfca_score_norm=0.5).to_parquet(path)
+    score = old[["iris_code", "reference_date"]].drop_duplicates().assign(
+        sfca_score=float("nan"), sfca_score_norm=float("nan"),
+        sfca_reason="unknown_catchment_population",
+    )
+    score.to_parquet(processed / "iris_2sfca.parquet")
+
+    _, routed, _ = _load_access(processed)
+    updated = routed.loc[routed["region"].eq("bretagne")]
+    assert updated["sfca_score_norm"].isna().all()
+    assert updated["sfca_reason"].eq("unknown_catchment_population").all()
+    assert updated["t_45"].fillna(-1).tolist() == old["t_45"].fillna(-1).tolist()
+
+
 @pytest.mark.parametrize("load", [_load_access, reach.assemble_reach], ids=["fallback", "assemble"])
 def test_regional_reach_rejects_mixed_same_date_input_snapshots(
     tmp_path: Path, regional_reach: dict[str, Path], load: Callable[[Path], object],

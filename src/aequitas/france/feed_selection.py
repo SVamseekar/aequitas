@@ -40,6 +40,13 @@ class FeedSelection:
             raise ValueError("No active French reference weekday in NAP feeds")
         return self.weekday
 
+    def service_snapshot(self) -> dict:
+        """The service date and admitted archive bytes shared by France builds."""
+        return {
+            "weekday": self.weekday,
+            "feeds": {path.name: self.records[path.name]["sha256"] for path in self.paths},
+        }
+
     @property
     def catalogue_provenance(self) -> dict[str, dict]:
         return {

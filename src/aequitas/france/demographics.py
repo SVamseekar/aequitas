@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from collections.abc import Iterable, Iterator, Mapping
+from hashlib import sha256
 from pathlib import Path
 from typing import Any
 from zipfile import ZipFile
@@ -27,6 +28,8 @@ from aequitas.warehouse.stats_builders.ranking import build_ranking_stats
 
 REGIONS = {code: name for _slug, name, code in FR_REGIONS}
 POPULATION_REFERENCE_2023 = 66_165_815
+POPULATION_VINTAGE = "INSEE RP 2023 (Mélodi)"
+BUS_SERVICE_FILE = "iris_table_bus.parquet"
 # BPE 2025 nomenclature (labels checked in INSEE's DS_BPE_2025 metadata): food retail (hypermarché,
 # supermarché, supérette, épicerie, boulangerie-pâtisserie), pharmacy, post (bureau, relais, agence)
 # and schools (maternelle, primaire, élémentaire). Local essential-service count for d9e.
@@ -599,6 +602,19 @@ def apply_processed_origins(areas: pd.DataFrame, processed: Path) -> pd.DataFram
         if column in medoid:
             out[column] = out.iris_code.map(medoid[column])
     return out
+
+
+def iris_snapshot_sha256(
+    areas: pd.DataFrame, *, text: tuple[str, ...], numeric: tuple[str, ...],
+) -> str:
+    """Fingerprint IRIS inputs independently of row order and parquet dtypes."""
+    rows = areas.set_index("iris_code", verify_integrity=True).sort_index()
+    labels = rows.reindex(columns=list(text)).astype("string")
+    numbers = rows.reindex(columns=list(numeric)).astype("float64")
+    csv = pd.concat([labels, numbers], axis=1).to_csv(
+        float_format="%.17g", lineterminator="\n",
+    )
+    return sha256(csv.encode()).hexdigest()
 
 
 def write_processed_origins(raw: Path, processed: Path) -> None:

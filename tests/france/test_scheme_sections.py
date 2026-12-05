@@ -4,12 +4,20 @@ import json
 from pathlib import Path
 
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
 from aequitas.analytics.appraisal import AnnualInputs, Scheme
 from aequitas.core.config import PipelineConfig
 from aequitas.france import pipeline, sections
-from aequitas.france.schemes import load_france_scheme_data, section_rows
+from aequitas.france.feed_selection import select_nap_feeds
+from aequitas.france.schemes import (
+    SCHEME_METADATA,
+    load_france_scheme_data,
+    scheme_service_sha256,
+    section_rows,
+)
 
 
 @pytest.fixture
@@ -58,6 +66,8 @@ def build_pack(
     monkeypatch.setattr(pipeline, "_service_fingerprint", lambda *_: "fixture")
     # FR-6 requires IRIS scale. Section assertions use the original fixture cohort.
     service = pd.concat([areas.assign(fedi_score=0.5)] * 7_000, ignore_index=True)
+    service["iris_code"] = [str(i).zfill(9) for i in service.index]
+    service.to_parquet(folder / "iris_table_bus.parquet")
     monkeypatch.setattr(pipeline, "_read_service", lambda *_: (service, pd.DataFrame()))
     return cfg
 
@@ -85,8 +95,17 @@ def test_fr6_pack_passes_parquet_screens_into_section_stats(
         if row["region"] == row["urban_rural"] == "all" and row["section_id"] in {"j1", "j3"}:
             row["value"] = {"j1": 1200.0, "j3": 18.0}[row["section_id"]]
             row["reason"] = None
-    pd.DataFrame(records).assign(record_type="section").to_parquet(
-        build_pack.processed_dir / "france/schemes.parquet"
+    processed = build_pack.processed_dir / "france"
+    service = pd.read_parquet(processed / "iris_table_bus.parquet")
+    selection = select_nap_feeds(build_pack.raw_dir / "france/nap_gtfs")
+    metadata = {
+        "bus_service_sha256": scheme_service_sha256(service),
+        "service_snapshot": selection.service_snapshot(),
+    }
+    table = pa.Table.from_pandas(pd.DataFrame(records).assign(record_type="section"))
+    pq.write_table(
+        table.replace_schema_metadata({SCHEME_METADATA: json.dumps(metadata).encode()}),
+        processed / "schemes.parquet",
     )
     expected = {row["section_id"]: json.loads(row["stats_json"]) for row in records
                 if row["region"] == "all" and row["urban_rural"] == "all"}
@@ -138,6 +157,11 @@ def test_fr6_pack_passes_parquet_screens_into_section_stats(
     for field in ("lowest_annual_cost_low_eur", "lowest_annual_cost_high_eur"):
         assert comparison[field] == expected["ps5"][field] > 0
     assert comparison["rows"][0] == ps1
+
+    fresh = service.assign(trips_per_capita=service.trips_per_capita * 2)
+    monkeypatch.setattr(pipeline, "_read_service", lambda *_: (fresh, pd.DataFrame()))
+    with pytest.raises(ValueError, match="Stale France scheme service snapshot"):
+        pipeline._build_pack(build_pack, tmp_path / "fixture.duckdb", cache_dir=tmp_path / "cache")
 
 
 def test_missing_scheme_screens_have_explicit_reasons(

@@ -60,7 +60,12 @@ from aequitas.core import gtfs_calendar as calendar
 from aequitas.core.datastore import data_dir
 from aequitas.core.timing import StageTimer, run_timings
 from aequitas.france.constants import ALL_PT_ROUTE_TYPES, REGION_NAME_BY_SLUG
-from aequitas.france.demographics import ORIGINS_FILE, write_processed_origins
+from aequitas.france.demographics import (
+    BUS_SERVICE_FILE,
+    ORIGINS_FILE,
+    iris_snapshot_sha256,
+    write_processed_origins,
+)
 from aequitas.france.destinations import (
     DEST_TYPES,
     atomic_json,
@@ -215,12 +220,35 @@ def sfca_scores(origins: pd.DataFrame, supply: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
+def _sfca_demand_sha256(areas: pd.DataFrame) -> str:
+    return iris_snapshot_sha256(areas, text=(), numeric=("lat", "lon", "population"))
+
+
+def verify_sfca_snapshot(
+    scores: pd.DataFrame, areas: pd.DataFrame, selection: FeedSelection,
+) -> None:
+    if (
+        scores.attrs.get("demand_sha256") != _sfca_demand_sha256(areas)
+        or scores.attrs.get("service_snapshot") != selection.service_snapshot()
+    ):
+        raise ValueError(
+            "Stale France 2SFCA snapshot. Rebuild 2SFCA from the matching warehouse "
+            "IRIS population and NAP feeds with reach --2sfca-only."
+        )
+
+
 def prepare_supply(
     raw: Path, processed: Path, origins: pd.DataFrame, *, selection: FeedSelection | None = None,
+    cached_only: bool = False,
 ) -> dict:
     import duckdb
 
     cache = processed / "fr3_cache"
+    # The FR-6 bus table contains the same INSEE RP 2023 (Mélodi) population and
+    # primary origins as the warehouse. iris_table.parquet is for routing geometry.
+    demand = pd.read_parquet(
+        processed / BUS_SERVICE_FILE, columns=["iris_code", "region", "lat", "lon", "population"]
+    )
     with StageTimer("france", "fr3.calendar"):
         selection = selection if selection is not None else select_nap_feeds(raw / "nap_gtfs")
         day = selection.require_weekday()
@@ -232,6 +260,10 @@ def prepare_supply(
             row = records[name]
             target = cache / f"events-v{GTFS_EVENT_VERSION}" / day / (row["sha256"] + ".parquet")
             if not target.exists():
+                if cached_only:
+                    raise FileNotFoundError(
+                        f"Missing dated stop events: {target}. Run --supply-only."
+                    )
                 _events(path, day, target)
                 if sha256(path) != row["sha256"]:
                     raise RuntimeError(f"NAP feed changed during computation: {name}")
@@ -270,7 +302,7 @@ def prepare_supply(
                 key = str(processed / row["events"])
                 if key in bounds.index:
                     row["bounds"] = bounds.loc[key].tolist()
-        scores = sfca_scores(origins, supply)
+        scores = sfca_scores(demand, supply)
         scores["reference_date"] = day
         snapshot = {
             "event_version": GTFS_EVENT_VERSION,
@@ -282,6 +314,8 @@ def prepare_supply(
         scores.attrs["snapshot"] = hashlib.sha256(
             json.dumps(snapshot, sort_keys=True).encode()
         ).hexdigest()
+        scores.attrs["demand_sha256"] = _sfca_demand_sha256(demand)
+        scores.attrs["service_snapshot"] = selection.service_snapshot()
         atomic_parquet(scores, processed / "iris_2sfca.parquet")
         atomic_json(snapshot, cache / "schedule.json")
     return snapshot
@@ -1742,6 +1776,10 @@ def main() -> None:
         help="Refresh IRIS origins, then prepare service date and national 2SFCA",
     )
     stages.add_argument(
+        "--2sfca-only", dest="sfca_only", action="store_true",
+        help="Recompute 2SFCA from the warehouse IRIS service table and cached stop events",
+    )
+    stages.add_argument(
         "--gtfs-only", action="store_true", help="Prepare the dated GTFS cuts for --region"
     )
     stages.add_argument(
@@ -1763,6 +1801,8 @@ def main() -> None:
         origins = load_origins(processed)
         if args.supply_only:
             prepare_supply(raw, processed, origins)
+        elif args.sfca_only:
+            prepare_supply(raw, processed, origins, cached_only=True)
         elif args.gtfs_only:
             if not args.region:
                 parser.error("--gtfs-only requires --region")

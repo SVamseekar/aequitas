@@ -13,16 +13,19 @@ from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import BinaryIO
 
+import pandas as pd
+
 from aequitas.core.datastore import data_dir
 from aequitas.france import reach
 from aequitas.france.constants import FR_MODES
-from aequitas.france.demographics import ORIGINS_FILE
+from aequitas.france.demographics import BUS_SERVICE_FILE, ORIGINS_FILE
 from aequitas.france.environment_download import (
     COG_DATASET,
     COMMUNE_AREAS_DATASET,
     COMMUNE_AREAS_FILENAME,
 )
 from aequitas.france.feed_selection import CATALOGUE_NAME, MANIFEST_NAME, select_nap_feeds
+from aequitas.france.schemes import verify_scheme_snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
 if not __package__:
@@ -201,6 +204,15 @@ def warehouse_inputs(data: Path, *, allow_missing_schemes: bool = False) -> dict
     selection = select_nap_feeds(gtfs)
     if not selection.paths:
         raise FileNotFoundError(f"France service/network build has no active feeds under {gtfs}")
+    if schemes.name in inputs or "iris_2sfca.parquet" in inputs:
+        if BUS_SERVICE_FILE not in inputs:
+            add(processed / BUS_SERVICE_FILE)
+        bus_areas = pd.read_parquet(inputs[BUS_SERVICE_FILE])
+        if schemes.name in inputs:
+            verify_scheme_snapshot(schemes, areas=bus_areas, selection=selection)
+        if "iris_2sfca.parquet" in inputs:
+            scores = pd.read_parquet(inputs["iris_2sfca.parquet"])
+            reach.verify_sfca_snapshot(scores, bus_areas, selection)
     for name in (CATALOGUE_NAME, MANIFEST_NAME):
         if (raw / name).is_file():
             add(raw / name)
