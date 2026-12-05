@@ -492,6 +492,13 @@ def test_france_build_entry_points_hold_the_same_exclusive_cache_lock(
     dest = tmp_path / "pack.duckdb"
     out = tmp_path / "network.json"
     stages = []
+    raw = cfg.raw_dir / "france"
+    stale = raw / ".aequitas-feeds-stale" / "nap_gtfs"
+    stale.mkdir(parents=True)
+    (stale / "100.zip").write_bytes(b"stale snapshot")
+    catalogue = raw / "nap_gtfs"
+    catalogue.mkdir()
+    (catalogue / "100.zip").write_bytes(b"current catalogue")
 
     def record(stage: str) -> None:
         stages.append(stage)
@@ -501,6 +508,7 @@ def test_france_build_entry_points_hold_the_same_exclusive_cache_lock(
 
     def build(*_args: object, **_kwargs: object) -> Path:
         record("pack")
+        assert not stale.parent.exists()
         return dest
 
     def load(_gtfs: Path, *, mode: str, **_kwargs: object) -> dict:
@@ -537,7 +545,9 @@ def test_france_build_entry_points_hold_the_same_exclusive_cache_lock(
         with pytest.raises(RuntimeError, match="NAP cache.*already"):
             invoke()
         assert not stages
+        assert stale.is_dir()
     invoke()
+    assert (catalogue / "100.zip").read_bytes() == b"current catalogue"
     if entry == "network CLI":
         assert stages == ["bus", "all", "summary"]
     else:
@@ -729,6 +739,61 @@ def test_nap_cache_eviction_removes_only_unused_entries_of_the_given_kinds(
     assert not any(entry.exists() for entry in stale)
     assert all(entry.exists() for entry in kept)
     assert commune_aom.exists()
+
+
+def test_eviction_hides_the_key_before_deleting_its_files(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cache = tmp_path / "cache"
+    entry = cache / "service" / "bus-key"
+    pipeline._save_service(entry, pd.DataFrame({"iris": ["A"]}), pd.DataFrame())
+    seen = []
+
+    def interrupted(path: Path) -> None:
+        seen.append(path)
+        (path / "iris.parquet").unlink()
+        raise OSError("simulated partial removal")
+
+    with monkeypatch.context() as patch:
+        patch.setattr(shutil, "rmtree", interrupted)
+        pipeline._evict_nap_cache(cache, time.time() + 1, ("service",))
+    assert len(seen) == 1
+    assert not entry.exists()
+    assert pipeline._read_service(entry) is None
+    pipeline._save_service(entry, pd.DataFrame({"iris": ["A"]}), pd.DataFrame())
+    pipeline._evict_nap_cache(cache, 0, ("service",))
+    assert not seen[0].exists()
+    assert pipeline._read_service(entry)[0]["iris"].tolist() == ["A"]
+
+
+@pytest.mark.parametrize("filename", ["routes.parquet", "trips.parquet", "route_stops.parquet"])
+def test_scan_rebuilds_incomplete_cache(tmp_path: Path, filename: str) -> None:
+    feed = _feed(tmp_path / "100.zip", weekend=0)
+    cache = tmp_path / "cache"
+    dates = {"weekday": "2026-12-02", "saturday": "2026-12-05", "sunday": "2026-12-06"}
+    expected = network.scan_feed(feed, dates, cache, "bus")
+    (entry,) = (cache / "scan").iterdir()
+    (entry / filename).unlink()
+    rebuilt = network.scan_feed(feed, dates, cache, "bus")
+    assert not rebuilt.get("cached")
+    pd.testing.assert_frame_equal(rebuilt["routes"], expected["routes"])
+    assert network.scan_feed(feed, dates, cache, "bus").get("cached")
+
+
+@pytest.mark.parametrize("filename", ["iris.parquet", "stops.parquet", "object_columns.json"])
+def test_incomplete_service_cache_is_a_miss_and_can_be_republished(
+    tmp_path: Path, filename: str,
+) -> None:
+    entry = tmp_path / "service" / "bus-key"
+    areas = pd.DataFrame({"iris": ["A"]})
+    stops = pd.DataFrame({"stop_id": ["S1"]})
+    pipeline._save_service(entry, areas, stops)
+    (entry / filename).unlink()
+    assert pipeline._read_service(entry) is None
+    pipeline._save_service(entry, areas, stops)
+    rebuilt_areas, rebuilt_stops = pipeline._read_service(entry)
+    pd.testing.assert_frame_equal(rebuilt_areas, areas)
+    pd.testing.assert_frame_equal(rebuilt_stops, stops)
 
 
 def test_nap_build_lock_is_per_directory_and_released_on_error(tmp_path: Path) -> None:

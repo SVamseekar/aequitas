@@ -832,7 +832,9 @@ def _route_sections(
         sum(row["n_routes"] for row in rows) / matched_area if matched_area else None
     )
     if not rows:
-        density = _unavailable_route("a1_route_density", "No région with observed land area for this filter.")
+        density = _unavailable_route(
+            "a1_route_density", "No région with observed land area for this filter.", regions=rows
+        )
     concentration = build_market_concentration_stats("c3_operator_hhi", scoped, name)
     if concentration:
         concentration["by_region"] = [
@@ -858,8 +860,9 @@ def _route_sections(
         if sid in ("c1_route_length", "c2_stops_per_route") and st:
             field = "length_km" if sid == "c1_route_length" else "stop_count"
             st["n_routes"] = len(scoped)
-            if n_observed := int(scoped[field].count()):
-                st.update(n_observed=n_observed, std=_number(st["std"]), cv=_number(st["cv"]))
+            st["n_observed"] = int(scoped[field].count())
+            if st["n_observed"]:
+                st.update(std=_number(st["std"]), cv=_number(st["cv"]))
         if sid == "c5_length_vs_frequency":
             if not scoped.empty and "n" not in st:
                 st["n"] = len(scoped[["length_km", "stop_count"]].dropna())

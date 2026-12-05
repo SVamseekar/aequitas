@@ -19,6 +19,19 @@ def _env_path(var: str, rel: str) -> Path:
     return field(default_factory=resolve, metadata={"remote_path": rel})
 
 
+class SecretStr(str):
+    """A ``str`` whose ``repr`` hides its value, so config reprs and logs do not leak it."""
+
+    __slots__ = ()
+
+    def __repr__(self) -> str:
+        return "SecretStr('**********')" if self else "SecretStr('')"
+
+
+def _env_secret(var: str) -> SecretStr:
+    return field(default_factory=lambda: SecretStr(os.environ.get(var, "")))
+
+
 @dataclass
 class ApiConfig:
     db_path: Path = _env_path("AEQUITAS_DB_PATH", "aequitas.duckdb")
@@ -41,7 +54,7 @@ class ApiConfig:
     netherlands_faiss_metadata_path: Path = _env_path(
         "AEQUITAS_NL_FAISS_METADATA", "netherlands/faiss_metadata.json"
     )
-    gemini_api_key: str = field(default_factory=lambda: os.environ.get("GEMINI_API_KEY", ""))
+    gemini_api_key: SecretStr = _env_secret("GEMINI_API_KEY")
     cors_origins: list[str] = field(
         default_factory=lambda: os.environ.get(
             "AEQUITAS_CORS_ORIGINS", "http://localhost:5173"
@@ -62,6 +75,10 @@ class ApiConfig:
     api_public_url: str = field(
         default_factory=lambda: os.environ.get("API_PUBLIC_URL", "http://localhost:8000")
     )
+
+    def __post_init__(self) -> None:
+        # Keep the value masked when a caller passes a plain string.
+        self.gemini_api_key = SecretStr(self.gemini_api_key)
 
     def startup_targets(self) -> dict[str, Path]:
         """Canonical remote names mapped to the paths used by API readers."""

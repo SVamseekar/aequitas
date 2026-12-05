@@ -40,6 +40,7 @@ import hashlib
 import json
 import os
 import re
+import shutil
 import unicodedata
 import zipfile
 from collections.abc import Iterator, Mapping
@@ -607,19 +608,55 @@ def _cache_path(
     return cache_dir / "scan" / hashlib.sha256(token.encode()).hexdigest()
 
 
+NAP_CACHE_TOMBSTONE_PREFIX = ".evicted-"
+_SCAN_FRAMES = ("routes", "trips", "route_stops")
+
+
+def remove_nap_cache_entry(path: Path) -> None:
+    """Move an entry out of the lookup namespace before deleting its contents."""
+    if not path.name.startswith(NAP_CACHE_TOMBSTONE_PREFIX):
+        tombstone = path.with_name(f"{NAP_CACHE_TOMBSTONE_PREFIX}{uuid4().hex}")
+        try:
+            path.rename(tombstone)
+        except FileNotFoundError:
+            return
+        path = tombstone
+    try:
+        if path.is_dir() and not path.is_symlink():
+            shutil.rmtree(path)
+        else:
+            path.unlink(missing_ok=True)
+    except OSError as exc:
+        logger.warning("NAP cache tombstone {} not removed: {}", path, exc)
+
+
+def publish_nap_cache_entry(staged: Path, path: Path) -> None:
+    """Publish a complete generation and replace any incomplete directory at its key."""
+    try:
+        staged.rename(path)
+    except OSError:
+        if not path.is_dir():
+            raise
+        if all((path / member.name).is_file() for member in staged.iterdir()):
+            return
+        remove_nap_cache_entry(path)
+        staged.rename(path)
+
+
 def scan_feed(
     zip_path: Path, national_dates: Mapping[str, str | None], cache_dir: Path | None, mode: str = "all",
 ) -> dict:
     """Scan one GTFS zip into compact route / trip / route-stop frames (disk-cached, per mode set)."""
     folder = _cache_path(cache_dir, zip_path, national_dates, mode) if cache_dir else None
-    if folder is not None and (folder / "meta.json").exists():
-        mark_cache_used(folder)
-        meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
-        out = {"feed": zip_path.stem, "status": meta["status"], "meta": meta["meta"], "cached": True}
-        for name in ("routes", "trips", "route_stops"):
-            f = folder / f"{name}.parquet"
-            out[name] = pd.read_parquet(f) if f.exists() else pd.DataFrame()
-        return out
+    if folder is not None:
+        try:
+            meta = json.loads((folder / "meta.json").read_text(encoding="utf-8"))
+            frames = {name: pd.read_parquet(folder / f"{name}.parquet") for name in _SCAN_FRAMES}
+        except FileNotFoundError:
+            pass
+        else:
+            mark_cache_used(folder)
+            return {"feed": zip_path.stem, **meta, **frames, "cached": True}
     try:
         out = _scan_feed(zip_path, national_dates, True, mode)
     except Exception as exc:  # noqa: BLE001 - retry once on the slower, more tolerant reader
@@ -633,19 +670,13 @@ def scan_feed(
         folder.parent.mkdir(parents=True, exist_ok=True)
         with TemporaryDirectory(dir=folder.parent) as temporary:
             staged = Path(temporary)
-            for name in ("routes", "trips", "route_stops"):
-                frame = out.get(name)
-                if frame is not None and len(frame):
-                    frame.to_parquet(staged / f"{name}.parquet", index=False)
+            for name in _SCAN_FRAMES:
+                out[name].to_parquet(staged / f"{name}.parquet", index=False)
             (staged / "meta.json").write_text(
                 json.dumps({"status": out["status"], "meta": out.get("meta", {})}),
                 encoding="utf-8",
             )
-            try:
-                staged.rename(folder)
-            except OSError:
-                if not (folder / "meta.json").is_file():
-                    raise
+            publish_nap_cache_entry(staged, folder)
     return out
 
 

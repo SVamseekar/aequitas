@@ -420,6 +420,22 @@ def test_single_route_keeps_observed_count_and_explains_undefined_stat(
     assert stats[count_field] == 1
 
 
+def test_route_sections_preserve_empty_regions_and_zero_observed_counts(feed_a: Path) -> None:
+    tables = nw.build_route_tables({"100": scan(feed_a)}, geography(), mode="bus")
+    routes = tables.route_geometries.assign(length_km=float("nan"), stop_count=float("nan"))
+    areas = pd.DataFrame({"region": ["ile-de-france"], "area_km2": [float("nan")]})
+    sections = _route_sections(tables, routes, areas, "all", "all", lambda *_: {})
+    density = sections["a1_route_density"]["stats"]
+    assert density["regions"] == []
+    assert density["national_routes_per_km2"] is None
+    assert "regions" not in density["unavailable"]
+    for section in ("c1_route_length", "c2_stops_per_route"):
+        stats = sections[section]["stats"]
+        assert stats["n_observed"] == 0
+        assert stats["mean"] is None
+        assert "n_observed" not in stats["unavailable"]
+
+
 def test_top_and_bottom_routes_do_not_overlap(tmp_path: Path):
     routes = [(f"R{i}", 3, str(i), "A1") for i in range(14)]
     trips, stt = [], []

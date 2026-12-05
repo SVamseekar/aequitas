@@ -275,6 +275,202 @@ def test_feed_without_calendar_is_null_and_listed(tmp_path: Path) -> None:
     assert pd.isna(mileage.loc[mileage["iris_code"].eq("123450000"), "scheduled_km"].item())
 
 
+def _one_iris_locator():
+    from aequitas.france.network import _l93_xy
+    from aequitas.france.schemes import IrisLocator
+
+    x, y = _l93_xy([48.0], [2.0])[0]
+    return IrisLocator(
+        pd.Series(["123450000"]).to_numpy(),
+        shapely.STRtree([shapely.box(x - 100, y - 100, x + 100, y + 100)]),
+    )
+
+
+def test_conflicting_trip_id_is_quarantined_and_other_trips_kept(tmp_path: Path) -> None:
+    from aequitas.france.schemes import collect_supply
+
+    feed_path = tmp_path / "conflict.zip"
+    with ZipFile(feed_path, "w") as feed:
+        feed.writestr("routes.txt", "route_id,route_type\nr,3\n")
+        # Trip "a" is listed under two services, so its stop times are ambiguous.
+        feed.writestr("trips.txt", "route_id,service_id,trip_id\nr,s,a\nr,t,a\nr,s,b\n")
+        feed.writestr(
+            "calendar_dates.txt",
+            "service_id,date,exception_type\ns,20261202,1\nt,20261202,1\n",
+        )
+        feed.writestr("stops.txt", "stop_id,stop_lat,stop_lon\nx,48,2\ny,48.01,2\n")
+        feed.writestr(
+            "stop_times.txt",
+            "trip_id,stop_sequence,stop_id,departure_time\n"
+            "a,1,x,07:00:00\na,2,y,07:10:00\nb,1,x,08:00:00\nb,2,y,08:10:00\n",
+        )
+    trips, stops = read_feed(feed_path, sample_week("2026-12-02"), reference_day=2)
+    assert trips["trip_id"].tolist() == ["b"]
+    assert trips["days"].tolist() == [4]
+    assert stops.index.tolist() == ["x", "y"]
+    assert trips.attrs["repair_audit"]["conflicting_trip_id"] == {
+        "trips.txt": 2,
+        "stop_times.txt": 2,
+        "frequencies.txt": 0,
+        "trip_ids": ["a"],
+    }
+
+    scope = pd.DataFrame(columns=["feed", "route_id", "aom_id"])
+    _, _, _, metadata = collect_supply(
+        [feed_path], _one_iris_locator(), scope, sample_week("2026-12-02"), 2027, 2, tmp_path
+    )
+    assert metadata["feeds_failed"] == {}
+    assert metadata["active_feeds"] == 1
+    repairs = metadata["gtfs_repairs"][feed_path.name]
+    assert repairs["conflicting_trip_id"]["trip_ids"] == ["a"]
+    json.dumps(metadata["gtfs_repairs"])
+
+
+def test_feed_without_stops_is_excluded_with_reason(tmp_path: Path) -> None:
+    from aequitas.france.schemes import collect_supply
+
+    feed_path = tmp_path / "no-stops.zip"
+    with ZipFile(feed_path, "w") as feed:
+        feed.writestr("routes.txt", "route_id,route_type\nr,3\n")
+        feed.writestr("trips.txt", "route_id,service_id,trip_id\nr,s,a\n")
+        feed.writestr("calendar_dates.txt", "service_id,date,exception_type\ns,20261202,1\n")
+        feed.writestr(
+            "stop_times.txt",
+            "trip_id,stop_sequence,stop_id,departure_time\na,1,x,07:00:00\na,2,y,07:10:00\n",
+        )
+    trips, stops = read_feed(feed_path, sample_week("2026-12-02"), reference_day=2)
+    assert trips.empty and stops.empty
+    assert trips.attrs["excluded_reason"] == "missing stops.txt"
+
+    scope = pd.DataFrame(columns=["feed", "route_id", "aom_id"])
+    _, _, _, metadata = collect_supply(
+        [feed_path], _one_iris_locator(), scope, sample_week("2026-12-02"), 2027, 2, tmp_path
+    )
+    assert metadata["excluded_feeds"] == {feed_path.name: "missing stops.txt"}
+    assert metadata["feeds_failed"] == {}
+    assert metadata["active_feeds"] == 0
+
+
+@pytest.mark.parametrize(
+    ("calendar", "reason"),
+    [
+        (
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date\n"
+            "s,1,1,1,1,1,0,0,20261101\n",
+            "missing end_date",
+        ),
+        ("", "no header"),
+        (
+            b"\xff,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+            b"s,1,1,1,1,1,0,0,20261202,20261202\n",
+            "invalid UTF-8",
+        ),
+    ],
+)
+def test_malformed_calendar_keeps_service_from_valid_calendar_dates(
+    tmp_path: Path, calendar: str | bytes, reason: str
+) -> None:
+    from aequitas.france.schemes import collect_supply
+
+    feed_path = tmp_path / "bad-calendar.zip"
+    with ZipFile(feed_path, "w") as feed:
+        feed.writestr("routes.txt", "route_id,route_type\nr,3\n")
+        feed.writestr("trips.txt", "route_id,service_id,trip_id\nr,s,a\n")
+        # calendar.txt cannot be interpreted; calendar_dates.txt alone supplies service.
+        feed.writestr("calendar.txt", calendar)
+        feed.writestr("calendar_dates.txt", "service_id,date,exception_type\ns,20261202,1\n")
+        feed.writestr("stops.txt", "stop_id,stop_lat,stop_lon\nx,48,2\ny,48.01,2\n")
+        feed.writestr(
+            "stop_times.txt",
+            "trip_id,stop_sequence,stop_id,departure_time\na,1,x,07:00:00\na,2,y,07:10:00\n",
+        )
+    trips, stops = read_feed(feed_path, sample_week("2026-12-02"), reference_day=2)
+    assert "excluded_reason" not in trips.attrs
+    assert trips["trip_id"].tolist() == ["a"]
+    assert trips["days"].tolist() == [4]
+    assert stops.index.tolist() == ["x", "y"]
+    ignored = {"calendar.txt": reason}
+    assert trips.attrs["repair_audit"]["ignored_calendar_tables"] == ignored
+
+    scope = pd.DataFrame(columns=["feed", "route_id", "aom_id"])
+    _, _, _, metadata = collect_supply(
+        [feed_path], _one_iris_locator(), scope, sample_week("2026-12-02"), 2027, 2, tmp_path
+    )
+    assert metadata["excluded_feeds"] == {}
+    assert metadata["feeds_failed"] == {}
+    assert metadata["active_feeds"] == 1
+    assert metadata["gtfs_repairs"][feed_path.name]["ignored_calendar_tables"] == ignored
+
+
+@pytest.mark.parametrize(
+    ("bad_row", "reason"),
+    [
+        ('"unterminated\n', "rejected_calendar_rows"),
+        ('"s"bad,20261202,2\n', "rejected_calendar_rows"),
+        ("s,20261202,2,surplus\n", "rejected_calendar_rows"),
+        ("s,20261202\n", "padded_calendar_rows"),
+        (b"\xff,20261202,2\n", "rejected_calendar_rows"),
+    ],
+)
+def test_malformed_calendar_dates_keeps_valid_base_calendar(
+    tmp_path: Path, bad_row: str | bytes, reason: str
+) -> None:
+    path = tmp_path / "bad-exceptions.zip"
+    with ZipFile(path, "w") as feed:
+        feed.writestr("routes.txt", "route_id,route_type\nr,3\n")
+        feed.writestr("trips.txt", "route_id,service_id,trip_id\nr,s,a\n")
+        feed.writestr(
+            "calendar.txt",
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+            "s,0,0,1,0,0,0,0,20261202,20261202\n",
+        )
+        feed.writestr(
+            "calendar_dates.txt",
+            b"service_id,date,exception_type\ns,20261202,2\n"
+            + (bad_row.encode() if isinstance(bad_row, str) else bad_row)
+            + b"s,20261203,1\n",
+        )
+        feed.writestr("stops.txt", "stop_id,stop_lat,stop_lon\nx,48,2\ny,48.01,2\n")
+        feed.writestr(
+            "stop_times.txt",
+            "trip_id,stop_sequence,stop_id,departure_time\na,1,x,07:00:00\na,2,y,07:10:00\n",
+        )
+    trips, _ = read_feed(path, sample_week("2026-12-02"), reference_day=3)
+    audit = trips.attrs["repair_audit"]
+    assert trips["days"].tolist() == [8]
+    assert audit[reason] == {"calendar_dates.txt": 1}
+    assert "ignored_calendar_tables" not in audit
+
+
+def test_calendar_pads_short_rows_and_whitespace_and_audits_only_rejected_rows(
+    tmp_path: Path,
+) -> None:
+    path = tmp_path / "ragged-calendar.zip"
+    with ZipFile(path, "w") as feed:
+        feed.writestr("routes.txt", "route_id,route_type\nr,3\n")
+        feed.writestr("trips.txt", "route_id,service_id,trip_id\nr,s,a\n")
+        feed.writestr("stops.txt", "stop_id,stop_lat,stop_lon\nx,48,2\ny,48.01,2\n")
+        feed.writestr(
+            "stop_times.txt",
+            "trip_id,stop_sequence,stop_id,departure_time\na,1,x,07:00:00\na,2,y,07:10:00\n",
+        )
+        feed.writestr(
+            "calendar.txt",
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,"
+            "start_date,end_date,optional\n"
+            "s,0,0,0,1,0,0,0,20261202,20261202,,surplus\n"
+            "   \t\n"
+            "s,0,0,1,0,0,0,0,20261202,20261202\n"
+            '"service"bad,0,0,1,0,0,0,0,20261202,20261202,\n',
+        )
+    trips, _ = read_feed(path, sample_week("2026-12-02"), reference_day=2)
+    assert trips["days"].tolist() == [4]
+    audit = trips.attrs["repair_audit"]
+    assert audit["padded_calendar_rows"] == {"calendar.txt": 2}
+    assert audit["rejected_calendar_rows"] == {"calendar.txt": 2}
+    assert "ignored_calendar_tables" not in audit
+
+
 def test_money_has_one_price_year(tmp_path: Path) -> None:
     from aequitas.france.schemes import load_france_scheme_data
 

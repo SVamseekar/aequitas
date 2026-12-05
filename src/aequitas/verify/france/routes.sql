@@ -317,8 +317,10 @@ WITH land AS (
     FROM route_scoped GROUP BY mode, region, urban_rural
 )
 SELECT s.*, 'a1_route_density' AS section_id, json_object(
-    'regions', d.regions, 'national_routes_per_km2', d.national_routes_per_km2
-) AS payload FROM route_scopes s JOIN density_summary d USING (mode, urban_rural)
+    'regions', coalesce(d.regions, '[]'::JSON),
+    'national_routes_per_km2', d.national_routes_per_km2
+) AS payload FROM route_scopes s LEFT JOIN density_summary d USING (mode, urban_rural)
+WHERE d.regions IS NOT NULL OR s.mode IN (SELECT mode FROM route_lines)
 UNION ALL
 SELECT mode, region, urban_rural, 'b4_route_frequency',
     json_object('n_routes', n_routes, 'top_routes', top_routes,
@@ -334,6 +336,11 @@ FROM distribution
 JOIN extremes USING (mode, region, urban_rural, section_id)
 JOIN box_charts USING (mode, region, urban_rural, section_id)
 JOIN histogram USING (mode, region, urban_rural, section_id)
+UNION ALL
+SELECT DISTINCT s.mode, s.region, s.urban_rural, section_id, json_object('n_observed', 0)
+FROM route_scoped s
+CROSS JOIN (VALUES ('c1_route_length'), ('c2_stops_per_route')) sections(section_id)
+ANTI JOIN distribution USING (mode, region, urban_rural, section_id)
 UNION ALL
 SELECT h.mode, h.region, h.urban_rural, sid, json_object('hhi', h.hhi, 'by_region', r.by_region)
 FROM hhi h JOIN hhi_regions r USING (mode, urban_rural),

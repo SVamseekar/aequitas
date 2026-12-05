@@ -38,6 +38,7 @@ from aequitas.core.gtfs_calendar import (
 )
 from aequitas.core.gtfs_tables import CLOCK_PATTERN, FeedTables, feed_tables
 from aequitas.france.environment_download import load_snapshot, parse_ademe
+from aequitas.france.gtfs_repair import Audit, ScheduleFeed
 from aequitas.france.network import (
     AOM_FILE_URL,
     SHAPE_MAX_RATIO,
@@ -55,6 +56,7 @@ from aequitas.france.policy import (
     top_underserved_aoms,
 )
 from aequitas.france.process import (
+    _CALENDAR_COLUMNS,
     ARRONDISSEMENT_PARENT,
     WALK_M,
     calendar_view,
@@ -340,6 +342,58 @@ def _stop_visits(
     )
 
 
+def _prepare_calendar_tables(source: ScheduleFeed, audit: Audit) -> dict[str, str]:
+    """Normalize ragged calendar rows and report tables without a usable header."""
+    reasons = {}
+    for table, required in _CALENDAR_COLUMNS.items():
+        if table not in source.members:
+            continue
+        member = source.members[table]
+        with source.open(member) as stream:
+            try:
+                header = next(csv.reader([stream.readline().decode("utf-8-sig")], strict=True))
+            except UnicodeDecodeError:
+                reasons[table] = "invalid UTF-8"
+                continue
+            except csv.Error:
+                reasons[table] = "invalid CSV"
+                continue
+            if not header or (len(header) == 1 and not header[0].strip()):
+                reasons[table] = "no header"
+            elif missing := sorted(required - set(header)):
+                reasons[table] = "missing " + ", ".join(missing)
+            elif len(set(header)) != len(header):
+                reasons[table] = "duplicate columns"
+            if table in reasons:
+                continue
+
+            rows = []
+            padded = rejected = 0
+            # GTFS records occupy one line. An unclosed quote must leave later records readable.
+            for line in stream:
+                try:
+                    row = next(csv.reader([line.decode("utf-8")], strict=True))
+                except (csv.Error, UnicodeDecodeError):
+                    rejected += 1
+                    continue
+                if not row:
+                    continue
+                if len(row) > len(header):
+                    rejected += 1
+                    continue
+                if len(row) < len(header):
+                    padded += 1
+                    row.extend([""] * (len(header) - len(row)))
+                rows.append(row)
+        if padded:
+            audit.setdefault("padded_calendar_rows", {})[table] = padded
+        if rejected:
+            audit.setdefault("rejected_calendar_rows", {})[table] = rejected
+        if padded or rejected:
+            source._repaired[member] = pd.DataFrame(rows, columns=header, dtype=str)
+    return reasons
+
+
 def read_feed(
     path: Path,
     week: pd.DatetimeIndex,
@@ -347,13 +401,38 @@ def read_feed(
     reference_day: int | None = None,
     route_lengths: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Read fixed-stop bus schedules, retaining an unknown distance when geometry is absent."""
-    with ZipFile(path) as source, feed_tables(source) as store:
-        names = {Path(name).name.lower(): name for name in source.namelist()}
+    """Read fixed-stop bus schedules, retaining an unknown distance when geometry is absent.
+
+    The archive is read through the shared conservative GTFS repair, as for
+    reach: a trip ID listed with different routes or services is quarantined
+    and the feed's other trips are kept. ``attrs["repair_audit"]`` counts
+    every repaired row. Calendar tables with usable headers keep their readable
+    rows. ``ignored_calendar_tables`` records tables without usable headers.
+    """
+    with ScheduleFeed(path) as source, feed_tables(source) as store:
+        names = source.members
         if not {"trips.txt", "routes.txt", "stop_times.txt"} <= names.keys():
             raise ValueError("missing routes, trips or stop times")
+        audit: Audit = {}
+        # Repair needs the calendar columns, so hide tables without usable headers.
+        malformed = _prepare_calendar_tables(source, audit)
+        if malformed:
+            audit["ignored_calendar_tables"] = dict(malformed)
+        hidden = {table: source.members.pop(table) for table in malformed}
+        try:
+            source.repair(audit)
+        except KeyError as exc:
+            # The repair reads stops.txt (and named columns) unconditionally.
+            # Without them the feed has no locatable stop, so it is excluded.
+            empty = pd.DataFrame()
+            empty.attrs.update(
+                route_ids=[], excluded_reason=f"missing {exc.args[0]}", repair_audit=audit
+            )
+            return empty, pd.DataFrame(columns=["lat", "lon"])
+        finally:
+            source.members.update(hidden)
         calendar_names = {"calendar.txt", "calendar_dates.txt"}
-        with calendar_view(source) as (calendar_source, unusable):
+        with calendar_view(source, ignored=malformed) as (calendar_source, unusable):
             calendar, exceptions = _read_calendars(calendar_source)
             active: dict[str, int] = {}
             for index, day in enumerate(week):
@@ -390,7 +469,7 @@ def read_feed(
         trips = db.table("bus_trips").df()
         route_ids = sorted(trips["route_id"].dropna().unique())
         if trips.empty:
-            trips.attrs["route_ids"] = route_ids
+            trips.attrs.update(route_ids=route_ids, repair_audit=audit)
             return trips, pd.DataFrame()
         if trips["trip_id"].isna().any() or trips["trip_id"].duplicated().any():
             raise ValueError("non-unique or missing bus trip identifier")
@@ -425,7 +504,9 @@ def read_feed(
                 stops = stops.loc[stops.index.isin(visits["stops"].explode())]
             empty = pd.DataFrame()
             empty.attrs.update(
-                route_ids=route_ids, excluded_reason=exclusion or "no usable bus stop times"
+                route_ids=route_ids,
+                excluded_reason=exclusion or "no usable bus stop times",
+                repair_audit=audit,
             )
             return empty, stops
         trips = trips.loc[active_trips].astype({"days": "int64"})
@@ -464,7 +545,7 @@ def read_feed(
             for trip, anchor in zip(trips["trip_id"], trips["anchor"], strict=True)
         ]
         result = trips.sort_values("trip_id").reset_index(drop=True)
-        result.attrs["route_ids"] = route_ids
+        result.attrs.update(route_ids=route_ids, repair_audit=audit)
         return result, stops
 
 
@@ -711,6 +792,7 @@ def collect_supply(
     access_areas: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
     dimensions, failures, excluded_feeds, excluded_mileage, route_inventory = [], {}, {}, [], []
+    repairs: dict[str, Audit] = {}
     inactive = 0
     centroid_tree = None
     if access_areas is not None and {"lat", "lon"} <= set(access_areas):
@@ -753,6 +835,8 @@ def collect_supply(
         ) as exc:
             failures[path.name] = str(exc).splitlines()[0]
             continue
+        if trips.attrs.get("repair_audit"):
+            repairs[path.name] = trips.attrs["repair_audit"]
         for route in trips.attrs["route_ids"]:
             aom = aom_by_route.get((path.stem, route))
             route_inventory.append(
@@ -855,6 +939,7 @@ def collect_supply(
             "inactive_or_no_bus": inactive,
             "feeds_failed": failures,
             "excluded_feeds": excluded_feeds,
+            "gtfs_repairs": repairs,
             "route_scope": route_inventory,
             "annual_scheduled_runs": int(weights["annual"].sum()),
         },

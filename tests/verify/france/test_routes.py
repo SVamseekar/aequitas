@@ -16,6 +16,7 @@ from test_area import _workbook
 
 from aequitas.france.network import topology_stats
 from aequitas.verify import compare, registry
+from aequitas.verify.france import routes
 from aequitas.verify.second import SecondEvidence
 from aequitas.verify.second import prepare as prepare_reference
 
@@ -137,6 +138,30 @@ def prepared(tmp_path: Path) -> Iterator[tuple[duckdb.DuckDBPyConnection, Second
     with duckdb.connect() as db:
         matches[0].prepare(db, tmp_path, evidence)
         yield db, evidence
+
+
+def test_empty_land_and_missing_attributes_preserve_observed_values(
+    prepared: tuple[duckdb.DuckDBPyConnection, SecondEvidence],
+) -> None:
+    db, _ = prepared
+    db.execute("UPDATE route_lines SET length_km = NULL, stop_count = NULL")
+    db.execute("""
+        CREATE TEMP TABLE land_without_area AS
+        SELECT * REPLACE (NULL::DOUBLE AS area_km2) FROM route_land;
+        DROP VIEW route_land;
+        CREATE TEMP VIEW route_land AS SELECT * FROM land_without_area;
+    """)
+    for table in ("route_computed", "route_scoped", "route_section_stats"):
+        db.execute(f"DROP TABLE {table}")
+    sql = Path(routes.__file__).with_suffix(".sql").read_text(encoding="utf-8")
+    _, start, summary = sql.partition("CREATE TEMP TABLE route_scoped AS")
+    db.execute(start + summary)
+    assert _read(db, "a1_route_density", "regions") == []
+    assert _read(db, "a1_route_density", "national_routes_per_km2") is None
+    for section in ("c1_route_length", "c2_stops_per_route"):
+        assert _read(db, section, "n_observed") == 0
+        assert _observe(db, section, "mean").reason
+        assert _read(db, section, "n_observed", region="normandie") is None
 
 
 def test_route_module_is_discovered() -> None:

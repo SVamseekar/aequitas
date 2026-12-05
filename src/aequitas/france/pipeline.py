@@ -50,14 +50,17 @@ from aequitas.france.environment_download import (
 )
 from aequitas.france.nap_harvest import MANIFEST_NAME, harvest, sha256_file
 from aequitas.france.network import (
+    NAP_CACHE_TOMBSTONE_PREFIX,
     FrGeography,
     NetworkTables,
     build_network,
     load_commune_aom,
     load_nap_network,
     nap_build_lock,
+    publish_nap_cache_entry,
     read_ods_sheet,
     read_route_tables,
+    remove_nap_cache_entry,
     route_table_paths,
     write_route_tables,
 )
@@ -355,14 +358,26 @@ def _evict_nap_cache(cache_dir: Path, used_since: float, kinds: Sequence[str]) -
             continue
         for entry in folder.iterdir():
             try:
-                if entry.stat().st_mtime >= used_since:
+                if (
+                    not entry.name.startswith(NAP_CACHE_TOMBSTONE_PREFIX)
+                    and entry.stat().st_mtime >= used_since
+                ):
                     continue
-                if entry.is_dir():
-                    shutil.rmtree(entry)
-                else:
-                    entry.unlink()
+                remove_nap_cache_entry(entry)
             except OSError as exc:
                 logger.warning("NAP cache entry {} not evicted: {}", entry, exc)
+
+
+_FEED_SNAPSHOT_PREFIX = ".aequitas-feeds-"
+
+
+def _clean_stale_feed_snapshots(raw: Path) -> None:
+    for snapshot in raw.glob(f"{_FEED_SNAPSHOT_PREFIX}*"):
+        if snapshot.is_dir() and not snapshot.is_symlink():
+            try:
+                shutil.rmtree(snapshot)
+            except OSError as exc:
+                logger.warning("Stale feed snapshot {} not removed: {}", snapshot, exc)
 
 
 def _pin_feed(source: Path, target: Path) -> None:
@@ -396,7 +411,7 @@ class _FeedSnapshot:
         parent = self.feeds.parent
         writable = parent.is_dir() and os.access(parent, os.W_OK)
         self._temporary = TemporaryDirectory(
-            prefix=".aequitas-feeds-", dir=parent if writable else None
+            prefix=_FEED_SNAPSHOT_PREFIX, dir=parent if writable else None
         )
         try:
             self.folder = Path(self._temporary.name) / self.feeds.name
@@ -450,24 +465,22 @@ def _save_service(path: Path, areas: pd.DataFrame, stops: pd.DataFrame) -> None:
                 if pd.api.types.is_object_dtype(dtype)
             ]
         (staged / "object_columns.json").write_text(json.dumps(object_columns), encoding="utf-8")
-        try:
-            staged.rename(path)
-        except OSError:
-            if not path.is_dir():
-                raise
+        publish_nap_cache_entry(staged, path)
 
 
-def _read_service(path: Path) -> tuple[pd.DataFrame, pd.DataFrame]:
+def _read_service(path: Path) -> tuple[pd.DataFrame, pd.DataFrame] | None:
+    try:
+        object_columns = json.loads((path / "object_columns.json").read_text(encoding="utf-8"))
+        areas = pd.read_parquet(path / "iris.parquet")
+        stops = pd.read_parquet(path / "stops.parquet")
+    except FileNotFoundError:
+        return None
     mark_cache_used(path)
     # Pandas can infer string dtypes on read even when the source column was object.
-    object_columns = json.loads((path / "object_columns.json").read_text(encoding="utf-8"))
-    areas = pd.read_parquet(path / "iris.parquet").astype(
-        dict.fromkeys(object_columns["iris"], object)
+    return (
+        areas.astype(dict.fromkeys(object_columns["iris"], object)),
+        stops.astype(dict.fromkeys(object_columns["stops"], object)),
     )
-    stops = pd.read_parquet(path / "stops.parquet").astype(
-        dict.fromkeys(object_columns["stops"], object)
-    )
-    return areas, stops
 
 
 def _build_pack(
@@ -503,7 +516,7 @@ def _build_pack(
             service_key = f"{mode}-{service_fingerprint}"
             service_path = cache_dir / "service" / service_key
             with StageTimer(_C, f"fr2_service[{mode}]"):
-                cached = _read_service(service_path) if service_path.is_dir() else None
+                cached = _read_service(service_path)
                 if cached is not None:
                     built, stops = cached
                 else:
@@ -618,6 +631,7 @@ def run_france_pack(
     dest = dest or france_warehouse_path(cfg.project_root)
     cache_dir = cfg.processed_dir / "france" / "nap_cache"
     with nap_build_lock(cache_dir), run_timings(_C) as timings:
+        _clean_stale_feed_snapshots(cfg.raw_dir / "france")
         if skip_download:
             result = _rebuild_from_processed(cfg, dest)
         else:
