@@ -471,6 +471,36 @@ def test_calendar_pads_short_rows_and_whitespace_and_audits_only_rejected_rows(
     assert "ignored_calendar_tables" not in audit
 
 
+@pytest.mark.parametrize("surplus", [",", ", ,\t"])
+def test_calendar_keeps_base_service_with_blank_surplus(tmp_path: Path, surplus: str) -> None:
+    path = tmp_path / "trailing-calendar.zip"
+    with ZipFile(path, "w") as feed:
+        feed.writestr(
+            "agency.txt",
+            "agency_name,agency_url,agency_timezone\nTransit,https://example.org,Europe/Paris,\n",
+        )
+        feed.writestr("routes.txt", "route_id,route_type\nr,3\n")
+        feed.writestr("trips.txt", "route_id,service_id,trip_id\nr,s,a\n")
+        feed.writestr("stops.txt", "stop_id,stop_lat,stop_lon\nx,48,2\ny,48.01,2\n")
+        feed.writestr(
+            "stop_times.txt",
+            "trip_id,stop_sequence,stop_id,departure_time\na,1,x,07:00:00\na,2,y,07:10:00\n",
+        )
+        feed.writestr(
+            "calendar.txt",
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,"
+            "start_date,end_date\n"
+            f"s,0,0,1,0,0,0,0,20261202,20261202{surplus}\n",
+        )
+
+    trips, _ = read_feed(path, sample_week("2026-12-02"), reference_day=2)
+
+    assert trips["days"].tolist() == [4]
+    audit = trips.attrs["repair_audit"]
+    assert audit["surplus_empty_fields"] == {"agency.txt": 1, "calendar.txt": 1}
+    assert "rejected_calendar_rows" not in audit
+
+
 def test_money_has_one_price_year(tmp_path: Path) -> None:
     from aequitas.france.schemes import load_france_scheme_data
 

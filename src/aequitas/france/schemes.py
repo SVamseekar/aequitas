@@ -368,7 +368,7 @@ def _prepare_calendar_tables(source: ScheduleFeed, audit: Audit) -> dict[str, st
                 continue
 
             rows = []
-            padded = rejected = 0
+            padded = rejected = empty_surplus = 0
             # GTFS records occupy one line. An unclosed quote must leave later records readable.
             for line in stream:
                 try:
@@ -379,9 +379,12 @@ def _prepare_calendar_tables(source: ScheduleFeed, audit: Audit) -> dict[str, st
                 if not row:
                     continue
                 if len(row) > len(header):
-                    rejected += 1
-                    continue
-                if len(row) < len(header):
+                    if any(value.strip() for value in row[len(header) :]):
+                        rejected += 1
+                        continue
+                    empty_surplus += 1
+                    row = row[: len(header)]
+                elif len(row) < len(header):
                     padded += 1
                     row.extend([""] * (len(header) - len(row)))
                 rows.append(row)
@@ -389,7 +392,9 @@ def _prepare_calendar_tables(source: ScheduleFeed, audit: Audit) -> dict[str, st
             audit.setdefault("padded_calendar_rows", {})[table] = padded
         if rejected:
             audit.setdefault("rejected_calendar_rows", {})[table] = rejected
-        if padded or rejected:
+        if empty_surplus:
+            audit.setdefault("surplus_empty_fields", {})[table] = empty_surplus
+        if padded or rejected or empty_surplus:
             source._repaired[member] = pd.DataFrame(rows, columns=header, dtype=str)
     return reasons
 
@@ -418,6 +423,8 @@ def read_feed(
         malformed = _prepare_calendar_tables(source, audit)
         if malformed:
             audit["ignored_calendar_tables"] = dict(malformed)
+        # Agency repair can set the same audit key.
+        calendar_surplus = audit.pop("surplus_empty_fields", {})
         hidden = {table: source.members.pop(table) for table in malformed}
         try:
             source.repair(audit)
@@ -431,6 +438,8 @@ def read_feed(
             return empty, pd.DataFrame(columns=["lat", "lon"])
         finally:
             source.members.update(hidden)
+            if calendar_surplus:
+                audit.setdefault("surplus_empty_fields", {}).update(calendar_surplus)
         calendar_names = {"calendar.txt", "calendar_dates.txt"}
         with calendar_view(source, ignored=malformed) as (calendar_source, unusable):
             calendar, exceptions = _read_calendars(calendar_source)
