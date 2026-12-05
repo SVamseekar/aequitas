@@ -4,12 +4,14 @@ from __future__ import annotations
 
 from fastapi import APIRouter, Depends, Query
 
+from aequitas.api.models.reach import ReachBandsResponse, ReachResult
+from aequitas.api.models.readouts import DestinationsResponse
 from aequitas.api.services.reach_scope import current_reach_scope
 
 router = APIRouter(tags=["reach"], dependencies=[Depends(current_reach_scope)])
 
 
-@router.get("/reach")
+@router.get("/reach", response_model=ReachResult, response_model_exclude_unset=True)
 def get_reach(
     dest_type: str = Query("jobs", pattern="^(jobs|gp|school)$"),
     cutoff: int = Query(45),
@@ -24,7 +26,7 @@ def get_reach(
     return query_reach(dest_type, cutoff, region, urban_rural, country=country)
 
 
-@router.get("/destinations")
+@router.get("/destinations", responses={200: {"model": DestinationsResponse}})
 def get_destinations(country: str = Query("england")) -> dict:
     from aequitas.analytics.destinations import COUNTRIES, destinations_inventory
     from aequitas.core.config import PipelineConfig
@@ -34,7 +36,7 @@ def get_destinations(country: str = Query("england")) -> dict:
     return destinations_inventory(PipelineConfig().processed_dir, country)
 
 
-@router.get("/reach/bands")
+@router.get("/reach/bands", responses={200: {"model": ReachBandsResponse}})
 def get_reach_bands(
     region: str = Query("all"),
     urban_rural: str = Query("all"),

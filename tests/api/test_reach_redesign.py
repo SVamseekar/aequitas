@@ -75,6 +75,7 @@ def test_missing_origin_classification_cannot_return_all_area_results(
     monkeypatch.setattr(reach_query, "load_bands_frame", lambda **kwargs: pd.DataFrame())
     result = reach_query.query_reach("jobs", 45, "all", "rural")
     assert result["available"] is False
+    assert result["status"] == "classification_unavailable"
     assert result["median"] is None
     assert "classification" in result["note"].lower()
 
@@ -111,7 +112,9 @@ def test_france_reach_endpoint_rejects_stale_national_file(
         frame.to_parquet(path)
     client = TestClient(create_app())
     url = "/api/reach?country=france"
-    assert client.get(url).json()["median"] == 3
+    valid = client.get(url).json()
+    assert valid["median"] == 3
+    assert valid["status"] == "available"
 
     frame.attrs["input_fingerprint"] = "new-inputs"
     frame["t_45"] = 42
@@ -120,5 +123,15 @@ def test_france_reach_endpoint_rejects_stale_national_file(
     assert response.status_code == 200
     payload = response.json()
     assert payload["available"] is False
+    assert payload["status"] == "invalid_snapshot"
     assert payload["median"] is None
     assert "fingerprint" in payload["note"]
+
+    second = processed / "reach/normandie/reach_france.parquet"
+    second.parent.mkdir()
+    frame.attrs["input_fingerprint"] = "old-inputs"
+    frame.to_parquet(second)
+    mixed = client.get(url).json()
+    assert mixed["status"] == "mixed_snapshot"
+    assert mixed["median"] is None
+    assert not mixed["ranked"]

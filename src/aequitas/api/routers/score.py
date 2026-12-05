@@ -9,12 +9,13 @@ from fastapi import APIRouter, Depends, Query
 
 from aequitas.analytics.score import SCORE_FORMULA, compute_score
 from aequitas.api.deps import country_warehouse
+from aequitas.api.models.readouts import ScoreResponse
 from aequitas.api.services.score import coverage_metadata
 
 router = APIRouter(tags=["score"])
 
 
-@router.get("/score")
+@router.get("/score", responses={200: {"model": ScoreResponse}})
 def get_score(
     region: str = Query("all"),
     urban_rural: str = Query("all"),

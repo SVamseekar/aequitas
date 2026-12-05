@@ -3,12 +3,14 @@ import { Info } from "lucide-react"
 import type { SectionItem } from "@/api/types"
 import { Markdown } from "@/components/shared/Markdown"
 import { ChartRenderer } from "@/components/charts/ChartRenderer"
-import { HIDDEN_STAT_KEYS, statLabel, sectionTitle } from "@/lib/constants"
+import { statLabel, sectionTitle } from "@/lib/constants"
 import { formatConcentrationIndex, formatPalma } from "@/lib/metricsCanon"
 import { extractHeadline } from "@/lib/narrative"
 import { ProvenancePanel } from "./ProvenancePanel"
 import { useFilters } from "@/api/hooks"
-import { sectionPresentation } from '@/lib/sectionPresentation'
+import { sectionField, sectionFields, sectionPresentation } from '@/lib/sectionPresentation'
+import { FieldValue } from '@/components/fieldState/FieldValue'
+import { evidenceReason, fieldRecord, fieldText, readField } from '@/components/fieldState/fieldState'
 import { modelFeatureLabel } from '@/lib/modelLabels'
 import { ChartInsights } from './ChartInsights'
 import { chartMethod } from '@/lib/chartInsights'
@@ -57,7 +59,18 @@ function formatValue(key: string, v: unknown, country: string, unavailable = "�
 }
 
 function formatKey(key: string, country: string): string {
-  const labels: Record<string,string> = { r2: 'R²', n: 'Observations', n_features: 'Features', top_feature: 'Highest-importance feature', top_importance: 'Mean absolute SHAP value', total_annual_cost_m: 'Indicative annual cost', service_target: 'Service target', areas_below_target: 'Areas below target', association: 'Stored relationship' }
+  const labels: Record<string, string> = {
+    r2: 'R²', rf_r2_test: 'Held-out R²', n: 'Paired observations', n_communes: 'Matched communes',
+    source_year: 'Source year', resolution: 'Source resolution', n_features: 'Features',
+    top_feature: 'Highest-importance feature', top_importance: 'Mean absolute SHAP value',
+    total_annual_cost_m: 'Indicative annual cost', service_target: 'Service target',
+    areas_below_target: 'Areas below target', association: 'Stored relationship',
+    n_observed: 'Observations', n_evening_isolated: 'Areas without evening service',
+    pct_evening_isolated: 'Share of areas without evening service',
+    n_sunday_desert: 'Areas without Sunday service', n_sunday_deserts: 'Areas without Sunday service',
+    pct_sunday_desert: 'Share of areas without Sunday service',
+    pct_sunday_deserts: 'Share of areas without Sunday service',
+  }
   if (labels[key]) return labels[key]
   return statLabel(key, country)
 }
@@ -85,9 +98,11 @@ export function SectionCard({ section, featured = false }: Props) {
   const presentation = sectionPresentation(section, country)
 
   const rawTitle = section.chart_data?.title
-  const title = presentation.title ?? sectionTitle(section.section_id, country)
-    ?? (typeof rawTitle === "string" ? rawTitle : undefined)
-    ?? (typeof section.stats?.title === "string" ? section.stats.title : undefined)
+  const storedTitle = fieldText(section.stats.title) ?? fieldText(rawTitle)
+  const title = presentation.title
+    ?? (country !== 'england' ? storedTitle : undefined)
+    ?? sectionTitle(section.section_id, country)
+    ?? storedTitle
     ?? section.section_id.replace(/_/g, " ")
 
   const omitted = Boolean(section.stats?.omit)
@@ -95,7 +110,7 @@ export function SectionCard({ section, featured = false }: Props) {
   if(featured&&chartData?.type==='scatter_regression')chartData={...chartData,show_summary:false}
   const pctCovered = section.stats?.pct_covered
   if (
-    country !== "ireland" &&
+    !omitted && country !== "ireland" &&
     section.section_id === "a3_walking_distance" &&
     typeof pctCovered === "number" &&
     (!chartData?.type || !chartData?.data)
@@ -112,35 +127,14 @@ export function SectionCard({ section, featured = false }: Props) {
 
   const hasChart = Boolean(
     chartData &&
-      (chartData.type || (Array.isArray(chartData.data) && chartData.data.length > 0)),
+      (chartData.type || chartData.empty_reason || (Array.isArray(chartData.data) && chartData.data.length > 0)),
   )
   const narrative = chartMethod(section,country)
   const hasNarrative = !!narrative?.trim()
   const headline = hasNarrative ? extractHeadline(narrative) : null
 
-  // Flatten stats
-  const flatStats: [string, unknown][] = []
-  for (const [k, v] of Object.entries(section.stats ?? {})) {
-    if (k === 'n_observations' && section.stats.n === v) continue
-    if (Array.isArray(v) || (HIDDEN_STAT_KEYS.has(k) && !(featured && k === 'n_lsoas'))) continue
-    if (typeof v === "object" && v !== null) {
-      const obj = v as Record<string, unknown>
-      if ("best" in obj) continue
-      if (("label" in obj && "value" in obj) || ("name" in obj && "value" in obj)) {
-        flatStats.push([k, v])
-        continue
-      }
-      for (const [innerK, innerV] of Object.entries(obj)) {
-        if (typeof innerV !== "object" || innerV === null) {
-          flatStats.push([innerK, innerV])
-        }
-      }
-    } else {
-      flatStats.push([k, v])
-    }
-  }
   const settlementSummary = country === 'england' && (section.section_id === 'f5_rural_penalty' || section.section_id === 'a6_urban_rural_gap')
-  const displayStats: [string, unknown][] = country === 'england' && section.chart_data.type === 'scatter_regression' ? [
+  const summaryStats: [string, unknown][] | null = country === 'england' && section.chart_data.type === 'scatter_regression' ? [
     ['r', section.stats.r], ['n', section.stats.n], ['p_value', section.stats.p_value], ['association', `${section.stats.direction ?? 'Unavailable'} (${section.stats.strength ?? 'strength unavailable'})`],
   ] : country === 'england' && section.section_id === 'a7_investment_gap' ? [
     ['areas_below_target', `${formatValue('pct_below', section.stats.pct_below, country)} · ${formatValue('n_below', section.stats.n_below, country)} areas`],
@@ -149,24 +143,31 @@ export function SectionCard({ section, featured = false }: Props) {
   ] : settlementSummary ? [
     ['urban_value', section.stats.urban_value], ['rural_value', section.stats.rural_value], ['gap_pct', section.stats.gap_pct],
     ['observations', `Urban: ${typeof section.stats.n_urban === 'number' ? section.stats.n_urban.toLocaleString('en-GB') : '—'}\nRural: ${typeof section.stats.n_rural === 'number' ? section.stats.n_rural.toLocaleString('en-GB') : '—'}`],
-  ] : flatStats
+  ] : null
 
-  const rankingStats = Object.entries(section.stats ?? {}).filter(
-    ([, v]) => typeof v === "object" && v !== null && "best" in (v as Record<string, unknown>)
-  )
-
-  const unavailable = /^(b[1235]_|f5_rural_penalty$|ps2_evening_extension$)/.test(section.section_id)
-    ? 'Unavailable'
-    : '—'
+  const fields = sectionFields(section, featured)
+  const displayStats = summaryStats ? [
+    ...summaryStats.map(([name, value]) => ({
+      key: name, name, group: undefined,
+      state: ['areas_below_target', 'service_target', 'observations', 'association'].includes(name)
+        ? readField({ [name]: value }, name) : sectionField(section, name),
+    })),
+    ...fields.filter(field => field.state.kind !== 'value' && !summaryStats.some(([name]) => name === field.key)),
+  ] : fields
+  const rankingStats = Object.entries(section.stats).flatMap(([key, raw]) => {
+    const value = fieldRecord(raw)
+    return 'best' in value && 'worst' in value ? [{ key, value }] : []
+  })
+  const unavailableReason = evidenceReason(section.stats) ?? evidenceReason(section.chart_data)
+    ?? (omitted || (!hasChart && !displayStats.length) ? 'The selected pack does not supply this exhibit.' : undefined)
   const hasRanking = rankingStats.length > 0
-  const rawAvg = section.stats?.national_avg
-  const nationalAvg = typeof rawAvg === "number" ? rawAvg : undefined
-  const rawUnit = section.stats?.unit
-  const unit = typeof rawUnit === "string" ? rawUnit : undefined
+  const shownStats = hasRanking ? displayStats.filter(field => field.key !== 'national_avg' || field.state.kind === 'null') : displayStats
+  const average = readField(section.stats, 'national_avg', { unit: fieldText(section.stats.unit) })
+  const related = fieldRecord(chartData?.social_housing)
 
   return (
     <>
-      <article data-section={section.section_id} className={`app-glass-strong rounded-2xl overflow-hidden mb-4 animate-fade-in${featured ? ' evidence-featured' : ''}`}>
+      <article data-section={section.section_id} className={`app-glass-strong rounded-2xl overflow-hidden mb-4 animate-fade-in${featured && hasChart ? ' evidence-featured' : ''}`}>
         {/* Header */}
         <div className="px-5 pt-4 pb-3 flex items-center justify-between">
           <h3 className="text-sm font-semibold tracking-tight text-foreground">{title}</h3>
@@ -202,39 +203,47 @@ export function SectionCard({ section, featured = false }: Props) {
         {/* Ranking summary */}
         {hasRanking && (
           <div className="px-5 pb-3">
-            {rankingStats.map(([statKey, val]) => {
-              const obj = val as { best: { name: string; value: number }; worst: { name: string; value: number } }
+            {rankingStats.map(({ key, value }) => {
+              const best = fieldRecord(value.best)
+              const worst = fieldRecord(value.worst)
               return (
-                <div key={statKey} className="flex flex-wrap gap-4 text-xs">
-                  <span className="text-emerald-700">Best: <strong>{obj.best.name}</strong> ({obj.best.value})</span>
-                  <span className="text-red-700">Worst: <strong>{obj.worst.name}</strong> ({obj.worst.value})</span>
-                  {nationalAvg !== undefined && (
-                    <span className="text-muted-foreground">Avg: {nationalAvg}{unit ? ` ${unit}` : ""}</span>
-                  )}
-                </div>
+                <dl key={key} className="flex flex-wrap gap-4 text-xs">
+                  <div><dt>Best</dt><dd>{String(best.name ?? '')} <FieldValue state={readField(best, 'value', { fallbackReason: unavailableReason })} /></dd></div>
+                  <div><dt>Worst</dt><dd>{String(worst.name ?? '')} <FieldValue state={readField(worst, 'value', { fallbackReason: unavailableReason })} /></dd></div>
+                  {average.kind !== 'null' && <div><dt>Average</dt><dd><FieldValue state={average} /></dd></div>}
+                </dl>
               )
             })}
           </div>
         )}
 
-        {/* Metric cards */}
-        {(displayStats.length > 0 || featured) && (
+        {!hasChart && unavailableReason && <p className="px-5 pb-3 text-sm">
+          <FieldValue state={{ kind: shownStats.some(field => field.state.kind !== 'null') ? 'partial' : 'null', reason: unavailableReason }} />
+        </p>}
+
+        {(shownStats.length > 0 || featured) && (
           <div className="px-5 pb-4 evidence-statistics">
-            <ChartInsights section={section} country={country} />
-            {!hasRanking&&<div className="grid grid-cols-2 sm:grid-cols-3 lg:grid-cols-4 gap-2">
-              {displayStats.map(([key, val]) => (
+            <ChartInsights section={section} country={country} showFieldStates={false} />
+            {shownStats.length > 0 && <dl className={`grid grid-cols-1 gap-2${featured && hasChart && !settlementSummary ? '' : ' sm:grid-cols-2 lg:grid-cols-4'}`}>
+              {shownStats.map(({ key, name, group, state }) => (
                 <div key={key} data-stat={key} className="app-glass rounded-xl p-3">
-                  <p className="text-[11px] text-muted-foreground uppercase tracking-wide leading-tight">
-                    {settlementSummary && key === 'urban_value' ? section.section_id === 'f5_rural_penalty' ? 'Urban SQI' : 'Urban trips per capita' : settlementSummary && key === 'rural_value' ? section.section_id === 'f5_rural_penalty' ? 'Rural SQI' : 'Rural trips per capita' : settlementSummary && key === 'gap_pct' ? 'Relative gap' : key === 'pct_covered' && country === 'england' ? 'LSOAs with non-zero access score' : key === 'n_lsoas' ? `Observations (${country === 'ireland' ? 'Small Areas' : country === 'netherlands' ? 'buurten' : country === 'france' ? 'IRIS' : 'LSOAs'})` : formatKey(key, country)}
-                  </p>
-                  <p className="text-sm font-semibold text-foreground mt-1 tabular-nums">
-                    {formatValue(key, val, country, unavailable)}
-                  </p>
+                  <dt className="text-[11px] text-foreground uppercase tracking-wide leading-tight">
+                    {group && `${group.replaceAll('_', ' ')} · `}
+                    {settlementSummary && name === 'urban_value' ? section.section_id === 'f5_rural_penalty' ? 'Urban SQI' : 'Urban trips per capita' : settlementSummary && name === 'rural_value' ? section.section_id === 'f5_rural_penalty' ? 'Rural SQI' : 'Rural trips per capita' : settlementSummary && name === 'gap_pct' ? 'Relative gap' : name === 'pct_covered' && country === 'england' ? 'LSOAs with non-zero access score' : name === 'n_lsoas' ? `Observations (${country === 'ireland' ? 'Small Areas' : country === 'netherlands' ? 'buurten' : country === 'france' ? 'IRIS' : 'LSOAs'})` : formatKey(name, country)}
+                  </dt>
+                  <dd className="text-sm font-semibold text-foreground mt-1 tabular-nums whitespace-pre-line [overflow-wrap:anywhere]">
+                    <FieldValue state={state} format={value => state.unit ? formatValue('', value, country) : formatValue(name, value, country)} />
+                  </dd>
                 </div>
               ))}
-            </div>}
+            </dl>}
           </div>
         )}
+
+        {Object.keys(related).length > 0 && <div className="px-4 pb-3">
+          <h4 className="text-sm font-semibold">Social housing relationship</h4>
+          <ChartRenderer chartData={related} />
+        </div>}
 
         {hasNarrative && (
           <div className="px-5 pb-4 border-t border-border/60 pt-3">

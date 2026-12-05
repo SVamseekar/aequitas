@@ -1,4 +1,5 @@
 import type { SectionItem } from "@/api/types"
+import { EVIDENCE_VIEWS, evidenceView } from "./evidenceViews"
 
 const CORRELATION_MATRIX_ID = "d1_coverage_deprivation"
 const CORRELATION_SCATTER_IDS = new Set([
@@ -48,6 +49,7 @@ export function selectUniqueSections(
 ): SectionItem[] {
   const ireland = country === "ireland" || country === "netherlands" || country === "france"
   if (dimensionId === "correlations") {
+    if (country === "france") return scopedExhibits(dimensionId, sections, "all")
     if (ireland) {
       const matrix = sections.filter((s) => s.section_id === "d7_deprivation_urban_rural")
       const scatter = sections.filter((s) => s.section_id === CORRELATION_MATRIX_ID)
@@ -135,7 +137,7 @@ export function selectUniqueSections(
 }
 
 export function isUrbanDrtEmpty(sectionId: string, urbanRural: string): boolean {
-  return sectionId === "ps3_drt_rural" && urbanRural === "urban"
+  return canonicalExhibitId("scenarios", sectionId) === "ps3_drt_rural" && urbanRural === "urban"
 }
 
 export function isLondonRural(region: string, urbanRural: string): boolean {
@@ -148,4 +150,42 @@ export function filterImpossibleSections(
   urbanRural: string,
 ): SectionItem[] {
   return sections.filter((s) => !isUrbanDrtEmpty(s.section_id, urbanRural))
+}
+
+/** Short producer IDs and existing exhibit URLs share the same catalogue. */
+export function canonicalExhibitId(dimension: string, requested: string | null): string | null {
+  if (!requested) return null
+  const ids = (EVIDENCE_VIEWS[dimension] ?? []).flatMap(view => view.sections)
+  return ids.find(id => id.startsWith(`${requested}_`)) ?? requested
+}
+
+export function scopedExhibits(dimension: string, sections: SectionItem[], areaType: string): SectionItem[] {
+  const byId = new Map<string, SectionItem>()
+  for (const section of filterImpossibleSections(sections, areaType)) {
+    const id = canonicalExhibitId(dimension, section.section_id) ?? section.section_id
+    if (!byId.has(id) || id === section.section_id) {
+      byId.set(id, id === section.section_id ? section : { ...section, section_id: id })
+    }
+  }
+  return [...byId.values()]
+}
+
+export function scopedEvidenceView(dimension: string, params: URLSearchParams) {
+  const requested = canonicalExhibitId(dimension, params.get('view'))
+  const exhibit = canonicalExhibitId(dimension, params.get('exhibit'))
+  const views = EVIDENCE_VIEWS[dimension] ?? []
+  const parent = views.find(view => exhibit && view.sections.includes(exhibit))
+  return parent ? evidenceView(dimension, parent.id, exhibit) : evidenceView(dimension, requested)
+}
+
+export function requestedExhibitId(dimension: string, params: URLSearchParams): string | null {
+  const id = canonicalExhibitId(dimension, params.get('exhibit') ?? params.get('view'))
+  return (EVIDENCE_VIEWS[dimension] ?? []).some(view => id && view.sections.includes(id)) ? id : null
+}
+
+export function evidenceSearch(params: URLSearchParams, view: string): URLSearchParams {
+  const next = new URLSearchParams(params)
+  next.set('view', view)
+  next.delete('exhibit')
+  return next
 }

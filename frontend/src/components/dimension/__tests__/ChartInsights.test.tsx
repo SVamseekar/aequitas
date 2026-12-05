@@ -16,3 +16,27 @@ describe('Visible chart findings',()=>{
   expect(screen.queryByText(/guaranteed benefit-cost/)).toBeNull()
  })
 })
+
+it('renders paired counts and nested reasons alongside observed metrics', () => {
+ const evidence:SectionItem={section_id:'d9e_barriers_access',dimension:'correlations',stats:{r:0,n:12,social_housing:{r:null,n:2,unavailable:{r:'Too few matched housing observations'}}},chart_data:{},narrative:'',suppressed:false}
+ const {container}=render(<MemoryRouter initialEntries={['/app/france/correlations']}><SectionCard section={evidence} featured /></MemoryRouter>)
+ expect(container.querySelector('[data-stat="social_housing.r"]')).toHaveTextContent('Too few matched housing observations')
+ expect(container.querySelector('[data-stat="social_housing.n"]')).toHaveTextContent('2')
+ expect(container.querySelector('[data-stat="r"]')).toHaveTextContent('0.0000')
+})
+
+it('keeps a typed chart cell associated with its source row and uses the supplied reason', async () => {
+ const evidence: SectionItem = {
+  ...section, section_id: 'b3_weekend_penalty', dimension: 'service_quality',
+  stats: { pct_sunday_desert: null, n_observed: 1, reason: 'Some calendar data is missing' },
+  chart_data: { type: 'horizontal_bar', title: 'Sunday observations', data: [{ label: 'Corse', value: 0 }, { label: 'Bretagne', value: null }] },
+  fields: { '/pct_sunday_desert': { state: 'null', value: null, reason: 'No measured Sunday service share' } },
+  chart_fields: { '/data/1/value': { state: 'null', value: null, reason: 'Bretagne feed has no usable Sunday' } },
+ }
+ const { container } = render(<MemoryRouter><SectionCard section={evidence} featured /></MemoryRouter>)
+ expect(container.querySelector('[data-stat="pct_sunday_desert"]')).toHaveTextContent('No measured Sunday service share')
+ screen.getByText('View data table').click()
+ const table = await screen.findByRole('table', { name: 'Sunday observations' })
+ expect(within(table).getByRole('row', { name: 'Corse 0' })).toBeVisible()
+ expect(within(table).getByRole('row', { name: /Bretagne.*no usable Sunday/ })).toBeVisible()
+})

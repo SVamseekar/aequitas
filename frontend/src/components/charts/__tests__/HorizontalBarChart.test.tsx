@@ -68,3 +68,9 @@ describe('HorizontalBarChart observations', () => {
     expect(screen.queryByText(/Avg:/)).not.toBeInTheDocument()
   })
 })
+
+it('uses zero-width marks for a series with only observed zeroes', () => {
+  render(<HorizontalBarChart chartData={{ type: 'horizontal_bar', data: [{ label: 'Corse', value: 0 }] }} />)
+  const bar = screen.getByRole('img').querySelector('[aria-label="bar"] rect')
+  expect(bar).toHaveAttribute('width', '0')
+})

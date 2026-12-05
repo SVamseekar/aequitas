@@ -49,7 +49,11 @@ export default function HeatmapChart({ chartData }: Props) {
           y: "y",
           text: (d: { value: number }) => d.value.toFixed(1),
           fontSize: 11,
-          fill: (d: { value: number }) => coverage ? d.value < 20 || d.value > 80 ? 'white' : 'black' : d.value > 50 ? 'white' : 'black',
+          fill: '#171717',
+          stroke: '#fff',
+          strokeWidth: 3,
+          strokeLinejoin: 'round',
+          paintOrder: 'stroke',
         }),
       ],
     })

@@ -1,7 +1,7 @@
 import type { SectionItem } from '@/api/types'
 import { finiteObservation as finite, serviceNumber as number } from './serviceData'
 import { modelFeatureLabel } from './modelLabels'
-import { sectionPresentation } from './sectionPresentation'
+import { sectionFields, sectionPresentation } from './sectionPresentation'
 import {countryChartInsights} from './countryChartInsights'
 
 const record=(value:unknown):Record<string,unknown>=>value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:{}
@@ -11,7 +11,8 @@ const text=(value:unknown)=>typeof value==='string'?value:''
 /** Chart findings from this payload only. Legacy prose contains unsupported causal/legal claims. */
 export function chartInsights(section:SectionItem,country='england'):string[] {
  const s=section.stats,id=section.section_id,items:string[]=[]
- if(section.suppressed||s.omit||s.insufficient_data)return []
+ if(section.suppressed||s.omit)return []
+ if(s.n_observed===0 && (id==='b2_operating_hours'||id==='b3_weekend_penalty'))return []
  if(country!=='england'){const native=countryChartInsights(section);if(native.length)return native}
  const add=(condition:boolean,line:string)=>{if(condition)items.push(line)}
  if(finite(s.pct_covered)){
@@ -27,7 +28,7 @@ export function chartInsights(section:SectionItem,country='england'):string[] {
   const y=id==='c5_length_vs_frequency'?'stops per route':text(section.chart_data.y_label)||text(s.y_label)||'the source service measure'
   const association=[text(s.strength),text(s.direction)].filter(Boolean).join(' ')
   items.push(`${x} and ${y} have ${association?`a **${association}**`:'a stored'} association (r = ${bold(s.r,4)}).`)
-  add(finite(s.n),`The relationship describes ${bold(s.n)} ${id==='c5_length_vs_frequency'?'routes':'observations'} in the selected filter; the plotted points are the supplied display sample.`)
+  add(finite(s.n),`The relationship describes ${bold(s.n)} ${id==='c5_length_vs_frequency'?'paired routes':'paired observations'} in the selected filter; the plotted points are the supplied display sample.`)
   items.push(id==='c5_length_vs_frequency'?'Stop count is a geometric characteristic, not measured service frequency.':'This area-level association does not establish causation.')
   return items
  }
@@ -142,6 +143,7 @@ export function chartInsights(section:SectionItem,country='england'):string[] {
   add(Boolean(text(top.route_short_name))&&finite(top.n_trips_per_day),`The highest stored route sample is **${text(top.route_short_name)}**${text(top.agency_name)?` (${text(top.agency_name)})`:''}, with ${bold(top.n_trips_per_day)} scheduled trips per day.`)
   return items
  }
+ if(s.insufficient_data)return items
  const best=record(s.best),worst=record(s.worst)
  if(finite(s.national_avg)&&finite(best.value)&&finite(worst.value)){
   const unit=text(s.unit)
@@ -192,4 +194,8 @@ export function chartMethod(section:SectionItem,country:string):string {
  if(type==='scatter_regression'||type==='scatter_clusters')return 'Axes retain their source units. Plotted points are the supplied display sample; summary statistics describe the source scope. Association does not establish causation.'
  if(type==='heatmap')return 'Cells use the stored measure and country-specific grouping. Blank cells are unavailable, rather than zero. Deprivation indices remain within each country.'
  return 'Values describe the selected country and source filter, with native units retained. Missing observations remain unavailable. Network dates and population/deprivation vintages are distinct.'
+}
+
+export function chartFieldInsights(section: SectionItem) {
+  return sectionFields(section).filter(({ state }) => state.kind !== 'value')
 }

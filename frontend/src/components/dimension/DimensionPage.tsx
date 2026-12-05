@@ -9,8 +9,8 @@ import { useFilters, useSections } from "@/api/hooks"
 
 import { DIMENSION_API_IDS, AREA_TYPES, regionsForCountry, dimensionsForCountry } from "@/lib/constants"
 import { COUNTRIES } from "@/lib/constants"
-import { filterImpossibleSections, isLondonRural } from "@/lib/uniqueExhibits"
-import { evidenceView } from '@/lib/evidenceViews'
+import { isLondonRural, requestedExhibitId, scopedEvidenceView, scopedExhibits } from "@/lib/uniqueExhibits"
+import { FieldValue } from '@/components/fieldState/FieldValue'
 import { EvidenceNavigation } from './EvidenceNavigation'
 import { filterSentence } from "@/lib/scoreFormat"
 import { SectionCard } from "./SectionCard"
@@ -92,30 +92,23 @@ function DimensionPageContent() {
   if (isLoading) {
     return (
       <div className="space-y-4">
-        {Array.from({ length: 4 }).map((_, i) => (
-          <div key={i} className="h-48 app-glass animate-pulse rounded-2xl" />
-        ))}
+        <p className="text-sm text-foreground"><FieldValue status="loading" /></p>
+        <div className="h-48 app-glass motion-safe:animate-pulse rounded-2xl" aria-busy="true" aria-hidden="true" />
       </div>
     )
   }
 
   if (error) {
-    const missing=(error as Error&{status?:number}).status===404
-    return <EvidenceState kind={missing?'unavailable':'error'} title={missing?'Not available in this pack':'Could not load evidence'} description={missing?`No matching pack or evidence for ${countryName} · ${pack||'current network'}. No other country or date is substituted.`:'Your selected country and filters are retained. Please retry.'} retry={()=>void refetch()} />
+    const missing = (error as Error & { status?: number }).status === 404
+    if (missing) return <EvidenceState kind="unavailable" title="Not available in this pack" description={`No matching pack or evidence for ${countryName} · ${pack || 'current network'}.`} retry={() => void refetch()} />
+    return <section className="app-panel evidence-state">
+      <h1>Evidence request failed</h1>
+      <p><FieldValue status="error" reason="Could not load evidence for the selected country and filters." /></p>
+      <button type="button" className="app-btn-primary" onClick={() => void refetch()}>Retry evidence</button>
+    </section>
   }
 
-  // Show all sections that have any content (stats, chart, or narrative)
-  const sections = data?.sections.filter(
-    (s) =>
-      Object.keys(s.stats ?? {}).length > 0 ||
-      Object.keys(s.chart_data ?? {}).length > 0 ||
-      (s.narrative?.trim().length ?? 0) > 0
-  ) ?? []
-
-  const unique = filterImpossibleSections(
-    sections,
-    urbanRural,
-  )
+  const unique = scopedExhibits(apiDimensionId, data?.sections ?? [], urbanRural)
   const londonRural = isLondonRural(region, urbanRural)
   const showUrbanDrtNote = apiDimensionId === "scenarios" && urbanRural === "urban"
   const packReady = COUNTRIES.find((c) => c.code === country)?.packReady ?? false
@@ -126,7 +119,7 @@ function DimensionPageContent() {
       ? `${countryName} pack is not built yet. England and Ireland are live; the method is the same.`
       : null
 
-  if (unique.length === 0 || londonRural || packMissing) {
+  if (londonRural || packMissing) {
     const reset=new URLSearchParams(params);reset.set('urban_rural','all')
     return <EvidenceState kind={londonRural?'empty':'unavailable'} title={londonRural?'No areas match this filter':'Not available in this pack'} description={impossibleGeographyCopy??`No stored ${dim?.name??'analytical'} exhibits for ${countryName} · ${regionName} · ${areaName}. Missing results remain unavailable.`} action={londonRural?<Link className='app-panel-button' to={{search:`?${reset}`}}>Reset area filter</Link>:undefined} />
   }
@@ -134,10 +127,10 @@ function DimensionPageContent() {
   const exportParams = new URLSearchParams({ country,region, urban_rural: urbanRural,mode,...(pack?{pack}:{}) })
   const exportUrl = `/api/export/${encodeURIComponent(apiDimensionId)}?${exportParams}`
   const exportSupported = country === 'england' && ['', 'current','latest'].includes(pack.toLowerCase()) && mode !== 'all'
-  const view = evidenceView(apiDimensionId,params.get('view'),params.get('exhibit'))
+  const view = scopedEvidenceView(apiDimensionId, params)
   const candidates = unique.filter(s => view?.sections.includes(s.section_id))
-  const requestedExhibit = params.get('exhibit') ?? params.get('view')
-  const selected = candidates.find(s => s.section_id === requestedExhibit) ?? candidates[0]
+  const requestedExhibit = requestedExhibitId(apiDimensionId, params)
+  const selected = requestedExhibit ? candidates.find(s => s.section_id === requestedExhibit) : candidates[0]
   const selectedScope = filterSentence(regionName, areaName)
   const scopeLabel = selectedScope === countryName ? countryName : `${countryName} · ${selectedScope}`
   const accessHeading=view?.id==='density'?'Access — density & distribution':view?.id==='a4_coverage_equity'?'Access — service distribution':['a3_walking_distance','a5_service_deserts'].includes(view?.id??'')?'Access to public transport':'Where the bus fails people'
@@ -196,16 +189,17 @@ function DimensionPageContent() {
         : view?.panel === 'facilities' ? <FacilityAccessPanel />
         : view?.panel === 'destinations' ? <AccessReachPanel />
         : view?.panel === 'density' ? <DensityEvidence sections={unique.filter(section=>view.sections.includes(section.section_id))} />
-        : view?.panel === 'domains' ? <CorrelationDomains sections={unique.filter(section=>view.sections.includes(section.section_id))} />
+        : view?.panel === 'domains' ? <CorrelationDomains country={country} sections={unique.filter(section=>view.sections.includes(section.section_id))} />
         : view?.panel === 'assumptions' ? <PackContext sections={unique} />
         : view?.panel === 'policy-context' ? <PackContext sections={unique} policy />
         : view?.panel === 'table' ? <ServiceEvidence section={unique.find(section => section.section_id === 'b5_frequency_deprivation')} table />
+        : selected && selected.stats.omit ? <SectionCard key={selected.section_id} section={selected} featured />
         : selected?.section_id === 'ps5_scenario_comparison' ? <ScenarioComparison section={selected} country={country} sources={unique} />
         : selected && apiDimensionId === 'scenarios' && selected.stats.scenario ? <ScenarioOverview section={selected} />
         : selected?.section_id === 'a3_walking_distance' ? <AccessCoverage section={selected} />
         : selected?.section_id === 'a5_service_deserts' ? <AccessDeserts section={selected} />
         : selected?.section_id === 'a6_urban_rural_gap' && country === 'england' ? <AccessSettlement section={selected} />
-        : selected && country==='england' && ['a7_investment_gap','a8_coverage_prediction'].includes(selected.section_id) ? <AccessSupportingEvidence section={selected} />
+        : selected?.section_id === 'a7_investment_gap' || (selected?.section_id === 'a8_coverage_prediction' && country === 'england') ? <AccessSupportingEvidence section={selected} />
         : selected?.section_id === 'b5_frequency_deprivation' ? <ServiceEvidence section={selected} table={false} />
         : selected?.section_id === 'b2_operating_hours' && country === 'england' ? <OperatingHours section={selected} />
         : selected?.section_id === 'b4_route_frequency' && country === 'england' ? <ServiceRoutes section={selected} />
@@ -217,15 +211,15 @@ function DimensionPageContent() {
         : selected?.section_id === 'c5_length_vs_frequency' && country === 'england' ? <NetworkRelationship section={selected} />
         : selected?.section_id === 'g1_route_clusters' && country === 'england' ? <NetworkArchetypes section={selected} />
         : selected && country === 'england' && ['d1_coverage_deprivation','d2_coverage_unemployment','d3_coverage_car','d4_coverage_elderly'].includes(selected.section_id) ? <CorrelationRelationship section={selected} />
-        : selected && country === 'england' && ['g3_coverage_model','d8_feature_importance','g4_shap'].includes(selected.section_id) ? <CorrelationModel section={selected} />
+        : selected && country === 'england' && ['g3_coverage_model','d8_feature_importance','g4_shap'].includes(selected.section_id) ? <CorrelationModel section={selected} country={country} />
         : selected && country === 'england' && ['d6_transport_poverty','g2_anomalies'].includes(selected.section_id) ? <CorrelationGroups section={selected} />
         : selected?.section_id==='d7_deprivation_urban_rural'&&country==='england'?<CorrelationRural section={selected} />
         : selected?.section_id === 'g5_scenario_model' && country === 'england' ? <ScenarioModel section={selected} />
-        : selected && apiDimensionId === 'economic' && (country === 'england' || ['j1_economic_value','j2_bcr'].includes(selected.section_id)) ? <EconomicEvidence section={selected} />
+        : selected && (['j1_economic_value', 'j2_bcr', 'j3_carbon'].includes(selected.section_id) || (selected.section_id === 'j4_investment_priority' && country === 'england')) ? <EconomicEvidence section={selected} />
         : selected && country === 'england' && apiDimensionId === 'bus_services_act' ? <PolicyEvidence section={selected} sections={unique} />
         : selected && country==='england' && (apiDimensionId==='equity'||selected.section_id==='a4_coverage_equity') ? <EquityEvidence section={selected} />
         : selected ? <SectionCard key={selected.section_id} section={selected} featured />
-        : <p className='app-panel'>This exhibit is unavailable for the selected country and filter.</p>}</>}
+        : <p className='app-panel'><FieldValue state={{ kind: 'null', reason: `This exhibit is unavailable for the selected country and filter. ${scopeLabel} · ${pack || 'Current network'}.` }} /></p>}</>}
     </div>
   )
 }

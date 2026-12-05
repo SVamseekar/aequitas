@@ -4,15 +4,15 @@ from __future__ import annotations
 import json
 import math
 import re
-from typing import Any
+from typing import Any, Literal
 
 import duckdb
 from loguru import logger
 
+from aequitas.analytics.appraisal import SCENARIOS, Country
 from aequitas.analytics.equity import CI_FORMULA, PALMA_FORMULA
 from aequitas.warehouse.json_values import json_values, read_json_values
 from aequitas.warehouse.provenance import has_legacy_metric_narrative
-from aequitas.analytics.appraisal import Country, SCENARIOS
 from aequitas.warehouse.stats_builders.economic import build_economic_stats, scenario_fields
 
 # Dimension → section_id prefixes. The 55 section IDs follow a naming convention:
@@ -76,10 +76,23 @@ def query_sections(
     country: Country = "england",
 ) -> list[dict[str, Any]]:
     """Query section_results for a dimension's sections."""
+    results, _ = query_sections_with_mode(db, dimension, region, urban_rural, mode, country)
+    return results
+
+
+def query_sections_with_mode(
+    db: duckdb.DuckDBPyConnection,
+    dimension: str,
+    region: str,
+    urban_rural: str,
+    mode: str | None,
+    country: Country,
+) -> tuple[list[dict[str, Any]], Literal["bus", "all"] | None]:
+    """Return sections and the mode applied by the warehouse query."""
     prefixes = DIMENSION_PREFIXES.get(dimension, [])
     if not prefixes:
         logger.debug(f"No prefixes for dimension={dimension}")
-        return []
+        return [], None
 
     where_prefix = _build_prefix_pattern(prefixes)
     logger.debug(f"Querying sections: dimension={dimension}, region={region}, urban_rural={urban_rural}")
@@ -91,9 +104,11 @@ def query_sections(
           AND urban_rural = ?
     """
     params: list[Any] = [region, urban_rural]
+    filtered_mode: Literal["bus", "all"] | None = None
     if _has_mode_column(db):
         sql += " AND mode = ?"
-        params.append((mode or "bus").strip().lower() if (mode or "bus") in {"bus", "all"} else "bus")
+        filtered_mode = "all" if mode == "all" else "bus"
+        params.append(filtered_mode)
     sql += " ORDER BY section_id"
     rows = db.execute(sql, params).fetchall()
 
@@ -101,6 +116,7 @@ def query_sections(
     for section_id, stats, chart_data, narrative in rows:
         stats = read_json_values(stats) or {}
         chart_data = read_json_values(chart_data) or {}
+        screen = stats.get("scheme_screen")
         suppressed = not narrative or narrative.strip() == ""
         # Historical packs remain read-only. Hide figures generated with
         # the former methods while preserving their other exhibits.
@@ -122,11 +138,25 @@ def query_sections(
             )}, **result}
             narrative = result["reason"]
             suppressed = False
-        elif section_id in {*SCENARIOS, "g5_scenario_model"} and isinstance(stats.get("scenario"), dict):
-            if (stats.get("appraisal") or {}).get("appraisal_method") != "bus_scheme_v1":
-                sc = stats["scenario"]
+        elif section_id in {*SCENARIOS, "g5_scenario_model"} and isinstance(
+            stats.get("scenario"), dict,
+        ):
+            sc = stats["scenario"]
+            appraisals = (stats.get("appraisal"), sc.get("appraisal"))
+            if not any(
+                isinstance(item, dict) and item.get("appraisal_method") == "bus_scheme_v1"
+                for item in appraisals
+            ):
                 result = build_economic_stats(section_id, None, region, country=country)
-                target = {k: sc[k] for k in ("name", "scope", "who", "population_affected", "id") if k in sc}
+                target = {
+                    key: sc[key]
+                    for key in ("name", "scope", "who", "population_affected", "id")
+                    if key in sc
+                }
+                if isinstance(sc.get("unavailable"), dict):
+                    target["unavailable"] = {
+                        key: reason for key, reason in sc["unavailable"].items() if key in target
+                    }
                 stats = {"scenario": {**target, **scenario_fields(result)}, "appraisal": result}
                 chart_data = {k: v for k, v in chart_data.items() if k == "proportion"}
                 narrative = result["reason"]
@@ -141,6 +171,8 @@ def query_sections(
             if "scenarios" in stats:
                 chart_data = {}
                 narrative = "Target populations are available. Scheme appraisal inputs are unavailable."
+        if isinstance(screen, dict):
+            stats["scheme_screen"] = screen
         results.append({
             "section_id": section_id,
             "dimension": dimension,
@@ -149,7 +181,7 @@ def query_sections(
             "narrative": narrative or "",
             "suppressed": suppressed,
         })
-    return results
+    return results, filtered_mode
 
 
 def query_overview(

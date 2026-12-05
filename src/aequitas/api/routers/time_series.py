@@ -6,6 +6,7 @@ from pathlib import Path
 
 from fastapi import APIRouter, HTTPException, Query
 
+from aequitas.api.models.readouts import TimeSeriesResponse
 from aequitas.warehouse.packs import extract_metrics, list_packs, resolve_pack
 
 router = APIRouter(tags=["time"])
@@ -13,7 +14,7 @@ router = APIRouter(tags=["time"])
 _METRICS = frozenset({"score", "pct_400m", "evening_isolated_pct", "mean_sqi"})
 
 
-@router.get("/time")
+@router.get("/time", responses={200: {"model": TimeSeriesResponse}})
 def get_time_series(
     country: str = Query("england"),
     region: str = Query("all"),

@@ -14,7 +14,9 @@ from aequitas.api.services.warehouse import PROVENANCE_ID_ALIASES, query_provena
 router = APIRouter(tags=["provenance"])
 
 
-@router.get("/provenance/{metric_id}", response_model=ProvenanceResponse)
+@router.get(
+    "/provenance/{metric_id}", response_model=ProvenanceResponse, response_model_exclude_unset=True,
+)
 def get_provenance(
     metric_id: str,
     db: Annotated[duckdb.DuckDBPyConnection | None, Depends(country_warehouse)],

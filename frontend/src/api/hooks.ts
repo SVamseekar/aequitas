@@ -1,20 +1,7 @@
 import { useQuery } from "@tanstack/react-query"
 import { useNavigate, useParams, useSearchParams } from "react-router"
 import { fetchJson } from "./client"
-import type {
-  OverviewResponse,
-  SectionsResponse,
-  ProvenanceResponse,
-  LsoaResponse,
-  ScoreResponse,
-  MapResponse,
-  DestinationsResponse,
-  ReachResponse,
-  ReachBandsResponse,
-  TimeSeriesResponse,
-  PacksResponse,
-  OpsResponse,
-} from "./types"
+import type { DashboardResponses, LsoaResponse, ProvenanceResponse } from "./types"
 import { COUNTRIES } from "@/lib/constants"
 import { appPath } from "@/lib/appRoutes"
 
@@ -36,7 +23,7 @@ export function useFilters() {
       const value = params.get(key)
       if (value) next.set(key, value)
     }
-    if (country === "netherlands" && !next.has('mode')) next.set("mode", mode)
+    if (!next.has("mode") && (params.has("mode") || country === "netherlands")) next.set("mode", mode)
   }
 
   const setRegion = (r: string) => {
@@ -88,6 +75,13 @@ function packParams(pack?: string): Record<string, string> {
   return pack ? { pack } : {}
 }
 
+function fetchReadout<Path extends keyof DashboardResponses>(
+  path: Path,
+  params?: Record<string, string>,
+) {
+  return fetchJson<DashboardResponses[Path]>(path, params)
+}
+
 export function useOverview(
   region: string,
   urbanRural: string,
@@ -98,7 +92,7 @@ export function useOverview(
   return useQuery({
     queryKey: ["overview", country, region, urbanRural, pack, mode],
     queryFn: () =>
-      fetchJson<OverviewResponse>("/overview", {
+      fetchReadout("/overview", {
         region,
         urban_rural: urbanRural,
         country,
@@ -114,7 +108,7 @@ export function useScore(region: string, urbanRural: string, country = "england"
   return useQuery({
     queryKey: ["score", country, region, urbanRural, pack, mode],
     queryFn: () =>
-      fetchJson<ScoreResponse>("/score", {
+      fetchReadout("/score", {
         region,
         urban_rural: urbanRural,
         country,
@@ -136,7 +130,7 @@ export function useMapLayer(
   return useQuery({
     queryKey: ["map", country, region, urbanRural, pack, mode, metric],
     queryFn: () =>
-      fetchJson<MapResponse>("/map", {
+      fetchReadout("/map", {
         metric,
         region,
         urban_rural: urbanRural,
@@ -153,7 +147,7 @@ export function useReachBands(region: string, urbanRural: string, country = "eng
   return useQuery({
     queryKey: ["reach-bands", country, region, urbanRural, pack],
     queryFn: () =>
-      fetchJson<ReachBandsResponse>("/reach/bands", {
+      fetchReadout("/reach/bands", {
         region,
         urban_rural: urbanRural,
         country,
@@ -166,7 +160,7 @@ export function useReachBands(region: string, urbanRural: string, country = "eng
 export function useDestinations(country = "england") {
   return useQuery({
     queryKey: ["destinations", country],
-    queryFn: () => fetchJson<DestinationsResponse>("/destinations", { country }),
+    queryFn: () => fetchReadout("/destinations", { country }),
     staleTime: Infinity,
   })
 }
@@ -182,7 +176,7 @@ export function useReach(
   return useQuery({
     queryKey: ["reach", country, region, urbanRural, destType, cutoff, pack],
     queryFn: () =>
-      fetchJson<ReachResponse>("/reach", {
+      fetchReadout("/reach", {
         region,
         urban_rural: urbanRural,
         dest_type: destType,
@@ -205,13 +199,13 @@ export function useSections(
   return useQuery({
     queryKey: ["sections", country, dimension, region, urbanRural, pack, mode],
     queryFn: () =>
-      fetchJson<SectionsResponse>("/sections", {
+      fetchReadout("/sections", {
         dimension,
         region,
         urban_rural: urbanRural,
         country,
         ...packParams(pack),
-        ...(country === "netherlands" ? { mode: mode || "bus" } : {}),
+        mode: mode || "bus",
       }),
     staleTime: Infinity,
   })
@@ -227,7 +221,7 @@ export function useTimeSeries(
   return useQuery({
     queryKey: ["time", country, region, urbanRural, metric, pack],
     queryFn: () =>
-      fetchJson<TimeSeriesResponse>("/time", {
+      fetchReadout("/time", {
         country,
         region,
         urban_rural: urbanRural,
@@ -247,7 +241,7 @@ export function useOps(country: string, pack = "") {
   return useQuery({
     queryKey: ["ops", country, pack],
     queryFn: () =>
-      fetchJson<OpsResponse>("/ops", {
+      fetchReadout("/ops", {
         country,
         ...packParams(pack),
       }),
@@ -263,7 +257,7 @@ export function useOps(country: string, pack = "") {
 export function usePackDates() {
   return useQuery({
     queryKey: ["packs"],
-    queryFn: () => fetchJson<PacksResponse>("/packs"),
+    queryFn: () => fetchReadout("/packs"),
     staleTime: 60_000,
   })
 }

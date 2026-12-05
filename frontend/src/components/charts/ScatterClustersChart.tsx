@@ -4,6 +4,7 @@ import { CATEGORICAL } from '@/lib/colours'
 import { useChartWidth } from '@/hooks/useChartWidth'
 import { finiteObservation as finite } from '@/lib/serviceData'
 import ClusterSizeBar from './ClusterSizeBar'
+import { ChartDataDisclosure } from './DataTable'
 
 export interface ClusterPoint { x: number; y: number; cluster: string | number; id?: string }
 interface Cluster { id?: string | number; label: string; n?: number; colour?: string }
@@ -41,6 +42,6 @@ export default function ScatterClustersChart({ chartData, onPointSelect }: { cha
     {suppressed&&<p className='text-sm text-muted-foreground'>Individual point positions are unavailable for this exhibit. No scatter positions are inferred from cluster counts.</p>}
     {!points.length&&!sizes.length&&<p className='text-sm text-muted-foreground'>No cluster observations are available for this filter.</p>}
   </div>{compact&&!suppressed&&<ul className='compact-cluster-legend' aria-label='Stored cluster legend'>{clusters.map((cluster,index)=><li key={key(cluster)} title={cluster.label}><i style={{background:cluster.colour??[...CATEGORICAL,'#8c63bb'][index%7]}} aria-hidden='true' /><span>{chartData.cluster_entity==='routes'?`Cluster ${key(cluster)}`:chartData.cluster_entity==='archetypes'?shortLabel(cluster):cluster.label}</span></li>)}</ul>}{sizes.length>0&&chartData.show_counts!==false&&<section className='cluster-count-plot'><h3>Stored cluster counts</h3><ClusterSizeBar vertical={compact&&chartData.cluster_entity==='routes'} clusterSizes={sizes.map(row=>{const cluster=clusters.find(item=>item.label===row.label);return {...row,label:compact&&chartData.cluster_entity==='routes'&&cluster?`C${key(cluster)}`:cluster?shortLabel(cluster):row.label,colour:cluster?.colour}})} /></section>}</div>
-    {sizes.length>0&&<details className='mt-3'><summary>Cluster count table</summary><div className='access-table-scroll'><table aria-label='Stored cluster counts'><thead><tr><th>Cluster</th><th>Count</th></tr></thead><tbody>{sizes.map((row,index)=><tr key={`${row.label}-${index}`}><th scope='row'>{row.label}</th><td>{finite(row.n)?row.n.toLocaleString('en-GB'):'—'}</td></tr>)}</tbody></table></div></details>}
+    {sizes.length > 0 && chartData.show_counts === false && <ChartDataDisclosure chartData={{ title: 'Cluster sizes', data: sizes }} />}
   </>
 }

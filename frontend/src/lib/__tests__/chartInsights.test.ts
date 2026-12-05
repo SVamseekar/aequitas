@@ -77,3 +77,9 @@ describe('Country-native insight contracts',()=>{
   expect(lines).toContain('not England district-readiness tiers')
  })
 })
+
+it('keeps an empty service sample distinct from an observed count of zero', () => {
+  const section = { ...base, section_id: 'b3_weekend_penalty', stats: { n_observed: 0, n_sunday_desert: 0, pct_sunday_desert: null } }
+  expect(chartInsights(section, 'france')).toEqual([])
+  expect(chartInsights({ ...section, stats: { ...section.stats, n_observed: 15, pct_sunday_desert: 0 } }, 'france').join(' ')).toContain('**0** areas')
+})

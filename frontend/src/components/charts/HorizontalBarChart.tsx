@@ -2,42 +2,15 @@ import { useRef, useEffect, useMemo } from "react"
 import * as Plot from "@observablehq/plot"
 import { CATEGORICAL } from "@/lib/colours"
 import { useChartWidth } from '@/hooks/useChartWidth'
+import { groupedRows, plotObservation } from './chartTableData'
 
 interface BarDatum {
   label: string
   value: number
 }
 
-interface GroupedDatum {
-  label: string
-  group: string
-  value: unknown
-}
-
 interface Props {
   chartData: Record<string, unknown>
-}
-
-/** Transform categories/series format to flat GroupedDatum[] */
-function normalizeGroupedData(chartData: Record<string, unknown>): GroupedDatum[] {
-  // Already flat format
-  if (Array.isArray(chartData.data) && chartData.data.length > 0 && "group" in (chartData.data[0] as Record<string, unknown>)) {
-    return chartData.data as GroupedDatum[]
-  }
-  // categories/series format → flatten
-  const categories = chartData.categories as string[] | undefined
-  const series = chartData.series as { name: string; values?: unknown[]; data?: unknown[] }[] | undefined
-  if (categories && series) {
-    const flat: GroupedDatum[] = []
-    for (const s of series) {
-      const values = s.values ?? s.data ?? []
-      for (let i = 0; i < categories.length; i++) {
-        flat.push({ label: categories[i], group: s.name, value: values[i] })
-      }
-    }
-    return flat
-  }
-  return (chartData.data ?? []) as GroupedDatum[]
 }
 
 export default function HorizontalBarChart({ chartData }: Props) {
@@ -47,11 +20,14 @@ export default function HorizontalBarChart({ chartData }: Props) {
   const variant = (chartData.type as string | undefined) ?? "horizontal_bar"
   const data = useMemo(() => {
     const raw = variant === 'grouped_bar' || variant === 'stacked_bar'
-      ? normalizeGroupedData(chartData)
+      ? groupedRows(chartData)
       : (chartData.data ?? []) as BarDatum[]
-    return raw.flatMap(row => typeof row.value === 'number' && Number.isFinite(row.value)
-      ? [{ ...row, value: row.value }]
-      : [])
+    return raw.flatMap(row => {
+      const value = plotObservation(row.value)
+      return typeof value === 'number' && Number.isFinite(value)
+        ? [{ ...row, label: String(row.label), value }]
+        : []
+    })
   }, [chartData, variant])
 
   useEffect(() => {
@@ -80,7 +56,7 @@ export default function HorizontalBarChart({ chartData }: Props) {
 
     if (variant === "grouped_bar") {
       const grouped = data as (BarDatum & { group: string })[]
-      const groups = normalizeGroupedData(chartData).map(row => row.group)
+      const groups = groupedRows(chartData).map(row => row.group)
       color = { domain: [...new Set(groups)], range: palette, legend: true }
       if (groups.includes('Urban') && groups.includes('Rural')) color = { domain: ['Urban','Rural'], range: ['#819d79','#6a98b6'], legend: true }
       const key = (row: BarDatum & { group: string }) => `${row.label}\u0000${row.group}`
@@ -107,7 +83,7 @@ export default function HorizontalBarChart({ chartData }: Props) {
         }))
       }
     } else if (variant === "stacked_bar") {
-      color = { legend: true, range: palette, domain: [...new Set(normalizeGroupedData(chartData).map(row => row.group))] }
+      color = { legend: true, range: palette, domain: [...new Set(groupedRows(chartData).map(row => row.group))] }
       marks.push(
         Plot.barX(data, Plot.stackX({
           y: "label", x: "value", fill: "group",
@@ -146,6 +122,12 @@ export default function HorizontalBarChart({ chartData }: Props) {
         })
       )
     }
+
+    const references = [...(Array.isArray(chartData.reference_rules) ? chartData.reference_rules : []), nationalAvg]
+    const zerosOnly = data.every(row => row.value === 0)
+      && !references.some(value => typeof value === 'number' && Number.isFinite(value) && value !== 0)
+    if (zerosOnly && vertical && chartData.sqi_scale !== true) y = { ...y, domain: [0, 1], ticks: [0] }
+    if (zerosOnly && !vertical) x = { ...x, domain: [0, 1], ticks: [0] }
 
     const chart = Plot.plot({
       marginLeft: vertical ? 60 : Math.min(140, Math.max(72, Math.round(width * 0.35))),

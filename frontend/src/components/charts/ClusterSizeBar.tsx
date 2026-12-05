@@ -2,6 +2,8 @@ import { useRef, useEffect, useMemo } from 'react'
 import * as Plot from '@observablehq/plot'
 import { CATEGORICAL } from '@/lib/colours'
 import { useChartWidth } from '@/hooks/useChartWidth'
+import { ChartDataDisclosure } from './DataTable'
+import { FieldValue } from '@/components/fieldState/FieldValue'
 
 interface ClusterSize { label: string; n: number; colour?: string }
 /** Actual stored cluster counts; missing counts never become zero. */
@@ -34,5 +36,8 @@ export default function ClusterSizeBar({clusterSizes,vertical=false}:{clusterSiz
     target.current.replaceChildren(plot)
     return()=>plot.remove()
   },[data,width,vertical])
-  return <div ref={container}><div ref={target} role={data.length?'img':undefined} aria-label='Cluster sizes' />{!data.length&&<p className='text-xs text-muted-foreground'>No cluster counts are supplied.</p>}</div>
+  return <div ref={container}><div ref={target} role={data.length?'img':undefined} aria-label='Cluster sizes' />
+    {clusterSizes.length ? <ChartDataDisclosure chartData={{ type: 'table', title: 'Cluster sizes', data: clusterSizes }} />
+      : <p className="text-sm"><FieldValue state={{ kind: 'null', reason: 'No cluster counts are supplied.' }} /></p>}
+  </div>
 }

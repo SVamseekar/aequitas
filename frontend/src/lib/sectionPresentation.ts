@@ -1,11 +1,13 @@
 import type { SectionItem } from '@/api/types'
 import { coveragePresentation } from './coverage'
+import { HIDDEN_STAT_KEYS } from './constants'
+import { evidenceReason, fieldPointer, fieldRecord, fieldText, indexFieldPaths, isFieldEnvelope, readField, reasonFor, type FieldState } from '@/components/fieldState/fieldState'
 
 interface Presentation { title?: string; interpretation?: string; chartData: Record<string, unknown> }
 
 /** Label stored exhibits by their actual measure; never replace observations. */
 export function sectionPresentation(section: SectionItem, country: string): Presentation {
-  let chartData = section.chart_data
+  let chartData = sectionChartData(section)
   if (country !== 'england') {
     if (section.section_id === 'd7_deprivation_urban_rural' && chartData.type === 'heatmap') {
       chartData = { ...chartData, measure: 'population_400m_pct', height: 236 }
@@ -74,4 +76,108 @@ export function sectionPresentation(section: SectionItem, country: string): Pres
     }
   }
   return { title: definition[0], interpretation: definition[1], chartData }
+}
+
+function sectionChartData(section: SectionItem): Record<string, unknown> {
+  const rawChart = section.chart_data
+  const chart = section.chart_fields ? mergeChartFields(rawChart, section.chart_fields) : rawChart
+  const stats = section.stats
+  const reason = evidenceReason(stats)
+  let data = chart.data
+  // The ranking plot only ships observed entries. Keep the supplied unobserved régions in its table.
+  if (section.section_id === 'b1_frequency' && chart.type === 'horizontal_bar' && Array.isArray(data) && Array.isArray(stats.by_région)) {
+    const observed = new Set(data.map(row => fieldRecord(row).label))
+    data = [...data, ...stats.by_région.map(fieldRecord).filter(row => row.value == null && !observed.has(row.name)).map(row => ({
+      ...row, label: row.name, value: null, reason: reasonFor(stats, 'by_région') ?? reason,
+    }))]
+  }
+  const heatmap = section.section_id === 'd7_deprivation_urban_rural' && Array.isArray(chart.values)
+  const type = !chart.type && heatmap ? 'heatmap' : chart.type
+  const axes = heatmap && !chart.x_labels && !chart.y_labels ? {
+    x_labels: ['Urban', 'Rural'],
+    y_labels: (chart.values as unknown[]).map((_, index) => `D${index + 1}`),
+  } : {}
+  const reasons = fieldRecord(stats.unavailable)
+  if (type === chart.type && !heatmap && !reason && data === chart.data && !Object.keys(reasons).length) return chart
+  return {
+    ...chart,
+    ...axes,
+    ...(type ? { type } : {}),
+    ...(data !== undefined ? { data } : {}),
+    ...(reason && !chart.reason ? { reason } : {}),
+    ...(Object.keys(reasons).length ? {
+      unavailable: { ...reasons, ...fieldRecord(chart.unavailable) },
+    } : {}),
+  }
+}
+
+// Typed chart fields are indexed against the source order, before presentation reshapes any rows.
+function mergeChartFields(chart: Record<string, unknown>, fields: Record<string, unknown>) {
+  const chartRows = new Set(['data', 'values', 'z', 'series', 'features', 'groups', 'curve_points', 'markers', 'tiles', 'value', 'social_housing', 'proportion'])
+  const keysByParent = indexFieldPaths(fields)
+  function merge(raw: unknown, path: string[]): unknown {
+    const annotation = fieldRecord(fields[fieldPointer(path)])
+    if (annotation.state === 'null' || annotation.state === 'partial' || annotation.state === 'range') {
+      return { ...annotation, unit: fieldText(annotation.unit) ?? fieldText(fieldRecord(raw).unit) }
+    }
+    if (Array.isArray(raw)) return raw.map((value, index) => merge(value, [...path, String(index)]))
+    if (!raw || typeof raw !== 'object') return raw
+    const row = fieldRecord(raw)
+    const extra = (keysByParent.get(fieldPointer(path)) ?? []).filter(key => !(key in row))
+    return Object.fromEntries([...Object.keys(row), ...extra].map(key => [key, merge(row[key], [...path, key])]))
+  }
+  return Object.fromEntries(Object.entries(chart).map(([key, raw]) => [key, chartRows.has(key) ? merge(raw, [key]) : raw]))
+}
+
+export interface PresentedField {
+  key: string
+  name: string
+  group?: string
+  state: FieldState
+}
+
+const statMetadata = new Set(['unavailable', 'partial', 'omit_reason', 'scheme_screen', 'appraisal'])
+
+/** Keep a nested field's identity and reason with its source group. */
+export function sectionFields(section: SectionItem, featured = false): PresentedField[] {
+  const chartReason = evidenceReason(section.chart_data)
+  const typed = section.fields ?? {}
+  const keysByParent = indexFieldPaths(typed)
+  function collect(record: Record<string, unknown>, path: string[] = [], inheritedReason = chartReason): PresentedField[] {
+    const unavailable = fieldRecord(record.unavailable)
+    const keys = new Set([
+      ...Object.keys(record), ...Object.keys(unavailable), ...(keysByParent.get(path.length ? fieldPointer(path) : '') ?? []),
+    ])
+    const scopeReason = evidenceReason(record) ?? inheritedReason
+    return [...keys].flatMap(name => {
+      const value = record[name]
+      const reason = reasonFor(record, name)
+      if (statMetadata.has(name) || (HIDDEN_STAT_KEYS.has(name) && !reason && !(featured && name === 'n_lsoas'))) return []
+      if (name === 'n_observations' && record.n === value && !reason) return []
+      if (Array.isArray(value)) return []
+      const nested = fieldRecord(value)
+      if (Object.keys(nested).length && !isFieldEnvelope(value)) {
+        if ('best' in nested) return []
+        return collect(nested, [...path, name], reason ?? scopeReason)
+      }
+      if (value && typeof value === 'object' && !isFieldEnvelope(value)) return []
+      const unit = ['value', 'national_avg', 'urban_value', 'rural_value', 'most_deprived_value', 'least_deprived_value'].includes(name)
+        ? fieldText(record.unit) : undefined
+      return [{
+        key: [...path, name].join('.'), name, group: path.length ? path.join(' · ') : undefined,
+        state: readField({
+          ...record, [name]: typed[fieldPointer([...path, name])] ?? value,
+        }, name, { unit: fieldText(fieldRecord(value).unit) ?? unit, fallbackReason: scopeReason }),
+      }]
+    })
+  }
+  return collect(section.stats)
+}
+
+export function sectionField(section: SectionItem, name: string) {
+  const typed = section.fields?.[fieldPointer([name])]
+  return readField({ ...section.stats, [name]: typed ?? section.stats[name] }, name, {
+    unit: fieldText(fieldRecord(section.stats[name]).unit),
+    fallbackReason: evidenceReason(section.chart_data),
+  })
 }

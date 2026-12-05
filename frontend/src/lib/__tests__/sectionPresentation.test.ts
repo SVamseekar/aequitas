@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest'
 import type { SectionItem } from '@/api/types'
-import { sectionPresentation } from '../sectionPresentation'
+import { sectionFields, sectionPresentation } from '../sectionPresentation'
 
 const section: SectionItem = { section_id: 'f5_rural_penalty', dimension: 'equity', stats: {}, suppressed: false, narrative: '', chart_data: {
   type: 'grouped_bar', categories: ['London', 'North East'], series: [{ name: 'Urban', values: [82.212, 77.204] }, { name: 'Rural', values: [0, 0] }],
@@ -34,4 +34,21 @@ describe('stored exhibit presentation', () => {
     expect(result.interpretation).toMatch(/origin.*rather than ethnicity/)
     expect(result.chartData.data).toBe(section.chart_data.data)
   })
+})
+
+it('retains typed ranges and their native units beside a missing central estimate', () => {
+  const fields = sectionFields({
+    ...section,
+    stats: { operating_cost: null, annual_band: { kind: 'range', low: 0, high: 12, unit: 'EUR/year' } },
+    fields: {
+      '/operating_cost': { state: 'null', value: null, reason: 'Missing scoped cost receipts' },
+      '/annual_band': { state: 'range', low: 0, high: 12 },
+      '/covered_cost': { state: 'partial', value: 0, low: null, high: null, reason: 'Only observed operators' },
+    },
+  })
+  expect(fields.map(field => field.state)).toEqual([
+    { kind: 'null', reason: 'Missing scoped cost receipts' },
+    { kind: 'range', low: 0, high: 12, unit: 'EUR/year' },
+    { kind: 'partial', value: 0, reason: 'Only observed operators' },
+  ])
 })

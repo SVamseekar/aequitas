@@ -8,11 +8,12 @@ import duckdb
 from fastapi import APIRouter, Depends, Query
 
 from aequitas.api.deps import country_warehouse
+from aequitas.api.models.readouts import MapResponse
 
 router = APIRouter(tags=["map"])
 
 
-@router.get("/map")
+@router.get("/map", responses={200: {"model": MapResponse}})
 def get_map(
     region: str = Query("all"),
     urban_rural: str = Query("all"),

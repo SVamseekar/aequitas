@@ -23,13 +23,16 @@ describe('Service evidence controls', () => {
   })
   it('pages only actual sample rows, retains zero, and keeps missing values unavailable', () => {
     const rows = Array.from({ length: 26 }, (_, index) => ({ id: `E${String(index).padStart(4, '0')}`, x: index === 0 ? null : index, y: index === 0 ? 0 : index === 1 ? null : index }))
-    render(wrapper(<ServiceEvidence table section={{ ...base, section_id: 'b5_frequency_deprivation', stats: { n: 33755 }, chart_data: { data: rows, sample_size: 33755, x_label: 'IMD score', y_label: 'SQI points' } }} />))
+    render(wrapper(<ServiceEvidence table section={{ ...base, section_id: 'b5_frequency_deprivation', stats: { n: 33755 }, chart_data: { data: rows, sample_size: 33755, x_label: 'IMD score', y_label: 'SQI points' }, chart_fields: {
+      '/data/0/x': { state: 'null', value: null, reason: 'IMD score missing for this area' },
+    } }} />))
     const table = screen.getByRole('table', { name: 'Small-area service sample' })
     expect(within(table).getAllByRole('row')).toHaveLength(26)
     const first = within(table).getByRole('row', { name: /E0000/ })
-    expect(within(first).getByText('—')).toBeInTheDocument()
+    expect(within(first).getByText('Unavailable')).toBeInTheDocument()
+    expect(within(first).getByText('IMD score missing for this area')).toBeVisible()
     expect(within(first).getByText('0.000')).toBeInTheDocument()
-    expect(within(table).getByText('Unavailable')).toBeInTheDocument()
+    expect(within(table).getAllByText('Unavailable')).toHaveLength(2)
     expect(screen.getByText(/26 supplied sample rows from 33,755/)).toBeInTheDocument()
     fireEvent.click(screen.getByRole('button', { name: 'Next sample page' }))
     expect(within(table).getAllByRole('row')).toHaveLength(2)

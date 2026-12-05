@@ -1,5 +1,5 @@
 import { describe, expect, it } from "vitest"
-import { formatHeadline } from "../DimensionCard"
+import { formatHeadline } from "../formatHeadline"
 import type { DimensionOverview } from "@/api/types"
 
 const dim = (id: string, value: number | null, label = "Gini"): DimensionOverview => ({

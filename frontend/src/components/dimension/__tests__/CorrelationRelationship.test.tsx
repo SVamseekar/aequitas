@@ -16,8 +16,10 @@ describe('Relationship reference summary',()=>{
   expect(aside).toHaveTextContent('display sample')
  })
  it('leaves missing correlation, count and p-value unavailable',()=>{
-  render(<CorrelationRelationship section={{...section,stats:{r:null,n:null,p_value:null}}} />)
-  expect(within(screen.getByRole('complementary')).getAllByText('—')).toHaveLength(3)
+  render(<CorrelationRelationship section={{...section,stats:{r:null,n:null,p_value:null,unavailable:{r:'No paired observations'}}}} />)
+  const summary = within(screen.getByRole('complementary'))
+  expect(summary.getAllByText('Unavailable')).toHaveLength(3)
+  expect(summary.getByText('No paired observations')).toBeVisible()
  })
  it('does not display points or statistics when the source suppresses the relationship',()=>{
   render(<CorrelationRelationship section={{...section,suppressed:true}} />)

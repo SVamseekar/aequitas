@@ -1,4 +1,4 @@
-import { render,screen } from '@testing-library/react'
+import { render,screen,within } from '@testing-library/react'
 import { describe,expect,it } from 'vitest'
 import ScatterClustersChart from '../ScatterClustersChart'
 
@@ -17,7 +17,7 @@ describe('Stored cluster identities',()=>{
     expect(screen.getByText(/No scatter positions are inferred/)).toBeInTheDocument()
     expect(screen.queryByText(/Too few/)).toBeNull()
   })
-  it('keeps source identities, zero counts and missing positions in compact route layout',()=>{
+  it('keeps source identities, zero counts and missing positions in compact route layout',async()=>{
     render(<ScatterClustersChart chartData={{compact_layout:true,cluster_entity:'routes',
       clusters:[{id:0,label:'Actual empty group',colour:'#123456'},{id:6,label:'Actual route group',colour:'#abcdef'}],
       cluster_sizes:[{label:'Actual empty group',n:0},{label:'Actual route group',n:27}],
@@ -27,6 +27,9 @@ describe('Stored cluster identities',()=>{
     expect(screen.getByLabelText('Stored cluster legend')).toHaveTextContent('Cluster 6')
     expect(screen.getByRole('img',{name:'Cluster scatter'}).querySelectorAll('[aria-label="dot"] circle')).toHaveLength(1)
     expect(screen.getByRole('img',{name:'Cluster sizes'})).toHaveTextContent('C0')
-    expect(screen.getByRole('table',{name:'Stored cluster counts',hidden:true})).toHaveTextContent('27')
+    screen.getByText('View data table').click()
+    const table = await screen.findByRole('table', { name: 'Cluster sizes' })
+    expect(table).toHaveTextContent('27')
+    expect(within(table).getByRole('row', { name: 'C0 0' })).toBeVisible()
   })
 })
