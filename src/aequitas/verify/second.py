@@ -5,6 +5,7 @@ import os
 import shutil
 from dataclasses import dataclass, field
 from datetime import date
+from graphlib import TopologicalSorter
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from zipfile import BadZipFile, ZipFile
@@ -239,8 +240,15 @@ def prepare(db: duckdb.DuckDBPyConnection, country: str, root: Path) -> SecondEv
         # Section plugins can have independent sources when the legacy area input is missing.
         message = str(exc).splitlines()[0]
         evidence.blocked.update(dict.fromkeys(METRICS, message))
-    for module in modules:
+    by_name = {module.__name__.rsplit(".", 1)[-1]: module for module in modules}
+    dependencies = {name: getattr(module, "REQUIRES", ()) for name, module in by_name.items()}
+    for name in TopologicalSorter(dependencies).static_order():
+        module = by_name.get(name)
+        if module is None:
+            continue
         try:
+            if missing := set(dependencies[name]) - by_name.keys():
+                raise ValueError(f"missing verifier dependencies: {', '.join(sorted(missing))}")
             module.prepare(db, root, evidence)
         except (duckdb.Error, OSError, ValueError, BadZipFile) as exc:
             message = f"{module.__name__}: {str(exc).splitlines()[0]}"

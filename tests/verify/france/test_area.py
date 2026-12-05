@@ -13,7 +13,7 @@ from pyproj import Transformer
 from shapely.geometry import box
 
 from aequitas.verify.compare import SectionObservation, compare_section, query_section
-from aequitas.verify.registry import section_metrics
+from aequitas.verify.registry import SectionMetric, section_metrics
 from aequitas.verify.second import SecondEvidence
 from aequitas.verify.second import prepare as prepare_reference
 
@@ -250,7 +250,7 @@ def test_reach_means_and_stop_catchment_sfca(
     assert _metric(db, a3, "sfca_score_norm").value == pytest.approx(0.375)
 
 
-def _registered(key: str):
+def _registered(key: str) -> SectionMetric:
     return next(m for m in section_metrics("france") if m.key == key)
 
 
@@ -295,7 +295,9 @@ def test_rounded_equity_values_pass_exactly_at_the_rounding_boundary(
     key: str, rounded: float, unrounded: float
 ) -> None:
     metric = _registered(key)
-    boundary = compare_section("a", metric, SectionObservation(rounded), SectionObservation(unrounded))
+    boundary = compare_section(
+        "a", metric, SectionObservation(rounded), SectionObservation(unrounded)
+    )
     beyond = unrounded - 2 * (rounded - unrounded)
     outside = compare_section("a", metric, SectionObservation(rounded), SectionObservation(beyond))
     assert boundary.status == "PASS"

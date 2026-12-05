@@ -25,10 +25,16 @@ def test_national_topology_verifies_zero_crossings_as_an_observed_empty_map() ->
     stats = topology_stats(pd.DataFrame({"cross_aom": [False], "length_km": [1.2]}))
     assert stats["n_cross_aom"] == 0
     assert stats["cross_aom_by_region"] == {}
-    metric = next(m for m in registry.section_metrics("france") if m.key.endswith("$.cross_aom_by_region"))
+    metric = next(
+        m for m in registry.section_metrics("france") if m.key.endswith("$.cross_aom_by_region")
+    )
     actual = compare.SectionObservation(stats["cross_aom_by_region"])
-    assert compare.compare_section("a", metric, actual, compare.SectionObservation({})).status == "PASS"
-    assert compare.compare_section("a", metric, actual, compare.SectionObservation({"Corse": 1})).status == "FAIL"
+    assert compare.compare_section(
+        "a", metric, actual, compare.SectionObservation({})
+    ).status == "PASS"
+    assert compare.compare_section(
+        "a", metric, actual, compare.SectionObservation({"Corse": 1})
+    ).status == "FAIL"
 
 
 def _write_feed(path: Path) -> None:
