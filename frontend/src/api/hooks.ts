@@ -97,7 +97,7 @@ export function useOverview(
         urban_rural: urbanRural,
         country,
         ...packParams(pack),
-        ...(country === "netherlands" ? { mode: mode || "bus" } : {}),
+        mode: mode || "bus",
       }),
     staleTime: Infinity,
     retry: pack ? false : 1,
@@ -113,7 +113,7 @@ export function useScore(region: string, urbanRural: string, country = "england"
         urban_rural: urbanRural,
         country,
         ...packParams(pack),
-        ...(country === "netherlands" ? { mode: mode || "bus" } : {}),
+        mode: mode || "bus",
       }),
     staleTime: Infinity,
   })
@@ -136,7 +136,7 @@ export function useMapLayer(
         urban_rural: urbanRural,
         country,
         ...packParams(pack),
-        ...(country === "netherlands" ? { mode: mode || "bus" } : {}),
+        mode: mode || "bus",
       }),
     staleTime: Infinity,
     retry: pack ? false : 1,
@@ -172,9 +172,10 @@ export function useReach(
   cutoff: number,
   country = "england",
   pack = "",
+  mode = "bus",
 ) {
   return useQuery({
-    queryKey: ["reach", country, region, urbanRural, destType, cutoff, pack],
+    queryKey: ["reach", country, region, urbanRural, destType, cutoff, pack, mode],
     queryFn: () =>
       fetchReadout("/reach", {
         region,
@@ -183,6 +184,7 @@ export function useReach(
         cutoff: String(cutoff),
         country,
         ...packParams(pack),
+        mode,
       }),
     staleTime: Infinity,
   })

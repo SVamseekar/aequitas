@@ -1,9 +1,10 @@
 import { useEffect, useRef } from 'react'
 import * as Plot from '@observablehq/plot'
+import { EvidenceTable, EvidenceValue } from '@/components/evidence/EvidenceBlocks'
 import { useChartWidth } from '@/hooks/useChartWidth'
-import type { ReachBandRow, ReachResponse } from '@/api/types'
+import type { ReachBandRow, ReachResult } from '@/api/types'
 
-export function ReachHistogram({ rows, unit, areaNoun }: { rows: ReachResponse['histogram']; unit: string; areaNoun: string }) {
+export function ReachHistogram({ rows, unit, areaNoun }: { rows: ReachResult['histogram']; unit: string; areaNoun: string }) {
   const container = useRef<HTMLDivElement>(null), target = useRef<HTMLDivElement>(null)
   const width = useChartWidth(container, 450)
   useEffect(() => {
@@ -12,10 +13,19 @@ export function ReachHistogram({ rows, unit, areaNoun }: { rows: ReachResponse['
     target.current.replaceChildren(chart)
     return () => chart.remove()
   }, [rows, unit, areaNoun, width])
-  return <div ref={container}><div ref={target} role='img' aria-label={`Distribution of ${unit.toLowerCase()} across ${areaNoun}`} /></div>
+  if (!rows.length) return <p>No histogram observations are stored for this configuration.</p>
+  return <div ref={container}>
+    <div ref={target} role='img' aria-label={`Distribution of ${unit.toLowerCase()} across ${areaNoun}`} />
+    <details><summary>Travel-time distribution table</summary>
+      <EvidenceTable name='Travel-time distribution' columns={['Destination count', areaNoun]}>
+        {rows.map(row => <tr key={row.bin}><th scope='row'>{row.bin}</th>
+          <td><EvidenceValue field={{ state: 'value', value: row.n }} /></td></tr>)}
+      </EvidenceTable>
+    </details>
+  </div>
 }
 
-export function ReachHeatmap({ rows, indexLabel }: { rows: ReachBandRow[]; indexLabel: string }) {
+export function ReachHeatmap({ rows, indexLabel }: { rows: (ReachBandRow & { people: number; imd_decile: number })[]; indexLabel: string }) {
   const container = useRef<HTMLDivElement>(null), target = useRef<HTMLDivElement>(null)
   const width = useChartWidth(container, 700)
   useEffect(() => {

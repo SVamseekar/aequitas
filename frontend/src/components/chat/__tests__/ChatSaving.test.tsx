@@ -20,7 +20,8 @@ describe('Explicit assistant saving (isolated fixtures)',()=>{
   const href=screen.getByRole('link',{name:'Open source a1_route_density'}).getAttribute('href')!
   expect(href).toContain('/app/ireland/access?')
   expect(new URL(href,'http://localhost').searchParams.get('region')).toBe('dublin')
-  expect(screen.getByText('unknown-source').tagName).toBe('LI')
+  expect(screen.getByText('unknown-source').closest('li')).toHaveTextContent('A scoped exhibit link could not be resolved.')
+  expect(new URL(href, 'http://localhost').searchParams.get('view')).toBe('density')
   expect(request).not.toHaveBeenCalled()
   fireEvent.click(screen.getByRole('button',{name:'Save finding'}))
   await screen.findByRole('button',{name:'Finding saved'})

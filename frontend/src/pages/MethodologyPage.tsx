@@ -30,7 +30,7 @@ const SECTIONS = [
   {
     id: "time",
     title: "Time",
-    body: "Only the timetable pack time-travels. Census and deprivation stay frozen. A second dated GTFS pack is a real harvest — not a cloned warehouse.",
+    body: "Historical views show observations from registered timetable packs. Census and deprivation inputs have their own source vintages.",
   },
   {
     id: "destinations",

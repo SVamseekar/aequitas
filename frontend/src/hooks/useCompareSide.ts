@@ -1,6 +1,7 @@
 import { useQuery } from '@tanstack/react-query'
 import { fetchJson } from '@/api/client'
-import type { ReachResponse, ScoreResponse, SectionsResponse } from '@/api/types'
+import type { ReachResult, ScoreResponse, SectionsResponse } from '@/api/types'
+import { reachRequestFailure } from '@/components/reach/reachEvidence'
 import type { CompareSide } from '@/lib/compareData'
 
 export function useCompareSide(region: string, urbanRural: string, country: string, pack: string, mode: string, enabled: boolean) {
@@ -12,14 +13,9 @@ export function useCompareSide(region: string, urbanRural: string, country: stri
         fetchJson<SectionsResponse>('/sections', { ...context, dimension: 'accessibility' }),
         fetchJson<SectionsResponse>('/sections', { ...context, dimension: 'service_quality' }),
         fetchJson<ScoreResponse>('/score', context),
-        fetchJson<ReachResponse>('/reach', { ...context, dest_type: 'jobs', cutoff: '45' }).catch((error: unknown): ReachResponse => {
-          // Dated score/exhibits remain usable without a historical Reach cache.
-          if (error instanceof Error && 'status' in error && error.status === 400) return {
-            available: false, geographies: [], dest_type: 'jobs', cutoff: 45, median: null,
-            n_areas: 0, histogram: [], ranked: [], note: 'Historical travel-time counts are unavailable.',
-          }
-          throw error
-        }),
+        fetchJson<ReachResult>('/reach', { ...context, dest_type: 'jobs', cutoff: '45' })
+          .then(data => ({ data }))
+          .catch((error: unknown) => ({ failure: reachRequestFailure(error instanceof Error ? error : new Error()) })),
         fetchJson<SectionsResponse>('/sections', { ...context, dimension: 'equity' }),
       ])
       return { access, service, score, reach, equity }

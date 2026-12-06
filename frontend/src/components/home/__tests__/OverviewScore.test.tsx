@@ -9,6 +9,11 @@ describe('Reference score component details',()=>{
   expect(screen.getByRole('heading',{name:'Component details'})).toBeInTheDocument()
   expect(screen.getByText('0.00 / 100')).toBeInTheDocument()
   expect(screen.getByText('Unavailable')).toBeInTheDocument()
-  expect(screen.getByText('40% weight used')).toBeInTheDocument()
+  expect(screen.getByText('40 %').closest('p')).toHaveTextContent('40 % weight used')
  })
+})
+
+it('keeps a missing component reason on its own cell', () => {
+  render(<MemoryRouter><OverviewScore fallbackScore={null} details /></MemoryRouter>)
+  expect(screen.getByText('This score component was excluded because the selected scope supplied no value.')).toBeInTheDocument()
 })

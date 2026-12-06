@@ -1,59 +1,69 @@
 import { useEffect, useRef } from 'react'
 import * as Plot from '@observablehq/plot'
+import type { FieldState } from '@/api/types'
 import { useChartWidth } from '@/hooks/useChartWidth'
-import { CATEGORICAL } from '@/lib/colours'
+import { fieldNumber } from '@/components/fieldState/fieldState'
+import { hasScenarioMark } from './scenarioEvidenceFields'
 
 export interface ScenarioPlotRow {
+  id: string
   name: string
-  population: number | null
-  cost: number | null
-  co2: number | null
-  priceYear: number | null
-}
-type Metric = 'population' | 'cost' | 'co2'
-
-function shortName(name: string) {
-  if (name.startsWith('Frequency restoration')) return 'Frequency\nrestoration'
-  if (name.startsWith('Last bus')) return 'Evening service'
-  if (name.startsWith('DRT')) return 'Rural DRT'
-  if (name.startsWith('Bus Services Act')) return 'Franchise'
-  return name.length > 20 ? `${name.slice(0, 19)}…` : name
+  field: FieldState
+  vintage?: string
 }
 
-export function ScenarioPlot({ rows, metric, unit, showRowPriceYear = false }: {
-  rows: ScenarioPlotRow[]; metric: Metric; unit: string; showRowPriceYear?: boolean
+export function ScenarioPlot({ rows, name, unit, domain }: {
+  rows: ScenarioPlotRow[]; name: string; unit: string; domain?: [number, number]
 }) {
   const container = useRef<HTMLDivElement>(null)
   const target = useRef<HTMLDivElement>(null)
   const width = useChartWidth(container, 260)
   useEffect(() => {
-    if (!target.current) return
-    const data = rows.flatMap(row => row[metric] === null ? [] : [{
-      ...row, value: row[metric], position: row[metric] / (metric === 'population' ? 1_000_000 : 1),
-    }])
-    const priceYears = new Map(data.map(row => [row.name, row.priceYear]))
-    const tickFormat = (name: string) => {
-      const year = priceYears.get(name)
-      return showRowPriceYear && year != null ? `${shortName(name)}\n${year} prices` : shortName(name)
-    }
+    const data = rows.flatMap(row => {
+      const { field } = row
+      if (!hasScenarioMark(field)) return []
+      const low = 'low' in field && fieldNumber(field.low) ? field.low : undefined
+      const high = 'high' in field && fieldNumber(field.high) ? field.high : undefined
+      const value = 'value' in field && fieldNumber(field.value) ? field.value : undefined
+      return [{ ...row, low, high, value, partial: field.state === 'partial' }]
+    })
+    const intervals = data.filter(row => row.low !== undefined && row.high !== undefined)
+    const points = data.flatMap(row => {
+      if (row.low !== undefined || row.high !== undefined) {
+        return [row.low, row.high].flatMap(value => value === undefined ? [] : [{ ...row, position: value }])
+      }
+      return row.value === undefined ? [] : [{ ...row, position: row.value }]
+    })
+    const scalars = data.filter(row => row.value !== undefined && row.low === undefined && row.high === undefined && !row.partial)
+    const endpoints = points.filter(row => row.low !== undefined || row.high !== undefined || row.position === 0 || row.partial)
+    const labels = new Map(rows.map(row => [row.id, row]))
+    const tooltip = (row: { name: string; vintage?: string }, value: number | undefined) => [
+      row.name, value === undefined ? undefined : `${value.toLocaleString('en-GB')} ${unit}`, row.vintage,
+    ].filter(Boolean).join('\n')
     const chart = Plot.plot({
-      width, height: 220, marginLeft: 86, marginRight: 42, marginTop: 12, marginBottom: 40,
-      x: { zero: true, label: unit, ticks: 3 },
-      y: { domain: rows.map(row => row.name), label: null, tickFormat, tickSize: 0 },
-      color: { domain: rows.map(row => row.name), range: [...CATEGORICAL] },
+      width, height: Math.max(135, rows.length * 44 + 48),
+      marginLeft: Math.min(156, width * .47), marginRight: 15, marginTop: 10, marginBottom: 40,
+      x: { zero: true, label: unit, ticks: 3, domain },
+      y: { domain: rows.map(row => row.id), label: null, tickSize: 0, tickFormat: id => {
+        const row = labels.get(id)
+        if (!row) return id
+        const name = row.name.length > 19 ? row.name.slice(0, 18) + '…' : row.name
+        return row.vintage ? `${name}\n${row.vintage}` : name
+      } },
       marks: [
-        Plot.ruleX([0], { stroke: '#c5c0b8' }),
-        Plot.barX(data, { x: 'position', y: 'name', fill: metric === 'co2' ? '#dd7138' : 'name',
-          tip: true, title: row => {
-            const value = row.value.toLocaleString('en-GB', { maximumFractionDigits: 1 })
-            const year = showRowPriceYear && row.priceYear !== null ? ` (${row.priceYear} prices)` : ''
-            return `${row.name}\n${value} ${metric === 'population' ? 'people' : unit}${year}`
-          } }),
-        Plot.text(data, { x: 'position', y: 'name', text: row => metric === 'population' ? `${row.position.toFixed(2)}m` : row.value.toLocaleString('en-GB', { maximumFractionDigits: 1 }), dx: 4, textAnchor: 'start', fontSize: 10 }),
+        Plot.ruleX([0], { stroke: '#9b948b' }),
+        Plot.barX(scalars, { x: 'value', y: 'id', fill: '#a84c29', insetTop: 9, insetBottom: 9,
+          title: row => tooltip(row, row.value) }),
+        Plot.ruleY(intervals, { x1: 'low', x2: 'high', y: 'id', stroke: '#a84c29', strokeWidth: 3 }),
+        Plot.dot(endpoints.filter(row => !row.partial), { x: 'position', y: 'id', r: 4, fill: '#a84c29',
+          title: row => tooltip(row, row.position) }),
+        Plot.dot(endpoints.filter(row => row.partial), { x: 'position', y: 'id', r: 4, stroke: '#a84c29', fill: 'white',
+          title: row => tooltip(row, row.position) }),
       ],
     })
-    target.current.replaceChildren(chart)
+    target.current?.replaceChildren(chart)
     return () => chart.remove()
-  }, [rows, metric, unit, showRowPriceYear, width])
-  return <div ref={container}><div ref={target} role='img' aria-label={`Scenario ${metric} comparison`} /></div>
+  }, [rows, unit, width, domain])
+
+  return <div ref={container}><div ref={target} role="img" aria-label={name} /></div>
 }

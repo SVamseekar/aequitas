@@ -26,8 +26,8 @@ describe('Country-scoped region comparison', () => {
     renderAt('/app/england/compare')
     const table = await screen.findByRole('table')
     expect(within(table).getByText('83.7')).toBeTruthy()
-    expect(within(table).getByText('95.7%')).toBeTruthy()
-    expect(within(table).getAllByText('—')).toHaveLength(2)
+    expect(within(table).getByText('95.7 %')).toBeTruthy()
+    expect(within(table).getAllByText('Unavailable')).toHaveLength(2)
     expect(within(table).getByText(/% of LSOAs/)).toBeTruthy()
     expect(within(table).queryByText(/% of population/)).toBeNull()
     expect(within(table).getByText(/% of areas/)).toBeTruthy()
@@ -52,7 +52,38 @@ describe('Country-scoped region comparison', () => {
     renderAt('/app/england/compare?pack=2026-09-25')
     const table = await screen.findByRole('table')
     expect(within(table).getByText('83.7')).toBeTruthy()
-    expect(within(table).getAllByText('—')).toHaveLength(2)
+    expect(within(table).getAllByText(/Historical travel-time counts are unavailable/)).toHaveLength(2)
+  })
+  it('keeps per-side reach reasons in the table and CSV beside observed counts', async () => {
+    const regular = request.getMockImplementation()!
+    request.mockImplementation((path: string, params: Record<string, string>) => path === '/reach'
+      ? Promise.resolve(params.region === 'ile-de-france'
+        ? { available: false, median: null, status: 'mixed_snapshot', note: 'Regional inputs differ.' }
+        : { available: true, median: 2.5, status: 'partial', note: 'One origin is missing.' })
+      : regular(path, params))
+    const create = vi.fn<(blob: Blob) => string>(() => 'blob:comparison')
+    vi.stubGlobal('URL', Object.assign(class extends URL {}, { createObjectURL: create, revokeObjectURL: vi.fn() }))
+    const click = vi.spyOn(HTMLAnchorElement.prototype, 'click').mockImplementation(() => {})
+    try {
+      renderAt('/app/france/compare?view=jobs')
+      const table = await screen.findByRole('table')
+      expect(table).toHaveTextContent('Regional inputs differ.')
+      expect(table).toHaveTextContent('2.5')
+      expect(table).toHaveTextContent('One origin is missing.')
+      fireEvent.click(screen.getByRole('button', { name: 'Export comparison CSV' }))
+      const reader = new FileReader()
+      const csv = await new Promise<string>((resolve, reject) => {
+        reader.onload = () => resolve(String(reader.result))
+        reader.onerror = reject
+        reader.readAsText(create.mock.calls[0][0])
+      })
+      expect(csv).toContain('"reason_a","reason_b"')
+      expect(csv).toContain('"","2.5"')
+      expect(csv).toContain('"Regional inputs differ.","One origin is missing."')
+    } finally {
+      click.mockRestore()
+      vi.unstubAllGlobals()
+    }
   })
   it('does not borrow selectors from another country', () => {
     renderAt('/app/ireland/compare?a=E12000002&b=E12000007')

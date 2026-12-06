@@ -1,5 +1,5 @@
 import { QueryClient, QueryClientProvider } from '@tanstack/react-query'
-import { render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { beforeEach, describe, expect, it, vi } from 'vitest'
 import { DimensionPage } from '@/components/dimension/DimensionPage'
@@ -11,10 +11,17 @@ function renderAccess(view: string) {
 }
 beforeEach(() => { request.mockReset() })
 describe('Access measure boundaries', () => {
-  it('shows a single unavailable state with a scoped next action instead of empty result cards', async () => {
-    request.mockImplementation((path: string) => Promise.resolve(path === '/reach' ? { available: false, median: null, n_areas: 0, histogram: [], note: 'No stored origins for this selection.' } : { sections: [{ section_id: 'a3_walking_distance', dimension: 'accessibility', stats: { pct_covered: 79.3 }, chart_data: {}, narrative: 'Stored access', suppressed: false }] }))
+  it('keeps the facilities inventory independent of rejected travel-time evidence', async () => {
+    request.mockImplementation((path: string) => {
+      if (path === '/reach') return Promise.resolve({ available: false, status: 'mixed_snapshot', median: null, n_areas: null, histogram: [], note: 'No stored origins for this selection.' })
+      if (path === '/destinations') return Promise.resolve({
+        destinations: { gp: { available: true, source: 'Stored GP register', rows: 8 } },
+        facility_400m: { gp: { available: true, people_share: 0.25, n_within_400m: 2, n_areas: 8 } },
+      })
+      return Promise.resolve({ sections: [{ section_id: 'a3_walking_distance', dimension: 'accessibility', stats: { pct_covered: 79.3 }, chart_data: {}, narrative: 'Stored access', suppressed: false }] })
+    })
     renderAccess('destinations&region=E12000005&pack=current&dest=gp&cutoff=30')
-    await screen.findByRole('heading', { name: 'Not available in this pack' })
+    await screen.findByRole('heading', { name: 'Unavailable · Mixed snapshots' })
     expect(screen.getByText('No stored origins for this selection.')).toBeInTheDocument()
     expect(screen.queryByRole('heading', { name: 'Destination points (median origin)' })).not.toBeInTheDocument()
     const href = screen.getByRole('link', { name: 'View service bands' }).getAttribute('href')!
@@ -22,6 +29,11 @@ describe('Access measure boundaries', () => {
     expect(href).toContain('view=bands')
     expect(href).toContain('dest=gp')
     expect(href).toContain('cutoff=30')
+    fireEvent.click(screen.getByRole('link', { name: /Facilities/ }))
+    const inventory = await screen.findByRole('table', { name: 'Destination source inventory' })
+    expect(await within(inventory).findByText('Stored GP register')).toBeVisible()
+    expect(screen.getByRole('meter', { name: 'GP (general practice) population proximity share' })).toHaveAttribute('value', '0.25')
+    expect(screen.queryByText('No stored origins for this selection.')).not.toBeInTheDocument()
   })
   it('separates the selected-filter settlement means from the regional detail and preserves observed zero', async () => {
     request.mockResolvedValue({ sections: [{ section_id: 'a6_urban_rural_gap', dimension: 'accessibility', stats: { urban_value: 0.28, rural_value: 0, gap_pct: 100, n_urban: 12, n_rural: 3 }, chart_data: { type: 'grouped_bar', categories: ['London'], series: [{ name: 'Urban', values: [0.53] }, { name: 'Rural', values: [0] }] }, narrative: '', suppressed: false }] })

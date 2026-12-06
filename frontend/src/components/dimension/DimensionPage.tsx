@@ -5,7 +5,7 @@ import { Component, type ReactNode } from "react"
 import { Download, AlertTriangle } from "lucide-react"
 import { Link,useParams, useSearchParams } from "react-router"
 import { useState } from 'react'
-import { useFilters, useSections } from "@/api/hooks"
+import { useFilters, usePackDates, useSections } from "@/api/hooks"
 
 import { DIMENSION_API_IDS, AREA_TYPES, regionsForCountry, dimensionsForCountry } from "@/lib/constants"
 import { COUNTRIES } from "@/lib/constants"
@@ -82,6 +82,7 @@ function DimensionPageContent() {
   const [params] = useSearchParams()
   const [exportError, setExportError] = useState<string | null>(null)
   const { country, region, urbanRural, pack, mode } = useFilters()
+  const { data: packs } = usePackDates()
   const dim = dimensionsForCountry(country).find((d) => d.route === `/${dimensionSlug}` || d.id === dimensionSlug)
   const apiDimensionId = DIMENSION_API_IDS[dimensionSlug ?? ""] ?? dim?.id ?? dimensionSlug ?? ""
   const countryName = COUNTRIES.find((c) => c.code === country)?.name ?? country
@@ -126,11 +127,15 @@ function DimensionPageContent() {
 
   const exportParams = new URLSearchParams({ country,region, urban_rural: urbanRural,mode,...(pack?{pack}:{}) })
   const exportUrl = `/api/export/${encodeURIComponent(apiDimensionId)}?${exportParams}`
-  const exportSupported = country === 'england' && ['', 'current','latest'].includes(pack.toLowerCase()) && mode !== 'all'
+  const currentNetwork = ['', 'current', 'latest'].includes(pack.toLowerCase())
+    || packs?.[country]?.dates.some(date => date.current && (date.pack_id === pack || date.as_of === pack))
+  const exportSupported = currentNetwork && (mode === 'bus' || data?.scope?.mode === 'all')
   const view = scopedEvidenceView(apiDimensionId, params)
   const candidates = unique.filter(s => view?.sections.includes(s.section_id))
   const requestedExhibit = requestedExhibitId(apiDimensionId, params)
   const selected = requestedExhibit ? candidates.find(s => s.section_id === requestedExhibit) : candidates[0]
+  const showCountryCorrelations = apiDimensionId === 'correlations' && country !== 'england'
+    && (selected?.section_id !== 'g5_scenario_model' || selected.stats.omit)
   const selectedScope = filterSentence(regionName, areaName)
   const scopeLabel = selectedScope === countryName ? countryName : `${countryName} · ${selectedScope}`
   const accessHeading=view?.id==='density'?'Access — density & distribution':view?.id==='a4_coverage_equity'?'Access — service distribution':['a3_walking_distance','a5_service_deserts'].includes(view?.id??'')?'Access to public transport':'Where the bus fails people'
@@ -173,7 +178,7 @@ function DimensionPageContent() {
           type="button"
           onClick={() => void handleExportPdf()}
           disabled={!exportSupported}
-          title={exportSupported ? 'Download this briefing' : 'PDF export supports the current England network only'}
+          title={exportSupported ? 'Download this briefing' : 'PDF requires available evidence for the current network and selected mode'}
           className="app-btn-primary flex items-center gap-2 px-3.5 py-2 text-sm disabled:opacity-50 disabled:cursor-not-allowed"
         >
           <Download className="w-3.5 h-3.5" />
@@ -181,8 +186,8 @@ function DimensionPageContent() {
         </button></div>
       </div>
       {exportError && <p role='alert' className='text-destructive text-sm mb-4'>{exportError}</p>}
-      {!exportSupported && <p className='export-scope-note text-xs text-muted-foreground'>PDF requires the current England network.</p>}
-      {apiDimensionId === 'correlations' && country !== 'england' ? <CountryCorrelations sections={unique} /> : <><EvidenceNavigation dimension={apiDimensionId} country={country} sections={unique} />
+      {!exportSupported && <p className='export-scope-note text-xs text-muted-foreground'>PDF requires available evidence for the current network and selected mode.</p>}
+      {showCountryCorrelations ? <CountryCorrelations sections={unique} /> : <><EvidenceNavigation dimension={apiDimensionId} country={country} sections={unique} />
 
       {/* Scenario builder — only on scenarios dimension */}
       {view?.panel === 'custom' ? country === 'england' ? <ScenarioBuilder /> : <p className='app-panel'>Custom indicative controls are available for England only.</p>
@@ -214,9 +219,9 @@ function DimensionPageContent() {
         : selected && country === 'england' && ['g3_coverage_model','d8_feature_importance','g4_shap'].includes(selected.section_id) ? <CorrelationModel section={selected} country={country} />
         : selected && country === 'england' && ['d6_transport_poverty','g2_anomalies'].includes(selected.section_id) ? <CorrelationGroups section={selected} />
         : selected?.section_id==='d7_deprivation_urban_rural'&&country==='england'?<CorrelationRural section={selected} />
-        : selected?.section_id === 'g5_scenario_model' && country === 'england' ? <ScenarioModel section={selected} />
+        : selected?.section_id === 'g5_scenario_model' ? <ScenarioModel section={selected} />
         : selected && (['j1_economic_value', 'j2_bcr', 'j3_carbon'].includes(selected.section_id) || (selected.section_id === 'j4_investment_priority' && country === 'england')) ? <EconomicEvidence section={selected} />
-        : selected && country === 'england' && apiDimensionId === 'bus_services_act' ? <PolicyEvidence section={selected} sections={unique} />
+        : selected && ['bsa1_franchising_readiness', 'bsa2_operator_concentration', 'bsa3_tier_distribution'].includes(selected.section_id) ? <PolicyEvidence section={selected} sections={unique} />
         : selected && country==='england' && (apiDimensionId==='equity'||selected.section_id==='a4_coverage_equity') ? <EquityEvidence section={selected} />
         : selected ? <SectionCard key={selected.section_id} section={selected} featured />
         : <p className='app-panel'><FieldValue state={{ kind: 'null', reason: `This exhibit is unavailable for the selected country and filter. ${scopeLabel} · ${pack || 'Current network'}.` }} /></p>}</>}

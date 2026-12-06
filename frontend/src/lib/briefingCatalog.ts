@@ -1,12 +1,7 @@
-/**
- * Public briefing catalogue — crawlable copy for the whole Aequitas topic map.
- * Scores and England warehouse figures are frozen from dated packs / METRICS_CANON.
- * Open GitHub issues (#12–#22) are treated as in-scope method (destinations,
- * r5py 15/30/45, in-country appraisal, GTFS-RT, FAISS[netherlands], second Time pack).
- */
+import type { CountryCode } from './constants'
+export type { CountryCode } from './constants'
 
-export type CountryCode = "england" | "ireland" | "netherlands" | "france"
-
+// Public reference copy and dated catalogue metadata. Selected metrics come from the scoped API.
 export type CountryBrief = {
   code: CountryCode
   name: string
@@ -40,7 +35,7 @@ export const COUNTRY_BRIEFS: CountryBrief[] = [
     areaUnit: "LSOAs",
     policyTitle: "Bus Services Act 2025 · LTA franchising",
     destinations: "NOMIS BRES jobs, NHS ODS hospitals/GPs, GIAS schools",
-    appraisal: "DfT TAG / Green Book framework · BCR unavailable",
+    appraisal: "DfT TAG / Green Book framework",
     realtime: "BODS AVL / GTFS-RT TripUpdates (delay when the feed carries it)",
     chat: "FAISS[england] over dated England narratives",
     description:
@@ -59,7 +54,7 @@ export const COUNTRY_BRIEFS: CountryBrief[] = [
     areaUnit: "Small Areas",
     policyTitle: "NTA · Connecting Ireland · BusConnects · Local Link · PSO",
     destinations: "Official Republic jobs, GP, and school points (in-country files)",
-    appraisal: "CAF / PAG — no England TAG and no EU-wide BCR",
+    appraisal: "CAF / PAG framework",
     realtime: "NTA GTFS-RT TripUpdates (Dublin Bus, Bus Éireann, Go-Ahead)",
     chat: "FAISS[ireland] over TFI × Pobal HP narratives",
     description:
@@ -78,7 +73,7 @@ export const COUNTRY_BRIEFS: CountryBrief[] = [
     areaUnit: "buurten",
     policyTitle: "Concession / OV-wet — not a UK statute",
     destinations: "Official Dutch jobs, huisarts, and school destinations",
-    appraisal: "MKBA — no TAG and no invented PBL euro",
+    appraisal: "Dutch MKBA framework",
     realtime: "OVapi GTFS-RT rollup when a dated file exists",
     chat: "FAISS[netherlands] from OVapi × SES-WOA narratives only",
     description:
@@ -97,8 +92,8 @@ export const COUNTRY_BRIEFS: CountryBrief[] = [
     areaUnit: "IRIS",
     policyTitle: "AOM / SPC — organising authorities",
     destinations: "Official metropolitan jobs, médecins, and school destinations",
-    appraisal: "French socio-economic appraisal — no EU BCR",
-    realtime: "NAP GTFS-RT harvest (expanded feed set)",
+    appraisal: "French socio-economic appraisal under the Quinet framework",
+    realtime: "NAP GTFS-RT collector samples",
     chat: "FAISS[france] over NAP × F-EDI narratives",
     description:
       "Metropolitan France bus equity briefing: NAP GTFS joined to F-EDI 2021 and IGN IRIS. Ranks stay in metropolitan France. AOM/SPC, French appraisal, NAP GTFS-RT.",
@@ -219,14 +214,14 @@ export const TOPIC_BRIEFS: TopicBrief[] = [
     question: "Who is in the people-gap — and is there a published unit cost?",
     keywords: ["people-gap", "DESNZ", "CO2", "carbon", "modal shift"],
     body: [
-      "People-gap first. Money only appears when an official unit cost is cited for that country.",
+      "People gaps, indicative cost screens and reviewed appraisals answer different questions. The selected pack supplies their scope, price basis and source evidence.",
       "England carbon uses DESNZ 2025 factors (bus 0.10385 kg/pax-km, diesel car 0.17304 kg/veh-km).",
     ],
     perCountry: {
       england: "DESNZ 2025 + people-gap on LSOAs.",
-      ireland: "Illustrative EPA Ireland carbon only if cited; people-gap otherwise.",
-      netherlands: "People-gap; no invented PBL euro.",
-      france: "People-gap; no invented ADEME euro.",
+      ireland: "Ireland uses its own appraisal parameters and emissions evidence when available.",
+      netherlands: "The Dutch reference method is MKBA. Local cost and carbon evidence depends on the selected pack.",
+      france: "French exhibits show scoped physical emissions and separately sourced monetary values when available.",
     },
   },
   {
@@ -259,7 +254,7 @@ export const TOPIC_BRIEFS: TopicBrief[] = [
     question: "Who moves if frequency or evenings change?",
     keywords: ["frequency restoration", "DRT", "last bus", "franchise scope"],
     body: [
-      "Listed interventions × people × in-country deprivation. Currency only if that country published a unit cost.",
+      "Stored interventions describe targeted populations, in-country deprivation and available cost evidence. Annual operating costs and one-off procurement have separate bases.",
     ],
     perCountry: {
       england: "Frequency, last bus, DRT rural, franchise scope on LSOAs.",
@@ -275,13 +270,13 @@ export const TOPIC_BRIEFS: TopicBrief[] = [
     question: "Did the network move while the census stayed still?",
     keywords: ["dated pack", "GTFS vintage", "census frozen"],
     body: [
-      "Network packs are dated. Census and deprivation stay frozen. A second real GTFS pack is compared to the first — the warehouse is not cloned to fake a time series.",
+      "Time shows observations from registered network dates. Census geography and deprivation have their own vintages.",
     ],
     perCountry: {
-      england: "Pack 2026-08-01 plus a second dated BODS pack.",
-      ireland: "Pack 2026-08-13 plus a second TFI vintage.",
-      netherlands: "Pack 2026-08-13 plus a second OVapi vintage.",
-      france: "Pack 2026-08-17 plus a second NAP harvest date.",
+      england: "Registered BODS timetable observations.",
+      ireland: "Registered TFI timetable observations.",
+      netherlands: "Registered OVapi timetable observations.",
+      france: "Registered NAP timetable observations for metropolitan France.",
     },
   },
   {
@@ -291,13 +286,13 @@ export const TOPIC_BRIEFS: TopicBrief[] = [
     question: "What does a walk-to-stop change do on this filter?",
     keywords: ["service bands", "Studio", "r5py", "isochrone"],
     body: [
-      "Service bands 1–6 are pre-computed. Studio patches a filter. 15 / 30 / 45 minute isochrones come from r5py to official destinations.",
+      "Service bands, travel-time reach and Studio stop edits are separate measures. The selected pack shows travel-time reach when it has a usable routing snapshot.",
     ],
     perCountry: {
-      england: "LSOA bands; r5py to jobs, GPs, schools.",
-      ireland: "Small Area bands; r5py to Republic destinations.",
-      netherlands: "Buurt bands; r5py to Dutch destinations.",
-      france: "IRIS bands; r5py to metropolitan destinations.",
+      england: "LSOA service bands and available travel-time reach to English destinations.",
+      ireland: "Small Area service bands and available travel-time reach to Republic destinations.",
+      netherlands: "Buurt service bands and available travel-time reach to Dutch destinations.",
+      france: "IRIS service bands and available travel-time reach to metropolitan destinations.",
     },
   },
   {
@@ -307,8 +302,8 @@ export const TOPIC_BRIEFS: TopicBrief[] = [
     question: "What did the last official real-time feed actually say?",
     keywords: ["GTFS-RT", "SIRI", "TripUpdates", "AVL", "punctuality"],
     body: [
-      "Ops is the last official GTFS-RT or SIRI rollup. No invented national on-time percentage.",
-      "England punctuality uses TripUpdates delay when the BODS AVL zip includes it. Ireland uses the NTA key for the three published operators. France expands the NAP GTFS-RT harvest.",
+      "Ops shows the latest stored collector snapshot. Reported delay shares use updates carrying a delay field.",
+      "Collector counts describe the feeds and window recorded in each snapshot.",
     ],
     perCountry: {
       england: "BODS AVL / GTFS-RT TripUpdates.",
@@ -356,13 +351,13 @@ export const TOPIC_BRIEFS: TopicBrief[] = [
     question: "What did the last official real-time file contain?",
     keywords: ["GTFS-RT", "SIRI", "TripUpdates", "NTA", "NAP", "OVapi", "BODS"],
     body: [
-      "Real-time is a dated rollup of official feeds. Missing delay fields stay empty. Ireland without a stored NTA key does not invent Dublin-wide punctuality. France does not turn a sample of NAP feeds into a national AOM on-time rate.",
+      "Real-time rollups have a collector vintage and recorded feed scope. Late share uses updates with a delay field.",
     ],
     perCountry: {
       england: "BODS AVL zip + TripUpdates delay when present.",
       ireland: "NTA GTFS-RT for three operators.",
       netherlands: "OVapi GTFS-RT rollup.",
-      france: "Expanded NAP GTFS-RT harvest.",
+      france: "Sampled NAP GTFS-RT collector resources.",
     },
   },
   {
@@ -372,7 +367,7 @@ export const TOPIC_BRIEFS: TopicBrief[] = [
     question: "Which narratives can the assistant cite?",
     keywords: ["FAISS", "RAG", "Gemini", "country-indexed"],
     body: [
-      "Chat is country-indexed. England, Ireland, and France use FAISS over that country’s narratives. The Netherlands index is FAISS[netherlands] from OVapi × SES-WOA only. Answers cite the briefing; they do not invent travel times.",
+      "Chat uses the selected country’s current narrative index. Saved findings can retain the analytical view from which the question was asked.",
     ],
     perCountry: {
       england: "FAISS[england].",

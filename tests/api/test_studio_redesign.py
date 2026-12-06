@@ -128,6 +128,7 @@ def test_worker_reports_real_stages_and_retains_failed_stage(
 ) -> None:
     from aequitas.api.deps import _state
 
+    session = {"user_id": "unit", "tenant_id": "unit"}
     patch, error = parse_studio_patch(
         {"country": "ireland", "ops": [{"op": "add_stop", "lat": 51.9, "lon": -8.47}]}
     )
@@ -149,17 +150,19 @@ def test_worker_reports_real_stages_and_retains_failed_stage(
     monkeypatch.setattr(studio, "_other_terms", lambda *args: {})
     monkeypatch.setattr(studio, "apply_studio", compute)
     monkeypatch.setitem(
-        studio._JOBS, "fixture", {"id": "fixture", "status": "running", "patch": patch.to_dict()}
+        studio._JOBS,
+        "fixture",
+        {**session, "id": "fixture", "status": "running", "patch": patch.to_dict()},
     )
     studio._run_job("fixture", patch)
     assert seen == ["baseline", "coverage"]
-    assert studio.job_status("fixture")["stage"] == "results"
-    assert studio.job_status("fixture")["status"] == "done"
+    assert studio.job_status("fixture", session)["stage"] == "results"
+    assert studio.job_status("fixture", session)["status"] == "done"
 
     def failure(*args: object, **kwargs: object) -> None:
         raise ValueError("Fixture coverage failure")
 
     monkeypatch.setattr(studio, "apply_studio", failure)
     studio._run_job("fixture", patch)
-    assert studio.job_status("fixture")["stage"] == "coverage"
-    assert studio.job_status("fixture")["status"] == "error"
+    assert studio.job_status("fixture", session)["stage"] == "coverage"
+    assert studio.job_status("fixture", session)["status"] == "error"

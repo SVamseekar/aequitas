@@ -15,6 +15,8 @@ import {
 } from "lucide-react"
 import type { DimensionOverview } from "@/api/types"
 import { SEVERITY } from "@/lib/colours"
+import { EvidenceValue } from '@/components/evidence/EvidenceBlocks'
+import { evidenceField } from '@/components/evidence/evidenceFields'
 import { formatHeadline } from "./formatHeadline"
 
 const DIMENSION_ICONS: Record<string, LucideIcon> = {
@@ -55,7 +57,9 @@ export function DimensionCard({ dim }: Props) {
         {dim.name}
       </h3>
       <p className="text-2xl font-bold tabular-nums mt-2" style={{ color: severityColor }}>
-        {formatHeadline(dim)}
+        <EvidenceValue field={evidenceField(undefined, 'value', {
+          value: dim.headline_stat.value == null || !Number.isFinite(dim.headline_stat.value) ? null : formatHeadline(dim),
+        }, 'The selected scope does not supply this headline measure.')} />
       </p>
       <p className="text-sm text-muted-foreground mt-1 leading-snug">{dim.headline_stat.label}</p>
     </Link>

@@ -8,7 +8,8 @@ from fastapi import FastAPI
 from fastapi.testclient import TestClient
 
 from aequitas.api.auth.dependencies import require_session
-from aequitas.api.deps import get_db
+from aequitas.api.deps import country_warehouse
+from aequitas.api.models.sections import SectionScope
 from aequitas.api.routers import export
 
 
@@ -19,7 +20,7 @@ def scoped_export(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[TestClient,
     app = FastAPI()
     app.include_router(export.router, prefix="/api")
     app.dependency_overrides[require_session] = lambda: {"tenant_id": "unit", "user_id": "unit"}
-    app.dependency_overrides[get_db] = lambda: None
+    app.dependency_overrides[country_warehouse] = lambda: None
     builder = Mock(return_value=b"%PDF-isolated-fixture")
     monkeypatch.setattr(export, "_build_pdf", builder)
     monkeypatch.setattr(packs, "resolve_pack", lambda *_: {"current": False})
@@ -30,9 +31,6 @@ def scoped_export(monkeypatch: pytest.MonkeyPatch) -> Iterator[tuple[TestClient,
 @pytest.mark.parametrize(
     "query,status",
     [
-        ("country=ireland", 400),
-        ("country=france", 400),
-        ("country=netherlands", 400),
         ("country=unknown", 404),
         ("pack=2020-01-01", 400),
         ("as_of=2020-01-01", 400),
@@ -54,4 +52,10 @@ def test_existing_current_england_pdf_remains_compatible(
     client, builder = scoped_export
     response = client.get("/api/export/equity?region=E12000005&urban_rural=urban")
     assert response.status_code == 200
-    builder.assert_called_once_with("equity", [], "E12000005", "urban")
+    builder.assert_called_once_with(
+        "equity",
+        [],
+        SectionScope(
+            country="england", region="E12000005", urban_rural="urban", mode="bus", pack=None
+        ),
+    )

@@ -1,4 +1,4 @@
-import { fireEvent, render, screen } from '@testing-library/react'
+import { fireEvent, render, screen, within } from '@testing-library/react'
 import { MemoryRouter, Route, Routes } from 'react-router'
 import { describe, expect, it, vi, afterEach } from 'vitest'
 import type { SectionItem, SectionScope } from '@/api/types'
@@ -8,6 +8,7 @@ const { useSections } = vi.hoisted(() => ({ useSections: vi.fn() }))
 vi.mock('@/api/hooks', async () => ({
   ...await vi.importActual<typeof import('@/api/hooks')>('@/api/hooks'),
   useSections,
+  usePackDates: () => ({ data: undefined }),
 }))
 vi.mock('../EquityEvidence', () => ({ EquityEvidence: ({ section }: { section: { section_id: string } }) => <div data-testid='selected-exhibit'>{section.section_id}</div> }))
 vi.mock('../SectionCard', () => ({ SectionCard: ({ section }: { section: { section_id: string } }) => <div data-testid='selected-exhibit'>{section.section_id}</div> }))
@@ -36,9 +37,15 @@ describe('focused analytical views and export scope', () => {
     expect(screen.queryByTestId('selected-exhibit')).toBeNull()
     expect(screen.getByText(/This exhibit is unavailable/)).toBeTruthy()
   })
-  it('prevents an England-only PDF endpoint from exporting a different country', () => {
-    renderAt('/app/france/equity')
-    expect(screen.getByRole('button', { name: 'Export PDF' }).hasAttribute('disabled')).toBe(true)
+  it.each(['ireland', 'netherlands', 'france'])('requests the current %s dimension PDF', async country => {
+    const fetchPdf = vi.fn().mockResolvedValue({ ok: false, status: 503 })
+    vi.stubGlobal('fetch', fetchPdf)
+    renderAt(`/app/${country}/equity?pack=current`)
+    const button = screen.getByRole('button', { name: 'Export PDF' })
+    expect(button).toBeEnabled()
+    fireEvent.click(button)
+    expect(fetchPdf).toHaveBeenCalledWith(expect.stringContaining(`country=${country}`), { credentials: 'include' })
+    expect(await screen.findByRole('alert')).toHaveTextContent('Export failed (503)')
   })
   it('prevents a current-warehouse PDF endpoint from silently exporting another date', () => {
     renderAt('/app/england/equity?pack=2026-09-25')
@@ -112,5 +119,69 @@ describe.each(economyCountries)('%s economy exhibits', country => {
     expect(screen.getByText('0.0 tCO₂e/year')).toBeVisible()
     expect(screen.getByText('-2.0–3.0 tCO₂e/year')).toBeVisible()
     expect(screen.getByText('Missing valuation source.')).toBeVisible()
+  })
+})
+
+interface GovernanceRoute extends Pick<SectionItem, 'fields' | 'chart_fields'> {
+  id: string
+  view: string
+  name: string
+  value: string
+  range: string
+  reason: string
+}
+
+describe.each(['england', ...economyCountries])('%s scenario model and governance routes', country => {
+  const filters = 'urban_rural=rural&as_of=2026-09-25&mode=bus'
+
+  it('opens the dedicated scenario model from the correlations exhibit selector', () => {
+    renderAt(`/app/${country}/correlations?${filters}${country === 'england' ? '&exhibit=g5' : '&view=more'}`, [{
+      section_id: 'g5_scenario_model', dimension: 'correlations', stats: {}, narrative: '', suppressed: false,
+      chart_data: { proportion: { series: [{ data: [0] }, { data: [100] }] } },
+      fields: {
+        '/scenario/estimated_annual_cost_m': { state: 'range', low: 1, high: 2 },
+        '/scenario/bcr': { state: 'null', value: null, reason: 'Full model appraisal inputs are missing.' },
+      },
+    }])
+
+    if (country !== 'england') {
+      fireEvent.change(screen.getByRole('combobox', { name: 'Additional warehouse exhibit' }), { target: { value: 'g5_scenario_model' } })
+    }
+    expect(screen.getByRole('heading', { name: 'Scenario summary' })).toBeVisible()
+    expect(within(screen.getByRole('table', { name: 'Paired population' })).getByText('0 people')).toBeVisible()
+    expect(screen.getByText(/^1–2/)).toBeVisible()
+    expect(screen.getByText('Full model appraisal inputs are missing.')).toBeVisible()
+    expect(screen.getByRole('link', { name: 'Model scenario' })).toHaveAttribute('href', expect.stringContaining(filters))
+  })
+
+  const governanceRoutes: GovernanceRoute[] = [
+    { id: 'bsa1', view: 'readiness', name: 'Model readiness by region', value: '0 Readiness score (0–100)', range: '2–5 Readiness score (0–100)', reason: 'Readiness evidence is missing.',
+      chart_fields: {
+        '/data/0/label': { state: 'value', value: 'Reported area' }, '/data/0/value': { state: 'value', value: 0 },
+        '/data/1/label': { state: 'value', value: 'Bounded area' }, '/data/1/value': { state: 'range', low: 2, high: 5 },
+        '/data/2/label': { state: 'value', value: 'Unreported area' }, '/data/2/value': { state: 'null', value: null, reason: 'Readiness evidence is missing.' },
+      } },
+    { id: 'bsa2', view: 'operators', name: 'Operator concentration', value: '0 / 10,000', range: '2–5 / 10,000', reason: 'Operator records are missing.',
+      fields: { '/hhi': { state: 'value', value: 0 } },
+      chart_fields: {
+        '/markers/0/label': { state: 'value', value: 'Bounded area' }, '/markers/0/value': { state: 'range', low: 2, high: 5 },
+        '/markers/1/label': { state: 'value', value: 'Unreported area' }, '/markers/1/value': { state: 'null', value: null, reason: 'Operator records are missing.' },
+      } },
+    { id: 'bsa3', view: 'bsa3_tier_distribution', name: 'Readiness tier distribution', value: '0', range: '2–5', reason: 'Classification register is incomplete.',
+      fields: {
+        '/n_tier1': { state: 'value', value: 0 }, '/n_tier2': { state: 'range', low: 2, high: 5 },
+        '/n_unclassified': { state: 'null', value: null, reason: 'Classification register is incomplete.' },
+      } },
+  ]
+
+  it.each(governanceRoutes)('renders $id with source field states', ({ id, view, name, value, range, reason, fields, chart_fields }) => {
+    renderAt(`/app/${country}/policy?${filters}&view=${view}`, [{
+      section_id: id, dimension: 'bus_services_act', stats: {}, chart_data: {}, narrative: '', suppressed: false, fields, chart_fields,
+    }])
+
+    const table = within(screen.getByRole('table', { name }))
+    expect(table.getByText(value)).toBeVisible()
+    expect(table.getByText(range)).toBeVisible()
+    expect(table.getByText(reason)).toBeVisible()
   })
 })

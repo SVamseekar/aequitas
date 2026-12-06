@@ -1,55 +1,134 @@
-import { BusAppraisal } from './BusAppraisal'
-import { ChartInsights } from '@/components/dimension/ChartInsights'
-import { Link, useSearchParams } from 'react-router'
+import { Link } from 'react-router'
 import type { SectionItem } from '@/api/types'
 import { useFilters } from '@/api/hooks'
-import { ChartRenderer } from '@/components/charts/ChartRenderer'
+import { EvidenceDetails, EvidenceNotes, EvidenceSource, EvidenceValue } from '@/components/evidence/EvidenceBlocks'
+import { evidenceHasValue, evidenceText, type EvidenceMetric } from '@/components/evidence/evidenceFields'
 import SelectedRegionsMap from '@/components/shared/SelectedRegionsMap'
 import { COUNTRIES, regionsForCountry, sectionTitle } from '@/lib/constants'
-import { appPath, withSearch } from '@/lib/appRoutes'
-
-const finite = (value: unknown) => typeof value === 'number' && Number.isFinite(value) ? value : null
-const text = (value: unknown) => typeof value === 'string' ? value : null
+import { appPath } from '@/lib/appRoutes'
+import { BusAppraisal } from './BusAppraisal'
+import { ScenarioPopulation } from './ScenarioPopulation'
+import { DrtBenchmark, ProcurementEvidence, ScenarioSources } from './ScenarioScreenEvidence'
+import { groupMetrics, populationEvidence, scenarioEvidence, topLevelMetrics } from './scenarioEvidenceFields'
 
 export function ScenarioOverview({ section }: { section: SectionItem }) {
-  const { country, region } = useFilters()
-  const [params] = useSearchParams()
-  const source = section.stats.scenario
-  const scenario = source && typeof source === 'object' && !Array.isArray(source) ? source as Record<string, unknown> : {}
-  const appraisal = section.stats.appraisal ?? scenario.appraisal
-  const title = text(section.stats.title) ?? text(scenario.name) ?? sectionTitle(section.section_id, country) ?? 'Stored scenario'
-  const population = finite(scenario.population_affected)
-  const cost = finite(scenario.estimated_annual_cost_m)
-  const carbon = finite(scenario.co2_saving_t_yr)
-  const currency = country === 'england' ? '£' : '€'
+  const { country, region, urbanRural, pack, mode } = useFilters()
+  const { stats, target, currency, screen, screenUnit, hasScreen, legacyAppraisal, appraisal } = scenarioEvidence(section, country)
+  const title = evidenceText(stats.read('title')) ?? evidenceText(target.read('name'))
+    ?? sectionTitle(section.section_id, country) ?? 'Stored scenario'
+  const primary = ['ps1_freq_restoration', 'ps2_evening_extension'].includes(section.section_id)
+  const procurement = section.section_id === 'ps4_franchise' && (screenUnit === 'EUR one-off' ||
+    screen.has('procurement_eur', 'procurement_low_eur', 'procurement_high_eur', 'operating_cost_change_eur'))
   const name = COUNTRIES.find(item => item.code === country)?.name ?? country
   const regionName = regionsForCountry(country).find(item => item.code === region)?.name ?? region
-  const target = text(scenario.scope) ?? text(scenario.who) ?? 'Target definition unavailable'
-  const proportion = section.chart_data.proportion
-  const unavailable = section.section_id === 'ps2_evening_extension' && population === null
-  const primary = section.section_id === 'ps1_freq_restoration' || section.section_id === 'ps2_evening_extension'
-  const next = new URLSearchParams(params); next.delete('view'); next.delete('exhibit')
-  const access = new URLSearchParams(next); access.set('view', 'a3_walking_distance')
-  const values = [
-    { label: 'Population affected', value: population, unit: 'people', prefix: '' },
-    { label: 'Annual cost', value: cost, unit: 'm / year', prefix: currency },
-    { label: 'CO₂ saved', value: carbon, unit: 'tonnes / year', prefix: '' },
+  const next = new URLSearchParams({ region, urban_rural: urbanRural, mode })
+  if (pack) next.set('pack', pack)
+  const access = new URLSearchParams(next)
+  access.set('view', 'a3_walking_distance')
+
+  const population = target.read('population_affected', 'people')
+  const annual = target.read('estimated_annual_cost_m', 'cost_m')
+  const hasAnnual = target.has('estimated_annual_cost_m', 'cost_m')
+  const recurring = screen.range('opex_eur', 'opex_low_eur', 'opex_high_eur')
+  const hasAnnualBand = screen.has('opex_eur', 'opex_low_eur', 'opex_high_eur')
+  const scopedCost = screen.read('value', 'annual_operating_cost_eur')
+  const costUnit = screenUnit ?? (currency && `${currency}/year`)
+  const bandHeadline = hasAnnualBand && !hasAnnual
+  const showScreenHeadline = hasScreen && !hasAnnual && !hasAnnualBand
+  const annualHeadline = bandHeadline ? recurring : showScreenHeadline ? scopedCost : annual
+  const carbon = target.read('co2_saving_t_yr', 'co2_t')
+  const legacyUnit = currency && `${currency} million/year`
+  const values: EvidenceMetric[] = [
+    { label: 'Target population', field: population, unit: 'people' },
+    ...(!procurement ? [{ label: 'Annual operating cost', field: annualHeadline, unit: showScreenHeadline || bandHeadline ? costUnit : legacyUnit }] : []),
+    { label: 'CO₂ saved', field: carbon, unit: 'tonnes/year' },
   ]
-  const populationPanel = <section className='app-panel scenario-population'><h2>Population affected</h2>{proportion && typeof proportion === 'object' && !Array.isArray(proportion) ? <ChartRenderer chartData={{ ...proportion, type: 'stacked_bar', height: 100, x_label: 'People in the stated population' }} /> : <p>No population-proportion breakdown is stored for this scope.</p>}</section>
-  return <div className='scenario-overview' data-layout={primary ? 'primary' : 'compact'}>
-    <section className='app-panel scenario-headline'><h2 className={primary ? undefined : 'sr-only'}>{title}</h2><p className={primary ? undefined : 'sr-only'}>Indicative precomputed scenario · stored target population, separate from a calculated network edit.</p>
-      <div className='scenario-headline-values'>{values.map(item => <article key={item.label}><h3>{item.label}</h3><strong>{item.value === null ? (unavailable ? 'Unavailable' : '—') : `${item.prefix}${item.value.toLocaleString('en-GB', { maximumFractionDigits: 1 })}`}</strong>{!(unavailable && item.value === null) && <span>{item.value === null ? item.prefix : ''}{item.unit}</span>}</article>)}</div>
+  const hasAppraisal = section.appraisal || Object.keys(legacyAppraisal).length > 0
+  const model = populationEvidence(section)
+
+  return <div className="scenario-overview" data-layout={primary ? 'primary' : 'compact'}>
+    <section className="app-panel scenario-headline">
+      <h2 className={primary ? undefined : 'sr-only'}>{title}</h2>
+      {primary && <p>Indicative scenario based on stored service and population evidence.</p>}
+      <div className="scenario-headline-values">{values.map(({ label, ...metric }) =>
+        <article key={label} className="min-w-0 break-words">
+          <h3>{label}</h3>
+          <div className="mt-1 [&_[data-field-state=range]>span]:text-xl! [&_[data-field-state=value]>span]:text-xl!
+            [&_[data-field-state=range]>span]:font-semibold [&_[data-field-state=value]>span]:font-semibold">
+            <EvidenceValue {...metric} />
+          </div>
+        </article>,
+      )}</div>
     </section>
-    {appraisal && typeof appraisal === 'object' && !Array.isArray(appraisal)
-      ? <BusAppraisal stats={appraisal as Record<string, unknown>} /> : null}
-    <div className='scenario-detail-layout'>
-      <div><section className='app-panel'><h2>Scenario geography</h2><p>{regionName} · {name}. Boundary shows selected geography only; target-area geometries are unavailable in this payload.</p><div className='scenario-geography-map'><SelectedRegionsMap country={country} regionA={region} regionB={region} nameA={regionName} nameB={regionName} highlight='a' /></div><Link className='app-text-link' to={withSearch(appPath(country, 'access'), access.toString())}>Inspect actual stop coverage</Link></section>
-        {!primary && populationPanel}
+    {hasScreen && !procurement && <section className="app-panel my-3">
+      <h2>Indicative operating evidence</h2>
+      <EvidenceDetails metrics={[
+        ...(hasAnnualBand && !bandHeadline ? [{ label: 'Annual operating cost range', field: recurring, unit: costUnit }] : []),
+        ...(!showScreenHeadline && screen.has('value', 'annual_operating_cost_eur') &&
+          (!hasAnnualBand || evidenceHasValue(scopedCost)) ? [{ label: 'Screen operating cost', field: scopedCost, unit: costUnit }] : []),
+        ...groupMetrics(screen, [
+          ['scoped_iris', 'IRIS in screen scope'], ['below_target_iris', 'IRIS below target'], ['screened_iris', 'IRIS screened'],
+          ['schedule_wait_iris', 'IRIS with schedule-wait evidence'], ['iris_without_outturn', 'IRIS without outturn'],
+          ['complete_cost_scope', 'Complete cost scope'], ['headway_before_min', 'Baseline headway', 'minutes'],
+          ['headway_after_min', 'Target headway', 'minutes'], ['baseline_scheduled_km', 'Baseline scheduled distance', 'km'],
+          ['baseline_boardings', 'Baseline boardings', 'journeys/year'], ['added_bus_km', 'Added bus distance', 'km'],
+          ['added_vehicle_km', 'Added vehicle distance', 'km'],
+          ['additional_trips', 'Additional journeys', 'journeys/year'], ['annual_additional_trips', 'Additional passenger journeys', 'journeys/year'],
+          ['covered_additional_trips', 'Additional journeys in the covered cohort', 'journeys/year'],
+          ['annual_time_benefit_eur', 'Screen passenger time benefit', costUnit],
+          ['covered_annual_time_benefit_eur', 'Passenger time benefit in the covered cohort', costUnit],
+          ['generalised_time_change_min', 'Generalised time change', 'minutes'],
+          ['net_tonnes_saved', 'Screen net CO₂e saved', 'tonnes/year'], ['annual_carbon_benefit_eur', 'Screen carbon benefit', costUnit],
+          ['opening_year', 'Opening year'], ['price_year', 'Price year'],
+        ]),
+      ]} />
+      <EvidenceNotes fields={screen.fields} legacy={screen.record} />
+      <EvidenceSource label="Screen appraisal source" fallbackUrl={evidenceText(screen.read('appraisal_source'))} />
+      <ScenarioSources group={screen} />
+    </section>}
+    {section.section_id === 'ps3_drt_rural' && <DrtBenchmark group={hasScreen ? screen : target} />}
+    {procurement && <ProcurementEvidence group={screen} fallback={target} />}
+    {hasAppraisal && <BusAppraisal stats={legacyAppraisal} appraisal={section.appraisal} />}
+    <div className="scenario-detail-layout">
+      <div>
+        <section className="app-panel">
+          <h2>Scenario geography</h2>
+          <p>{regionName} · {name}. The map shows the selected boundary.</p>
+          <div className="scenario-geography-map"><SelectedRegionsMap country={country} regionA={region} regionB={region}
+            nameA={regionName} nameB={regionName} highlight="a" /></div>
+          <EvidenceDetails metrics={[
+            { label: 'Mapped boundary', field: { state: 'value', value: `${regionName} · ${name}` } },
+            { label: 'Scenario target', field: target.read('scope', 'who') },
+          ]} />
+          <Link className="app-text-link" to={`${appPath(country, 'access')}?${access}`}>Inspect actual stop coverage</Link>
+        </section>
+        {!primary && <ScenarioPopulation population={model} country={country} />}
       </div>
-      <aside>{primary && populationPanel}<section className='app-panel'><h2>Targeting criterion</h2><p>{target}</p></section>
-        <section className='app-panel'><h2>Scenario details</h2><dl><div><dt>Intervention</dt><dd>{title}</dd></div><div><dt>Geographic scope</dt><dd>{name} · {regionName}</dd></div><div><dt>Annual cost</dt><dd>{cost === null ? 'Not modelled' : `${currency}${cost.toLocaleString('en-GB', { maximumFractionDigits: 1 })} million / year`}</dd></div><div><dt>CO₂ saved</dt><dd>{carbon === null ? 'Not modelled' : `${carbon.toLocaleString('en-GB')} tonnes / year`}</dd></div></dl></section>
-        <section className='app-panel'><ChartInsights section={section} country={country} /><h2>Assumptions and interpretation</h2><p>Population affected is the population meeting the stored targeting criterion. It does not represent newly gained stop access.</p><p>Cost and carbon figures, where supplied, are indicative annual estimates. Missing estimates remain unavailable. The appraisal uses the scheme evidence available for this scope.</p>{text(scenario.confidence) && <p>Source confidence: {text(scenario.confidence)}</p>}{text(section.stats.note) && <p>{text(section.stats.note)}</p>}<Link className='app-text-link' to={withSearch(appPath(country, 'studio'), next.toString())}>Open in network Studio</Link></section>
-        <details className='app-panel'><summary>Stored source details</summary><dl>{Object.entries(scenario).filter(([, value]) => typeof value === 'string' || typeof value === 'number').map(([key,value]) => <div key={key}><dt>{key.replaceAll('_', ' ')}</dt><dd>{String(value)}</dd></div>)}</dl></details>
+      <aside>
+        {primary && <ScenarioPopulation population={model} country={country} />}
+        <section className="app-panel">
+          <h2>Assumptions and interpretation</h2>
+          <p>Population affected counts people meeting the stored targeting criterion. Use stop coverage for observed access.</p>
+          <EvidenceDetails metrics={[
+            ...groupMetrics(target, [['confidence', 'Source confidence'], ['price_year', 'Price year'], ['opening_year', 'Opening year'],
+              ['annual_additional_trips', 'Additional passenger journeys', 'journeys/year']]),
+            { label: 'Passenger time benefit', field: target.has('annual_time_benefit', 'time_benefit_eur', 'time_benefit')
+              ? target.read('annual_time_benefit', 'time_benefit_eur', 'time_benefit') : appraisal.read('time_benefit'),
+              unit: currency && `${currency}/year` },
+            { label: 'Carbon benefit', field: target.has('co2_value_eur', 'carbon_benefit')
+              ? target.read('co2_value_eur', 'carbon_benefit') : appraisal.read('carbon_benefit'), unit: currency && `${currency}/year` },
+            { label: 'Benefit–cost ratio', field: target.has('bcr') ? target.read('bcr') : appraisal.read('bcr') },
+          ]} />
+          <EvidenceNotes fields={target.fields} legacy={target.record} />
+          {stats.has('note') && <p><EvidenceValue field={stats.read('note')} /></p>}
+          <ScenarioSources group={target} /><ScenarioSources group={stats} />
+          <Link className="app-text-link" to={`${appPath(country, 'studio')}?${next}`}>Open in network Studio</Link>
+        </section>
+        <details className="app-panel"><summary>Stored scenario inputs</summary>
+          <EvidenceDetails metrics={topLevelMetrics(target, ['id', 'name', 'scope', 'who', 'population_affected', 'people',
+            'estimated_annual_cost_m', 'co2_saving_t_yr', 'annual_time_benefit', 'time_benefit_eur', 'co2_value_eur',
+            'bcr', 'price_year', 'opening_year', 'confidence', 'reason'])} />
+        </details>
       </aside>
     </div>
   </div>

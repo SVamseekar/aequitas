@@ -4,6 +4,8 @@ import { breadcrumbJsonLd } from "@/lib/structuredData"
 import { COUNTRY_BRIEFS, topicBySlug } from "@/lib/briefingCatalog"
 import { PublicTopicEvidence } from "@/components/briefing/PublicTopicEvidence"
 import { DIMENSION_API_IDS } from "@/lib/constants"
+import { briefingCountrySearch, briefingWorkspaceLink } from "@/components/briefing/briefingScope"
+import { PublicObservationEvidence } from "@/components/briefing/PublicObservationEvidence"
 import { BriefingLayout } from "./BriefingLayout"
 
 export default function TopicBriefingPage({ slug: slugProp }: { slug?: string }) {
@@ -42,12 +44,13 @@ export default function TopicBriefingPage({ slug: slugProp }: { slug?: string })
       <p className="public-briefing-lede">{topic.body[0]}</p>
 
       <nav className="public-country-tabs" aria-label="Country evidence">{COUNTRY_BRIEFS.map(item => {
-        const next = new URLSearchParams(search); next.set('country', item.code); next.delete('exhibit')
+        const next = briefingCountrySearch(search, item.code)
         return <Link key={item.code} to={{ search: `?${next}` }} aria-current={country.code === item.code ? 'page' : undefined}>{item.name}</Link>
       })}</nav>
       <p className="text-sm text-muted-foreground mb-6">{topic.perCountry[country.code]}</p>
-      {DIMENSION_API_IDS[topic.slug] ? <PublicTopicEvidence key={`${topic.slug}-${country.code}`} slug={topic.slug} country={country.code} /> : <section className="public-topic-evidence"><h2>{country.name}: {topic.title}</h2><p>{topic.perCountry[country.code]}</p><p>Open the selected analytical page to inspect current availability and calculation scope.</p></section>}
-      <div className="public-topic-actions"><Link className="landing-btn-primary" to={`/app/${country.code}/${topic.slug === 'appraisal' ? 'economy' : topic.slug === 'destinations' ? 'access?view=destinations' : topic.slug === 'realtime' ? 'ops' : topic.slug === 'chat' ? '' : topic.slug}`}>Open selected evidence</Link><Link className="landing-btn-secondary" to={country.path}>Read {country.name} briefing</Link></div>
+      {DIMENSION_API_IDS[topic.slug] || topic.slug === 'appraisal' ? <PublicTopicEvidence key={`${topic.slug}-${country.code}`} slug={topic.slug === 'appraisal' ? 'economy' : topic.slug} country={country.code} />
+        : <PublicObservationEvidence slug={topic.slug} country={country.code} />}
+      <div className="public-topic-actions"><Link className="landing-btn-primary" to={briefingWorkspaceLink(country.code, search, topic.slug)}>Open selected evidence</Link><Link className="landing-btn-secondary" to={{ pathname: country.path, search: search.toString() }}>Read {country.name} briefing</Link></div>
 
       <Link to="/briefings" className="text-sm underline text-[var(--l-ink)]">
         All briefings

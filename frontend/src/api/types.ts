@@ -184,8 +184,9 @@ export type RangeField = {
 export type ReachBandArea = {
   "area_code": string
   "area_name": string
-  "value": number
+  "value": number | null
   "people"?: number | null
+  "value_reason"?: string | null
   "imd_decile"?: number | null
   "why"?: string | null
   "hover"?: string | null
@@ -201,9 +202,10 @@ export type ReachBandMap = {
 
 export type ReachBandRow = {
   "band": number
-  "imd_decile": number
-  "people": number
+  "imd_decile": number | null
+  "people": number | null
   "n_areas": number
+  "people_reason"?: string | null
 }
 
 export type ReachBandsResponse = {
@@ -220,12 +222,16 @@ export type ReachBandsResponse = {
   "people_by_band_decile": Array<ReachBandRow>
   "band_totals": Array<ReachBandTotal>
   "n_areas": number
-  "people": number
+  "people": number | null
+  "people_reason"?: string | null
   "pct_worst_two": number | null
+  "pct_worst_two_reason"?: string | null
   "narrative": string
   "formula": string
   "geographies_with_times": Array<string>
   "coverage_400m_share"?: number | null
+  "population_with_area_stop_share"?: number | null
+  "population_with_area_stop_reason"?: string | null
   "map_aggregation"?: string | null
   "unmatched_people"?: number | null
   "unmatched_areas"?: number | null
@@ -235,8 +241,9 @@ export type ReachBandsResponse = {
 export type ReachBandTotal = {
   "band": number
   "label": string
-  "people": number
+  "people": number | null
   "n_areas": number
+  "people_reason"?: string | null
 }
 
 export type ReachBin = {
@@ -255,16 +262,43 @@ export type ReachResult = {
   "dest_type": string
   "cutoff": number
   "median": number | null
-  "n_areas": number
+  "n_areas": number | null
   "histogram": Array<ReachBin>
   "ranked": Array<ReachRankedArea>
   "note": string | null
   "region_name"?: string | null
   "unit"?: string | null
   "status": ReachStatus
+  "reference_date"?: string | null
+  "input_fingerprint"?: string | null
 }
 
-export type ReachStatus = "available" | "partial" | "mixed_snapshot" | "invalid_snapshot" | "missing_data" | "empty_scope" | "classification_unavailable"
+export type ReachStatus = "available" | "partial" | "mixed_snapshot" | "invalid_snapshot" | "missing_data" | "empty_scope" | "mode_unavailable" | "classification_unavailable"
+
+export type ResearchPack = {
+  "title": string
+  "not_statutory_bsip": boolean
+  "place": string
+  "filter": ResearchScope
+  "area_noun": string
+  "decile_noun": string
+  "vintages": Record<string, string>
+  "score": ScoreResponse
+  "coverage_map": MapResponse
+  "bands": ReachBandsResponse
+  "reach": ReachResult
+  "studio": StudioPack | null
+  "caveats": Array<string>
+  "snapshot_id": string
+}
+
+export type ResearchScope = {
+  "country": string
+  "region": string
+  "urban_rural": string
+  "pack": string | null
+  "mode": "bus" | "all"
+}
 
 export type SchemeScreen = {
   /** Short identifier supplied by the scheme screen producer. */
@@ -343,6 +377,39 @@ export type SectionsResponse = {
   "scope": SectionScope
 }
 
+export type StudioArea = {
+  "area": string
+  "name"?: string | null
+  "covered_before"?: boolean | null
+  "covered_after"?: boolean | null
+  "delta_people"?: number | null
+}
+
+export type StudioDecile = {
+  "imd_decile": number
+  "people_gained": number | null
+  "people_lost": number | null
+  "people_gained_reason"?: string | null
+  "people_lost_reason"?: string | null
+}
+
+export type StudioPack = {
+  "job_id": string
+  "mode": string | null
+  "note": string | null
+  "score_before": number | null
+  "score_after": number | null
+  "people_gained": number | null
+  "people_lost": number | null
+  "n_areas": number
+  "deciles": Array<StudioDecile>
+  "areas": Array<StudioArea>
+  "patch": Record<string, unknown>
+  "label": string
+  "narrative"?: string | null
+  "default_region_note"?: string | null
+}
+
 export type TimePoint = {
   "pack_id": string
   "as_of": string
@@ -376,6 +443,7 @@ export interface DashboardResponses {
   "/reach": ReachResult
   "/reach/bands": ReachBandsResponse
   "/destinations": DestinationsResponse
+  "/export/pack.json": ResearchPack
   "/score": ScoreResponse
   "/time": TimeSeriesResponse
   "/ops": OpsResponse

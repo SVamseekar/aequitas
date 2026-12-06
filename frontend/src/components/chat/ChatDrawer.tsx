@@ -3,7 +3,7 @@ import { Link,useLocation } from "react-router"
 import { X } from "lucide-react"
 import { useChat } from "@/hooks/useChat"
 import { useFilters,usePackDates } from "@/api/hooks"
-import { COUNTRIES,DIMENSIONS,regionsForCountry } from "@/lib/constants"
+import { AREA_TYPES, COUNTRIES,DIMENSIONS,regionsForCountry } from "@/lib/constants"
 import { ChatMessage } from "./ChatMessage"
 import { SuggestedQuestions } from "./SuggestedQuestions"
 import { QuickActions } from "./QuickActions"
@@ -11,6 +11,9 @@ import {useAuth} from '@/contexts/AuthContext'
 import {captureViewContext} from '@/lib/workspace'
 import {ChatFindingActions} from './ChatFindingActions'
 import {ChatConversationSave} from './ChatConversationSave'
+import { FieldValue } from '@/components/fieldState/FieldValue'
+import { EvidenceValue } from '@/components/evidence/EvidenceBlocks'
+import { evidenceField } from '@/components/evidence/evidenceFields'
 
 const FOCUSABLE_SELECTOR =
   'button:not([disabled]), [href], input:not([disabled]), select:not([disabled]), textarea:not([disabled]), [tabindex]:not([tabindex="-1"])'
@@ -29,8 +32,12 @@ export function ChatDrawer({ open, onClose }: Props) {
   const messagesEnd = useRef<HTMLDivElement>(null)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const drawerRef = useRef<HTMLDivElement>(null)
-  const currentDate=packs.data?.[country]?.dates?.find(row=>row.current)?.as_of
-  const viewContext=captureViewContext(location.pathname,location.search,currentDate)
+  const currentDate = packs.data?.[country]?.dates?.find(row => row.current)
+  const currentSelection = !pack || ['current', 'latest'].includes(pack.toLowerCase())
+  const selectedDate = currentSelection ? currentDate?.as_of : packs.data?.[country]?.dates?.find(row =>
+    row.pack_id === pack || row.as_of === pack,
+  )?.as_of ?? pack
+  const viewContext=captureViewContext(location.pathname,location.search,currentDate?.pack_id)
 
   const slug = location.pathname.split("/").filter(Boolean).at(-1) ?? ""
   const currentDimension = DIMENSIONS.find((d) => d.route === `/${slug}` || d.id === slug)?.id ?? ""
@@ -106,18 +113,18 @@ export function ChatDrawer({ open, onClose }: Props) {
     }
   }, [])
 
-  const handleSend = useCallback(() => {
+  const handleSend = () => {
     if (!input.trim() || isStreaming) return
     sendMessage(input.trim(), { dimension: currentDimension, region, urban_rural: urbanRural, country,pack,mode },viewContext)
     setInput("")
     if (textareaRef.current) {
       textareaRef.current.style.height = "auto"
     }
-  }, [input, isStreaming, sendMessage, currentDimension, region, urbanRural, country,pack,mode,viewContext])
+  }
 
-  const handleSelect = useCallback((question: string) => {
+  const handleSelect = (question: string) => {
     sendMessage(question, { dimension: currentDimension, region, urban_rural: urbanRural, country,pack,mode },viewContext)
-  }, [sendMessage, currentDimension, region, urbanRural, country,pack,mode,viewContext])
+  }
 
   if (!open) return null
 
@@ -165,7 +172,8 @@ export function ChatDrawer({ open, onClose }: Props) {
           </div>
         </div>
 
-        <p className='chat-context'>{COUNTRIES.find(row=>row.code===country)?.name??country} · {regionsForCountry(country).find(row=>row.code===region)?.name??region} · {urbanRural} · {pack||currentDate||'Network date unavailable'}</p>
+        <p className='chat-context'>{COUNTRIES.find(row=>row.code===country)?.name??country} · {regionsForCountry(country).find(row=>row.code===region)?.name??region} · {AREA_TYPES.find(row => row.code === urbanRural)?.name ?? urbanRural} · {mode === 'all' ? 'All public transport' : 'Bus'} · <EvidenceValue
+          field={evidenceField(undefined, 'value', { value: selectedDate }, 'The network date is unavailable.')} /></p>
         {/* Messages / Empty state */}
         <div className="flex-1 overflow-y-auto p-4 space-y-4">
           {!user?<section className='app-panel'><h3>Sign in to ask Aequitas</h3><p>Your workspace session is required to ask questions and save findings.</p><Link className='app-panel-button' to={`/auth?returnTo=${encodeURIComponent(location.pathname+location.search)}`}>Continue to sign in</Link></section>:isEmpty ? (
@@ -182,10 +190,10 @@ export function ChatDrawer({ open, onClose }: Props) {
               {messages.map((m,index) => (
                 <div key={m.id}><ChatMessage role={m.role} content={m.content} />{m.role==='assistant'&&<ChatFindingActions message={m} question={[...messages.slice(0,index)].reverse().find(row=>row.role==='user')?.content??''} streaming={isStreaming&&index===messages.length-1} />}</div>
               ))}
-              {error && <p className="text-xs text-red-500 mt-2">{error}</p>}
               <div ref={messagesEnd} />
             </>
           )}
+          {user && error && <p className="text-xs text-destructive mt-2"><FieldValue status="error" reason={error} /></p>}
         </div>
 
         <ChatConversationSave messages={messages} streaming={isStreaming} />
@@ -220,7 +228,7 @@ export function ChatDrawer({ open, onClose }: Props) {
             </button>
           </div>
           <p className="text-[11px] text-muted-foreground/40 mt-2 font-mono">
-            Uses the current country index. Answers describe evidence; they do not establish causes or make forecasts.
+            Answers draw on the current country index. The displayed network date is the selected view context.
           </p>
         </div>
       </div>

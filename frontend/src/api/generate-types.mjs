@@ -11,7 +11,7 @@ const openapi = JSON.parse(execFileSync("uv", [
 
 const endpoints = [
   "/overview", "/sections", "/reach", "/reach/bands", "/destinations",
-  "/score", "/time", "/ops", "/packs", "/map", "/provenance/{metric_id}", "/lsoa/{table}",
+  "/export/pack.json", "/score", "/time", "/ops", "/packs", "/map", "/provenance/{metric_id}", "/lsoa/{table}",
 ]
 const schemas = openapi.components.schemas
 const references = new Set()

@@ -1,35 +1,77 @@
-import { useSearchParams } from 'react-router'
-import { Link } from 'react-router'
+import { Link, useSearchParams } from 'react-router'
 import { useSections } from '@/api/hooks'
 import { ChartRenderer } from '@/components/charts/ChartRenderer'
 import { Markdown } from '@/components/shared/Markdown'
 import { DIMENSION_API_IDS, sectionTitle } from '@/lib/constants'
 import { EVIDENCE_VIEWS } from '@/lib/evidenceViews'
 import type { CountryCode } from '@/lib/briefingCatalog'
-import { CONCENTRATION_DEFINITION, formatConcentrationIndex, formatPalma, PALMA_DEFINITION } from '@/lib/metricsCanon'
+import { canonicalExhibitId, scopedExhibits } from '@/lib/uniqueExhibits'
+import { ScenarioComparison } from '@/components/dimension/ScenarioComparison'
+import { bcrEvidence } from '@/lib/economicPresentation'
 import { sectionPresentation } from '@/lib/sectionPresentation'
+import { evidenceReason } from '@/components/fieldState/fieldState'
+import { FieldValue } from '@/components/fieldState/FieldValue'
+import { EvidenceValue } from '@/components/evidence/EvidenceBlocks'
+import { missingEvidence } from '@/components/evidence/evidenceFields'
+import { AccessSupportingEvidence } from '@/components/access/AccessSupportingEvidence'
+import { PublicExhibitDetails } from './PublicExhibitDetails'
+import { PackVerification } from './PackVerification'
+import { briefingScope, currentNetworkSearch } from './briefingScope'
 
 export function PublicTopicEvidence({ slug, country }: { slug: string; country: CountryCode }) {
   const dimension = DIMENSION_API_IDS[slug]
-  const query = useSections(dimension, 'all', 'all', country, '', 'bus')
   const [params] = useSearchParams()
-  const requested = params.get('exhibit')
-  const sections = query.data?.sections ?? []
+  const { region, urbanRural, pack, mode } = briefingScope(params)
+  const query = useSections(dimension, region, urbanRural, country, pack, mode)
+  const requested = canonicalExhibitId(dimension, params.get('exhibit'))
+  const sections = scopedExhibits(dimension, query.data?.sections ?? [], urbanRural)
   const defaultId = EVIDENCE_VIEWS[dimension]?.[0]?.sections[0]
-  const selected = sections.find(section => section.section_id === requested) ?? sections.find(section => section.section_id === defaultId) ?? sections[0]
-  const number = (value: unknown, digits: number, suffix = '') => typeof value === 'number' && Number.isFinite(value) ? `${value.toFixed(digits)}${suffix}` : '—'
-  if (query.isPending) return <p role='status' className='public-topic-evidence'>Loading selected country evidence…</p>
-  if (query.error) return <div role='alert' className='public-topic-evidence'><p>Evidence could not be loaded for this country.</p><button type='button' className='app-panel-button' onClick={() => void query.refetch()}>Retry evidence</button></div>
-  if (!selected) return <p className='public-topic-evidence'>No observations are available for this topic and country.</p>
-  const presentation = sectionPresentation(selected, country)
-  const title = presentation.title ?? sectionTitle(selected.section_id, country) ?? (typeof selected.chart_data?.title === 'string' ? selected.chart_data.title : 'Selected evidence')
-  return <section className='public-topic-evidence'>
-    <div className='public-topic-main'>
-      {slug === 'equity' && selected.section_id === 'f1_gini' ? <div className='public-topic-primary'><h2>Service inequality (Gini)</h2><strong>{number(selected.stats.gini, 4)}</strong><p>Selected country · current reference pack</p><dl><div><dt>Palma ratio</dt><dd>{formatPalma(selected.stats.palma)}</dd></div><div><dt>Concentration index</dt><dd>{formatConcentrationIndex(selected.stats.concentration_index)}</dd></div></dl><p>{PALMA_DEFINITION} {CONCENTRATION_DEFINITION}</p></div> : null}
-      <div className='public-topic-chart'><h2>{title}</h2>{selected.section_id === 'j2_bcr' && selected.stats.bcr == null && <p>Benefit-cost ratio unavailable.</p>}{selected.suppressed || selected.stats?.omit ? <p>This exhibit is unavailable for the selected country.</p> : Object.keys(selected.chart_data ?? {}).length ? <ChartRenderer chartData={presentation.chartData} /> : <p>No chart observations are available for this exhibit.</p>}</div>
-    </div>
-    {(presentation.interpretation || selected.narrative) && <div className='public-topic-interpretation'><Markdown content={presentation.interpretation ?? selected.narrative} /></div>}
-    <div className='public-topic-exhibits'><h2>Explore this evidence</h2>{sections.map(section => { const next = new URLSearchParams(params); next.set('exhibit', section.section_id); return <Link key={section.section_id} to={{ search: `?${next}` }} aria-current={selected.section_id === section.section_id ? 'page' : undefined}>{sectionTitle(section.section_id, country) ?? section.section_id.replaceAll('_', ' ')}</Link> })}</div>
-    <p>Ranks stay within the selected country. {country === 'netherlands' ? 'Network: bus only. ' : ''}Missing results remain unavailable.</p>
+  const selected = requested ? sections.find(section => section.section_id === requested)
+    : sections.find(section => section.section_id === defaultId) ?? sections[0]
+  const scope = query.data?.scope
+  const appliedMode = scope ? scope.mode : mode
+  const network = appliedMode === 'all' ? 'All public transport' : appliedMode === 'bus' ? 'Bus' : 'Registered network'
+  const scopeText = [country, region, urbanRural, scope?.pack ?? (pack || 'Current registered network'), network].join(' · ')
+  if (query.isPending) return <p className="public-topic-evidence"><FieldValue status="loading" reason="Loading selected country evidence…" /></p>
+  if (query.error) return <div className="public-topic-evidence">
+    <p><FieldValue status="error" reason="Evidence could not be loaded for this country and scope." /></p>
+    <button type="button" className="app-panel-button" onClick={() => void query.refetch()}>Retry evidence</button>
+    {pack && 'status' in query.error && query.error.status === 404 && <Link className="app-text-link" to={{ search: currentNetworkSearch(params) }}>View current network</Link>}
+  </div>
+  const presentation = selected ? sectionPresentation(selected, country) : undefined
+  const title = selected && (presentation?.title ?? sectionTitle(selected.section_id, country) ?? 'Selected evidence')
+  const suppressed = selected?.suppressed || selected?.stats.omit === true
+  const chart = presentation?.chartData
+  const showChart = selected && chart && Object.keys(chart).length > 0 &&
+    (chart.type !== 'gauge' || selected.section_id !== 'j2_bcr' || bcrEvidence(selected).central.state === 'value')
+  return <section className="public-topic-evidence" aria-label="Selected exhibit evidence">
+    <p className="public-evidence-scope">{scopeText}</p>
+    <PackVerification />
+    {selected && presentation ? <>
+      <div className="public-topic-main">
+        {!suppressed && selected.section_id === 'f1_gini' && <PublicExhibitDetails section={selected} country={country} />}
+        <div className="public-topic-chart">
+          <h2>{title}</h2>
+          {suppressed ? <p><EvidenceValue field={missingEvidence(evidenceReason(selected.stats) ?? evidenceReason(selected.chart_data) ?? 'This exhibit is unavailable for the selected scope.')} /></p>
+            : selected.section_id === 'a7_investment_gap' ? <AccessSupportingEvidence section={selected} />
+              : selected.section_id === 'ps5_scenario_comparison' ? <ScenarioComparison section={selected} country={country} sources={sections} /> : <>
+                {selected.section_id !== 'f1_gini' && <PublicExhibitDetails section={selected} country={country} />}
+                {showChart && <ChartRenderer chartData={chart} />}
+                {selected.section_id === 'f1_gini' && !showChart && <p><EvidenceValue field={missingEvidence('The selected pack does not supply distribution observations.')} /></p>}
+              </>}
+        </div>
+      </div>
+      {!suppressed && (presentation.interpretation || selected.narrative) && <div className="public-topic-interpretation"><Markdown content={presentation.interpretation ?? selected.narrative} /></div>}
+    </> : <p><EvidenceValue field={missingEvidence(requested
+      ? 'The selected exhibit is unavailable for this scope.' : 'No observations are available for this topic and scope.')} /></p>}
+    {sections.length > 0 && <nav className="public-topic-exhibits" aria-label="Explore this evidence"><h2>Explore this evidence</h2>{sections.map(section => {
+      const next = new URLSearchParams(params)
+      next.set('country', country)
+      next.set('exhibit', section.section_id)
+      return <Link key={section.section_id} to={{ search: `?${next}` }} aria-current={selected?.section_id === section.section_id ? 'page' : undefined}>
+        {sectionTitle(section.section_id, country) ?? section.section_id.replaceAll('_', ' ')}
+      </Link>
+    })}</nav>}
+    <p>Ranks stay within the selected country.</p>
   </section>
 }

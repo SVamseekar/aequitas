@@ -102,7 +102,7 @@ describe("Studio routes", () => {
   it('displays missing impact values and disables impact exports before a run', () => {
     renderAt('/app/england/studio?view=gains')
     expect(screen.getByText(/Result layout preview/)).toBeTruthy()
-    expect(screen.getAllByText('—')).toHaveLength(20)
+    expect(screen.getAllByText('Unavailable')).toHaveLength(20)
     fireEvent.click(screen.getByRole('link', { name: 'Export' }))
     expect(screen.getByRole('checkbox', { name: /Winners/ })).toBeDisabled()
     expect(screen.getByRole('checkbox', { name: /Research/ })).toBeDisabled()
@@ -157,4 +157,11 @@ describe("Studio routes", () => {
       search: "?region=E12000005&urban_rural=rural",
     })
   })
+})
+
+it.each(['england', 'netherlands', 'ireland', 'france'])('reports unavailable %s draft results and retains the URL context', country => {
+  renderAt(`/app/${country}/studio?view=gains&region=all&urban_rural=urban&as_of=archive&mode=all`)
+  const table = screen.getByRole('table', { name: 'Decile results' })
+  expect(table.querySelector('[data-field-state="null"]')).toHaveTextContent('A completed impact calculation is required.')
+  expect(screen.getByRole('link', { name: 'Results' })).toHaveAttribute('href', expect.stringContaining('as_of=archive&mode=all'))
 })

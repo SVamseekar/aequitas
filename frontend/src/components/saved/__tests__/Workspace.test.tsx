@@ -24,8 +24,8 @@ describe('Workspace records and roles (isolated fixtures)',()=>{
   api.fetchJson.mockResolvedValue([stored]);api.apiDelete.mockResolvedValue(undefined)
   view(<SavedAnalyses />)
   await screen.findByRole('button',{name:'Open Stored finding'})
-  expect(screen.getByText('Not stored')).toBeInTheDocument()
-  expect(screen.getByText('Date not stored')).toBeInTheDocument()
+  expect(screen.getByText('Country was not stored with this record.')).toBeInTheDocument()
+  expect(screen.getByText('Network date was not stored with this record.')).toBeInTheDocument()
   fireEvent.click(screen.getByRole('button',{name:'Open Stored finding'}))
   expect(screen.queryByRole('link',{name:'Open original view'})).not.toBeInTheDocument()
   fireEvent.click(screen.getByRole('button',{name:'Delete Stored finding'}))
@@ -89,4 +89,15 @@ describe('Workspace records and roles (isolated fixtures)',()=>{
   await screen.findByText(/Email was not sent/)
   expect(api.apiPost).toHaveBeenCalledWith('/tenants/unit-a/invites',{email:'colleague@example.test',role:'member'})
  })
+})
+
+it.each(['england', 'netherlands', 'ireland', 'france'])('shows and restores the stored %s analytical scope', async country => {
+  api.fetchJson.mockResolvedValue([{ ...stored, view_context: { country, page: 'access', query: {
+    region: 'all', urban_rural: 'rural', as_of: 'archive', mode: 'all',
+  } } }])
+  view(<SavedAnalyses />, base, '/saved?analysis=unit-record')
+  const original = await screen.findByRole('link', { name: 'Open original view' })
+  expect(original.getAttribute('href')).toBe(`/app/${country}/access?region=all&urban_rural=rural&as_of=archive&mode=all`)
+  expect(screen.getByText('Rural').closest('[data-field-state]')).toHaveAttribute('data-field-state', 'value')
+  expect(screen.getByText('All public transport').closest('[data-field-state]')).toHaveAttribute('data-field-state', 'value')
 })

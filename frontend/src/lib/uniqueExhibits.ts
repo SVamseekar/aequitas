@@ -53,8 +53,8 @@ export function selectUniqueSections(
     if (ireland) {
       const matrix = sections.filter((s) => s.section_id === "d7_deprivation_urban_rural")
       const scatter = sections.filter((s) => s.section_id === CORRELATION_MATRIX_ID)
-      const extra = sections.filter((s) => s.section_id === "d8_feature_importance")
-      const omits = sections.filter((s) => s.stats?.omit).slice(0, 1)
+      const extra = sections.filter((s) => s.section_id === "d8_feature_importance" || s.section_id === "g5_scenario_model")
+      const omits = sections.filter((s) => s.stats?.omit && !extra.includes(s)).slice(0, 1)
       return [...matrix, ...scatter, ...extra, ...omits]
     }
     const matrix = sections.filter((s) => s.section_id === CORRELATION_MATRIX_ID)
@@ -129,9 +129,6 @@ export function selectUniqueSections(
   }
   if (dimensionId === "economic") {
     return sections.filter((s) => (ireland ? IRELAND_ECONOMY_KEEP : ECONOMY_KEEP).has(s.section_id))
-  }
-  if (ireland && dimensionId === "bus_services_act") {
-    return sections.filter((s) => s.section_id !== "bsa2_operator_concentration")
   }
   return sections
 }

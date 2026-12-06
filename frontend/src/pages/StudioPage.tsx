@@ -6,6 +6,9 @@ import { appPath, withSearch } from '@/lib/appRoutes'
 import { isLondonRural } from '@/lib/uniqueExhibits'
 import { downloadStudioPatch, operationLabel, studioViews, studioViewNames, type StudioOp, type StudioPatch, type StudioView } from '@/lib/studio'
 import { useStudioRun } from '@/hooks/useStudioRun'
+import { FieldValue } from '@/components/fieldState/FieldValue'
+import { EvidenceValue } from '@/components/evidence/EvidenceBlocks'
+import { missingEvidence } from '@/components/evidence/evidenceFields'
 import { BriefingActions } from '@/components/shared/BriefingActions'
 import StudioEditorMap from '@/components/studio/StudioEditorMap'
 import StudioUpload from '@/components/studio/StudioUpload'
@@ -20,11 +23,11 @@ export default function StudioPage() {
   const { country, region, urbanRural, pack, mode } = useFilters()
   // Context changes cancel observation and restore only that context's draft.
   const contextKey = JSON.stringify([country, region, urbanRural, pack, mode])
-  return <StudioWorkspace key={contextKey} country={country} region={region} urbanRural={urbanRural} pack={pack} contextKey={contextKey} />
+  return <StudioWorkspace key={contextKey} country={country} region={region} urbanRural={urbanRural} pack={pack} mode={mode} contextKey={contextKey} />
 }
 
-interface Props { country: string; region: string; urbanRural: string; pack: string; contextKey: string }
-function StudioWorkspace({ country, region, urbanRural, pack, contextKey }: Props) {
+interface Props { country: string; region: string; urbanRural: string; pack: string; mode: string; contextKey: string }
+function StudioWorkspace({ country, region, urbanRural, pack, mode, contextKey }: Props) {
   const [params, setParams] = useSearchParams()
   const rawView = params.get('view')
   const view: StudioView = studioViews.includes(rawView as StudioView) ? rawView as StudioView : 'edit'
@@ -64,10 +67,10 @@ function StudioWorkspace({ country, region, urbanRural, pack, contextKey }: Prop
   if (isLondonRural(region, urbanRural)) return <p className='py-8 text-sm'>London has no rural LSOAs under the official urban/rural classification — this filter is empty.</p>
   const displayedPatch = run.submitted ?? patch
   return <div className='studio-page pb-10'>
-    <div className='studio-heading'><div><h1>Studio — {view === 'edit' ? 'Edit network' : studioViewNames[view]}</h1><p>{countryName} · {regionName} · {areaName}</p></div><div className='flex gap-2'><BriefingActions /><button type='button' className='app-primary-button' onClick={() => selectView('export')}>Export briefing</button></div></div>
+    <div className='studio-heading'><div><h1>Studio — {view === 'edit' ? 'Edit network' : studioViewNames[view]}</h1><p>{countryName} · {regionName} · {areaName} · {pack || currentDate?.as_of || 'Current warehouse'} · {mode === 'all' ? 'All public transport selected' : 'Bus'}</p></div><div className='flex gap-2'><BriefingActions /><button type='button' className='app-primary-button' onClick={() => selectView('export')}>Export briefing</button></div></div>
     <nav className='studio-view-tabs' aria-label='Studio views'>{studioViews.map(item => <Link key={item} aria-current={view === item ? 'page' : undefined} to={{ search: (() => { const search = new URLSearchParams(params); search.set('view', item); return `?${search}` })() }}>{studioViewNames[item]}</Link>)}</nav>
-    {unavailable ? <p className='studio-notice mb-4'>{unavailable}</p> : null}
-    {run.running ? <p role='status' className='studio-notice mb-4'>Calculation in progress. Submitted operations are frozen. Changing country or filters opens a separate draft.</p> : null}
+    {unavailable ? <p className='studio-notice mb-4'><EvidenceValue field={missingEvidence(unavailable)} /></p> : null}
+    {run.running && !['results', 'gains'].includes(view) && <p className='studio-notice mb-4'><FieldValue status="loading" reason="Calculation in progress. Submitted operations are frozen." /></p>}
     {view === 'edit' ? <>
       <div className='studio-editor-layout'>
         <aside className='app-panel' data-testid='studio-patch-list'><h2>Operations</h2><p className='mt-2'>Draft edits ({ops.length}) · impacts not calculated</p><ol className='studio-operation-list'>{ops.map((op, index) => <li key={index}><p>{operationLabel(op)}</p><button type='button' className='app-text-link' disabled={run.running} aria-label={`Remove operation ${index + 1}`} onClick={() => updateOps(ops.filter((_, i) => i !== index))}>Remove</button></li>)}</ol>{!ops.length ? <p className='mt-4'>No operations yet — draw a stop or upload a file.</p> : null}<button type='button' className='app-panel-button mt-4' onClick={() => selectView('upload')}>Upload a file</button></aside>
@@ -79,7 +82,7 @@ function StudioWorkspace({ country, region, urbanRural, pack, contextKey }: Prop
     </> : null}
     {view === 'upload' ? <StudioUpload patch={patch} disabled={run.running} onAdd={added => { updateOps([...ops, ...added]); selectView('edit') }} /> : null}
     {view === 'job' ? <StudioJobStages job={run.job} submitted={run.submitted} starting={run.starting} error={run.error} onRetryStatus={run.retryStatus} onRetry={() => { if (run.submitted) void run.start(run.submitted, pack) }} /> : null}
-    {view === 'results' || view === 'gains' ? <StudioResults result={run.result} patch={displayedPatch} gains={view === 'gains'} /> : null}
+    {view === 'results' || view === 'gains' ? <StudioResults result={run.result} patch={displayedPatch} gains={view === 'gains'} loading={run.running} error={run.error} /> : null}
     {view === 'export' ? <StudioExport patch={displayedPatch} job={run.job} result={run.result} pack={pack || currentDate?.as_of || ''} currentNetwork={currentNetwork} /> : null}
     {view !== 'export' ? <div className='studio-actions mt-4'><button type='button' className='app-primary-button' disabled={!ops.length || run.running || Boolean(unavailable)} onClick={apply}>{run.running ? 'Calculating…' : 'Apply patch'}</button><button type='button' className='app-panel-button' disabled={!ops.length || run.running} onClick={() => updateOps([])}>Clear patch</button><button type='button' className='app-text-link' disabled={!ops.length} onClick={() => downloadStudioPatch(patch)}>Download patch JSON</button>{run.result ? <button type='button' className='app-panel-button' onClick={() => selectView('results')}>View completed run</button> : null}<Link className='app-text-link' to={withSearch(appPath(country, 'scenarios'), params.toString())}>Listed scenarios</Link></div> : null}
   </div>

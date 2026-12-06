@@ -1,3 +1,4 @@
+import { FieldValue } from '@/components/fieldState/FieldValue'
 import { operationLabel, type StudioJob, type StudioPatch } from '@/lib/studio'
 
 const stages = [
@@ -29,7 +30,7 @@ export default function StudioJobStages({ job, submitted, starting, error, onRet
           </li>
         })}
       </ol>
-      {error ? <div role='alert' className='studio-notice'><p>{error}</p><button type='button' className='app-panel-button mt-3' onClick={job && job.status !== 'error' ? onRetryStatus : onRetry}>{job && job.status !== 'error' ? 'Retry status check' : 'Retry calculation'}</button></div> : null}
+      {error ? <div className='studio-notice'><p><FieldValue status="error" reason={error} /></p><button type='button' className='app-panel-button mt-3' onClick={job && job.status !== 'error' ? onRetryStatus : onRetry}>{job && job.status !== 'error' ? 'Retry status check' : 'Retry calculation'}</button></div> : null}
       <p>Stage labels follow the worker. Retrying a failed calculation creates a new run from the submitted patch.</p>
     </section>
     <aside className='app-panel'><h2>Submitted operations</h2>

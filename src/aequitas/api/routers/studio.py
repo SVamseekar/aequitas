@@ -25,6 +25,7 @@ from aequitas.analytics.studio import (
     parse_upload_text,
     winners_losers_csv,
 )
+from aequitas.api.auth.dependencies import require_session
 from aequitas.api.deps import get_db
 
 router = APIRouter(prefix="/studio", tags=["studio"])
@@ -242,6 +243,7 @@ def parse_upload(body: dict[str, Any]) -> dict[str, Any]:
 def create_job(
     body: StudioJobRequest,
     db: Annotated[duckdb.DuckDBPyConnection | None, Depends(get_db)],
+    session: Annotated[dict, Depends(require_session)],
 ) -> dict[str, Any]:
     if body.country not in {"england", "ireland"}:
         raise HTTPException(
@@ -285,6 +287,8 @@ def create_job(
     with _LOCK:
         _JOBS[job_id] = {
             "id": job_id,
+            "user_id": session["user_id"],
+            "tenant_id": session["tenant_id"],
             "status": "running",
             "created_at": datetime.now(UTC).isoformat(),
             "result": None,
@@ -295,17 +299,22 @@ def create_job(
     # Return promptly so every job can report its actual worker stages.
     thread = threading.Thread(target=_run_job, args=(job_id, patch), daemon=True)
     thread.start()
+    snapshot = read_job(job_id, session)
+    return {key: value for key, value in snapshot.items() if key not in {"user_id", "tenant_id"}}
+
+
+def read_job(job_id: str, session: dict) -> dict[str, Any]:
+    """Use the same ownership boundary for job status, results and exports."""
     with _LOCK:
-        snapshot = dict(_JOBS[job_id])
-    return snapshot
+        job = _JOBS.get(job_id)
+        if job and all(job.get(key) == session[key] for key in ("user_id", "tenant_id")):
+            return dict(job)
+    raise HTTPException(status_code=404, detail="No studio job with that id.")
 
 
 @router.get("/jobs/{job_id}")
-def job_status(job_id: str) -> dict[str, Any]:
-    with _LOCK:
-        job = _JOBS.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="No studio job with that id.")
+def job_status(job_id: str, session: Annotated[dict, Depends(require_session)]) -> dict[str, Any]:
+    job = read_job(job_id, session)
     return {
         k: job[k]
         for k in ("id", "status", "stage", "patch", "created_at", "finished_at", "error")
@@ -314,21 +323,17 @@ def job_status(job_id: str) -> dict[str, Any]:
 
 
 @router.get("/jobs/{job_id}/result")
-def job_result(job_id: str) -> dict[str, Any]:
-    with _LOCK:
-        job = _JOBS.get(job_id)
-    if not job:
-        raise HTTPException(status_code=404, detail="No studio job with that id.")
+def job_result(job_id: str, session: Annotated[dict, Depends(require_session)]) -> dict[str, Any]:
+    job = read_job(job_id, session)
     if job["status"] != "done" or not job.get("result"):
         raise HTTPException(status_code=409, detail="Job is not finished yet.")
     return job["result"]
 
 
 @router.get("/jobs/{job_id}/winners.csv")
-def job_csv(job_id: str) -> PlainTextResponse:
-    with _LOCK:
-        job = _JOBS.get(job_id)
-    if not job or not job.get("result"):
+def job_csv(job_id: str, session: Annotated[dict, Depends(require_session)]) -> PlainTextResponse:
+    job = read_job(job_id, session)
+    if not job.get("result"):
         raise HTTPException(status_code=404, detail="No finished studio result to export.")
     from aequitas.analytics.studio import StudioResult
 

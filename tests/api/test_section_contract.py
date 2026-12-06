@@ -489,5 +489,5 @@ def test_reach_handles_matched_origins_without_observed_counts(
     assert body["status"] == status
     assert body["median"] == median
     assert body["ranked"] == ([] if median is None else [{"lsoa": "1", "value": 0}])
-    assert body["n_areas"] == (0 if median is None else 1)
+    assert body["n_areas"] == (None if median is None else 1)
     assert body["note"]

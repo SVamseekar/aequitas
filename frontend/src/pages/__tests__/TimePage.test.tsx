@@ -48,7 +48,7 @@ describe("Time routes", () => {
   it("Netherlands time is a date page", () => {
     renderAt("/app/netherlands/time")
     expect(screen.getByTestId("time-page")).toBeTruthy()
-    expect(screen.getByText(/buurten/i)).toBeTruthy()
+    expect(screen.getByRole('columnheader', { name: 'buurten' })).toBeTruthy()
     expect(screen.queryByText(/BODS/)).toBeNull()
     expect(screen.queryByText(/IMD 2025/)).toBeNull()
     expect(screen.queryByText(/CSO/)).toBeNull()
@@ -61,7 +61,7 @@ describe("Time routes", () => {
 
   it("Ireland copy names Small Areas", () => {
     renderAt("/app/ireland/time")
-    expect(screen.getByText(/Small Areas/i)).toBeTruthy()
+    expect(screen.getByRole('columnheader', { name: 'Small Areas' })).toBeTruthy()
     expect(screen.queryByText(/LSOAs/)).toBeNull()
     expect(screen.queryByText(/BODS/)).toBeNull()
   })
@@ -94,4 +94,18 @@ describe("Time routes", () => {
       search: "?region=all&urban_rural=all&pack=2026-08-01",
     })
   })
+})
+
+it.each(['england', 'netherlands', 'ireland', 'france'])('distinguishes dated zero and missing values in the %s chart table', country => {
+  const previous = timeState.data
+  timeState.data = { points: [
+    { pack_id: 'old', as_of: '2026-01-01', value: 0, n_areas: 0 },
+    { pack_id: 'new', as_of: '2026-02-01', value: null, n_areas: null },
+  ] }
+  try {
+    renderAt(`/app/${country}/time?pack=old&urban_rural=rural&mode=all`)
+    const table = screen.getByRole('table', { name: 'Registered observations' })
+    expect(table.querySelector('[data-field-state="value"]')).toHaveTextContent('0.0')
+    expect(table.querySelector('[data-field-state="null"]')).toHaveTextContent('This network date does not supply this metric.')
+  } finally { timeState.data = previous }
 })

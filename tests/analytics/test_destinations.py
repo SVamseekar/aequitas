@@ -245,7 +245,6 @@ def test_write_reach_uses_country_dest_paths_not_england_root(tmp_path: Path) ->
 
 
 def test_query_reach_france_does_not_load_england_dest(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
-    from aequitas.analytics.reach import reach_output_path as real_reach_path
     from aequitas.api.services import reach_query as reach_query_mod
 
     england_reach = pd.DataFrame(
@@ -258,19 +257,17 @@ def test_query_reach_france_does_not_load_england_dest(tmp_path: Path, monkeypat
             "region": ["E12000005"] * 5,
         }
     )
-    reach_dir = tmp_path / "reach"
-    reach_dir.mkdir()
+    processed = tmp_path / "processed"
+    reach_dir = processed / "reach"
+    reach_dir.mkdir(parents=True)
     england_reach.to_parquet(reach_dir / "lsoa_access_times.parquet", index=False)
     england_jobs = _points(20, dest_type="jobs", prefix="en")
-    england_jobs.to_parquet(tmp_path / "destinations_jobs.parquet", index=False)
+    england_jobs.to_parquet(processed / "destinations_jobs.parquet", index=False)
 
-    def _path(_processed_dir: Path, country: str = "england") -> Path:
-        return real_reach_path(tmp_path, country)
-
-    monkeypatch.setattr(reach_query_mod, "reach_output_path", _path)
+    monkeypatch.setenv("AEQUITAS_DATA_DIR", str(tmp_path))
     payload = reach_query_mod.query_reach("jobs", 45, "all", "all", country="france")
     assert payload["available"] is False
-    assert payload["n_areas"] == 0
+    assert payload["n_areas"] is None
     assert payload.get("median") is None
     note = str(payload.get("note") or "").lower()
     assert "france" in note
@@ -291,7 +288,7 @@ def test_api_reach_france_never_returns_england_lsoa_count() -> None:
     if body["available"]:
         assert body["n_areas"] > 0
     else:
-        assert body["n_areas"] == 0
+        assert body["n_areas"] is None
         assert "france" in str(body.get("note") or "").lower()
 
 
