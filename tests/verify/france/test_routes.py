@@ -37,7 +37,41 @@ def test_national_topology_verifies_zero_crossings_as_an_observed_empty_map() ->
     ).status == "FAIL"
 
 
-def _write_feed(path: Path) -> None:
+def test_france_gtfs_readers_keep_rows_with_publisher_csv_quirks(tmp_path: Path) -> None:
+    from aequitas.verify.second import _csv_view
+
+    with ZipFile(tmp_path / "fixture.zip", "w") as archive:
+        archive.writestr(
+            "stops.txt", "stop_id,stop_lat,stop_lon,stop_accessible\na,42,9,1\nb,42,9.01\n"
+        )
+        archive.writestr(
+            "trips.txt",
+            'trip_id,route_id,service_id,trip_headsign,shape_id\n'
+            't,r,w,"Centre "Terminus" Nord",s\n',
+        )
+    scratch = tmp_path / "scratch"
+    scratch.mkdir()
+    with duckdb.connect() as db:
+        routes._feed_members(db, tmp_path / "fixture.zip", scratch)
+        assert db.sql("SELECT stop_id FROM route_raw_stops ORDER BY row_id").fetchall() == [
+            ("a",), ("b",),
+        ]
+        assert db.sql("SELECT trip_id, service_id, shape_id FROM route_raw_trips").fetchall() == [
+            ("t", "w", "s"),
+        ]
+        _csv_view(db, scratch, "stops", "feed_stops", france=True)
+        _csv_view(db, scratch, "trips", "raw_trips", france=True)
+        assert db.sql("SELECT * FROM feed_stops ORDER BY stop_id").fetchall() == [
+            ("a", 42.0, 9.0), ("b", 42.0, 9.01),
+        ]
+        assert db.sql("SELECT * FROM raw_trips").fetchall() == [("t", "r", "w")]
+
+
+def _write_feed(path: Path, *, placeholders: bool = False) -> None:
+    placeholder_stops = "\nplaceholder,0,0" if placeholders else ""
+    placeholder_calls = (
+        "r,placeholder,2,09:03:00\nr,placeholder,3,09:04:00\n" if placeholders else ""
+    )
     with ZipFile(path, "w") as archive:
         for member, contents in {
             "agency": "agency_id,agency_name\na,Alpha\nb,Beta",
@@ -49,11 +83,14 @@ def _write_feed(path: Path) -> None:
                 "trip_id,route_id,service_id,shape_id\n"
                 "u,u,w,bent\nremoved,u,removed,\nr,r,w,invalid\nm,m,w,\nx,x,s,\nx2,x,w,\nz,z,w,"
             ),
-            "stops": ("stop_id,stop_lat,stop_lon\nu1,42,9\nu2,42,9.01\nr1,42,9.05\nr2,42,9.07"),
+            "stops": (
+                "stop_id,stop_lat,stop_lon\nu1,42,9\nu2,42,9.01\nr1,42,9.05\nr2,42,9.07"
+                + placeholder_stops
+            ),
             "stop_times": (
                 "trip_id,stop_id,stop_sequence,departure_time\n"
                 "u,u2,20,08:10:00\nu,u1,10,08:00:00\n"
-                "r,r2,2,09:10:00\nr,r1,1,09:00:00\n"
+                f"r,r2,4,09:10:00\nr,r1,1,09:00:00\n{placeholder_calls}"
                 "m,r2,3,10:30:00\nm,u2,2,10:10:00\nm,u1,1,10:00:00\n"
                 "m,u1,4,11:00:00\nx,r1,1,12:00:00\nx,r2,2,12:20:00\nx2,r2,1,15:00:00\n"
                 "removed,r2,1,16:00:00\nz,r2,1,17:00:00"
@@ -221,6 +258,18 @@ def test_route_supply_from_calendar_shape_and_ordered_stops(
     assert evidence.reference_dates["routes/bus/fixture.zip"]["weekday"] == "2026-12-08"
 
 
+def test_route_length_skips_placeholder_coordinates(tmp_path: Path) -> None:
+    raw = _raw_inputs(tmp_path)
+    _write_feed(raw / "nap_gtfs/fixture.zip", placeholders=True)
+    with duckdb.connect() as db:
+        routes.prepare(db, tmp_path, SecondEvidence())
+        chord = 2 * 6371 * math.asin(math.cos(math.radians(42)) * math.sin(math.radians(0.01)))
+        length = db.sql("SELECT DISTINCT stop_km FROM route_trips WHERE trip_id = 'r'")
+        assert length.fetchone() == (pytest.approx(chord),)
+        coords = db.sql("SELECT DISTINCT lat, lon FROM route_stops WHERE stop_id = 'placeholder'")
+        assert coords.fetchall() == [(None, None)]
+
+
 def test_spatial_authority_counts_and_operator_concentration(
     prepared: tuple[duckdb.DuckDBPyConnection, SecondEvidence],
 ) -> None:
@@ -239,6 +288,7 @@ def test_spatial_authority_counts_and_operator_concentration(
     assert _read(db, "bsa2_operator_concentration", "hhi") == pytest.approx(50000 / 9, abs=1e-9)
     assert _read(db, "c3_operator_hhi", "hhi", mode="all") == 5000
     assert [row["hhi"] for row in _read(db, "c3_operator_hhi", "by_region")] == [10000, 5000]
+    assert _read(db, "c3_operator_hhi", "by_region")[1]["top_operator"] == "Alpha"
     assert any(path.endswith("base-rt-2026.ods") for path in evidence.inputs)
 
 
@@ -346,3 +396,89 @@ def test_frequency_rankings_deduplicate_mirror_feed_and_keep_disjoint_tails(tmp_
             4,
             5,
         ]
+
+
+def test_frequency_ties_use_the_tail_of_the_published_route_key_order(tmp_path: Path) -> None:
+    raw = _raw_inputs(tmp_path)
+    with ZipFile(raw / "nap_gtfs/fixture.zip", "w") as archive:
+        archive.writestr("stops.txt", "stop_id,stop_lat,stop_lon\na,42,9\n")
+        archive.writestr("calendar_dates.txt", "service_id,date,exception_type\nw,20261208,1\n")
+        keys = [f"{i:02d}" for i in range(12, 0, -1)]
+        archive.writestr("routes.txt", "route_id,route_short_name,route_type\n"
+                         + "".join(f"{i},Route {i},3\n" for i in keys))
+        archive.writestr("trips.txt", "trip_id,route_id,service_id\n"
+                         + "".join(f"{i},{i},w\n" for i in keys))
+        archive.writestr("stop_times.txt", "trip_id,stop_id,departure_time\n"
+                         + "".join(f"{i},a,08:00:00\n" for i in keys))
+    with duckdb.connect() as db:
+        routes.prepare(db, tmp_path, SecondEvidence())
+        frequency = "b4_route_frequency"
+        assert [r["route_short_name"] for r in _read(db, frequency, "top_routes")] == [
+            "Route 01", "Route 02", "Route 03", "Route 04", "Route 05",
+        ]
+        assert [r["route_short_name"] for r in _read(db, frequency, "bottom_routes")] == [
+            "Route 08", "Route 09", "Route 10", "Route 11", "Route 12",
+        ]
+
+
+def test_route_cohort_distinguishes_inactive_dated_feeds_from_undated_structure(
+    tmp_path: Path,
+) -> None:
+    initial, per_feed, _ = Path(routes.__file__).with_suffix(".sql").read_text().split(
+        "-- next phase\n"
+    )
+    with duckdb.connect() as db:
+        db.execute(initial)
+        db.execute("""
+            SET VARIABLE country = 'france';
+            SET VARIABLE bus_only = true;
+            CREATE TEMP TABLE excluded_holidays (day DATE);
+            CREATE TEMP MACRO is_public_holiday(d) AS false;
+            CREATE TEMP TABLE route_feed_dates (
+                feed VARCHAR, mode VARCHAR, kind VARCHAR, day DATE, national_day DATE
+            );
+        """)
+        for name in ("dated", "undated"):
+            path = tmp_path / f"{name}.zip"
+            with ZipFile(path, "w") as archive:
+                archive.writestr("routes.txt", "route_id,route_type\nr,3\n")
+                archive.writestr("trips.txt", "trip_id,route_id,service_id\nt,r,w\n")
+                archive.writestr("stops.txt", "stop_id,stop_lat,stop_lon\na,42,9\n")
+                archive.writestr("stop_times.txt", "trip_id,stop_id,departure_time\nt,a,08:00:00\n")
+                if name == "dated":
+                    archive.writestr(
+                        "calendar_dates.txt", "service_id,date,exception_type\nw,20261208,2\n"
+                    )
+            scratch = tmp_path / name
+            scratch.mkdir()
+            routes._feed(db, path, scratch, per_feed)
+        assert db.sql("""
+            SELECT feed, undated, weekday FROM route_trips WHERE mode = 'bus' ORDER BY feed
+        """).fetchall() == [("undated.zip", True, None)]
+
+
+def test_route_dedup_drops_the_first_copy_before_geographic_scope(tmp_path: Path) -> None:
+    raw = _raw_inputs(tmp_path)
+    for feed in ("a", "z"):
+        with ZipFile(raw / f"nap_gtfs/{feed}.zip", "w") as archive:
+            archive.writestr(
+                "stops.txt",
+                "stop_id,stop_lat,stop_lon\na,42,8\nb,42,9\nc,42,8.1\noutside,42,8.05\n",
+            )
+            archive.writestr("calendar_dates.txt", "service_id,date,exception_type\nw,20261208,1\n")
+            trips = ["01"] if feed == "a" else ["01", "02"]
+            archive.writestr("routes.txt", "route_id,route_type\n"
+                             + "".join(f"{t},3\n" for t in trips))
+            archive.writestr("trips.txt", "trip_id,route_id,service_id\n"
+                             + "".join(f"{t},{t},w\n" for t in trips))
+            middle = "outside" if feed == "a" else "b"
+            departure = "08:00" if feed == "a" else "08:00:00"
+            archive.writestr("stop_times.txt", "trip_id,stop_id,stop_sequence,departure_time\n"
+                             + "".join(f"{t},a,1,{departure}\n{t},{middle},2,08:10:00\n"
+                                       f"{t},c,3,08:20:00\n" for t in trips))
+    with duckdb.connect() as db:
+        routes.prepare(db, tmp_path, SecondEvidence())
+        assert db.sql("""
+            SELECT feed, route_id FROM route_lines WHERE mode = 'bus' AND feed IN ('a.zip', 'z.zip')
+            ORDER BY feed, route_id
+        """).fetchall() == [("z.zip", "02")]

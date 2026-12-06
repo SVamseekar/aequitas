@@ -17,7 +17,7 @@ CREATE TEMP TABLE route_stops (
 -- next phase
 CREATE OR REPLACE TEMP TABLE route_feed_trips AS
 WITH routes AS (
-    SELECT route_id, try_cast(route_type AS INTEGER) AS route_type,
+    SELECT route_id, try_cast(route_type AS DOUBLE) AS route_type,
            coalesce(route_short_name, route_long_name, '') AS route_label, agency_id
     FROM route_raw_routes WHERE route_id IS NOT NULL
     QUALIFY row_number() OVER (PARTITION BY route_id ORDER BY row_id) = 1
@@ -26,8 +26,9 @@ WITH routes AS (
     FROM route_raw_agency WHERE agency_name IS NOT NULL
     QUALIFY row_number() OVER (PARTITION BY agency_id ORDER BY row_id) = 1
 ), modes AS (
-    SELECT 'bus' AS mode, * FROM routes WHERE /*BUS_TYPES*/
-    UNION ALL SELECT 'all', * FROM routes WHERE /*ALL_TYPES*/
+    SELECT 'bus' AS mode, * FROM routes WHERE route_type = trunc(route_type) AND (/*BUS_TYPES*/)
+    UNION ALL
+    SELECT 'all', * FROM routes WHERE route_type = trunc(route_type) AND (/*ALL_TYPES*/)
 ), dates AS (
     SELECT * FROM route_feed_dates WHERE feed = getvariable('route_feed')
 ), active AS (
@@ -44,12 +45,14 @@ WITH routes AS (
            max(day) FILTER (WHERE kind = 'sunday') AS sunday
     FROM active GROUP BY mode, service_id
 ), trips AS (
-    SELECT * FROM route_raw_trips WHERE trip_id IS NOT NULL
-    QUALIFY row_number() OVER (PARTITION BY trip_id ORDER BY row_id) = 1
+    SELECT t.* FROM route_raw_trips t SEMI JOIN area_clean_trips c
+        ON t.trip_id = c.trip_id AND t.route_id = c.route_id
+        AND t.service_id IS NOT DISTINCT FROM c.service_id
+    QUALIFY row_number() OVER (PARTITION BY t.trip_id ORDER BY row_id) = 1
 )
 SELECT m.*, t.trip_id, t.shape_id, f.weekday, f.saturday, f.sunday,
        coalesce(fw.departures, 1)::BIGINT AS weight,
-       NOT EXISTS (SELECT 1 FROM days_with_service) AS undated,
+       NOT getvariable('route_has_calendar') AS undated,
        coalesce(a.agency_name, single.agency_name, m.agency_id,
                 'unknown (' || regexp_replace(getvariable('route_feed'), '\.zip$', '') || ')')
            AS operator
@@ -58,19 +61,23 @@ LEFT JOIN flags f ON f.mode = m.mode AND f.service_id = t.service_id
 LEFT JOIN frequency_weights fw USING (trip_id)
 LEFT JOIN operators a USING (agency_id)
 LEFT JOIN operators single ON single.agency_count = 1 AND m.agency_id IS NULL
-WHERE f.service_id IS NOT NULL OR NOT EXISTS (SELECT 1 FROM days_with_service);
+WHERE f.service_id IS NOT NULL OR NOT getvariable('route_has_calendar');
 
 CREATE OR REPLACE TEMP TABLE route_feed_calls AS
 WITH stops AS (
     SELECT stop_id, try_cast(stop_lat AS DOUBLE) AS lat, try_cast(stop_lon AS DOUBLE) AS lon
     FROM route_raw_stops WHERE stop_id IS NOT NULL
     QUALIFY row_number() OVER (PARTITION BY stop_id ORDER BY row_id) = 1
+), checked_stops AS (
+    -- Same coordinate bounds as the production France network (including cross-border routes).
+    SELECT stop_id, CASE WHEN lat BETWEEN 35 AND 72 AND lon BETWEEN -25 AND 45 THEN lat END AS lat,
+           CASE WHEN lat BETWEEN 35 AND 72 AND lon BETWEEN -25 AND 45 THEN lon END AS lon
+    FROM stops
 ), calls AS (
     SELECT t.trip_id, t.stop_id, try_cast(t.stop_sequence AS DOUBLE) AS seq, t.row_id,
-           gtfs_seconds(coalesce(t.departure_time, t.arrival_time)) // 60 AS minute,
-           CASE WHEN abs(s.lat) <= 90 AND abs(s.lon) <= 180 THEN s.lat END AS lat,
-           CASE WHEN abs(s.lat) <= 90 AND abs(s.lon) <= 180 THEN s.lon END AS lon
-    FROM route_raw_stop_times t LEFT JOIN stops s USING (stop_id)
+           gtfs_clock_minute(coalesce(t.departure_time, t.arrival_time)) AS minute,
+           s.lat, s.lon
+    FROM route_raw_stop_times t LEFT JOIN checked_stops s USING (stop_id)
     SEMI JOIN route_feed_trips USING (trip_id)
 )
 SELECT * FROM calls WHERE isfinite(seq) AND stop_id IS NOT NULL;
@@ -82,14 +89,16 @@ FROM route_feed_calls c JOIN route_feed_trips t USING (trip_id);
 INSERT INTO route_trips
 WITH trip_geometry AS (
     SELECT trip_id, nullif(sum(leg), 0) AS stop_km, count(*) AS n,
-           round(first(lat ORDER BY seq, row_id), 3) AS a,
-           round(first(lon ORDER BY seq, row_id), 3) AS b,
-           round(last(lat ORDER BY seq, row_id), 3) AS c,
-           round(last(lon ORDER BY seq, row_id), 3) AS d,
+           round_even(first(lat ORDER BY seq, row_id), 3) AS a,
+           round_even(first(lon ORDER BY seq, row_id), 3) AS b,
+           round_even(last(lat ORDER BY seq, row_id), 3) AS c,
+           round_even(last(lon ORDER BY seq, row_id), 3) AS d,
            first(minute ORDER BY seq, row_id) AS start_minute,
            last(minute ORDER BY seq, row_id) AS end_minute
     FROM (
-        SELECT *, route_haversine(lag(lat) OVER w, lag(lon) OVER w, lat, lon) AS leg
+        SELECT *, route_haversine(
+            lag(lat IGNORE NULLS) OVER w, lag(lon IGNORE NULLS) OVER w, lat, lon
+        ) AS leg
         FROM route_feed_calls WINDOW w AS (PARTITION BY trip_id ORDER BY seq, row_id)
     ) GROUP BY trip_id
 ), shape_points AS (
@@ -100,7 +109,7 @@ WITH trip_geometry AS (
 ), shape_lengths AS (
     SELECT shape_id, nullif(sum(leg), 0) AS km FROM (
         SELECT shape_id, route_haversine(lag(lat) OVER w, lag(lon) OVER w, lat, lon) AS leg
-        FROM shape_points WHERE isfinite(seq) AND abs(lat) <= 90 AND abs(lon) <= 180
+        FROM shape_points WHERE isfinite(seq) AND lat BETWEEN 35 AND 72 AND lon BETWEEN -25 AND 45
         WINDOW w AS (PARTITION BY shape_id ORDER BY seq, row_id)
     ) GROUP BY shape_id
 )
@@ -124,7 +133,7 @@ WITH trip_days AS (
     CROSS JOIN LATERAL (VALUES ('weekday', weekday),
         ('saturday', saturday), ('sunday', sunday)) d(kind, day)
     JOIN route_feed_dates f ON f.feed = t.feed AND f.mode = t.mode AND f.kind = d.kind
-    WHERE d.day IS NOT NULL
+    WHERE d.day IS NOT NULL AND t.weight > 0 AND NOT t.undated
 ), sizes AS (
     SELECT mode, feed, count(*) AS feed_size FROM route_trips GROUP BY mode, feed
 ), candidates AS (
@@ -137,7 +146,7 @@ WITH trip_days AS (
 ), duplicates AS (
     SELECT mode, feed, trip_id, kind FROM candidates
     QUALIFY row_number() OVER (PARTITION BY mode, kind, signature, occurrence
-                               ORDER BY feed_size, feed) > 1
+                               ORDER BY feed_size, regexp_replace(feed, '\.zip$', '')) > 1
 )
 SELECT mode, feed, trip_id, kind, weight FROM trip_days
 ANTI JOIN duplicates USING (mode, feed, trip_id, kind);
@@ -156,7 +165,8 @@ WITH alive AS (
 ), placed AS (
     SELECT s.mode, s.feed, s.route_id, s.stop_id, p.region, p.label, p.density,
            p.commune
-    FROM route_stops s LEFT JOIN route_stop_places p USING (lat, lon)
+    FROM route_stops s SEMI JOIN lines USING (mode, feed, route_id)
+    LEFT JOIN route_stop_places p USING (lat, lon)
 ), primary_regions AS (
     SELECT mode, feed, route_id, region, label
     FROM placed WHERE region IS NOT NULL
@@ -221,17 +231,21 @@ WITH land AS (
            sum(n_routes) / sum(area_km2) AS national_routes_per_km2
     FROM densities GROUP BY mode, urban_rural
 ), frequency_ranks AS (
-    SELECT mode, region, urban_rural, weekday_trips, feed, route_id,
+    SELECT mode, region, urban_rural, weekday_trips,
+           regexp_replace(feed, '\.zip$', '') || ':' || route_id AS route_key,
+           -- Match the explicit France network ranking on the full route key.
            row_number() OVER (PARTITION BY mode, region, urban_rural
-                              ORDER BY weekday_trips DESC, feed, route_id) AS highest,
+                              ORDER BY weekday_trips DESC, route_key ASC) AS highest,
+           count(*) OVER (PARTITION BY mode, region, urban_rural) AS cohort_size,
            json_object('route_short_name', route_label, 'agency_name', operator,
                 'n_trips_per_day', weekday_trips, 'primary_region', label) AS record
     FROM route_scoped WHERE weekday_trips > 0
 ), frequency AS (
     SELECT mode, region, urban_rural, count(*) AS n_routes,
            to_json(list(record ORDER BY highest) FILTER (WHERE highest <= 5)) AS top_routes,
-           to_json(list_slice(list(record ORDER BY weekday_trips, feed, route_id)
-                              FILTER (WHERE highest > 5), 1, 5)) AS bottom_routes
+           -- Take the tail after excluding the top five, then display low frequency first.
+           to_json(list(record ORDER BY weekday_trips ASC, route_key ASC)
+                   FILTER (WHERE highest > greatest(5, cohort_size - 5))) AS bottom_routes
     FROM frequency_ranks GROUP BY mode, region, urban_rural
 ), route_values AS (
     SELECT mode, region, urban_rural, label, feed, route_id, section_id, value
@@ -285,7 +299,7 @@ WITH land AS (
 ), hhi AS (
     SELECT mode, region, urban_rural,
            10000 * sum(n::DOUBLE ^ 2) / sum(n)::DOUBLE ^ 2 AS hhi,
-           first(operator ORDER BY n DESC, operator) AS top_operator,
+           first(operator ORDER BY n DESC, operator ASC) AS top_operator,
            100 * max(n) / sum(n) AS top_operator_share
     FROM operator_counts GROUP BY mode, region, urban_rural
 ), hhi_regions AS (

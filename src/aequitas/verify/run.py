@@ -68,7 +68,7 @@ def _second_results(
     metrics = section_metrics(country)
     with (
         TemporaryDirectory(prefix="aequitas-verify-spill-") as scratch,
-        closing(duckdb.connect(config={"threads": 4, "temp_directory": scratch})) as reference,
+        closing(duckdb.connect(config=warehouse.connection_config(scratch))) as reference,
     ):
         try:
             evidence = second.prepare(reference, country, root)

@@ -17,7 +17,7 @@ from aequitas.verify.golden import check_golden, snapshot
 from aequitas.verify.official_checks import check_official, references
 from aequitas.verify.registry import METRICS, Metric
 from aequitas.verify.samples import check_samples, generate, load
-from aequitas.verify.second import prepare
+from aequitas.verify.second import FEED_FILES, SecondEvidence, _prepare_national, prepare
 from aequitas.verify.warehouse import COUNTRIES, open_warehouse
 from aequitas.verify.warehouse import prepare as prepare_warehouse
 
@@ -211,6 +211,85 @@ def test_frequency_templates_expand_and_keep_late_departures(
     assert query(database, METRICS["evening_trips"].second_query, keyed=True)["A"] == 2
 
 
+@pytest.mark.parametrize(
+    ("country", "folder", "filename", "columns", "lat", "lon"),
+    [
+        ("ireland", "ireland", "sa_table", "sa_code, hp_relative, hp_decile", 53.3, -6.2),
+        ("netherlands", "netherlands", "buurt_table_bus", "buurt_code, ses_score, ses_decile",
+         52.1, 5.1),
+    ],
+)
+def test_stop_rate_requires_finite_positive_population(
+    database: duckdb.DuckDBPyConnection,
+    tmp_path: Path,
+    country: str,
+    folder: str,
+    filename: str,
+    columns: str,
+    lat: float,
+    lon: float,
+) -> None:
+    feed = tmp_path / "data/raw" / FEED_FILES[country]
+    feed.parent.mkdir(parents=True)
+    with ZipFile(feed, "w") as archive:
+        archive.writestr("stops.txt", f"stop_id,stop_lat,stop_lon\ns,{lat},{lon}\n")
+        archive.writestr("routes.txt", "route_id,route_type\nr,3\n")
+        archive.writestr("trips.txt", "trip_id,route_id,service_id\nt,r,w\n")
+        archive.writestr("calendar_dates.txt", "service_id,date,exception_type\nw,20260806,1\n")
+        archive.writestr("stop_times.txt", "trip_id,stop_id,departure_time\nt,s,09:00:00\n")
+    area_file = tmp_path / "data/processed" / folder / f"{filename}.parquet"
+    area_file.parent.mkdir(parents=True)
+    code, score, decile = columns.split(", ")
+    database.sql(f"""
+        SELECT area AS {code}, population, 1 AS {score}, 1 AS {decile}, {lat} AS lat, {lon} AS lon
+        FROM (VALUES
+            ('A', 100), ('B', NULL), ('C', 0), ('D', -1),
+            ('E', 'NaN'::DOUBLE), ('F', 'Infinity'::DOUBLE)
+        ) inputs(area, population)
+    """).write_parquet(str(area_file))
+    prepare(database, country, tmp_path)
+    rates = database.sql("SELECT area_id, nearby, stop_rate FROM second_areas ORDER BY area_id")
+    assert rates.fetchall() == [("A", 1, 10.0), *((area, 1, None) for area in "BCDEF")]
+
+
+def test_france_national_trips_deduplicate_same_day_nap_copies(
+    database: duckdb.DuckDBPyConnection,
+    tmp_path: Path,
+) -> None:
+    feeds = tmp_path / "data/raw/france/nap_gtfs"
+    feeds.mkdir(parents=True)
+    for name, trip_ids in (("local", ("1", "2")), ("regional", ("A",))):
+        with ZipFile(feeds / f"{name}.zip", "w") as archive:
+            archive.writestr("routes.txt", "route_id,route_type\nr,3\n")
+            archive.writestr(
+                "stops.txt",
+                "stop_id,stop_lat,stop_lon,stop_name\na,48.85,2.35,A\nb,48.86,2.36,B\n",
+            )
+            archive.writestr("calendar_dates.txt", "service_id,date,exception_type\nw,20260806,1\n")
+            archive.writestr(
+                "trips.txt", "trip_id,route_id,service_id\n"
+                + "".join(f"{trip},r,w\n" for trip in trip_ids),
+            )
+            archive.writestr(
+                "stop_times.txt", "trip_id,stop_id,stop_sequence,departure_time\n"
+                + "".join(f"{trip},a,1,19:00:00\n{trip},b,2,19:15:00\n" for trip in trip_ids),
+            )
+    areas = tmp_path / "data/processed/france"
+    areas.mkdir(parents=True)
+    database.sql("""
+        SELECT 'A' AS iris_code, 100 AS population, 1 AS fedi_score, 1 AS fedi_decile,
+               48.85 AS lat, 2.35 AS lon
+    """).write_parquet(str(areas / "iris_table_bus.parquet"))
+    evidence = SecondEvidence()
+    _prepare_national(database, "france", tmp_path, evidence)
+    assert {
+        name: dates["weekday"]
+        for name, dates in evidence.reference_dates.items()
+        if "/" not in name
+    } == dict.fromkeys(("local.zip", "regional.zip"), "2026-08-06")
+    assert database.sql("SELECT nearby, weekday, evening FROM second_areas").fetchone() == (1, 2, 2)
+
+
 def test_inactive_override_has_no_service_observation(
     database: duckdb.DuckDBPyConnection,
     tmp_path: Path,
@@ -231,7 +310,14 @@ def test_france_prefers_date_shared_by_more_feeds(
     _gtfs(tmp_path, dates_only=True, frequency=True)
     feeds = tmp_path / "data/raw/france/nap_gtfs"
     feeds.mkdir(parents=True)
-    (tmp_path / "data/raw/tfi/GTFS_All.zip").replace(feeds / "first.zip")
+    with (
+        ZipFile(tmp_path / "data/raw/tfi/GTFS_All.zip") as source,
+        ZipFile(feeds / "first.zip", "w") as first,
+    ):
+        for name in source.namelist():
+            if name != "stops.txt":
+                first.writestr(name, source.read(name))
+        first.writestr("stops.txt", "stop_id,stop_lat,stop_lon\ns1,48.85,2.35\ns2,48.86,2.36\n")
     with ZipFile(feeds / "first.zip") as first, ZipFile(feeds / "second.zip", "w") as second:
         for name in first.namelist():
             if name != "calendar_dates.txt":
@@ -245,7 +331,9 @@ def test_france_prefers_date_shared_by_more_feeds(
     """).write_parquet(str(areas / "iris_table_bus.parquet"))
     evidence = prepare(database, "france", tmp_path)
     assert evidence.national_reference_dates["weekday"] == "2026-08-04"
-    assert {dates["weekday"] for dates in evidence.reference_dates.values()} == {"2026-08-04"}
+    assert {
+        evidence.reference_dates[name]["weekday"] for name in ("first.zip", "second.zip")
+    } == {"2026-08-04"}
 
 
 def test_override_and_overnight_evening_count(

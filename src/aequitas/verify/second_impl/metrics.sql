@@ -18,8 +18,8 @@ WITH observed AS (
 SELECT *, CASE WHEN weekday IS NULL THEN NULL
                WHEN getvariable('country') = 'england' THEN england_quality
                ELSE ln(1 + weekday) / ln(1 + greatest(max(weekday) OVER (), 1)) END AS quality,
-       CASE WHEN population > 0 THEN 1000 * coalesce(correlation_stops, nearby) / population
-            WHEN coalesce(correlation_stops, nearby) IS NOT NULL THEN 0 END AS stop_rate
+       CASE WHEN isfinite(population) AND population > 0
+            THEN 1000 * coalesce(correlation_stops, nearby) / population END AS stop_rate
 FROM observed;
 
 CREATE OR REPLACE TEMP VIEW second_national AS

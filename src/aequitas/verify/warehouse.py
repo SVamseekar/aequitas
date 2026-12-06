@@ -1,5 +1,6 @@
 """Read published values using the existing score service and stored exhibits."""
 
+import os
 from collections.abc import Iterator
 from contextlib import closing, contextmanager
 from pathlib import Path
@@ -24,6 +25,16 @@ def warehouse_path(root: Path, country: str) -> Path:
     return root / "data" / WAREHOUSES[country]
 
 
+def connection_config(scratch: str) -> dict[str, str]:
+    config = {
+        "threads": os.environ.get("AEQUITAS_VERIFY_THREADS", "4"),
+        "temp_directory": scratch,
+    }
+    if limit := os.environ.get("AEQUITAS_VERIFY_MEMORY_LIMIT"):
+        config["memory_limit"] = limit
+    return config
+
+
 @contextmanager
 def open_warehouse(root: Path, country: str) -> Iterator[duckdb.DuckDBPyConnection]:
     with (
@@ -32,7 +43,7 @@ def open_warehouse(root: Path, country: str) -> Iterator[duckdb.DuckDBPyConnecti
             duckdb.connect(
                 str(warehouse_path(root, country)),
                 read_only=True,
-                config={"threads": 4, "temp_directory": scratch},
+                config=connection_config(scratch),
             ),
         ) as db,
     ):

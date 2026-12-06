@@ -182,7 +182,7 @@ NO_A7_SCREEN = "No A7 weekday service screen for this filter."
 NO_A7_DISTANCE = "Needs observed vehicle-km for the additional reference-weekday departures."
 
 AREA_COLUMNS = (
-    "mode", "iris_code", "region", "urban_rural", "population", "decile", "evening",
+    "mode", "iris_code", "commune", "region", "urban_rural", "population", "decile", "evening",
     "trips_per_capita", "covered",
 )  # fmt: skip
 LOAD_ERRORS = (
@@ -794,6 +794,7 @@ def ods_rows(path: Path, sheet: str, columns: tuple[str, ...]) -> list[dict[str,
     """Rows of one ODS sheet as dicts, from the first row holding every column name."""
     rows: list[dict[str, str]] = []
     positions: dict[str, int] | None = None
+    headings = {name: _fold(name).replace(" ", "") for name in columns}
     in_sheet = False
     found = False
     with ZipFile(path) as archive, archive.open("content.xml") as stream:
@@ -813,8 +814,10 @@ def ods_rows(path: Path, sheet: str, columns: tuple[str, ...]) -> list[dict[str,
                     repeat = int(cell.get(TABLE_NS + "number-columns-repeated", "1"))
                     cells.extend([value] * min(repeat, max(0, MAX_COLUMNS - len(cells))))
                 if positions is None:
-                    if set(columns) <= set(cells):
-                        positions = {name: cells.index(name) for name in columns}
+                    # Adjacent ODS heading paragraphs may concatenate without a space.
+                    keys = [_fold(cell).replace(" ", "") for cell in cells]
+                    if set(headings.values()) <= set(keys):
+                        positions = {name: keys.index(key) for name, key in headings.items()}
                 elif any(cells):
                     rows.append(
                         {name: cells[i] if i < len(cells) else "" for name, i in positions.items()}
@@ -1432,8 +1435,8 @@ def prepare(db: duckdb.DuckDBPyConnection, root: Path, evidence: SecondEvidence)
     try:
         path = _input(root, root / AOM_FILE, evidence)
         communes = _membership(path)
-        iris = areas.drop_duplicates("iris_code")[["iris_code", "region"]].copy()
-        iris["aom_id"] = iris["iris_code"].str[:5].map(communes)
+        iris = areas.drop_duplicates("iris_code")[["iris_code", "region", "commune"]].copy()
+        iris["aom_id"] = iris["commune"].map(communes)
         aoms = _aom_table(path, iris)
         areas = areas.merge(iris[["iris_code", "aom_id"]], on="iris_code", how="left")
         evidence.notes.append(f"A-POLICY Cerema: {len(communes)} communes, {len(aoms)} AOMs")

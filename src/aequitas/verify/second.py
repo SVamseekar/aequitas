@@ -56,20 +56,47 @@ def _run(db: duckdb.DuckDBPyConnection, script: str) -> None:
     db.execute((SQL / f"{script}.sql").read_text(encoding="utf-8"))
 
 
-def _csv_view(db: duckdb.DuckDBPyConnection, folder: Path, member: str, alias: str) -> None:
+def _feed_csv(
+    db: duckdb.DuckDBPyConnection,
+    path: Path,
+    *,
+    france: bool,
+    parallel: bool = True,
+) -> duckdb.DuckDBPyRelation:
+    """Preserve the projected GTFS rows accepted by the French production readers.
+
+    Feed 84240 omits trailing stops.txt fields, which pandas pads. Feed 78904
+    has unescaped quotes in trips.txt headsigns, outside the columns production
+    uses. Relax only these member-specific checks and still surface parse errors.
+    """
+    return db.read_csv(
+        str(path),
+        all_varchar=True,
+        header=True,
+        delimiter=",",
+        quotechar='"',
+        escapechar='"',
+        strict_mode=not (france and path.name == "trips.txt"),
+        null_padding=france and path.name == "stops.txt",
+        parallel=parallel,
+    )
+
+
+def _csv_view(
+    db: duckdb.DuckDBPyConnection, folder: Path, member: str, alias: str, *, france: bool,
+) -> None:
     path = folder / f"{member}.txt"
     if path.is_file():
-        relation = db.read_csv(
-            str(path),
-            all_varchar=True,
-            header=True,
-            delimiter=",",
-            quotechar='"',
-            escapechar='"',
-        )
+        relation = _feed_csv(db, path, france=france)
         columns = CSV_COLUMNS[member]
         if member == "stop_times":
             missing = {"departure_time", "stop_sequence"} - set(relation.columns)
+            if france:
+                db.execute(
+                    "SET VARIABLE fr_stop_sequence_missing = ?", ["stop_sequence" in missing]
+                )
+                columns += ", arrival_time"
+                missing |= {"arrival_time"} - set(relation.columns)
             columns = ", ".join(
                 f"NULL::VARCHAR AS {name}" if name in missing else name
                 for name in columns.split(", ")
@@ -93,8 +120,6 @@ def _extract(
     db: duckdb.DuckDBPyConnection,
     path: Path,
     scratch: Path,
-    *,
-    calendar_only: bool,
 ) -> None:
     with ZipFile(path) as zipped:
         names = {Path(name).name.lower(): name for name in zipped.namelist()}
@@ -103,13 +128,16 @@ def _extract(
             required.add("routes.txt")
         if missing := required - names.keys():
             raise ValueError(f"missing GTFS members: {', '.join(sorted(missing))}")
-        for member in CALENDAR_MEMBERS if calendar_only else CSV_COLUMNS:
+        for member in CSV_COLUMNS:
             name = f"{member}.txt"
             if name in names:
                 with zipped.open(names[name]) as source, (scratch / name).open("wb") as target:
                     shutil.copyfileobj(source, target)
             alias = "exceptions" if member == "calendar_dates" else member
-            _csv_view(db, scratch, member, "raw_trips" if member == "trips" else f"feed_{alias}")
+            _csv_view(
+                db, scratch, member, "raw_trips" if member == "trips" else f"feed_{alias}",
+                france=False,
+            )
 
 
 def _calendar(db: duckdb.DuckDBPyConnection, country: str) -> None:
@@ -142,7 +170,7 @@ def _feed(
     country: str,
     scratch: Path,
 ) -> dict[str, str | None]:
-    _extract(db, path, scratch, calendar_only=False)
+    _extract(db, path, scratch)
     _calendar(db, country)
 
     db.execute("DELETE FROM date_overrides")
@@ -192,40 +220,31 @@ def _feed(
     return dates
 
 
-def _national_dates(
-    db: duckdb.DuckDBPyConnection,
-    paths: list[Path],
-    evidence: SecondEvidence,
-) -> list[Path]:
-    """Collect France's calendar totals without extracting any stop-time files."""
-    readable = []
-    db.execute("CREATE TEMP TABLE feed_days (day DATE, kind VARCHAR, trips BIGINT)")
-    for path in paths:
-        folder = None
-        try:
-            with TemporaryDirectory(prefix="aequitas-verify-") as folder:
-                _extract(db, path, Path(folder), calendar_only=True)
-                _calendar(db, "france")
-                db.execute("INSERT INTO feed_days SELECT * FROM eligible_days")
-            readable.append(path)
-        except (duckdb.Error, OSError, ValueError, BadZipFile) as exc:
-            message = str(exc).splitlines()[0]
-            if folder:
-                message = message.replace(folder, "<extracted archive>")
-            evidence.notes.append(f"{path.name} (calendar): {message}")
-    db.execute("""
-        INSERT INTO national_dates
-        SELECT kind, first(day ORDER BY feeds DESC, trips DESC, day)
-        FROM (SELECT kind, day, count(*) AS feeds, sum(trips) AS trips
-              FROM feed_days GROUP BY kind, day)
-        GROUP BY kind
-    """)
+def _national_france_supply(
+    db: duckdb.DuckDBPyConnection, root: Path, raw: Path, evidence: SecondEvidence,
+) -> None:
+    from aequitas.verify.france.area import _gtfs
+
+    # Use the independently reconstructed NAP stop supply for both France checks.
+    # The national metrics retain their own catchment and aggregation SQL.
+    _gtfs(db, root, raw, evidence)
     evidence.national_reference_dates = dict.fromkeys(DAY_TYPES)
     evidence.national_reference_dates.update(
         (kind, day.isoformat())
-        for kind, day in db.execute("SELECT * FROM national_dates").fetchall()
+        for kind, day in db.sql(
+            "SELECT kind, day FROM area_national_days WHERE mode = 'bus'"
+        ).fetchall()
     )
-    return readable
+    evidence.reference_dates.update({
+        name.removeprefix("area/bus/"): dates
+        for name, dates in evidence.reference_dates.items()
+        if name.startswith("area/bus/")
+    })
+    db.execute("""
+        INSERT INTO proximity_stops
+        SELECT feed || ':' || id, lat, lon, weekday, evening
+        FROM area_stops WHERE mode = 'bus'
+    """)
 
 
 def prepare(db: duckdb.DuckDBPyConnection, country: str, root: Path) -> SecondEvidence:
@@ -314,9 +333,9 @@ def _prepare_national(
                 "DuckDB spatial extension required locally for England boundary assignment"
             )
 
-    if unavailable is None:
-        if country == "france":
-            paths = _national_dates(db, paths, evidence)
+    if unavailable is None and country == "france":
+        _national_france_supply(db, root, raw / "france", evidence)
+    elif unavailable is None:
         for path in paths:
             folder = None
             try:
@@ -329,8 +348,9 @@ def _prepare_national(
                 if folder:
                     message = message.replace(str(folder), "<extracted archive>")
                 evidence.notes.append(f"{path.name}: {message.splitlines()[0]}")
-    service = any(dates["weekday"] is not None for dates in evidence.reference_dates.values())
-    proximity = proximity or (not england and bool(evidence.reference_dates))
+    national_feeds = [dates for name, dates in evidence.reference_dates.items() if "/" not in name]
+    service = any(dates["weekday"] is not None for dates in national_feeds)
+    proximity = proximity or (not england and bool(national_feeds))
     if not service:
         reason = unavailable or "no readable GTFS with a reference weekday"
         evidence.blocked.update(
@@ -353,7 +373,7 @@ def _prepare_national(
                     reason,
                 )
             )
-    elif evidence.notes:
+    elif evidence.notes and country != "france":
         evidence.notes.insert(
             0, "GTFS coverage is limited to readable local feeds listed in inputs."
         )

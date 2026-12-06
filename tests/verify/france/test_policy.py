@@ -108,7 +108,8 @@ def _ods(path: Path, sheets: dict[str, list[tuple[str, ...]]]) -> None:
     def cell(value: str) -> str:
         if not value:
             return "<table:table-cell/>"
-        return f"<table:table-cell><text:p>{escape(value)}</text:p></table:table-cell>"
+        paragraphs = "".join(f"<text:p>{escape(part)}</text:p>" for part in value.split("\n"))
+        return f"<table:table-cell>{paragraphs}</table:table-cell>"
 
     # Each row ends with a run of repeated empty cells, as LibreOffice writes them.
     padding = '<table:table-cell table:number-columns-repeated="16384"/>'
@@ -142,8 +143,8 @@ def _aom_ods(path: Path) -> None:
             "Notice": [("Base nationale des AOM",)],
             "RT_2026_AOM": [
                 ("Base RT 2026",),
-                ("N° SIREN AOM", "Nom de l’AOM", "Code INSEE Region",
-                 "Forme juridique De l’AOM", "VM_Taux_max"),
+                ("N° SIREN\nAOM", "Nom de l’AOM", "Code INSEE Région",
+                 "Forme juridique\nDe l’AOM", "VM_Taux_max"),
                 *AOMS,
             ],
             "RT_2026_composition_communale": [
@@ -204,10 +205,10 @@ def _service(db: duckdb.DuckDBPyConnection, *, census: bool = True) -> None:
     db.execute(
         "CREATE TEMP TABLE area_service (mode VARCHAR, iris_code VARCHAR, region VARCHAR, "
         "urban_rural VARCHAR, population DOUBLE, decile INTEGER, evening DOUBLE, "
-        "trips_per_capita DOUBLE, covered BOOLEAN)"
+        "trips_per_capita DOUBLE, covered BOOLEAN, commune VARCHAR)"
     )
-    rows = [(mode, *row) for mode in ("bus", "all") for row in IRIS]
-    db.executemany("INSERT INTO area_service VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
+    rows = [(mode, *row, row[0][:5]) for mode in ("bus", "all") for row in IRIS]
+    db.executemany("INSERT INTO area_service VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?)", rows)
     if census:
         db.execute(
             "CREATE TEMP TABLE corr_census (iris_code VARCHAR, measure VARCHAR, value DOUBLE)"
@@ -592,6 +593,18 @@ def test_ps4_ranks_aom_deficits_against_weighted_median_without_idfm(
     # Only the Saint-Malo agglomeration and IDFM fall below 0.3; IDFM is excluded.
     for region in ("all", "corse"):
         scenario = _payload(db, SCENARIO_SECTIONS["ps4"], region)["scenario"]
+        assert scenario["aom_ids"] == ["200000002"]
+        assert scenario["population_affected"] == 300
+
+
+def test_ps4_uses_parent_commune_for_arrondissement_membership(tmp_path: Path) -> None:
+    _raw(tmp_path)
+    with duckdb.connect() as db:
+        _service(db)
+        # Model an arrondissement whose Cerema membership uses its parent commune.
+        db.execute("UPDATE area_service SET iris_code = '132010101' WHERE commune = '35002'")
+        prepare(db, tmp_path, SecondEvidence())
+        scenario = _payload(db, SCENARIO_SECTIONS["ps4"])["scenario"]
         assert scenario["aom_ids"] == ["200000002"]
         assert scenario["population_affected"] == 300
 

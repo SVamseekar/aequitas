@@ -92,6 +92,11 @@ def _geography(root: Path, db: duckdb.DuckDBPyConnection) -> Path:
     geometry = gpd.GeoSeries.from_wkb(polygons.pop("geometry").map(bytes), crs=2154)
     gpd.GeoDataFrame(polygons, geometry=geometry).to_parquet(raw / "fr1_iris_polygons_2154.parquet")
     db.table("origins").write_parquet(str(raw / "iris_centroids.parquet"))
+    processed = root / "data/processed/france"
+    processed.mkdir(parents=True, exist_ok=True)
+    db.sql("SELECT *, 0 AS origin_rank FROM origins").write_parquet(
+        str(processed / "iris_origins.parquet")
+    )
     return raw
 
 
@@ -138,7 +143,7 @@ def _feed(
 
 def _fixture_reach(root: Path, db: duckdb.DuckDBPyConnection) -> None:
     processed = root / "data/processed/france"
-    processed.mkdir(parents=True)
+    processed.mkdir(parents=True, exist_ok=True)
     db.sql("""
         SELECT * FROM (VALUES
             ('2A0010001', 'gp', 0, 2, 10, NULL), ('2A0020001', 'gp', NULL, 4, 20, NULL),
@@ -203,6 +208,65 @@ def test_scoped_proximity_and_dated_service(
         0.6
     )
     assert any(path.endswith("fr1_population_2023_melodi.zip") for path in evidence.inputs)
+
+
+def test_geography_uses_only_primary_snapshot_origins(tmp_path: Path) -> None:
+    from aequitas.verify.france.area import _geography as prepare_geography
+
+    with closing(duckdb.connect()) as db:
+        raw = _geography(tmp_path, db)
+        processed = tmp_path / "data/processed/france"
+        db.sql("""
+            SELECT iris_code, lat + 0.05 AS lat, lon, 0 AS origin_rank FROM origins
+            UNION ALL SELECT *, 1 AS origin_rank FROM origins
+        """).write_parquet(str(processed / "iris_origins.parquet"))
+        evidence = SecondEvidence()
+        prepare_geography(db, tmp_path, raw, evidence)
+        assert db.sql("SELECT count(*) FROM area_geography").fetchone() == (60,)
+        point = db.sql("SELECT x, y FROM area_geography WHERE iris_code = '2A0010001'").fetchone()
+        lat, lon = POINTS[0]
+        expected = Transformer.from_crs(4326, 2154, always_xy=True).transform(lon, lat + 0.05)
+        assert point == pytest.approx(expected)
+        assert "data/processed/france/iris_origins.parquet" in evidence.inputs
+        assert "data/raw/france/iris_centroids.parquet" not in evidence.inputs
+
+
+def test_geography_rejects_an_iris_with_only_a_secondary_medoid(tmp_path: Path) -> None:
+    from aequitas.verify.france.area import _geography as prepare_geography
+
+    with closing(duckdb.connect()) as db:
+        raw = _geography(tmp_path, db)
+        db.sql("""
+            SELECT *, (iris_code = '2A0010001')::INTEGER AS origin_rank FROM origins
+        """).write_parquet(str(tmp_path / "data/processed/france/iris_origins.parquet"))
+        with pytest.raises(ValueError, match=r"1 IRIS missing.*iris_origins"):
+            prepare_geography(db, tmp_path, raw, SecondEvidence())
+
+
+def test_zero_population_has_no_sfca_score_but_is_known_demand(tmp_path: Path) -> None:
+    from aequitas.verify.france.area import prepare
+
+    with closing(duckdb.connect()) as db:
+        raw = _geography(tmp_path, db)
+        _feed(raw / "nap_gtfs")
+        member = "DS_RP_POPULATION_PRINC_IRIS_2023_data.csv"
+        with ZipFile(raw / "fr1_population_2023_melodi.zip") as archive:
+            rp = archive.read(member).decode()
+        (raw / member).write_text(
+            rp.replace("2A0010001;IRIS;2023;_T;_T;_T;_T;_T;POP;100",
+                       "2A0010001;IRIS;2023;_T;_T;_T;_T;_T;POP;0")
+        )
+        prepare(db, tmp_path, SecondEvidence())
+        assert db.sql("""
+            SELECT sfca_score_norm FROM area_sfca WHERE iris_code = '2A0010001'
+        """).fetchone() == (None,)
+        assert db.sql("""
+            SELECT sfca_reason FROM area_sfca WHERE iris_code = '2A0010001'
+        """).fetchone() == ("zero_population",)
+        assert db.sql("""
+            SELECT sfca_score_norm, sfca_reason FROM area_sfca WHERE iris_code = '2A0010002'
+        """).fetchone() == (1.0, None)
+        assert _metric(db, "a3_walking_distance", "n_sfca_iris").value == 59
 
 
 def test_equity_and_rankings(prepared: tuple[duckdb.DuckDBPyConnection, SecondEvidence]) -> None:
@@ -498,3 +562,39 @@ def test_copied_stops_and_trips_keep_the_largest_publisher_multiplicity(tmp_path
             SELECT stops, weekday, evening, sunday FROM area_service
             WHERE iris_code = '2A0010001' AND mode = 'bus'
         """).fetchone() == (1, 2, 2, 2)
+
+
+def test_feed_priority_includes_active_trips_with_no_in_scope_calls(tmp_path: Path) -> None:
+    from aequitas.verify.france.area import prepare
+
+    with closing(duckdb.connect()) as db:
+        raw = _geography(tmp_path, db)
+        feeds = raw / "nap_gtfs"
+        feeds.mkdir()
+        # Endpoints and call counts match, but the middle stops differ. The larger
+        # publisher's extra trips run on Saturday, wholly outside the stop clip.
+        for name, middle in (("a-broad.zip", "broad"), ("z-local.zip", "local")):
+            with ZipFile(feeds / name, "w") as archive:
+                archive.writestr("routes.txt", "route_id,route_type\nr,3\n")
+                archive.writestr(
+                    "stops.txt",
+                    "stop_id,stop_lat,stop_lon\nx,42.11,9.11\ny,42.21,9.21\n"
+                    "broad,42.1,9.1\nlocal,42.2,9.2\noutside,52,9\n",
+                )
+                archive.writestr(
+                    "calendar_dates.txt",
+                    "service_id,date,exception_type\nw,20261208,1\ns,20261212,1\n",
+                )
+                extra_trip = "extra,r,s\n" if middle == "broad" else ""
+                extra_call = "extra,outside,1,08:00:00\n" if extra_trip else ""
+                archive.writestr("trips.txt", "trip_id,route_id,service_id\nt,r,w\n" + extra_trip)
+                archive.writestr(
+                    "stop_times.txt",
+                    "trip_id,stop_id,stop_sequence,departure_time\nt,x,1,19:00:00\n"
+                    f"t,{middle},2,19:10:00\nt,y,3,19:20:00\n" + extra_call,
+                )
+        prepare(db, tmp_path, SecondEvidence())
+        assert db.sql("""
+            SELECT iris_code, weekday, evening FROM area_service
+            WHERE mode = 'bus' AND iris_code IN ('2A0010001', '2A0020001') ORDER BY iris_code
+        """).fetchall() == [("2A0010001", 0, 0), ("2A0020001", 1, 1)]

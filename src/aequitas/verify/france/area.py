@@ -261,7 +261,7 @@ def _geography(
     density = _input(root, raw / "fr1_density_2025.xlsx", evidence)
     cog = _input(root, raw / "fr1_cog_2025.csv", evidence)
     polygons = _input(root, raw / "fr1_iris_polygons_2154.parquet", evidence)
-    origins = _input(root, raw / "iris_centroids.parquet", evidence)
+    origins = _input(root, root / "data/processed/france/iris_origins.parquet", evidence)
     db.register("area_edi_source", _xlsx(edi, "EDI2021_IRIS", 1, ("IRIS", "EDI2021")))
     db.register("area_density_source", _xlsx(density, "Maille communale", 5, ("CODGEO", "DENS7")))
     db.execute(
@@ -298,11 +298,14 @@ def _geography(
         SELECT lpad(upper(trim(iris_code::VARCHAR)), 9, '0') AS iris_code,
                try_cast(lat AS DOUBLE) AS lat, try_cast(lon AS DOUBLE) AS lon
         FROM read_parquet(?)
-        WHERE try_cast(lat AS DOUBLE) BETWEEN 41.30 AND 51.20
-          AND try_cast(lon AS DOUBLE) BETWEEN -5.20 AND 9.70
+        WHERE origin_rank = 0
     """,
         [str(origins)],
     ).df()
+    if points["iris_code"].duplicated().any():
+        raise ValueError(f"Duplicate primary IRIS origins in {origins.name}.")
+    valid = points["lat"].between(41.30, 51.20) & points["lon"].between(-5.20, 9.70)
+    points.loc[~valid, ["lat", "lon"]] = float("nan")
     _project(points)
     db.register("area_origin_source", points)
     db.execute(
@@ -345,6 +348,13 @@ def _geography(
     """,
         [str(cog)],
     )
+    (absent,) = db.sql("""
+        SELECT count(*) FROM area_geography ANTI JOIN area_origin_source USING (iris_code)
+    """).fetchone()
+    if absent:
+        raise ValueError(
+            f"{absent} IRIS missing from {origins.name}. Refresh with reach --supply-only."
+        )
     db.execute("ALTER TABLE area_geography ADD PRIMARY KEY (iris_code)")
 
 
@@ -554,7 +564,7 @@ def _extract_archive(
                 )
             else:
                 alias = "exceptions" if table == "calendar_dates" else table
-                _csv_view(db, scratch, table, f"feed_{alias}")
+                _csv_view(db, scratch, table, f"feed_{alias}", france=True)
 
 
 def _repaired_calendar(db: duckdb.DuckDBPyConnection) -> None:
@@ -726,6 +736,8 @@ def _calendar_index(
 
 
 def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> None:
+    from aequitas.verify.second import _feed_csv
+
     _extract_archive(db, path, scratch, calendar_only=False)
     _repaired_calendar(db)
     db.execute("SET VARIABLE area_feed = ?", [path.name])
@@ -733,7 +745,7 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
         ("stops", "stop_id", ("stop_name",)),
         ("routes", "route_id", ("route_short_name", "route_long_name")),
     ):
-        relation = db.read_csv(str(scratch / f"{member}.txt"), all_varchar=True, header=True)
+        relation = _feed_csv(db, scratch / f"{member}.txt", france=True)
         projection = ", ".join(
             name if name in relation.columns else f"NULL::VARCHAR AS {name}"
             for name in (key, *columns)
@@ -768,6 +780,7 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
         CREATE OR REPLACE TEMP TABLE area_stop_rows AS
         WITH sequenced AS (
             SELECT trip_id, stop_id, gtfs_seconds(departure_time) AS seconds,
+                   gtfs_clock_minute(coalesce(departure_time, arrival_time)) AS fp_minute,
                    try_cast(stop_sequence AS DOUBLE) AS sequence, row_number() OVER () AS row_id
             FROM feed_stop_times
         )
@@ -776,19 +789,17 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
         CREATE OR REPLACE TEMP TABLE area_trip_meta AS
         WITH endpoints AS (
             SELECT r.trip_id,
-                   first(s.lat ORDER BY r.sequence NULLS LAST, r.row_id) AS first_lat,
-                   first(s.lon ORDER BY r.sequence NULLS LAST, r.row_id) AS first_lon,
-                   last(s.lat ORDER BY r.sequence NULLS LAST, r.row_id) AS last_lat,
-                   last(s.lon ORDER BY r.sequence NULLS LAST, r.row_id) AS last_lon,
-                   first(r.seconds ORDER BY r.sequence NULLS LAST, r.row_id) AS start_seconds,
-                   last(r.seconds ORDER BY r.sequence NULLS LAST, r.row_id) AS end_seconds,
+                   round_even(first(s.lat ORDER BY r.sequence NULLS LAST, r.row_id), 3) AS a,
+                   round_even(first(s.lon ORDER BY r.sequence NULLS LAST, r.row_id), 3) AS b,
+                   round_even(last(s.lat ORDER BY r.sequence NULLS LAST, r.row_id), 3) AS c,
+                   round_even(last(s.lon ORDER BY r.sequence NULLS LAST, r.row_id), 3) AS d,
+                   first(r.fp_minute ORDER BY r.sequence NULLS LAST, r.row_id) AS start_minute,
+                   last(r.fp_minute ORDER BY r.sequence NULLS LAST, r.row_id) AS end_minute,
                    count(*) AS n_stops
-            FROM area_stop_rows r LEFT JOIN feed_stops s USING (stop_id) GROUP BY r.trip_id
-        ), cells AS (
-            SELECT trip_id, round(first_lat, 3) AS a, round(first_lon, 3) AS b,
-                   round(last_lat, 3) AS c, round(last_lon, 3) AS d,
-                   start_seconds // 60 AS start_minute, end_seconds // 60 AS end_minute, n_stops
-            FROM endpoints
+            FROM area_stop_rows r LEFT JOIN feed_stops s ON r.stop_id = s.stop_id
+                AND s.lat BETWEEN 35 AND 72 AND s.lon BETWEEN -25 AND 45
+            WHERE isfinite(r.sequence) OR getvariable('fr_stop_sequence_missing')
+            GROUP BY r.trip_id
         )
         SELECT t.mode, t.trip_id,
                CASE WHEN (a != c OR b != d) AND start_minute IS NOT NULL
@@ -796,7 +807,11 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
                               AND c IS NOT NULL AND d IS NOT NULL THEN
                    concat_ws('|', route_type, a, b, c, d, start_minute,
                              coalesce(end_minute, -1), n_stops) END AS signature
-        FROM area_trip_modes t JOIN cells USING (trip_id);
+        FROM area_trip_modes t JOIN endpoints USING (trip_id);
+
+        INSERT INTO area_active_trips
+        SELECT getvariable('area_feed'), mode, trip_id, signature, weekday, sunday
+        FROM area_trip_meta JOIN area_trip_dates USING (mode, trip_id);
 
         CREATE OR REPLACE TEMP TABLE area_call_minutes AS
         WITH anchors AS (
@@ -834,12 +849,11 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
                    count(*) FILTER (WHERE minute >= 1140) AS late
             FROM area_call_minutes GROUP BY trip_id, stop_id
         )
-        SELECT getvariable('area_feed'), t.mode, t.trip_id, stop_id, signature,
+        SELECT getvariable('area_feed'), d.mode, d.trip_id, stop_id,
                CASE WHEN d.weekday THEN calls ELSE 0 END AS weekday,
                CASE WHEN d.weekday THEN late ELSE 0 END AS evening,
                CASE WHEN d.sunday THEN calls ELSE 0 END AS sunday
         FROM counts JOIN area_trip_dates d USING (trip_id)
-        JOIN area_trip_meta t USING (mode, trip_id)
         SEMI JOIN area_feed_stop_info i USING (stop_id)
     """)
     # FR-3 uses only feeds active on the shared all-mode weekday. Compare event
@@ -868,8 +882,12 @@ def _gtfs(db: duckdb.DuckDBPyConnection, root: Path, raw: Path, evidence: Second
             dated BOOLEAN, x DOUBLE, y DOUBLE
         );
         CREATE TEMP TABLE area_calls (
-            feed VARCHAR, mode VARCHAR, trip_id VARCHAR, stop_id VARCHAR, signature VARCHAR,
+            feed VARCHAR, mode VARCHAR, trip_id VARCHAR, stop_id VARCHAR,
             weekday BIGINT, evening BIGINT, sunday BIGINT
+        );
+        CREATE TEMP TABLE area_active_trips (
+            feed VARCHAR, mode VARCHAR, trip_id VARCHAR, signature VARCHAR,
+            weekday BOOLEAN, sunday BOOLEAN
         );
         CREATE TEMP TABLE area_supply_events (
             lat DOUBLE, lon DOUBLE, line VARCHAR, minute BIGINT, departures BIGINT
@@ -909,6 +927,7 @@ def _gtfs(db: duckdb.DuckDBPyConnection, root: Path, raw: Path, evidence: Second
     _project(supply)
     db.register("area_sfca_supply", supply)
     db.execute("DROP TABLE area_supply_events")
+    db.execute(Path(__file__).with_name("area_stops.sql").read_text(encoding="utf-8"))
 
 
 def _reach(
@@ -946,7 +965,10 @@ def prepare(db: duckdb.DuckDBPyConnection, root: Path, evidence: SecondEvidence)
     """Materialize the independent comparison JSON for every France scope."""
     raw = root / "data/raw/france"
     _geography(db, root, raw, evidence)
-    _gtfs(db, root, raw, evidence)
+    if not db.sql("""
+        SELECT count(*) FROM duckdb_tables() WHERE temporary AND table_name = 'area_stops'
+    """).fetchone()[0]:
+        _gtfs(db, root, raw, evidence)
     _reach(db, root, root / "data/processed/france", evidence)
     scopes = pd.DataFrame(
         [(s.mode, s.region, s.urban_rural) for s in FRANCE_SCOPES],

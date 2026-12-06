@@ -5,6 +5,11 @@ CREATE OR REPLACE TEMP MACRO gtfs_seconds(t) AS
         + try_cast(split_part(trim(t), ':', 3) AS BIGINT)
     END;
 
+-- A trip fingerprint uses clock minutes, including times with omitted seconds.
+CREATE OR REPLACE TEMP MACRO gtfs_clock_minute(t) AS
+    try_cast(regexp_extract(t, '^\s*(\d+):', 1) AS BIGINT) * 60
+    + try_cast(regexp_extract(t, '^\s*\d+:(\d+)', 1) AS BIGINT);
+
 CREATE OR REPLACE TEMP TABLE frequency_windows AS
 WITH parsed AS (
     SELECT trip_id, gtfs_seconds(start_time) AS starts, gtfs_seconds(end_time) AS ends,

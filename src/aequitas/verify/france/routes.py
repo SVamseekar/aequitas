@@ -23,12 +23,14 @@ from aequitas.verify.france.area import (
     REGIONS,
     _archives,
     _calendar_index,
+    _extract_archive,
     _half,
     _input,
+    _repaired_calendar,
     _xlsx,
 )
 from aequitas.verify.registry import FRANCE_SCOPES, CompareKind, SectionMetric
-from aequitas.verify.second import SecondEvidence, _calendar, _extract
+from aequitas.verify.second import SecondEvidence, _feed_csv
 
 C1 = "c1_route_length"
 C2 = "c2_stops_per_route"
@@ -138,15 +140,7 @@ def _feed_members(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> N
                 if not source.exists():
                     with archive.open(names[filename]) as stream, source.open("wb") as target:
                         shutil.copyfileobj(stream, target)
-                relation = db.read_csv(
-                    str(source),
-                    all_varchar=True,
-                    header=True,
-                    delimiter=",",
-                    quotechar='"',
-                    escapechar='"',
-                    parallel=False,
-                )
+                relation = _feed_csv(db, source, france=True, parallel=False)
                 if missing := REQUIRED[member] - set(relation.columns):
                     raise ValueError(f"{filename}: missing {', '.join(sorted(missing))}")
                 selected = ", ".join(
@@ -162,10 +156,13 @@ def _feed_members(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> N
 
 
 def _feed(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path, sql: str) -> None:
-    _extract(db, path, scratch, calendar_only=True)
-    _calendar(db, "france")
+    _extract_archive(db, path, scratch, calendar_only=True)
+    _repaired_calendar(db)
     _feed_members(db, path, scratch)
     db.execute("SET VARIABLE route_feed = ?", [path.name])
+    db.execute("SET VARIABLE route_has_calendar = ?", [
+        any((scratch / f"{member}.txt").is_file() for member in ("calendar", "calendar_dates"))
+    ])
     db.execute(sql.replace("/*BUS_TYPES*/", BUS_TYPES).replace("/*ALL_TYPES*/", ALL_TYPES))
 
 
