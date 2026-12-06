@@ -730,6 +730,12 @@ def test_box_violin_sections(section_id: str, unit: str) -> None:
     # region == "all" -> grouped by primary_region
     labels = {g["label"] for g in chart["groups"]}
     assert labels == {"London", "North West"}
+    if section_id == "c1_route_length":
+        assert chart["bins"] == [
+            {"label": "5–10 km", "value": 2},
+            {"label": "10–20 km", "value": 3},
+            {"label": "20–40 km", "value": 1},
+        ]
 
 
 def test_box_violin_region_filtered() -> None:
@@ -748,6 +754,7 @@ def test_box_violin_region_filtered() -> None:
     )
     labels = {g["label"] for g in chart["groups"]}
     assert labels == {"London"}
+    assert chart["bins"] == [{"label": "10–20 km", "value": 2}, {"label": "20–40 km", "value": 1}]
 
 
 def test_box_violin_filtered_by_urban_rural() -> None:

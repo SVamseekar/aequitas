@@ -11,10 +11,12 @@ horizontal_bar / grouped_bar / stacked_bar / choropleth families. All other
 section_ids return `{}`.
 """
 
+import numpy as np
 import pandas as pd
 
 from aequitas.analytics.appraisal import appraise
 from aequitas.analytics.reach import ITL1_NAMES
+from aequitas.analytics.route_distributions import histogram_chart
 from aequitas.core.constants import POPULATION_ENGLAND
 from aequitas.intelligence import chart_data_builder
 from aequitas.intelligence.section_registry import SECTION_REGISTRY
@@ -27,6 +29,7 @@ from aequitas.warehouse.precompute import (
 from aequitas.warehouse.stats_builders.correlation import CORRELATION_CONFIG
 from aequitas.warehouse.stats_builders.equity import _MIN_DISTINCT_DECILES
 from aequitas.warehouse.stats_builders.ranking import RANKING_CONFIG
+
 # HM Treasury Green Book VfM bands for BCR gauges (j2_bcr).
 _BCR_VFM_BANDS = [
     {"label": "Poor", "min": 0.0, "max": 1.0, "color_hint": "red"},
@@ -523,16 +526,24 @@ def _build_box_violin(
     if column not in routes.columns:
         return {}
 
+    if section_id == "c1_route_length":
+        routes = routes.loc[np.isfinite(routes[column].to_numpy(dtype=float, na_value=np.nan))]
     if region == "all" and "primary_region" in routes.columns:
         groups = {r: g[column].dropna() for r, g in routes.groupby("primary_region")}
     else:
         groups = {region_name: routes[column].dropna()}
 
     groups = {label: values for label, values in groups.items() if not values.empty}
-    if not groups:
+    if not groups and (section_id != "c1_route_length" or routes.empty):
         return {}
 
-    return chart_data_builder.build_box_violin(groups=groups, title=title, unit=unit)
+    chart = chart_data_builder.build_box_violin(groups=groups, title=title, unit=unit)
+    if section_id == "c1_route_length":
+        chart["bins"] = histogram_chart(
+            routes[column].tolist(), title=title, unit=unit, kind="length",
+            empty_reason="No observed route lengths for this filter.",
+        )["bins"]
+    return chart
 
 
 def _build_heatmap(section_id: str, stats: dict, region_df: pd.DataFrame) -> dict:

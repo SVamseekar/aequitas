@@ -7,7 +7,7 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from conftest import make_feed
+from conftest import make_feed, mock_pack_demographics
 
 from aequitas.analytics.appraisal import AnnualInputs, Scheme
 from aequitas.core.config import PipelineConfig
@@ -49,6 +49,33 @@ def _stats(areas: pd.DataFrame, extras: dict) -> dict[str, dict]:
             if row["region"] == "all" and row["urban_rural"] == "all"}
 
 
+def test_published_comparison_reasons_cover_unpriced_scenarios(areas: pd.DataFrame) -> None:
+    screen_row = {
+        "section_id": "ps2", "low": None, "high": None, "price_year": None,
+        "reason": "No scoped evening-service cost.",
+        "unavailable": {"price_year": "Evening-service cost has no price year."},
+    }
+    screen = {
+        "value": None, "reason": "No comparable costs.", "rows": [screen_row],
+        "lowest_annual_cost_low_eur": None, "lowest_annual_cost_high_eur": None,
+        "unavailable": {"value": "No comparable costs."},
+    }
+    stats = _stats(areas, {"scheme_screens": {("all", "all", "bus", "ps5"): screen}})
+    comparison = stats["ps5_scenario_comparison"]
+    published_screen = comparison["scheme_screen"]
+    for block in (
+        comparison, comparison["assumptions"], *comparison["scenarios"], *comparison["rows"],
+        published_screen, *published_screen["rows"],
+    ):
+        for field, value in block.items():
+            if value is None:
+                assert block.get("unavailable", {}).get(field), field
+    assert published_screen["rows"][0]["unavailable"] == {
+        **screen_row["unavailable"], "low": screen_row["reason"], "high": screen_row["reason"],
+    }
+    assert list(screen_row["unavailable"]) == ["price_year"]
+
+
 @pytest.fixture
 def build_pack(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, areas: pd.DataFrame,
@@ -59,7 +86,7 @@ def build_pack(
     (cfg.raw_dir / "france/nap_gtfs").mkdir(parents=True)
     density = areas[["com"]].drop_duplicates().assign(density_level=1)
     monkeypatch.setattr(pipeline, "FR_MODES", ("bus",))
-    monkeypatch.setattr(pipeline, "_load_demographics", lambda *_: (areas, {"density": density}))
+    mock_pack_demographics(monkeypatch, areas, density)
     monkeypatch.setattr(pipeline, "_load_aoms", lambda _raw, base, _cache: (base, None))
     monkeypatch.setattr(pipeline, "_attach_environment_sources", lambda *_: None)
     monkeypatch.setattr(pipeline, "_network_tables", lambda *_: (None, False))

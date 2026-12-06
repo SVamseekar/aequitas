@@ -219,11 +219,52 @@ def test_ps5_lowest_cost_per_person():
     assert ps5["lowest_cost_per_person_scenario"] == sc["ps2"]["name"]
 
 
-def test_ps5_no_cost_no_lowest():
-    sc = P.build_ps_scenarios(AREAS, AREAS, AOM, EMPTY_PARAMS, elderly_threshold=25.0)
+def test_ps5_no_cost_no_lowest() -> None:
+    sc = P.build_ps_scenarios(AREAS, AREAS, None, EMPTY_PARAMS, elderly_threshold=25.0)
     ps5 = P.build_ps5_stats(sc, EMPTY_PARAMS)
     assert ps5["lowest_cost_per_person_scenario"] is None
+    assert ps5["price_year"] is None
     assert all(s["cost_m"] is None for s in ps5["scenarios"])
+    for block in (ps5, *ps5["scenarios"], *ps5["rows"]):
+        for field, value in block.items():
+            if value is None:
+                assert block.get("unavailable", {}).get(field), field
+
+
+@pytest.mark.parametrize("price_years,population", [((2022, 2023), 100), ((2022, 2022), 0)])
+def test_ps5_distinguishes_price_year_and_population_requirements(
+    price_years: tuple[int, int], population: int,
+) -> None:
+    all_scenarios = P.build_ps_scenarios(AREAS, AREAS, AOM, PARAMS)
+    scenarios = {key: all_scenarios[key] for key in ("ps1", "ps2")}
+    for scenario, year in zip(scenarios.values(), price_years, strict=True):
+        scenario.update(estimated_annual_cost_m=1, price_year=year, population_affected=population)
+    comparison = P.build_ps5_stats(scenarios, PARAMS)
+    assert comparison["lowest_cost_per_person_scenario"] is None
+    reasons = comparison["unavailable"]
+    if population:
+        assert comparison["price_year"] is None
+        assert "different price years" in reasons["price_year"]
+        assert reasons["lowest_cost_per_person_scenario"] == reasons["price_year"]
+    else:
+        assert comparison["price_year"] == 2022
+        assert "positive population" in reasons["lowest_cost_per_person_scenario"]
+        assert "price_year" not in reasons
+
+
+def test_policy_stats_carry_reasons_for_unavailable_fields() -> None:
+    scoped = AREAS.assign(within_400m=None, trips_per_capita=10.0)
+    readiness = P.build_aom_readiness(AOM.assign(vm_taux=np.nan), scoped)
+    stats = P.build_policy_section_stats(scoped, AREAS, AOM, EMPTY_PARAMS, min_areas=1)
+    gap = stats["a7_investment_gap"]
+    assert gap["mean_gap"] is None and "below" in gap["unavailable"]["mean_gap"]
+    for block in (
+        gap, stats["ps1_freq_restoration"], stats["ps1_freq_restoration"]["appraisal"],
+        stats["j1_economic_value"], P.build_bsa3_stats(readiness, EMPTY_PARAMS),
+    ):
+        for field, value in block.items():
+            if value is None and field != "reason":
+                assert block.get("unavailable", {}).get(field), field
 
 
 # ---------------------------------------------------------------- a7

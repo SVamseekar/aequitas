@@ -116,6 +116,7 @@ def build_ireland_warehouse(
                 "no_service",
                 "trips_per_capita",
                 "stops_per_1k",
+                "stops_per_1k_reason",
                 "sfca_score_norm",
                 "area_km2",
                 "nearest_stop_m",

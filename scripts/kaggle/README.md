@@ -22,10 +22,9 @@ accepts hashes from Kaggle's listing or the uploaded dataset's own `MANIFEST.sha
 Pass `--dataset OWNER/SLUG` for additional candidates. Files without an exact hash match
 stay in the upload stage. Omit `--reuse` to prepare without querying Kaggle.
 
-At `af7cb2a` the payload before reuse is **2,676,318,852 bytes** across 13 datasets, plus Kaggle
-metadata. The bus and all-mode cached service tables lack service provenance and have older
-coordinates, so HEAD reads 561 active NAP ZIPs when rebuilding service. The existing route
-tables satisfy both mode cache groups. The stage keeps processed medoid origins, 2SFCA,
+The worker reads the selected NAP ZIPs to build service and stops. It rebuilds route tables
+for bus and all modes using `raw/france/fr1_iris_polygons_2154.parquet`, which the bundle
+requires and verifies by SHA-256. The stage keeps processed medoid origins, 2SFCA,
 national and regional reach, and the raw FR-1, AOM, ADEME and PM₂.₅ inputs. The optional
 `processed/france/bus_appraisals.yaml` is included when present. The France parameter YAML
 comes from the code archive. OSM and the destination inventories are needed for a reach

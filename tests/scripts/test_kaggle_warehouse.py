@@ -8,12 +8,14 @@ from pathlib import Path
 from zipfile import ZipFile
 
 import duckdb
+import geopandas as gpd
 import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from shapely import box
 
-from aequitas.france import pipeline, reach, schemes
+from aequitas.france import network, pipeline, reach, schemes
 from aequitas.france.feed_selection import select_nap_feeds
 from scripts.kaggle import build_bundle, rerun
 from scripts.kaggle.kernel import run_reach, warehouse_worker
@@ -37,10 +39,13 @@ def warehouse_data(tmp_path: Path) -> Path:
     processed.mkdir(parents=True)
     origin = pd.DataFrame({"iris_code": ["123"], "lat": [48.0], "lon": [2.0], "origin_rank": [0]})
     origin.to_parquet(processed / "iris_origins.parquet")
+    stale = pd.DataFrame({"route_id": ["stale:route"]})
     for mode in ("bus", "all"):
         origin.to_parquet(processed / f"iris_table_{mode}.parquet")
-        for route in build_bundle.ROUTE_TABLES:
-            (processed / f"{route}_{mode}.parquet").write_text(route)
+        network.write_route_tables(
+            network.NetworkTables(stale, stale, stale, {}), tmp_path / "processed",
+            mode=mode, fingerprint="centroids",
+        )
     for region in ("corse", "bretagne"):
         regional = processed / "reach" / region
         regional.mkdir(parents=True)
@@ -76,6 +81,13 @@ def test_warehouse_bundle_rejects_stale_scheme_input(warehouse_data: Path) -> No
     bus = processed / "iris_table_bus.parquet"
     pd.read_parquet(bus).assign(trips_per_capita=0.1).to_parquet(bus)
     with pytest.raises(ValueError, match="Stale France scheme service snapshot"):
+        build_bundle.warehouse_inputs(warehouse_data)
+
+
+def test_warehouse_bundle_requires_ign_polygons(warehouse_data: Path) -> None:
+    polygon = warehouse_data / "raw/france/fr1_iris_polygons_2154.parquet"
+    polygon.unlink()
+    with pytest.raises(FileNotFoundError, match=polygon.name):
         build_bundle.warehouse_inputs(warehouse_data)
 
 
@@ -152,6 +164,9 @@ def test_warehouse_bundle_resolves_verified_reuse_and_excludes_unrelated_files(
     assert entries["iris_2sfca.parquet"][0] == "iris_2sfca.parquet"
     assert "orphan.zip.bin" not in entries and "france-latest.osm.pbf" not in entries
     assert "iris_table.parquet" not in entries
+    polygon = Path("raw/france/fr1_iris_polygons_2154.parquet")
+    assert entries[polygon.name] == (polygon.name, run_reach.sha256(warehouse_data / polygon))
+    assert not any(name.startswith("route_") for name in entries)
     assert (stage / "bus_appraisals.yaml").resolve() == processed / "bus_appraisals.yaml"
     assert (stage / "bus_appraisals.yaml").is_symlink()
 
@@ -170,6 +185,7 @@ def test_warehouse_bundle_resolves_verified_reuse_and_excludes_unrelated_files(
     assert code == stage / run_reach.CODE
     assert revision == subprocess.check_output(["git", "rev-parse", "HEAD"], text=True).strip()
     assert links[Path("raw/france/nap_gtfs/kept.zip")] == p2 / "kept.zip.bin"
+    assert links[polygon].resolve() == warehouse_data / polygon
     assert links[Path("processed/france/reach/corse/reach_france.parquet")].read_text() == "corse"
     assert (
         links[Path("processed/france/schemes.parquet")].resolve() == processed / "schemes.parquet"
@@ -272,7 +288,14 @@ def test_warehouse_worker_keeps_weekday_votes_from_rejected_feeds(warehouse_data
 def test_warehouse_fresh_worker_passes_iris_guard_with_processed_cache_hit(
     warehouse_data: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
-    (warehouse_data / "raw/france/cerema_aom_2026.bin").unlink()
+    raw = warehouse_data / "raw/france"
+    (raw / "cerema_aom_2026.bin").unlink()
+    # The first GTFS stop is inside; the second is nearby but outside.
+    gpd.GeoDataFrame(
+        {"code_iris": ["750560001"], "code_insee": ["75056"]},
+        geometry=[box(1.995, 47.995, 2.005, 48.005)], crs=4326,
+    ).to_crs(2154).to_parquet(raw / "fr1_iris_polygons_2154.parquet")
+    (raw / "fr1_cog_2025.csv").write_text("TYPECOM,COM,COMPARENT,REG\nCOM,75056,,11\n")
     processed = warehouse_data / "processed/france"
     base = pd.DataFrame({
         "iris_code": [f"75056{i:04d}" for i in range(20_000)],
@@ -296,11 +319,18 @@ def test_warehouse_fresh_worker_passes_iris_guard_with_processed_cache_hit(
 
     def write_warehouse(
         areas_by_mode: dict[str, pd.DataFrame], dest: Path, *,
-        stops_by_mode: dict[str, pd.DataFrame], **_: object,
+        stops_by_mode: dict[str, pd.DataFrame], extras_by_mode: dict[str, dict], **_: object,
     ) -> Path:
         assert set(areas_by_mode) == {"bus", "all"}
         assert len(areas_by_mode["bus"]) == 20_000
         assert len(stops_by_mode["bus"]) == 2
+        for mode in ("bus", "all"):
+            tables = extras_by_mode[mode]["network"]
+            assert tables.route_geometries["route_id"].tolist() == ["kept:R"]
+            assert tables.route_geometries["n_placed"].tolist() == [1]
+            assert tables.route_geometries["primary_region_slug"].tolist() == ["ile-de-france"]
+            assert tables.route_trip_frequency["route_id"].tolist() == ["kept:R"]
+            assert tables.route_urban_rural["route_id"].tolist() == ["kept:R"]
         with duckdb.connect(str(dest)) as db:
             db.execute("CREATE TABLE iris_access_bands AS SELECT 'bus' AS mode, 'IRIS' AS lsoa")
         return dest

@@ -475,8 +475,16 @@ def build_nl_areas(
     joined["trips_per_capita"] = joined["trips_per_capita"].where(
         joined["weekday_trips"].isna(), joined["trips_per_capita"].fillna(0.0),
     )
-    joined["stops_per_1k"] = joined["stop_count"].astype(float) / joined["population"].replace(0, np.nan) * 1000.0
-    joined["stops_per_1k"] = joined["stops_per_1k"].replace([np.inf, -np.inf], 0).fillna(0.0)
+    pop = pd.to_numeric(joined["population"], errors="coerce")
+    infinite_pop = np.isinf(pop).fillna(False)
+    valid_pop = np.isfinite(pop) & pop.gt(0)
+    joined["stops_per_1k"] = joined["stop_count"].astype(float) / pop.where(valid_pop) * 1000.0
+    joined["stops_per_1k_reason"] = pd.Series(pd.NA, index=joined.index, dtype="string")
+    joined.loc[pop.isna(), "stops_per_1k_reason"] = "Population is missing."
+    joined.loc[pop.le(0), "stops_per_1k_reason"] = "Population is nonpositive."
+    joined.loc[infinite_pop, "stops_per_1k_reason"] = "Population is not finite."
+    # Keep infinities out of downstream population totals after recording the reason.
+    joined["population"] = joined["population"].mask(infinite_pop)
     # warehouse reuse only — UI says SES-WOA
     joined["imd_decile"] = joined["ses_decile"]
     joined["imd_score"] = joined["ses_score"]

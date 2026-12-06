@@ -61,6 +61,8 @@ def _sanitize_for_duckdb(df: pd.DataFrame) -> pd.DataFrame:
             out[col] = pd.to_numeric(s, errors="coerce").round().astype("Int64")
         elif col in _BOOL_COLS or isinstance(s.dtype, pd.BooleanDtype):
             out[col] = s.map(lambda v: None if pd.isna(v) else bool(v)).astype("boolean")
+        elif col == "stops_per_1k_reason":
+            out[col] = s.astype("string")
         elif col in _STR_COLS or s.dtype == object or isinstance(s.dtype, pd.StringDtype):
             out[col] = s.map(lambda v: None if pd.isna(v) else str(v)).astype(object)
         else:
@@ -161,6 +163,7 @@ def build_netherlands_warehouse(
             "no_service",
             "trips_per_capita",
             "stops_per_1k",
+            "stops_per_1k_reason",
             "sfca_score_norm",
             "area_km2",
             "nearest_stop_m",

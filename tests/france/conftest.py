@@ -5,10 +5,27 @@ from pathlib import Path
 from types import ModuleType
 from zipfile import ZipFile, ZipInfo
 
+import geopandas as gpd
 import pandas as pd
 import pytest
+from shapely import box
 
-from aequitas.france import reach
+from aequitas.france import pipeline, reach
+
+
+def mock_pack_demographics(
+    monkeypatch: pytest.MonkeyPatch, areas: pd.DataFrame, density: pd.DataFrame,
+) -> None:
+    polygons = gpd.GeoDataFrame(
+        areas[["iris_code", "com", "region"]],
+        geometry=box(areas["lon"] - 0.02, areas["lat"] - 0.02,
+                     areas["lon"] + 0.02, areas["lat"] + 0.02),
+        crs=4326,
+    )
+    monkeypatch.setattr(
+        pipeline, "_load_iris_geography", lambda _: (polygons, {"sha256": "fixture"}),
+    )
+    monkeypatch.setattr(pipeline, "_load_demographics", lambda *_: (areas, {"density": density}))
 
 
 def write_iris_inputs(

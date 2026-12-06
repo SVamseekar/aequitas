@@ -177,11 +177,21 @@ def _write_provenance(
     national: dict,
     extras: dict,
     vintages: dict,
+    iris_polygons: dict[str, Any] | None = None,
 ) -> None:
     conn.execute(
         "CREATE TABLE provenance (metric_id VARCHAR PRIMARY KEY, value DOUBLE, "
         "formula VARCHAR, inputs JSON, source_files VARCHAR[])"
     )
+    if iris_polygons is not None:
+        conn.execute(
+            "INSERT INTO provenance VALUES (?, ?, ?, ?, ?)",
+            [
+                "iris_polygons", None,
+                "IGN CONTOURS-IRIS polygons joined to the INSEE Code officiel géographique",
+                _json_safe(iris_polygons), [iris_polygons["file"]],
+            ],
+        )
     source_map = {
         "gini": ("gini_national", "Population-weighted Gini of NAP weekday departures per capita"),
         "palma": ("palma_ratio", PALMA_FORMULA),
@@ -251,6 +261,7 @@ def build_france_warehouse(
     extras_by_mode: dict[str, dict[str, Any]] | None = None,
     vintages: dict[str, str] | None = None,
     stops_by_mode: dict[str, pd.DataFrame] | None = None,
+    iris_polygons: dict[str, Any] | None = None,
 ) -> Path:
     dest.parent.mkdir(parents=True, exist_ok=True)
     extras_by_mode = extras_by_mode or {}
@@ -367,7 +378,7 @@ def build_france_warehouse(
                     ).rename(columns={"sfca_reference_date": "reference_date"}),
                 )
 
-            _write_provenance(conn, national, default_extras, vintages)
+            _write_provenance(conn, national, default_extras, vintages, iris_polygons)
             counts = catalogue_counts()
             regions = [{"code": "all", "name": "All France"}] + [
                 {"code": slug, "name": name}
@@ -398,6 +409,14 @@ def build_france_warehouse(
                 "pm25_source": _json_safe(default_extras.get("pm25_source")),
                 "carbon_source": _json_safe(default_extras.get("carbon_source")),
             }
+            if iris_polygons is not None:
+                vintage = iris_polygons["vintage"] or "unknown edition"
+                meta["small_areas"] = (
+                    f"IGN CONTOURS-IRIS {vintage} / INSEE COG {iris_polygons['cog_vintage']}. "
+                    f"{iris_polygons['vintage_basis']} {iris_polygons['url_basis']} "
+                    f"URL {iris_polygons['url']}. "
+                    f"SHA-256 {iris_polygons['sha256']}"
+                )
             for slug, score in regional_scores.items():
                 meta[f"n_{slug.replace('-', '_')}"] = str(default_areas["region"].eq(slug).sum())
                 if default_mode == "bus":

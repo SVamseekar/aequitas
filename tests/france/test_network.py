@@ -6,9 +6,11 @@ import io
 import zipfile
 from pathlib import Path
 
+import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pytest
+from shapely import box
 
 from aequitas.france import network as nw
 from aequitas.france import process as pr
@@ -65,6 +67,15 @@ def scan(path: Path) -> dict:
     return out
 
 
+def _polygons(centres: pd.DataFrame) -> gpd.GeoDataFrame:
+    return gpd.GeoDataFrame(
+        centres[["com", "region"]].assign(iris_code=centres["com"] + "0000"),
+        geometry=box(centres["lon"] - 0.015, centres["lat"] - 0.015,
+                     centres["lon"] + 0.015, centres["lat"] + 0.015),
+        crs=4326,
+    )
+
+
 def geography() -> nw.FrGeography:
     cents = pd.DataFrame({
         "com": ["11111", "22222", "33333"],
@@ -74,7 +85,7 @@ def geography() -> nw.FrGeography:
     density = pd.DataFrame({"com": ["11111", "22222", "33333"], "density_level": [1.0, 2.0, 6.0]})
     aom = pd.DataFrame({"com": ["11111", "22222", "33333"], "aom_id": ["AOM1", "AOM2", "AOM3"],
                         "aom_name": ["Un", "Deux", "Trois"]})
-    return nw.FrGeography.from_tables(cents, density, aom)
+    return nw.FrGeography.from_tables(_polygons(cents), density, aom)
 
 
 @pytest.fixture
@@ -172,6 +183,51 @@ def test_urban_rural_mixed_and_cross_aom(feed_a: Path):
     assert ex["urban_rural_routes"]["urban"] == 2 and ex["urban_rural_routes"]["mixed"] == 1
 
 
+def test_stop_geography_uses_containment_for_density_and_crossings(tmp_path: Path) -> None:
+    centroids = pd.DataFrame({
+        "com": ["38517", "38185"], "lat": [45.30, 45.30], "lon": [5.45, 5.51],
+        "region": ["auvergne-rhone-alpes"] * 2,
+    })
+    polygons = gpd.GeoDataFrame(
+        centroids[["com", "region"]].assign(iris_code=["385170000", "381850000"]),
+        geometry=[box(5.44, 45.29, 5.508, 45.31), box(5.508, 45.29, 5.53, 45.31)],
+        crs=4326,
+    )
+    density = pd.DataFrame({"com": centroids["com"], "density_level": [3, 5]})
+    aom = pd.DataFrame({"com": centroids["com"], "aom_id": ["253800825", "200053767"],
+                        "aom_name": ["First", "Second"]})
+    geo = nw.FrGeography.from_tables(polygons, density, aom)
+    placed = geo.assign(np.array([45.30, 45.30, np.nan]), np.array([5.505, 5.535, 5.50]))
+    assert placed.loc[0, ["com", "density_level", "aom_id"]].tolist() == ["38517", 3, "253800825"]
+    for index in (1, 2):
+        for field in ("com", "region", "density_level", "aom_id", "aom_name"):
+            assert pd.isna(placed.at[index, field]) and placed.at[index, "unavailable"][field]
+
+    feed = write_feed(
+        tmp_path / "81617.zip", stops={"157": (45.30, 5.505), "158": (45.30, 5.45)},
+        routes=[("17", 3, "17", "A1")], trips=[("t", "17", "")],
+        stop_times=[("t", 1, "157", "08:00:00"), ("t", 2, "158", "08:10:00")],
+    )
+    route = nw.build_route_tables({"81617": scan(feed)}, geo, mode="bus").route_geometries.iloc[0]
+    assert route["urban_rural_classification"] == "urban"
+    assert route["n_aoms"] == 1 and not route["cross_aom"]
+
+
+def test_stop_on_shared_polygon_edge_uses_lowest_iris_code() -> None:
+    lat, lon = np.array([48.8]), np.array([2.3])
+    x, y = pr._l93_xy(lat, lon)[0]
+    polygons = gpd.GeoDataFrame(
+        {"iris_code": ["222220000", "111110000"], "com": ["22222", "11111"],
+         "region": ["ile-de-france"] * 2},
+        geometry=[box(x, y - 100, x + 100, y + 100), box(x - 100, y - 100, x, y + 100)],
+        crs=2154,
+    )
+    placed = nw.FrGeography.from_tables(polygons).assign(lat, lon).iloc[0]
+    assert placed["com"] == "11111"
+    assert pd.isna(placed["density_level"]) and placed["unavailable"]["density_level"]
+    assert pd.isna(placed["aom_id"]) and placed["unavailable"]["aom_id"]
+
+
 def test_no_geography_leaves_classes_null_not_rural(feed_a: Path):
     tables = nw.build_route_tables({"100": scan(feed_a)}, None, mode="bus")
     assert tables.route_urban_rural.empty
@@ -195,7 +251,8 @@ def test_route_with_no_stop_in_france_is_out_of_scope(tmp_path: Path):
 
 def test_stops_in_commune_without_density_leave_route_unclassified_not_rural(tmp_path: Path):
     cents = pd.DataFrame({"com": ["44444"], "lat": [45.0], "lon": [3.0], "region": ["occitanie"]})
-    geo = nw.FrGeography.from_tables(cents, pd.DataFrame({"com": ["99999"], "density_level": [1.0]}), None)
+    density = pd.DataFrame({"com": ["99999"], "density_level": [1.0]})
+    geo = nw.FrGeography.from_tables(_polygons(cents), density)
     path = write_feed(
         tmp_path / "210.zip", stops={"A": (45.0, 3.0), "B": (45.01, 3.01)}, routes=[("R", 3, "9", "A1")],
         trips=[("t", "R", "")], stop_times=[("t", 1, "A", "08:00:00"), ("t", 2, "B", "08:10:00")],
@@ -497,7 +554,7 @@ def test_arrondissement_density_and_aom_use_parent():
                           "region": ["ile-de-france", "provence-alpes-cote-dazur"]})
     dens = pd.DataFrame({"com": ["75056", "13055"], "density_level": [1.0, 1.0]})
     aom = pd.DataFrame({"com": ["75056"], "aom_id": ["IDFM"], "aom_name": ["IDFM"]})
-    geo = nw.FrGeography.from_tables(cents, dens, aom)
+    geo = nw.FrGeography.from_tables(_polygons(cents), dens, aom)
     got = geo.assign(np.array([48.86, 43.30]), np.array([2.34, 5.38]))
     assert got["density_level"].tolist() == [1.0, 1.0]
     assert got["aom_id"].iloc[0] == "IDFM" and pd.isna(got["aom_id"].iloc[1])

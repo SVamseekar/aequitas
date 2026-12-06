@@ -52,6 +52,11 @@ def test_environment_weights_sqi_and_counts_communes_instead_of_iris() -> None:
     assert stats["n"] == stats["n_communes"] == 3
     assert stats["r"] == pytest.approx(1.0)
     assert stats["n_iris_with_pm25"] == 42
+    assert stats["p_value"] is None and stats["unavailable"]["p_value"]
+    assert stats["n_iris_unmatched_cog"] is None and stats["unavailable"]["n_iris_unmatched_cog"]
+    assert all(
+        band["unavailable"]["median_pm25_ug_m3"] for band in stats["median_pm25_by_decile"]
+    )
     assert "3 matched communes" in narrative
     one, _ = environment_result(areas.iloc[:40], source, "France")
     assert one["n"] == one["n_communes"] == 1 and one["r"] is None
@@ -103,6 +108,20 @@ def test_j3_opening_year_quinet_price_and_fetched_labels() -> None:
     assert stats["price_year"] == 2022 and stats["carbon_valuation_year"] == 2026
     assert "2025 value in 2023 euros" in narrative
     assert "Renamed bus" in narrative and "Renamed car" in narrative
+
+
+def test_j3_reports_missing_carbon_valuation_and_source_reasons() -> None:
+    params = PolicyParameters(vac_eur_per_tco2e=None)
+    scheme = _scheme(removed_car_passenger_km=10_000, displaced_car_trip_km=10, bus_trip_km=10)
+    stats, _, _ = _carbon_exhibit(pd.DataFrame(), "all", "all", "bus", "France", {
+        "carbon_parameters": params,
+        "bus_appraisals": {("all", "all", "bus", "ps1"): scheme},
+    })
+    for field in ("price_year", "carbon_valuation_year", "source"):
+        assert stats[field] is None and stats["unavailable"][field]
+    for field in ("bus", "car"):
+        factors = stats["factors_g_per_pkm"]
+        assert factors[field] is None and factors["unavailable"][field]
 
 
 @pytest.mark.parametrize(

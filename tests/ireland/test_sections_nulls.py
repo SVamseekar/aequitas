@@ -2,10 +2,16 @@
 
 from __future__ import annotations
 
-import pandas as pd
+from pathlib import Path
 
+import duckdb
+import pandas as pd
+import pytest
+
+from aequitas.api.services.warehouse import query_sections
 from aequitas.ireland.process import build_ireland_areas
 from aequitas.ireland.sections import precompute_ireland
+from aequitas.ireland.warehouse import build_ireland_warehouse
 
 EXTRAS = {"hhi": 896.0, "n_agencies": 2, "n_routes": 10, "agencies": []}
 
@@ -52,6 +58,44 @@ def _with(flag: str, values: list) -> pd.DataFrame:
 def _row(areas: pd.DataFrame, section: str) -> dict:
     rows = precompute_ireland(areas, EXTRAS)
     return next(r for r in rows if r["section_id"] == section and r["region"] == "all" and r["urban_rural"] == "all")
+
+
+def test_stop_rate_requires_finite_positive_population(tmp_path: Path) -> None:
+    areas = pd.DataFrame({
+        "sa_code": [f"SA{i:03d}" for i in range(8)],
+        "lat": [51.90] * 8,
+        "lon": [-8.47] * 7 + [-8.90],
+        "population": [0, None, -50, float("inf"), float("-inf"), 500, 1000, 1000],
+        "hp_relative": [10, 20, 30, 40, 50, 2, 1, 0],
+    })
+    stops = pd.DataFrame({"stop_id": ["T1"], "stop_lat": [51.90], "stop_lon": [-8.47]})
+    built = build_ireland_areas(areas=areas, stops=stops)
+
+    reasons = [
+        "Population is nonpositive.", "Population is missing.", "Population is nonpositive.",
+        "Population is not finite.", "Population is not finite.",
+    ]
+    assert built["stops_per_1k"].iloc[:5].isna().all()
+    assert built["stops_per_1k_reason"].iloc[:5].tolist() == reasons
+    assert built["stops_per_1k"].iloc[5:].tolist() == [2.0, 1.0, 0.0]
+    assert built["stops_per_1k_reason"].iloc[5:].isna().all()
+
+    dest = build_ireland_warehouse(built, tmp_path / "ireland.duckdb")
+    with duckdb.connect(str(dest), read_only=True) as db:
+        for table in ("lsoa_demographics", "lsoa_service_quality"):
+            rows = db.execute(
+                f"SELECT stops_per_1k, stops_per_1k_reason FROM {table} ORDER BY sa_code"
+            ).fetchall()
+            assert rows[:5] == [(None, reason) for reason in reasons]
+            assert rows[5:] == [(2.0, None), (1.0, None), (0.0, None)]
+        sections = query_sections(db, "correlations", country="ireland")
+    correlation = next(
+        row["stats"] for row in sections if row["section_id"] == "d1_coverage_deprivation"
+    )
+    assert correlation["n_observations"] == 3
+    assert correlation["r"] == pytest.approx(1.0)
+    assert correlation["unavailable"]["stops_per_1k"] == " ".join(sorted(set(reasons)))
+    assert _row(built.iloc[:-1], "a8_coverage_prediction")["stats"]["r"] is None
 
 
 def test_all_null_sunday_is_none_with_reason() -> None:

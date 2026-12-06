@@ -17,7 +17,12 @@ import pandas as pd
 
 from aequitas.core.datastore import data_dir
 from aequitas.france import reach
-from aequitas.france.constants import FR_MODES, IRIS_TABLE_FILE
+from aequitas.france.constants import (
+    COG_GEOGRAPHY_YEAR,
+    FR_MODES,
+    IRIS_POLYGONS_FILE,
+    IRIS_TABLE_FILE,
+)
 from aequitas.france.demographics import BUS_SERVICE_FILE, ORIGINS_FILE, apply_processed_origins
 from aequitas.france.environment_download import (
     COG_DATASET,
@@ -39,13 +44,12 @@ MANIFEST = "MANIFEST.sha256"
 MAX_DATASET_FILES = 50
 RERUN_COMMIT: str | None = None  # pin a commit; None = current HEAD
 WAREHOUSE_RAW = (
-    "fr1_iris_polygons_2154.parquet", "fr1_cog_2025.csv",
+    IRIS_POLYGONS_FILE, f"fr1_cog_{COG_GEOGRAPHY_YEAR}.csv",
     *(f"fr1_{theme}_2023_melodi.zip"
       for theme in ("population", "employment", "activity", "housing")),
     "fr1_filosofi_disposable_2021.zip", "fr1_fedi_2021.xlsx", "fr1_bpe_counts_2025.zip",
     "fr1_density_2025.xlsx", "iris_centroids.parquet", "fr1_apl.xlsx", "fr1_crime_2025.parquet",
 )
-ROUTE_TABLES = ("route_geometries", "route_trip_frequency", "route_urban_rural")
 
 
 def large_input(name: str) -> bool:
@@ -194,12 +198,8 @@ def warehouse_inputs(data: Path, *, allow_missing_schemes: bool = False) -> dict
         service = processed / f"iris_table_{mode}.parquet"
         if service.is_file():
             add(service)
-        routes = [processed / f"{name}_{mode}.parquet" for name in ROUTE_TABLES]
-        if all(path.is_file() for path in routes):
-            for path in routes:
-                add(path)
 
-    # A fresh worker builds service and stops from GTFS in its own nap_cache.
+    # The worker builds service, stops and route tables from GTFS and the staged geography.
     gtfs = raw / "nap_gtfs"
     selection = select_nap_feeds(gtfs)
     if not selection.paths:

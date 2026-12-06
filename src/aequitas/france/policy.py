@@ -205,7 +205,7 @@ class PolicyParameters:
         return self.uplift_pct
 
     def assumptions(self) -> dict[str, Any]:
-        return {
+        assumptions: dict[str, Any] = {
             "uplift_pct": self.uplift_pct,
             "uplift_pct_by_scenario": dict(self.uplift_pct_by_scenario),
             "frequency_elasticity": self.frequency_elasticity,
@@ -214,6 +214,13 @@ class PolicyParameters:
             "avg_trip_duration_h": self.avg_trip_duration_h,
             "baseline_annual_trips_per_capita": self.baseline_annual_trips_per_capita,
         }
+        missing = {
+            key: "No scoped scenario input supplied."
+            for key, value in assumptions.items() if value is None
+        }
+        if missing:
+            assumptions["unavailable"] = missing
+        return assumptions
 
 
 def _official_sources(params: PolicyParameters, *used: str) -> list[dict[str, Any]]:
@@ -565,10 +572,17 @@ def build_scenario(
     unavailable: dict[str, str] = {}
     if pop is None:
         unavailable["population_affected"] = reason or "scope unavailable"
+    if scope is None:
+        unavailable["n_iris"] = unavailable["population_affected"]
     unavailable.update(why)
     if "co2_saved_tonnes" in why:
         unavailable["co2_saving_t_yr"] = why["co2_saved_tonnes"]
     cost_eur = effects["annual_cost_eur"]
+    if cost_eur is None:
+        unavailable["estimated_annual_cost_m"] = why["annual_cost_eur"]
+        unavailable["price_year"] = (
+            "No annual operating cost with a documented price year is available."
+        )
     return {
         "id": scenario_id,
         "name": meta["name"],
@@ -588,12 +602,19 @@ def build_scenario(
 
 
 def _scenario_stats(scenario: dict[str, Any], params: PolicyParameters) -> dict[str, Any]:
+    appraisal = scenario.get("appraisal")
+    unavailable = {}
+    if appraisal is None:
+        unavailable["appraisal"] = "No reviewed appraisal for this scenario and filter."
+    if scenario["price_year"] is None:
+        unavailable["price_year"] = scenario["unavailable"]["price_year"]
     return {
         "scenario": scenario,
-        "appraisal": scenario.get("appraisal"),
+        "appraisal": appraisal,
         "insufficient_data": scenario["population_affected"] is None,
         "currency": "EUR",
         "price_year": scenario["price_year"],
+        "unavailable": unavailable,
         "assumptions": params.assumptions(),
         "provenance": _official_sources(
             params, "fedi", "insee_population", "nap", "quinet_vac", "ademe", "dgitm_vot", "cost_per_trip"
@@ -655,22 +676,55 @@ def build_ps5_stats(scenarios: Mapping[str, dict[str, Any]], params: PolicyParam
     best_name: str | None = None
     best_ratio = math.inf
     items: list[dict[str, Any]] = []
+    row_fields = {
+        "population": "population_affected",
+        "cost_m": "estimated_annual_cost_m",
+        "co2_t": "co2_saving_t_yr",
+    }
     for sc in ordered:
         pop = sc["population_affected"]
         cost = sc["estimated_annual_cost_m"]
-        items.append(
-            {"id": sc["id"], "name": sc["name"], "population": pop, "cost_m": cost,
-             "price_year": sc.get("price_year"), "co2_t": sc["co2_saving_t_yr"]}
-        )
+        reasons = sc.get("unavailable", {})
+        row = {
+            "id": sc["id"], "name": sc["name"],
+            "price_year": sc.get("price_year") if cost is not None else None,
+            **{alias: sc[key] for alias, key in row_fields.items()},
+        }
+        missing = {
+            alias: reasons.get(key) or f"No scenario {alias} value is available."
+            for alias, key in row_fields.items() if row[alias] is None
+        }
+        if row["price_year"] is None:
+            missing["price_year"] = reasons.get("price_year") or (
+                "No single annual operating cost with a documented price year is available."
+            )
+        if missing:
+            row["unavailable"] = missing
+        items.append(row)
         if comparable and cost is not None and cost > 0 and pop:
             ratio = cost * 1e6 / pop
             if ratio < best_ratio:
                 best_ratio, best_name = ratio, sc["name"]
+    unavailable = {}
+    if not priced_years:
+        unavailable["price_year"] = "No scenario has a single annual operating cost."
+    elif None in priced_years:
+        unavailable["price_year"] = (
+            "At least one annual operating cost has no documented price year."
+        )
+    elif not comparable:
+        unavailable["price_year"] = "Annual operating costs use different price years."
+    if best_name is None:
+        unavailable["lowest_cost_per_person_scenario"] = unavailable.get("price_year") or (
+            "No comparable scenario has both a positive population and a positive "
+            "annual operating cost."
+        )
     return {
         "scenarios": items,
         "rows": ordered,
         "lowest_cost_per_person_scenario": best_name,
         "price_year": next(iter(priced_years)) if comparable else None,
+        "unavailable": unavailable,
         "insufficient_data": not ordered or all(s["population_affected"] is None for s in ordered),
         "currency": "EUR",
         "assumptions": params.assumptions(),
@@ -737,6 +791,9 @@ def build_a7_stats(
     cost_eur = None if params.cost_per_trip_eur is None else gap_trips * params.cost_per_trip_eur
     if cost_eur is None:
         reasons["total_annual_cost_m"] = "no official operating cost per trip supplied"
+        reasons["price_year"] = reasons["total_annual_cost_m"]
+    if not n_below:
+        reasons["mean_gap"] = "No observed IRIS below the weekday service target."
     return {
         **base,
         "insufficient_data": False,
@@ -744,7 +801,7 @@ def build_a7_stats(
         "n_below": n_below,
         "n_iris_scored": int(len(work)),
         "n_iris_null_tpc": n - int(len(work)),
-        "pct_below": (n_below / len(work) * 100.0) if len(work) else None,
+        "pct_below": n_below / len(work) * 100.0,
         "mean_gap": float(gap[below].mean()) if n_below else None,
         "gap_trips": gap_trips,
         "total_annual_cost_m": None if cost_eur is None else cost_eur / 1e6,
@@ -803,6 +860,14 @@ def _appraise_section(section_id: str, region_name: str, scheme: Scheme | None) 
             "for France appraisal."
         )
         stats.update(reason=reason, price_year=None)
+    stats["unavailable"] = stats["unavailable"].copy()
+    for key in (
+        "price_year", "opening_year", "appraisal_years", "appraisal_source", "scheme_evidence",
+    ):
+        if stats[key] is None:
+            stats["unavailable"][key] = (
+                reason or "No reviewed appraisal for this scenario and filter."
+            )
     for result in (stats, *stats["sensitivity"].values()):
         if reason:
             result["unavailable"] = dict.fromkeys(result["unavailable"], reason)
@@ -828,10 +893,14 @@ def build_j1_stats(
     areas: pd.DataFrame, params: PolicyParameters, region_name: str = "France", *, scheme: Scheme | None = None,
 ) -> dict[str, Any]:
     stats = _appraise_section("j1_economic_value", region_name, scheme)
-    stats["people_beyond_400m"], _ = _people_beyond_400m(areas)
+    stats["people_beyond_400m"], proximity_reason = _people_beyond_400m(areas)
     stats.update(by_region=[], insufficient_data=areas.empty)
+    if proximity_reason:
+        stats["unavailable"]["people_beyond_400m"] = proximity_reason
     if stats["annual_benefit"] is None:
         stats["unavailable"]["annual_benefit"] = stats["reason"]
+    if stats["n_trips"] is None:
+        stats["unavailable"]["n_trips"] = stats["unavailable"]["additional_trips"]
     return stats
 
 
@@ -905,8 +974,17 @@ def build_j3_stats(
         unavailable["co2_value_k"] = unavailable.get("co2_saving_tonnes", "No cited value of carbon.")
     if carbon_price is None:
         unavailable["carbon_price"] = "No cited value of carbon in the exhibit's price year."
+        for key in ("price_year", "carbon_valuation_year"):
+            unavailable[key] = unavailable["carbon_price"]
     if trips is None:
         unavailable["modal_shift_trips"] = why.get("modal_shift_trips", "No scoped displaced car trips.")
+    factors: dict[str, Any] = {"bus": params.bus_gco2e_per_pkm, "car": params.car_gco2e_per_pkm}
+    missing_factors = {
+        mode: f"No validated ADEME {mode} emissions factor per passenger-km."
+        for mode, value in factors.items() if value is None
+    }
+    if missing_factors:
+        factors["unavailable"] = missing_factors
     return {
         "co2_saving_tonnes": co2,
         "co2_value_k": None if value is None else value / 1000.0,
@@ -916,7 +994,7 @@ def build_j3_stats(
         "price_year": price_year if carbon_price is not None else None,
         "carbon_valuation_year": valuation_year if carbon_price is not None else None,
         "modal_shift_trips": trips,
-        "factors_g_per_pkm": {"bus": params.bus_gco2e_per_pkm, "car": params.car_gco2e_per_pkm},
+        "factors_g_per_pkm": factors,
         "by_region": by_region,
         "insufficient_data": co2 is None,
         "assumptions": params.assumptions(),
@@ -1082,7 +1160,9 @@ def build_bsa3_stats(
         "provenance": _official_sources(params, "cerema_aom"),
     }
     if top_score is None:
-        stats["unavailable"] = {"top_score": "No AOM readiness score is available."}
+        stats["unavailable"] = dict.fromkeys(
+            ("top_score", "top_lad"), "No AOM readiness score is available.",
+        )
     return stats
 
 
@@ -1114,6 +1194,10 @@ def build_policy_section_stats(
         unavailable = result["unavailable"].copy()
         if population_reason:
             unavailable["population_affected"] = population_reason
+        if sc["n_iris"] is None:
+            unavailable["n_iris"] = sc["unavailable"]["n_iris"]
+        if sid not in schemes:
+            unavailable["price_year"] = "No reviewed appraisal for this scenario and filter."
         for alias, source_field in (
             ("estimated_annual_cost_m", "operating_cost"), ("annual_time_benefit", "time_benefit"),
             ("time_benefit_eur", "time_benefit"), ("co2_value_eur", "carbon_benefit"),

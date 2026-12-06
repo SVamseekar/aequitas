@@ -198,9 +198,13 @@ def _reg_name(slug: str) -> str:
 
 
 def _ranking_chart(
-    rows: list[dict[str, Any]], *, title: str = "", x_label: str = "Value", note: str | None = None
+    rows: list[dict[str, Any]], *, title: str = "", x_label: str = "Value", note: str | None = None,
+    unavailable_reason: str | None = None,
 ) -> dict[str, Any]:
     data = [{"label": row.get("label") or row.get("name"), "value": row["value"]} for row in rows]
+    if unavailable_reason:
+        for row in data:
+            _add_null_reasons(row, unavailable_reason)
     out: dict[str, Any] = {
         "type": "horizontal_bar",
         "title": title,
@@ -227,6 +231,15 @@ def _brief(key: str, so_what: str, caveat: str) -> str:
 def _scheme_screen(extras: dict, scope: tuple[str, str, str], section: str) -> dict:
     screen = extras.get("scheme_screens", {}).get((*scope, section))
     if screen is not None:
+        if section == "ps5":
+            screen = screen.copy()
+            reason = screen.get("reason") or "No comparable scoped annual costs."
+            _add_null_reasons(screen, reason)
+            if rows := screen.get("rows"):
+                screen["rows"] = [row.copy() for row in rows]
+                for row in screen["rows"]:
+                    row_reason = row.get("reason") or "No scoped scenario cost is available."
+                    _add_null_reasons(row, row_reason)
         return screen
     reason = (
         "No scheme screen for this filter."
@@ -295,14 +308,22 @@ def _carbon_exhibit(
     )
     stats["insufficient_data"] = stats["co2_saving_tonnes"] is None
     if scheme is None and stats["co2_value_k"] is not None:
-        stats["price_year"] = screen["price_year"]
-        stats["carbon_valuation_year"] = screen["opening_year"]
+        for field, key in (("price_year", "price_year"), ("carbon_valuation_year", "opening_year")):
+            stats[field] = screen[key]
+            if stats[field] is not None:
+                stats["unavailable"].pop(field, None)
+            else:
+                stats["unavailable"][field] = (
+                    f"The carbon screen has no documented {key.replace('_', ' ')}."
+                )
     stats["reason"] = stats["unavailable"].get("co2_saving_tonnes")
     stats["source"] = source
     if source:
         stats["provenance"] = [
             item for item in stats["provenance"] if item["url"] != params.ademe_source_url
         ] + [source]
+    else:
+        stats["unavailable"]["source"] = "No validated ADEME emissions factor snapshot is recorded."
     if region == "all":
         for slug in REGION_NAME_BY_SLUG:
             regional = studies.get((slug, urban_rural, mode, "ps1"))
@@ -373,8 +394,18 @@ def _environment_exhibit(
     place: str,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     stats, chart = environment_result(areas, source, place)
-    if stats["r"] is None:
+    for field, reason in (
+        ("source", "No validated annual PM₂.₅ source snapshot."),
+        ("resolution", "No validated annual PM₂.₅ source snapshot."),
+        ("n_iris_unmatched_cog", "No IRIS-level commune crosswalk diagnostic is available."),
+        ("p_value", stats["reason"] or "The commune-level PM₂.₅ correlation is descriptive."),
+    ):
+        if stats.get(field) is None:
+            stats.setdefault("unavailable", {}).setdefault(field, reason)
+    if stats["reason"]:
         _add_null_reasons(stats, stats["reason"])
+    for band in stats["median_pm25_by_decile"]:
+        _add_null_reasons(band, "No observed annual PM₂.₅ concentrations in this F-EDI decile.")
     source_note = (
         f"Source: {source['name']} {source['year']} annual mean PM₂.₅ "
         f"({source['resolution']}{', interim' if source.get('interim') else ''}). "
@@ -424,14 +455,19 @@ _ROUTE_CHART_FIELDS = {
 
 
 def _payload(stats: dict, exhibit: dict | None = None, narrative: str = "") -> dict:
+    if stats.get("reason"):
+        _add_null_reasons(stats, stats["reason"])
     return {"stats": stats, "chart_data": exhibit or {}, "narrative": narrative}
 
 
 def _add_null_reasons(payload: dict, message: str, **nested_reasons: str) -> None:
-    reasons = {field: message for field, value in payload.items() if value is None}
+    reasons = {
+        field: message for field, value in payload.items()
+        if value is None and field != "reason" and not field.endswith("_reason")
+    }
     existing = payload.get("unavailable")
     if isinstance(existing, dict):
-        reasons.update(existing)
+        reasons.update({key: reason for key, reason in existing.items() if reason})
     reasons.update(nested_reasons)
     if reasons:
         payload["unavailable"] = reasons
@@ -439,7 +475,6 @@ def _add_null_reasons(payload: dict, message: str, **nested_reasons: str) -> Non
 
 def _unavailable(message: str, **stats: object) -> dict:
     stats.update(insufficient_data=True, reason=message)
-    _add_null_reasons(stats, message)
     return _payload(stats, {"empty_reason": message}, message)
 
 
@@ -573,6 +608,8 @@ def _area_sections(
             for row in local_rows
         ],
     }
+    for row in desert_chart["data"]:
+        _add_null_reasons(row, "No observed stop proximity for this région.")
     deserts = (
         _payload(
             {
@@ -602,6 +639,8 @@ def _area_sections(
         else gap_reason
     )
     gap.update(reason=gap_reason if gap["gap_pp"] is None else None, penalty_pp=gap["gap_pp"])
+    for area_type in ("urban", "rural"):
+        _add_null_reasons(gap[area_type], f"No observed stop proximity for {area_type} IRIS.")
     out = {
         "a3_walking_distance": coverage,
         "a5_service_deserts": deserts,
@@ -636,9 +675,13 @@ def _area_sections(
                 by_région=[{"name": row["label"], "value": row["value"]} for row in rows],
             )
             reason = "Mean weekday SQI is unavailable."
+            for row in stats["by_région"]:
+                _add_null_reasons(row, reason)
             if value is None:
                 stats.update(national_avg=None, reason=reason)
-                out[sid]["chart_data"] = _ranking_chart(rows, title=TITLES[sid], x_label=unit)
+                out[sid]["chart_data"] = _ranking_chart(
+                    rows, title=TITLES[sid], x_label=unit, unavailable_reason=reason,
+                )
                 out[sid]["narrative"] = reason
             if any(row["value"] is None for row in rows):
                 _add_null_reasons(stats, reason, by_région="A région has no observed weekday SQI.")
@@ -655,7 +698,7 @@ def _area_sections(
             f"pct_{stem}": pct,
             f"n_{stem}": count,
             "n_observed": observed,
-            "unavailable": bool(len(areas) and not observed),
+            "insufficient_data": not observed,
             "reason": reason if pct is None else None,
         }
         if sid == "b3_weekend_penalty":
@@ -668,6 +711,7 @@ def _area_sections(
             ],
             title=TITLES[sid],
             x_label="% of observed IRIS",
+            unavailable_reason=reason,
         )
         departure = "departure from 19:00" if flag == "evening_isolated" else "Sunday departure"
         finding = (
@@ -851,6 +895,14 @@ def _access_summary(section: dict, areas: pd.DataFrame, reach: pd.DataFrame, sou
     stats["sfca_reason"] = (
         None if len(sfca) else "FR-3 stop-catchment 2SFCA is unavailable for this filter."
     )
+    if stats["sfca_reason"]:
+        _add_null_reasons(stats, stats["sfca_reason"])
+    for destination, bands in stats["reach"].items():
+        for minutes, band in bands.items():
+            reason = stats["reach_reason"] or (
+                f"No observed {destination} counts within {minutes[2:]} minutes for this filter."
+            )
+            _add_null_reasons(band, reason)
     stats["reach_mode"] = "all"
     stats["sfca_mode"] = "all"
 
@@ -1022,8 +1074,9 @@ def _a7_scheme_stats(stats: dict, screen: dict, areas: pd.DataFrame) -> None:
         people_gap_label="Residents in IRIS below the national median weekday bus service",
     )
     _screen_metric(stats, "gap_trips", screen, "weekday_departure_gap")
+    _screen_metric(stats, "target", screen, "target_trips_per_capita")
     _screen_metrics(
-        stats, screen, "opex_low_eur", "opex_high_eur",
+        stats, screen, "price_year", "opex_low_eur", "opex_high_eur",
         "covered_opex_low_eur", "covered_opex_high_eur",
     )
     if target is not None and stats["gap_trips"] is not None:
@@ -1133,7 +1186,14 @@ def _policy_sections(
             st["omit_euro"] = st["bcr"] is None
         st["reason"] = st["unavailable"].get(field)
         if not reviewed and st[field] is not None:
-            st.update(price_year=screen["price_year"], opening_year=screen["opening_year"])
+            for year in ("price_year", "opening_year"):
+                st[year] = screen[year]
+                if st[year] is not None:
+                    st["unavailable"].pop(year, None)
+                else:
+                    st["unavailable"][year] = (
+                        f"The scheme screen has no documented {year.replace('_', ' ')}."
+                    )
 
     scenarios = {}
     for section, short_id in SCENARIOS.items():
@@ -1214,6 +1274,8 @@ def _policy_sections(
                 else screen["unavailable"].get("procurement_low_eur") if short_id == "ps4"
                 else None
             ) or "No monetary value with a documented price year is available for this scenario."
+        else:
+            unavailable.pop("price_year", None)
         stats[section]["price_year"] = scenario["price_year"]
         # Keep the original population scopes. The shared appraisal supplies only
         # the exact-scope scheme effects; it cannot replace the FR-5 populations.
@@ -1224,18 +1286,19 @@ def _policy_sections(
             scenario["population_affected"] = None
             unavailable["population_affected"] = _EVENING_UNAVAILABLE
         scenario["people"] = scenario["population_affected"]
-        stats[section]["insufficient_data"] = scenario["population_affected"] is None
-        stats[section]["euro"] = scenario.get("time_benefit_eur")
+        if scenario["people"] is None:
+            unavailable["people"] = unavailable["population_affected"]
+        st = stats[section]
+        st["insufficient_data"] = scenario["population_affected"] is None
+        st["euro"] = scenario["time_benefit_eur"]
+        for alias, field in (("price_year", "price_year"), ("euro", "time_benefit_eur")):
+            if st[alias] is None:
+                st["unavailable"][alias] = unavailable[field]
+            else:
+                st["unavailable"].pop(alias, None)
         scenarios[short_id] = scenario
     comparison = stats["ps5_scenario_comparison"]
     comparison.update(policy.build_ps5_stats(scenarios, params), scheme_screen=screens["ps5"])
-    for row in comparison["scenarios"]:
-        if row["cost_m"] is None or row["price_year"] is None:
-            row["price_year"] = None
-            row["unavailable"] = {
-                "price_year": scenarios[row["id"]]["unavailable"].get("price_year")
-                or "No single annual operating cost with a documented price year is available."
-            }
     _screen_metrics(
         comparison, screens["ps5"], "lowest_annual_cost_low_eur", "lowest_annual_cost_high_eur",
     )

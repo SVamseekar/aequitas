@@ -15,4 +15,15 @@ describe('Stored route distributions',()=>{
     expect(screen.queryByRole('img')).toBeNull()
     expect(screen.getByText('No complete distribution observations are available.')).toBeInTheDocument()
   })
+  it('renders the stored regional quartiles when route-length bins are also supplied', () => {
+    render(<BoxViolinChart chartData={{
+      title: 'Route length distribution',
+      unit: 'km',
+      groups: [{ label: 'Bretagne', min: 2, q1: 4, median: 6, q3: 8, max: 10 }],
+      bins: [{ label: '0–5 km', value: 2 }, { label: '5–10 km', value: 3 }],
+    }} />)
+    const plot = screen.getByRole('img', { name: 'Route length distribution' })
+    expect(plot).toHaveTextContent('Bretagne')
+    expect(plot).toHaveTextContent('km')
+  })
 })

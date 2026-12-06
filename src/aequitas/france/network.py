@@ -25,9 +25,8 @@ Method (each step mirrors the England function named in brackets)
 * **HHI** [``market_concentration``]: route shares per operator, 0–10,000.
   Operators are matched on normalised agency name across feeds.
 
-Stops are placed in a commune by nearest IRIS centroid (≤ ``MAX_ASSIGN_M``);
-IRIS polygons are not required. Commune is exact for single-IRIS communes and
-approximate for stops near a border between two communes.
+Stops are placed within the official IGN IRIS polygons that form each commune,
+with INSEE COG parent communes used for density and Cerema membership.
 
 Overlapping AOM/regional feeds are de-duplicated trip by trip before anything is
 counted (see ``process.deduplicate_trips``).
@@ -43,6 +42,7 @@ import re
 import shutil
 import unicodedata
 import zipfile
+from collections import defaultdict
 from collections.abc import Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
@@ -53,8 +53,10 @@ from time import perf_counter
 from uuid import uuid4
 from xml.etree import ElementTree
 
+import geopandas as gpd
 import numpy as np
 import pandas as pd
+import shapely
 from loguru import logger
 
 from aequitas.core.gtfs_calendar import (
@@ -70,6 +72,8 @@ from aequitas.core.gtfs_calendar import (
 from aequitas.france.constants import (
     ALL_PT_ROUTE_TYPES,
     BUS_ROUTE_TYPES,
+    COG_GEOGRAPHY_YEAR,
+    IRIS_POLYGONS_FILE,
     REGION_NAME_BY_SLUG,
     URBAN_DENSITY_MAX,
 )
@@ -100,7 +104,6 @@ SCAN_VERSION = 6  # 6: trips carry last_dep_min (dedup fingerprint)
 COORD_BOX = (35.0, 72.0, -25.0, 45.0)  # lat min, lat max, lon min, lon max
 SHAPE_MAX_RATIO = 3.0
 SHAPE_MIN_RATIO = 0.5
-MAX_ASSIGN_M = 5_000.0
 URBAN_SHARE_THRESHOLD = 0.8  # route_urban_rural._URBAN_RURAL_THRESHOLD
 TOP_N = 5  # route_frequency._TOP_N
 _PT = frozenset(ALL_PT_ROUTE_TYPES)
@@ -117,65 +120,74 @@ AOM_FILE_URL = (
 
 @dataclass
 class FrGeography:
-    """Nearest-IRIS-centroid lookup of commune, région, density level and AOM."""
+    """Indexed coverage by IGN polygons, with attributes by INSEE commune."""
 
-    xy: np.ndarray
     com: np.ndarray
     region: np.ndarray
     density: pd.Series
     aom_id: pd.Series
     aom_name: pd.Series
-    _tree: object = field(default=None, repr=False)
+    _tree: shapely.STRtree = field(repr=False)
 
     @classmethod
     def from_tables(
-        cls, centroids: pd.DataFrame, density: pd.DataFrame | None = None,
+        cls, polygons: gpd.GeoDataFrame, density: pd.DataFrame | None = None,
         aom: pd.DataFrame | None = None,
     ) -> FrGeography:
-        """``centroids``: com, lat, lon, region (slug). ``density``: com, density_level.
-        ``aom``: com, aom_id, aom_name."""
-        from scipy.spatial import cKDTree
-
-        c = centroids.dropna(subset=["lat", "lon"]).reset_index(drop=True)
-        xy = _l93_xy(c["lat"].astype(float).to_numpy(), c["lon"].astype(float).to_numpy())
+        """Index IRIS polygons with their commune codes and régions in Lambert-93."""
+        polygons = polygons.to_crs(2154).sort_values("iris_code")
+        commune = polygons["com"].replace(ARRONDISSEMENT_PARENT)
+        region_by_name = {name: slug for slug, name in REGION_NAME_BY_SLUG.items()}
+        region = polygons["region"].replace(region_by_name)
         dens = pd.Series(dtype=float)
         if density is not None and not density.empty:
             dens = density.drop_duplicates("com").set_index("com")["density_level"].astype(float)
-        if "density_level" in c.columns:  # IRIS-table density fills communes the grid lacks
-            own = c.dropna(subset=["density_level"]).drop_duplicates("com").set_index("com")["density_level"]
-            dens = dens.combine_first(own.astype(float))
-        for arr, parent in ARRONDISSEMENT_PARENT.items():
-            if arr not in dens.index and parent in dens.index:
-                dens.loc[arr] = dens.loc[parent]
-        a_id = a_name = pd.Series(dtype=object)
+            dens = dens.where(dens.between(1, 7))
+        a_id, a_name = pd.Series(dtype=object), pd.Series(dtype=object)
         if aom is not None and not aom.empty:
             a = aom.drop_duplicates("com").set_index("com")
-            a_id, a_name = a["aom_id"].astype(str), a["aom_name"].astype(str)
-            for arr, parent in ARRONDISSEMENT_PARENT.items():
-                if arr not in a_id.index and parent in a_id.index:
-                    a_id.loc[arr], a_name.loc[arr] = a_id.loc[parent], a_name.loc[parent]
+            a_id, a_name = a["aom_id"].astype("string"), a["aom_name"].astype("string")
         return cls(
-            xy=xy, com=c["com"].astype(str).to_numpy(), region=c["region"].astype(object).to_numpy(),
-            density=dens, aom_id=a_id, aom_name=a_name, _tree=cKDTree(xy),
+            com=commune.to_numpy(dtype=object), region=region.to_numpy(dtype=object),
+            density=dens, aom_id=a_id, aom_name=a_name,
+            _tree=shapely.STRtree(polygons.geometry.array),
         )
 
     def assign(self, lat: np.ndarray, lon: np.ndarray) -> pd.DataFrame:
-        """Commune, région slug, density level and AOM for each point (NaN beyond MAX_ASSIGN_M)."""
+        """Look up each stop by coverage, including polygon edges."""
         pts = _l93_xy(np.asarray(lat, float), np.asarray(lon, float))
-        ok = np.isfinite(pts).all(axis=1)
-        dist = np.full(len(pts), np.inf)
-        idx = np.zeros(len(pts), dtype=int)
-        if ok.any():
-            dist[ok], idx[ok] = self._tree.query(pts[ok], k=1)
-        hit = dist <= MAX_ASSIGN_M
-        com = pd.Series(np.where(hit, self.com[idx], None), dtype=object)
+        valid = np.isfinite(pts).all(axis=1)
+        points, polygons = self._tree.query(shapely.points(pts[valid]), predicate="covered_by")
+        # When polygons share an edge, use the lowest IRIS code, as in the area partition.
+        matches = np.full(len(pts), len(self.com), dtype=int)
+        np.minimum.at(matches, np.flatnonzero(valid)[points], polygons)
+        hit = matches < len(self.com)
+        com = pd.Series(None, index=range(len(pts)), dtype=object)
+        region = com.copy()
+        com.loc[hit] = self.com[matches[hit]]
+        region.loc[hit] = self.region[matches[hit]]
         out = pd.DataFrame({
             "com": com,
-            "region": np.where(hit, self.region[idx], None),
+            "region": region,
             "density_level": com.map(self.density),
-            "aom_id": com.map(self.aom_id) if len(self.aom_id) else np.nan,
-            "aom_name": com.map(self.aom_name) if len(self.aom_name) else np.nan,
+            "aom_id": com.map(self.aom_id),
+            "aom_name": com.map(self.aom_name),
         })
+        reasons: dict[int, dict[str, str]] = defaultdict(dict)
+        for column, message in (
+            ("com", "No INSEE commune code for the containing polygon."),
+            ("region", "No région code for the containing polygon."),
+            ("density_level", "No INSEE density level for the containing commune."),
+            ("aom_id", "No Cerema AOM membership for the containing commune."),
+            ("aom_name", "No Cerema AOM name for the containing commune."),
+        ):
+            for index in np.flatnonzero(out[column].isna() & hit):
+                reasons[index][column] = message
+        outside = dict.fromkeys(out.columns, "Stop outside the official commune polygons.")
+        missing = dict.fromkeys(out.columns, "Stop coordinates are unavailable.")
+        for index in np.flatnonzero(~hit):
+            reasons[index] = (outside if valid[index] else missing).copy()
+        out["unavailable"] = pd.Series(reasons, index=out.index, dtype=object)
         return out
 
 
@@ -250,28 +262,28 @@ def load_commune_aom(ods_path: Path, cache_dir: Path | None = None) -> pd.DataFr
     return out
 
 
-def load_geography(raw_dir: Path, processed_dir: Path, cache_dir: Path | None = None) -> FrGeography:
-    """Geography from the pipeline's own IRIS centroids, INSEE density 2025 and the Cerema AOM base."""
-    from aequitas.france.demographics import read_density
+def load_geography(raw_dir: Path, cache_dir: Path | None = None) -> FrGeography:
+    """Official IGN/INSEE polygons, INSEE density 2025 and the Cerema AOM base."""
+    from aequitas.france.demographics import build_iris_geography, read_density
 
-    fr_proc, fr_raw = Path(processed_dir) / "france", Path(raw_dir) / "france"
-    table = next((p for p in (fr_proc / "iris_table_all.parquet", fr_proc / "iris_table.parquet") if p.exists()), None)
-    if table is None:
-        raise FileNotFoundError(f"no IRIS table under {fr_proc}; run the France pipeline first")
-    cols = ["iris_code", "lat", "lon", "region", "density_level"]
-    iris = pd.read_parquet(table, columns=[c for c in cols if c != "density_level"])
-    iris["com"] = iris["iris_code"].astype(str).str.zfill(9).str[:5]
+    fr_raw = Path(raw_dir) / "france"
+    shapes = gpd.read_parquet(fr_raw / IRIS_POLYGONS_FILE)
+    cog = pd.read_csv(fr_raw / f"fr1_cog_{COG_GEOGRAPHY_YEAR}.csv", dtype=str)
+    polygons = build_iris_geography(shapes, cog)
     density = None
     dens_path = fr_raw / "fr1_density_2025.xlsx"
     if dens_path.exists():
         density = read_density(dens_path)
     aom = None
     ods = fr_raw / "cerema_aom_2026" / "base-rt-2026.ods"
+    download = fr_raw / "cerema_aom_2026.bin"
+    if download.is_file():
+        ods = download
     if ods.exists():
         aom = load_commune_aom(ods, cache_dir)
     else:
         logger.warning("Cerema AOM base missing at {}: cross_aom stays null", ods)
-    return FrGeography.from_tables(iris, density, aom)
+    return FrGeography.from_tables(polygons, density, aom)
 
 
 # --------------------------------------------------------------------------- GTFS streaming
@@ -1115,8 +1127,8 @@ def _auto_geography(gtfs_dir: Path, cache_dir: Path | None) -> tuple[FrGeography
     raw = gtfs_dir.parent.parent
     processed = raw.parent / "processed"
     try:
-        return load_geography(raw, processed, cache_dir), processed
-    except Exception as exc:  # noqa: BLE001 - first run: no IRIS table yet
+        return load_geography(raw, cache_dir), processed
+    except Exception as exc:  # noqa: BLE001 - raw geography may be unavailable on a first run
         logger.warning("NAP network without geography ({}): regions, urban/rural, cross-AOM stay null", exc)
         return None, processed
 
@@ -1175,7 +1187,7 @@ def write_route_tables(
 ) -> dict[str, Path]:
     """Persist the three England-contract intermediates beside the IRIS tables.
 
-    ``fingerprint`` is the content key of the feeds, areas and code they came from.
+    ``fingerprint`` is the content key of the feeds, areas, IGN polygons and code.
     The three files are one generation: each is written to a temporary file, then
     all are renamed into place, and the sidecar key (fingerprint and generation id)
     is written last. Each parquet carries the generation id, so a reader can detect

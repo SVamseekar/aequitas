@@ -63,18 +63,27 @@ def test_all_null_sunday_is_none_with_reason() -> None:
     row = _row(_with("sunday_desert", [None] * 6), "b3_weekend_penalty")
     st = row["stats"]
     assert st["pct_sunday_deserts"] is None and st["pct_sunday_desert"] is None
-    assert st["n_observed"] == 0 and st["unavailable"] is True
+    assert st["n_observed"] == 0 and st["insufficient_data"] is True
     assert "unavailable" in st["reason"].lower()
+    for field in ("pct_sunday_deserts", "pct_sunday_desert", "n_sunday_deserts", "n_sunday_desert"):
+        assert st["unavailable"][field] == st["reason"]
     assert all(d["value"] is None for d in row["chart_data"]["data"])
+    assert all(d["unavailable"]["value"] == st["reason"] for d in row["chart_data"]["data"])
     assert "unavailable" in row["narrative"].lower()
 
 
 def test_all_null_evening_is_none_and_scenario_unknown() -> None:
     areas = _with("evening_isolated", [None] * 6)
     st = _row(areas, "b2_operating_hours")["stats"]
-    assert st["pct_evening_isolated"] is None and st["unavailable"] is True
+    assert st["pct_evening_isolated"] is None and st["insufficient_data"] is True
+    assert st["unavailable"]["pct_evening_isolated"] == st["reason"]
     ps2 = _row(areas, "ps2_evening_extension")
-    assert ps2["stats"]["scenario"]["population_affected"] is None
+    scenario = ps2["stats"]["scenario"]
+    assert scenario["population_affected"] is None and scenario["people"] is None
+    assert scenario["unavailable"]["population_affected"] == st["reason"]
+    assert scenario["unavailable"]["people"] == st["reason"]
+    assert ps2["stats"]["unavailable"]["price_year"] == scenario["unavailable"]["price_year"]
+    assert ps2["stats"]["unavailable"]["euro"] == scenario["unavailable"]["time_benefit_eur"]
     assert "unavailable" in ps2["narrative"].lower()
 
 
@@ -117,7 +126,9 @@ def test_mixed_flags_use_observed_denominator_only() -> None:
 
 def test_real_zeros_stay_zero() -> None:
     st = _row(_with("sunday_desert", [False] * 6), "b3_weekend_penalty")["stats"]
-    assert st["pct_sunday_deserts"] == 0.0 and st["n_observed"] == 6 and st["unavailable"] is False
+    assert st["pct_sunday_deserts"] == 0.0 and st["n_observed"] == 6
+    assert st["insufficient_data"] is False
+    assert "pct_sunday_deserts" not in st.get("unavailable", {})
     ps2 = _row(_with("evening_isolated", [False] * 6), "ps2_evening_extension")
     assert ps2["stats"]["scenario"]["population_affected"] == 0.0
 
@@ -162,6 +173,60 @@ def test_small_scope_gini_has_field_reasons() -> None:
             stats = row["stats"]
             assert stats["gini"] is None
             assert stats["unavailable"]["gini"]
+
+
+def test_rural_disparity_ratio_explains_zero_service_baseline() -> None:
+    areas = _base().assign(urban_rural="rural", fedi_decile=[1, 1, 5, 5, 10, 10])
+    areas["trips_per_capita"] = [0, 0, 0.1, 0.2, 0.3, 0.4]
+    stats = next(
+        row["stats"] for row in precompute_france(areas, EXTRAS)
+        if row["section_id"] == "f2_disparity_ratio"
+        and row["region"] == "all" and row["urban_rural"] == "rural"
+    )
+    assert stats["ratio"] is None
+    assert stats["unavailable"]["ratio"] == stats["reason"]
+
+
+def test_all_mode_investment_gap_explains_missing_target_and_price_year() -> None:
+    reason = "The scheme screen covers weekday bus service."
+    screen = {
+        "reason": reason, "target_trips_per_capita": None, "price_year": None,
+        "unavailable": {"price_year": "No euro amounts were estimated."},
+    }
+    stats = next(
+        row["stats"] for row in precompute_france(_base(), {
+            **EXTRAS, "mode": "all", "scheme_screens": {("all", "all", "all", "a7"): screen},
+        })
+        if row["section_id"] == "a7_investment_gap"
+        and row["region"] == "all" and row["urban_rural"] == "all"
+    )
+    assert stats["target"] is None and stats["price_year"] is None
+    assert stats["unavailable"]["target"] == reason
+    assert stats["unavailable"]["price_year"] == screen["unavailable"]["price_year"]
+
+
+def test_missing_urban_coverage_and_access_have_field_reasons() -> None:
+    areas = _base().assign(urban_rural="rural")
+    gap = _row(areas, "a6_urban_rural_gap")["stats"]
+    for field in ("urban_value", "gap_pp", "penalty_pp"):
+        assert gap[field] is None and gap["unavailable"][field] == gap["reason"]
+    assert "rural_value" not in gap["unavailable"]
+    access = _row(areas, "a3_walking_distance")["stats"]
+    assert access["sfca_score_norm"] is None
+    assert access["unavailable"]["sfca_score_norm"] == access["sfca_reason"]
+    travel = access["reach"]["hospital"]["t_45"]
+    assert travel["mean"] is None and travel["unavailable"]["mean"] == access["reach_reason"]
+
+
+def test_unavailable_models_use_the_model_reason_for_null_fields() -> None:
+    for row in precompute_france(_base(), EXTRAS):
+        if row["region"] == "all" and row["urban_rural"] == "all":
+            field = {"a8_coverage_prediction": "r2", "c6_route_archetypes": "n_clusters"}.get(
+                row["section_id"]
+            )
+            if field:
+                stats = row["stats"]
+                assert stats[field] is None and stats["unavailable"][field] == stats["reason"]
 
 
 @pytest.mark.parametrize("region", ["all", "corse"])

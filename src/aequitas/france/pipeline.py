@@ -8,9 +8,10 @@ import shutil
 import time
 from collections.abc import Sequence
 from contextlib import ExitStack
-from hashlib import sha256
+from hashlib import file_digest, sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import Any
 from zipfile import ZipFile
 
 import geopandas as gpd
@@ -27,6 +28,8 @@ from aequitas.france import demographics as demo
 from aequitas.france.constants import (
     COG_GEOGRAPHY_YEAR,
     FR_MODES,
+    IGN_IRIS_WFS,
+    IRIS_POLYGONS_FILE,
     REGION_NAME_BY_SLUG,
     REGION_SLUG_BY_CODE,
     iris_text,
@@ -82,6 +85,13 @@ from aequitas.france.schemes import load_france_scheme_data
 from aequitas.france.warehouse import build_france_warehouse, france_warehouse_path
 
 _C = "france"
+# The legacy URL receipt has no edition or digest and is absent from worker bundles.
+# Bind the audited receipt and release inference to the exact parquet bytes.
+_AUDITED_IRIS_SHA256 = "d66b1a1f0cb8ad8948a46e6053d28d3a36c2b4badc100a7f9b5e813b25af7e80"
+_IGN_2026_RELEASE = (
+    "https://cartes.gouv.fr/aide/fr/partenaires/ign/generalites-ign/actualites/"
+    "2026-05-admin-express-cog/"
+)
 
 
 def _score_terms(df: pd.DataFrame) -> dict:
@@ -104,10 +114,43 @@ def _score_terms(df: pd.DataFrame) -> dict:
     }
 
 
-def _load_demographics(raw: Path, processed: Path) -> tuple[pd.DataFrame, dict]:
-    polygons = gpd.read_parquet(raw / "fr1_iris_polygons_2154.parquet")
+def _load_iris_geography(raw: Path) -> tuple[gpd.GeoDataFrame, dict[str, Any]]:
+    """Read and hash the same IGN polygon snapshot for demographics and routing."""
+    with (raw / IRIS_POLYGONS_FILE).open("rb") as source:
+        polygon_sha256 = file_digest(source, "sha256").hexdigest()
+        source.seek(0)
+        polygons = gpd.read_parquet(source)
     cog = pd.read_csv(raw / f"fr1_cog_{COG_GEOGRAPHY_YEAR}.csv", dtype=str)
-    geography = demo.build_iris_geography(polygons, cog)
+    provenance: dict[str, Any] = {
+        "file": IRIS_POLYGONS_FILE,
+        "url": IGN_IRIS_WFS,
+        "sha256": polygon_sha256,
+        "cog_vintage": COG_GEOGRAPHY_YEAR,
+    }
+    if polygon_sha256 == _AUDITED_IRIS_SHA256:
+        provenance.update(
+            url_basis="Recorded polygon download receipt.",
+            vintage="2026 (inferred)",
+            vintage_basis=(
+                "The local WFS capture is dated 2026-12-02, after IGN published the 2026 "
+                "Limites d’IRIS web services. The download receipt gives no edition."
+            ),
+            vintage_evidence_url=_IGN_2026_RELEASE,
+        )
+    else:
+        reason = "No edition is documented for this polygon file's digest."
+        provenance.update(
+            url_basis="Configured IGN WFS download URL. This digest has no audited receipt.",
+            vintage=None,
+            vintage_basis=reason,
+            unavailable={"vintage": reason},
+        )
+    return demo.build_iris_geography(polygons, cog), provenance
+
+
+def _load_demographics(
+    raw: Path, processed: Path, geography: gpd.GeoDataFrame,
+) -> tuple[pd.DataFrame, dict]:
     sources = {
         theme: demo.read_rp2023_census(raw, theme)
         for theme in ("population", "employment", "activity", "housing")
@@ -254,7 +297,7 @@ def _load_pm25_concentrations(
     codes: pd.Series,
 ) -> pd.DataFrame:
     france = raw / "france"
-    polygons = france / "fr1_iris_polygons_2154.parquet"
+    polygons = france / IRIS_POLYGONS_FILE
     if source["resolution"] != "commune":
         return load_pm25_by_iris(path, source, codes, polygons)
     snapshot = load_snapshot(raw, COG_DATASET)
@@ -505,11 +548,13 @@ def _build_pack(
     # Two seconds of slack for filesystems with coarse timestamps.
     cache_used_since = time.time() - 2
     with StageTimer(_C, "fr1_demographics"):
-        base, inputs = _load_demographics(raw, processed)
+        geography, polygon_source = _load_iris_geography(raw)
+        base, inputs = _load_demographics(raw, processed, geography)
     base, aoms = _load_aoms(raw, base, cache_dir)
     sfca, reach, access_source = _load_access(processed)
     geo = FrGeography.from_tables(
-        base, inputs["density"], base.reindex(columns=["com", "aom_id", "aom_name"]).dropna()
+        geography, inputs["density"],
+        base.reindex(columns=["com", "aom_id", "aom_name"]).dropna(),
     )
     areas_by_mode, extras_by_mode, stops_by_mode = {}, {}, {}
     routes_rebuilt = []
@@ -521,6 +566,9 @@ def _build_pack(
             service_fingerprint = _service_fingerprint(
                 feeds, base, inputs["density"], snapshot.selection,
             )
+            route_fingerprint = sha256(
+                f"{service_fingerprint}:{polygon_source['sha256']}".encode()
+            ).hexdigest()
         for mode in FR_MODES:
             service_key = f"{mode}-{service_fingerprint}"
             service_path = cache_dir / "service" / service_key
@@ -555,7 +603,7 @@ def _build_pack(
             built = _join_access(built, sfca)
             with StageTimer(_C, f"fr2_routes[{mode}]"):
                 network, rebuilt = _network_tables(
-                    cfg, mode, geo, cache_dir, refresh, service_fingerprint,
+                    cfg, mode, geo, cache_dir, refresh, route_fingerprint,
                     feeds, snapshot.selection,
                 )
             routes_rebuilt.append(rebuilt)
@@ -564,7 +612,7 @@ def _build_pack(
             if refresh:
                 write_processed(built, cfg.processed_dir, mode=mode)
                 write_route_tables(
-                    network, cfg.processed_dir, mode=mode, fingerprint=service_fingerprint
+                    network, cfg.processed_dir, mode=mode, fingerprint=route_fingerprint
                 )
             areas_by_mode[mode] = built
             extras_by_mode[mode] = {
@@ -590,7 +638,6 @@ def _build_pack(
     vintages = {
         "population": demo.POPULATION_VINTAGE,
         "density": "INSEE grille communale de densité à sept niveaux 2025",
-        "small_areas": "IGN CONTOURS-IRIS / INSEE COG 2025",
         "income": "INSEE Filosofi 2021, median disposable income by consumption unit",
         "gtfs": "NAP feeds, deduplicated by trip and stop, with reference-date provenance",
         "join_rate": f"{n_with / n_iris:.4f}",
@@ -604,6 +651,7 @@ def _build_pack(
             extras_by_mode=extras_by_mode,
             vintages=vintages,
             stops_by_mode=stops_by_mode,
+            iris_polygons=polygon_source,
         )
     # Scans and reference counts for every current feed are only read when every mode
     # rebuilt its routes; otherwise unread entries may still be current, so keep them.
@@ -623,7 +671,7 @@ def _rebuild_from_processed(
 ) -> Path:
     """Build from local snapshots, leaving processed routing and service inputs in place."""
     raw = cfg.raw_dir / "france"
-    if not (raw / "fr1_iris_polygons_2154.parquet").is_file():
+    if not (raw / IRIS_POLYGONS_FILE).is_file():
         local_catalogue = (raw / "nap_gtfs").exists() or (raw / MANIFEST_NAME).exists()
         legacy_service = cfg.processed_dir / "france" / "iris_table_bus.parquet"
         if not local_catalogue and legacy_service.is_file():

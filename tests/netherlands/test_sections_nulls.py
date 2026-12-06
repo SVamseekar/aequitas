@@ -2,11 +2,17 @@
 
 from __future__ import annotations
 
-import pandas as pd
+from pathlib import Path
 
+import duckdb
+import pandas as pd
+import pytest
+
+from aequitas.api.services.warehouse import query_sections
 from aequitas.netherlands.constants import PROVINCE_NAME_BY_SLUG
-from aequitas.netherlands.process import ses_decile_from_score
+from aequitas.netherlands.process import build_nl_areas, ses_decile_from_score
 from aequitas.netherlands.sections import precompute_netherlands
+from aequitas.netherlands.warehouse import build_netherlands_warehouse
 
 EXTRAS = {"mode": "bus", "hhi": 1333.0, "n_agencies": 26, "n_routes": 3047, "agencies": [], "stops_per_route": [5, 10, 20]}
 
@@ -52,6 +58,45 @@ def _with(flag: str, fn) -> pd.DataFrame:
 def _row(areas: pd.DataFrame, section: str) -> dict:
     rows = precompute_netherlands(areas, EXTRAS)
     return next(r for r in rows if r["section_id"] == section and r["region"] == "all" and r["urban_rural"] == "all")
+
+
+def test_stop_rate_requires_finite_positive_population(tmp_path: Path) -> None:
+    areas = pd.DataFrame({
+        "buurt_code": [f"BU{i:08d}" for i in range(8)],
+        "lat": [52.0] * 8,
+        "lon": [5.0] * 7 + [5.1],
+        "population": [0, None, -50, float("inf"), float("-inf"), 500, 1000, 1000],
+        "ses_score": [10, 20, 30, 40, 50, 2, 1, 0],
+        "stedelijkheid": [2] * 8,
+    })
+    stops = pd.DataFrame({"stop_id": ["S1"], "stop_lat": [52.0], "stop_lon": [5.0]})
+    built = build_nl_areas(areas=areas, stops=stops)
+
+    reasons = [
+        "Population is nonpositive.", "Population is missing.", "Population is nonpositive.",
+        "Population is not finite.", "Population is not finite.",
+    ]
+    assert built["stops_per_1k"].iloc[:5].isna().all()
+    assert built["stops_per_1k_reason"].iloc[:5].tolist() == reasons
+    assert built["stops_per_1k"].iloc[5:].tolist() == [2.0, 1.0, 0.0]
+    assert built["stops_per_1k_reason"].iloc[5:].isna().all()
+
+    dest = build_netherlands_warehouse({"bus": built}, tmp_path / "netherlands.duckdb")
+    with duckdb.connect(str(dest), read_only=True) as db:
+        for table in ("lsoa_demographics", "lsoa_service_quality"):
+            rows = db.execute(
+                f"SELECT stops_per_1k, stops_per_1k_reason FROM {table} ORDER BY buurt_code"
+            ).fetchall()
+            assert rows[:5] == [(None, reason) for reason in reasons]
+            assert rows[5:] == [(2.0, None), (1.0, None), (0.0, None)]
+        sections = query_sections(db, "correlations", country="netherlands")
+    correlation = next(
+        row["stats"] for row in sections if row["section_id"] == "d1_coverage_deprivation"
+    )
+    assert correlation["n_observations"] == 3
+    assert correlation["r"] == pytest.approx(1.0)
+    assert correlation["unavailable"]["stops_per_1k"] == " ".join(sorted(set(reasons)))
+    assert _row(built.iloc[:-1], "a8_coverage_prediction")["stats"]["r"] is None
 
 
 def test_all_null_sunday_is_none_with_reason() -> None:

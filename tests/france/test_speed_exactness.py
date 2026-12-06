@@ -9,19 +9,26 @@ import sys
 import time
 from collections.abc import Callable
 from concurrent.futures import Future, ProcessPoolExecutor
+from hashlib import sha256
 from pathlib import Path
 from subprocess import run
 from sys import executable
 from zipfile import ZipFile
 
+import duckdb
+import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pytest
+from conftest import mock_pack_demographics
+from shapely import box
 from sklearn.ensemble import RandomForestRegressor
 
 from aequitas.analytics import coverage_model, ml_anomaly, ml_prediction
+from aequitas.api.services.warehouse import query_provenance
 from aequitas.core.config import PipelineConfig
 from aequitas.france import network, pipeline, process, warehouse
+from aequitas.france.constants import COG_GEOGRAPHY_YEAR, IGN_IRIS_WFS, IRIS_POLYGONS_FILE
 
 
 def _feed(path: Path, *, weekend: int, route_type: int = 3) -> Path:
@@ -97,13 +104,17 @@ def test_saved_service_refuses_changed_feed_at_same_mtime_and_coordinates(
     stale.attrs["fr6_service_inputs"] = {"n_feeds": 1}
     stale.to_parquet(processed / "iris_table_bus.parquet")
     monkeypatch.setattr(pipeline, "FR_MODES", ("bus",))
-    monkeypatch.setattr(pipeline, "_load_demographics", lambda *_: (base, {"density": density}))
+    mock_pack_demographics(monkeypatch, base, density)
     monkeypatch.setattr(pipeline, "_load_access", lambda *_: (pd.DataFrame(), pd.DataFrame(), {}))
 
     class StopAtRoutes(Exception):
         pass
 
-    def stop_at_routes(*_: object) -> None:
+    def stop_at_routes(
+        _cfg: PipelineConfig, _mode: str, geography: network.FrGeography, *_: object,
+    ) -> None:
+        placed = geography.assign(np.array([48.80]), np.array([2.30]))
+        assert placed["com"].tolist() == ["75056"]
         raise StopAtRoutes
 
     monkeypatch.setattr(pipeline, "_network_tables", stop_at_routes)
@@ -164,7 +175,7 @@ def test_service_is_built_from_the_feed_bytes_its_fingerprint_hashed(
     density = base[["com", "density_level"]]
     cache = cfg.processed_dir / "france" / "cache"
     monkeypatch.setattr(pipeline, "FR_MODES", ("bus",))
-    monkeypatch.setattr(pipeline, "_load_demographics", lambda *_: (base, {"density": density}))
+    mock_pack_demographics(monkeypatch, base, density)
     monkeypatch.setattr(pipeline, "_load_access", lambda *_: (pd.DataFrame(), pd.DataFrame(), {}))
 
     class StopAtRoutes(Exception):
@@ -230,6 +241,45 @@ def _section_areas() -> pd.DataFrame:
             "trips_per_capita": [0.1],
         }
     )
+
+
+def test_polygon_replacement_changes_warehouse_provenance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = tmp_path / IRIS_POLYGONS_FILE
+    (tmp_path / f"fr1_cog_{COG_GEOGRAPHY_YEAR}.csv").write_text(
+        "TYPECOM,COM,COMPARENT,REG\nCOM,75056,,11\n", encoding="utf-8",
+    )
+    records = []
+    for width in (100, 200):
+        gpd.GeoDataFrame(
+            {"code_iris": ["750560001"]}, geometry=[box(0, 0, width, 100)], crs=2154,
+        ).to_parquet(path)
+        digest = sha256(path.read_bytes()).hexdigest()
+        if not records:
+            monkeypatch.setattr(pipeline, "_AUDITED_IRIS_SHA256", digest, raising=False)
+        geography, source = pipeline._load_iris_geography(tmp_path)
+        assert geography.geometry.area.iloc[0] == width * 100
+        dest = warehouse.build_france_warehouse(
+            {"bus": _section_areas()}, tmp_path / f"{width}.duckdb", iris_polygons=source,
+        )
+        with duckdb.connect(str(dest), read_only=True) as conn:
+            record = query_provenance(conn, "iris_polygons")["inputs"]
+            metadata = conn.execute(
+                "SELECT value FROM metadata WHERE key = 'small_areas'",
+            ).fetchone()[0]
+        assert record["url"] == IGN_IRIS_WFS and record["sha256"] == digest
+        assert digest in metadata and IGN_IRIS_WFS in metadata
+        assert f"INSEE COG {COG_GEOGRAPHY_YEAR}" in metadata
+        if not records:
+            assert record["vintage"] == "2026 (inferred)"
+            assert "2026-12-02" in record["vintage_basis"]
+            assert record["vintage"] in metadata
+        else:
+            assert record["vintage"] is None and record["unavailable"]["vintage"]
+            assert "unknown" in metadata and "2026 (inferred)" not in metadata
+        records.append(record)
+    assert records[0]["sha256"] != records[1]["sha256"]
 
 
 def test_pack_writes_section_child_stage_timings(
@@ -444,7 +494,7 @@ def test_skip_download_handles_changes_around_a_cached_service_hit(
     cached = pd.concat([base] * 20_000, ignore_index=True)
     pipeline._save_service(cache / "service" / f"bus-{fingerprint}", cached, pd.DataFrame())
     monkeypatch.setattr(pipeline, "FR_MODES", ("bus",))
-    monkeypatch.setattr(pipeline, "_load_demographics", lambda *_: (base, {"density": density}))
+    mock_pack_demographics(monkeypatch, base, density)
     monkeypatch.setattr(pipeline, "_load_access", lambda *_: (pd.DataFrame(), pd.DataFrame(), {}))
     monkeypatch.setattr(pipeline, "_attach_environment_sources", lambda *_: None)
 
@@ -466,7 +516,10 @@ def test_skip_download_handles_changes_around_a_cached_service_hit(
             pipeline.run_france_pack(cfg, skip_download=True, dest=dest)
         assert not dest.exists()
     else:
-        network.write_route_tables(_route_tables("cached"), cfg.processed_dir, mode="bus", fingerprint=fingerprint)
+        route_key = sha256(f"{fingerprint}:fixture".encode()).hexdigest()
+        network.write_route_tables(
+            _route_tables("cached"), cfg.processed_dir, mode="bus", fingerprint=route_key,
+        )
         sidecar = network.route_tables_key_path(cfg.processed_dir, "bus")
         original = Path.read_text
 

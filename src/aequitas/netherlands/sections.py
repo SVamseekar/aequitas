@@ -156,10 +156,8 @@ def _filter_areas(df: pd.DataFrame, region: str, urban_rural: str) -> pd.DataFra
 
 
 def _corr(x: pd.Series, y: pd.Series) -> float | None:
-    if len(x) < 3 or float(x.std() or 0) == 0 or float(y.std() or 0) == 0:
-        return None
-    r = float(x.corr(y))
-    return None if r != r else r
+    r = float(x.corr(y, min_periods=3))
+    return r if np.isfinite(r) else None
 
 
 _EVENING_UNAVAILABLE = "Evening service unavailable: no usable GTFS reference date for the feed."
@@ -741,6 +739,15 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
         if isinstance(d7, dict) and d7.get("z") is not None:
             d7["values"] = d7["z"]
 
+    if {"stops_per_1k", "stops_per_1k_reason"}.issubset(areas.columns):
+        reasons = areas.loc[areas["stops_per_1k"].isna(), "stops_per_1k_reason"].dropna()
+        if not reasons.empty:
+            reason = " ".join(sorted(reasons.unique()))
+            for sid in (
+                "a2_stop_density", "a8_coverage_prediction", "c5_length_vs_frequency",
+                "d1_coverage_deprivation", "f3_ethnic_access", "g3_coverage_model", "g4_shap",
+            ):
+                stats_map[sid].setdefault("unavailable", {})["stops_per_1k"] = reason
     apply_country_appraisals("netherlands", region, urban_rural, mode, place, extras,
                              stats_map, narratives, charts, TITLES, region_names=PROVINCE_NAME_BY_SLUG)
     rows = []

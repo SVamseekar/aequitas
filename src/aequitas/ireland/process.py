@@ -397,12 +397,19 @@ def build_ireland_areas(
     joined = assign_urban_rural(joined)
     pop = pd.to_numeric(joined["population"], errors="coerce")
     pop_pos = pop.where(pop.gt(0))
+    infinite_pop = np.isinf(pop).fillna(False)
     joined["trips_per_capita"] = joined["weekday_trips"].astype(float) / pop_pos
     # Zero population fills 0, but unavailable weekday trips or missing population stay NULL.
     zero_pop_with_trips = pop.eq(0) & joined["weekday_trips"].notna()
     joined["trips_per_capita"] = joined["trips_per_capita"].where(~zero_pop_with_trips, 0.0)
-    joined["stops_per_1k"] = joined["stop_count"].astype(float) / pop_pos * 1000.0
-    joined["stops_per_1k"] = joined["stops_per_1k"].where(~pop.eq(0), 0.0)
+    stop_rate_pop = pop_pos.where(np.isfinite(pop))
+    joined["stops_per_1k"] = joined["stop_count"].astype(float) / stop_rate_pop * 1000.0
+    joined["stops_per_1k_reason"] = pd.Series(pd.NA, index=joined.index, dtype="string")
+    joined.loc[pop.isna(), "stops_per_1k_reason"] = "Population is missing."
+    joined.loc[pop.le(0), "stops_per_1k_reason"] = "Population is nonpositive."
+    joined.loc[infinite_pop, "stops_per_1k_reason"] = "Population is not finite."
+    # Keep infinities out of downstream population totals after recording the reason.
+    joined["population"] = joined["population"].mask(infinite_pop)
     joined["imd_decile"] = joined["hp_decile"]  # warehouse reuse only — UI says HP
     joined["imd_score"] = joined["hp_relative"]
     joined["lsoa_code"] = joined["sa_code"]

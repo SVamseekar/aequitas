@@ -30,8 +30,9 @@ def _build_from_routes(routes_df: pd.DataFrame, region_name: str) -> dict:
 
     shares = counts / total * 100
     hhi = _hhi_from_shares(shares)
-    top_operator = str(shares.index[0])
-    top_share = float(shares.iloc[0])
+    top_count = counts.max()
+    top_operator = min(map(str, counts.index[counts.eq(top_count)]))
+    top_share = float(top_count / total * 100)
 
     return {
         "hhi": round(hhi, 1),
