@@ -537,7 +537,21 @@ def _build_box_violin(
     if not groups and (section_id != "c1_route_length" or routes.empty):
         return {}
 
-    chart = chart_data_builder.build_box_violin(groups=groups, title=title, unit=unit)
+    summaries = []
+    for label, values in groups.items():
+        q1, median, q3 = map(float, values.quantile([0.25, 0.50, 0.75]))
+        iqr = q3 - q1
+        outliers = values[(values < q1 - 1.5 * iqr) | (values > q3 + 1.5 * iqr)]
+        summaries.append({
+            "label": label,
+            "min": float(values.min()),
+            "q1": q1,
+            "median": median,
+            "q3": q3,
+            "max": float(values.max()),
+            "outliers": outliers.iloc[:50].astype(float).tolist(),
+        })
+    chart = {"type": "box_violin", "title": title, "unit": unit, "groups": summaries}
     if section_id == "c1_route_length":
         chart["bins"] = histogram_chart(
             routes[column].tolist(), title=title, unit=unit, kind="length",

@@ -18,7 +18,6 @@ from aequitas.analytics.centroids import (
 )
 from aequitas.core.datastore import data_dir
 from aequitas.ingestion.naptan import load_naptan
-from aequitas.intelligence.calculators import describe_distribution
 
 # LSOA-level statistics (coverage %, desert counts) become unstable/misleading
 # below this sample size — mirrors equity.py's _MIN_LSOAS_FOR_GINI threshold.
@@ -30,6 +29,9 @@ _ENGLAND_ATCO_PREFIXES = frozenset({"0", "1", "2", "3", "4"})
 
 
 def _skew_label(mean: float, median: float, std: float) -> str:
+    # Express the displayed two-place statistics in hundredths so a skew
+    # exactly at the cutoff cannot cross it due to floating-point subtraction.
+    mean, median, std = (round(round(value, 2) * 100, 0) for value in (mean, median, std))
     if std == 0:
         return "approximately symmetric"
     skew = (mean - median) / std
@@ -418,23 +420,26 @@ def _build_distribution_section(route_geometries_df: pd.DataFrame | None, region
     values = df[column].dropna()
     if values.empty:
         # e.g. London: all 915 routes have has_geometry=False, so length_km
-        # is 100% null — describe_distribution() would produce NaN
+        # is 100% null — the summary would have NaN
         # mean/median that leak into the narrative as "nan km".
         return {"insufficient_data": True, "n_routes": int(len(df)), "metric_name": metric_name}
 
-    summary = describe_distribution(values)
+    p10, q1, median, q3, p90 = map(float, values.quantile([0.10, 0.25, 0.50, 0.75, 0.90]))
+    mean = float(values.mean())
+    std = float(values.std())
+    iqr = q3 - q1
     return {
-        "mean": summary.mean,
-        "median": summary.median,
-        "std": summary.std,
-        "cv": summary.cv,
-        "iqr": summary.iqr,
-        "p10": summary.p10,
-        "p90": summary.p90,
-        "n_outliers": summary.outliers,
+        "mean": mean,
+        "median": median,
+        "std": std,
+        "cv": std / mean if mean != 0 else float("inf"),
+        "iqr": iqr,
+        "p10": p10,
+        "p90": p90,
+        "n_outliers": int(((values < q1 - 3 * iqr) | (values > q3 + 3 * iqr)).sum()),
         "metric_name": metric_name,
         "unit": unit,
-        "skew_label": _skew_label(summary.mean, summary.median, summary.std),
+        "skew_label": _skew_label(mean, median, std),
     }
 
 

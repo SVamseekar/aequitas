@@ -598,3 +598,197 @@ def test_feed_priority_includes_active_trips_with_no_in_scope_calls(tmp_path: Pa
             SELECT iris_code, weekday, evening FROM area_service
             WHERE mode = 'bus' AND iris_code IN ('2A0010001', '2A0020001') ORDER BY iris_code
         """).fetchall() == [("2A0010001", 0, 0), ("2A0020001", 1, 1)]
+
+
+def test_flex_group_resolves_literal_boarding_point_ids(tmp_path: Path) -> None:
+    from aequitas.verify.france.area import _gtfs
+
+    raw = tmp_path / "data/raw/france"
+    feeds = raw / "nap_gtfs"
+    feeds.mkdir(parents=True)
+    with ZipFile(feeds / "flex.zip", "w") as archive:
+        archive.writestr("routes.txt", "route_id,route_type\nNA,3\n")
+        archive.writestr("trips.txt", "trip_id,route_id,service_id\nNA,NA,NA\n")
+        archive.writestr("calendar_dates.txt", "service_id,date,exception_type\nNA,20261208,1\n")
+        archive.writestr(
+            "stops.txt",
+            "stop_id,stop_lat,stop_lon\nNA,42.1,9.1\n001,42.2,9.2\nunused,42.3,9.3\n"
+            "fixed,42.4,9.4\ndrop,42.5,9.5\n",
+        )
+        archive.writestr(
+            "location_groups.txt",
+            "location_group_id,location_group_name\n007,Flex\ndrop_group,Drop-off only\n",
+        )
+        archive.writestr(
+            "location_group_stops.txt",
+            "location_group_id,stop_id\n007,NA\n007,001\nunknown,unused\ndrop_group,drop\n",
+        )
+        archive.writestr(
+            "stop_times.txt",
+            "trip_id,stop_id,location_group_id,stop_sequence,departure_time,"
+            "start_pickup_drop_off_window,end_pickup_drop_off_window,pickup_type\n"
+            "NA,,007,1,,19:00:00,21:00:00,2\n"
+            "NA,,unknown,2,,19:00:00,21:00:00,2\n"
+            "NA,,drop_group,3,,19:00:00,21:00:00,1\n"
+            "NA,fixed,,4,21:10:00,,,0\n",
+        )
+    with closing(duckdb.connect()) as db:
+        _gtfs(db, tmp_path, raw, SecondEvidence())
+        assert db.sql("""
+            SELECT id, weekday, evening FROM area_stops WHERE mode = 'bus' ORDER BY id
+        """).fetchall() == [("001", 0, 0), ("NA", 0, 0), ("fixed", 1, 1)]
+        assert db.sql("SELECT lat, lon, departures FROM area_sfca_supply").fetchall() == [
+            (42.4, 9.4, 1.0),
+        ]
+
+
+def test_location_group_only_feed_covers_active_members(tmp_path: Path) -> None:
+    from aequitas.verify.france.area import prepare
+
+    with closing(duckdb.connect()) as db:
+        raw = _geography(tmp_path, db)
+        feeds = raw / "nap_gtfs"
+        feeds.mkdir()
+        with ZipFile(feeds / "group-only.zip", "w") as archive:
+            archive.writestr("routes.txt", "route_id,route_type\nr,3\n")
+            archive.writestr("trips.txt", "trip_id,route_id,service_id\non,r,w\noff,r,other\n")
+            archive.writestr("calendar_dates.txt", "service_id,date,exception_type\nw,20261208,1\n")
+            archive.writestr(
+                "stops.txt", "stop_id,stop_lat,stop_lon\nNA,42.1,9.1\n001,42.2,9.2\n",
+            )
+            archive.writestr("location_groups.txt", "location_group_id\n007\noff\n")
+            archive.writestr(
+                "location_group_stops.txt", "location_group_id,stop_id\n007,NA\noff,001\n",
+            )
+            archive.writestr(
+                "stop_times.txt",
+                "trip_id,location_group_id,stop_sequence,pickup_type,"
+                "start_pickup_drop_off_window,end_pickup_drop_off_window\n"
+                "on,007,1,2,19:00:00,21:00:00\noff,off,1,2,19:00:00,21:00:00\n",
+            )
+        evidence = SecondEvidence()
+        prepare(db, tmp_path, evidence)
+        assert evidence.reference_dates.get("area/bus/group-only.zip", {}).get("weekday") == (
+            "2026-12-08"
+        ), evidence.notes
+        assert db.sql("""
+            SELECT iris_code, stops, weekday, evening FROM area_service
+            WHERE mode = 'bus' AND iris_code IN ('2A0010001', '2A0020001') ORDER BY iris_code
+        """).fetchall() == [("2A0010001", 1, 0, 0), ("2A0020001", 0, 0, 0)]
+        assert db.sql("SELECT count(*) FROM area_sfca_supply").fetchone() == (0,)
+
+
+@pytest.mark.parametrize("frequency", [False, True])
+def test_fixed_flex_windows_are_coverage_only(tmp_path: Path, frequency: bool) -> None:
+    from aequitas.verify.france.area import _gtfs
+
+    raw = tmp_path / "data/raw/france"
+    feeds = raw / "nap_gtfs"
+    feeds.mkdir(parents=True)
+    with ZipFile(feeds / "fixed-flex.zip", "w") as archive:
+        archive.writestr("routes.txt", "route_id,route_type\nr,3\n")
+        archive.writestr("trips.txt", "trip_id,route_id,service_id\nt,r,w\n")
+        archive.writestr("calendar_dates.txt", "service_id,date,exception_type\nw,20261208,1\n")
+        archive.writestr(
+            "stops.txt", "stop_id,stop_lat,stop_lon\nfirst,42.1,9.1\nflex,42.2,9.2\n"
+            "conflict,42.3,9.3\nlast,42.4,9.4\ndrop,42.5,9.5\n",
+        )
+        archive.writestr(
+            "stop_times.txt",
+            "trip_id,stop_id,stop_sequence,departure_time,pickup_type,"
+            "start_pickup_drop_off_window,end_pickup_drop_off_window\n"
+            "t,first,1,18:50:00,,,\nt,flex,2,,2,19:00:00,20:00:00\n"
+            "t,conflict,3,23:00:00,2,19:00:00,20:00:00\nt,last,4,19:30:00,,,\n"
+            "t,drop,5,,1,19:00:00,20:00:00\n",
+        )
+        if frequency:
+            archive.writestr(
+                "frequencies.txt",
+                "trip_id,start_time,end_time,headway_secs\nt,18:50:00,19:10:00,600\n",
+            )
+    with closing(duckdb.connect()) as db:
+        _gtfs(db, tmp_path, raw, SecondEvidence())
+        n = 2 if frequency else 1
+        assert db.sql("""
+            SELECT id, weekday, evening FROM area_stops WHERE mode = 'bus' ORDER BY id
+        """).fetchall() == [("conflict", 0, 0), ("first", n, n - 1), ("flex", 0, 0), ("last", n, n)]
+        assert db.sql("SELECT lat, departures FROM area_sfca_supply ORDER BY lat").fetchall() == [
+            (42.1, n), (42.4, n),
+        ]
+
+
+@pytest.mark.parametrize("weekend_service", [False, True])
+def test_without_weekday_departures_or_windows_no_stop_covers(
+    tmp_path: Path, weekend_service: bool,
+) -> None:
+    from aequitas.verify.france.area import prepare
+
+    with closing(duckdb.connect()) as db:
+        raw = _geography(tmp_path, db)
+        feeds = raw / "nap_gtfs"
+        feeds.mkdir()
+        with ZipFile(feeds / "empty-weekday.zip", "w") as archive:
+            archive.writestr("routes.txt", "route_id,route_type\nr,3\n")
+            archive.writestr(
+                "trips.txt", "trip_id,route_id,service_id\nt,r,w\ns,r,sun\nx,r,missing\n",
+            )
+            archive.writestr(
+                "calendar_dates.txt",
+                "service_id,date,exception_type\nw,20261208,1\n"
+                + ("sun,20261213,1\n" if weekend_service else ""),
+            )
+            archive.writestr("stops.txt", "stop_id,stop_lat,stop_lon\nstop,42.1,9.1\n")
+            archive.writestr(
+                "stop_times.txt", "trip_id,stop_id,departure_time,stop_sequence\n"
+                + ("t,stop,,1\ns,stop,19:00:00,1\nx,stop,19:00:00,1\n" if weekend_service else ""),
+            )
+        prepare(db, tmp_path, SecondEvidence())
+        assert db.sql("""
+            SELECT stops, covered, weekday, evening, sunday FROM area_service
+            WHERE mode = 'bus' AND iris_code = '2A0010001'
+        """).fetchone() == (0, False, 0, 0, 1 if weekend_service else None)
+
+
+@pytest.mark.parametrize("frequency", [False, True])
+def test_bounded_clocks_change_sfca_supply_and_exclude_unplaced_stops(
+    tmp_path: Path, frequency: bool,
+) -> None:
+    from aequitas.verify.france.area import prepare
+
+    with closing(duckdb.connect()) as db:
+        raw = _geography(tmp_path, db)
+        feeds = raw / "nap_gtfs"
+        feeds.mkdir()
+        with ZipFile(feeds / "clock.zip", "w") as archive:
+            archive.writestr("routes.txt", "route_id,route_type\nr,3\n")
+            archive.writestr("trips.txt", "trip_id,route_id,service_id\nt,r,w\n")
+            archive.writestr("calendar_dates.txt", "service_id,date,exception_type\nw,20261208,1\n")
+            archive.writestr(
+                "stops.txt",
+                "stop_id,stop_lat,stop_lon\n496732,48.1,-2.1\nstart,42.2,9.2\n"
+                "between,42.1,9.1\nend,42.2,9.2\ntrailing,48.2,-2.2\n",
+            )
+            end = "19:00:00" if frequency else "19:00:01"
+            archive.writestr(
+                "stop_times.txt",
+                "trip_id,stop_id,stop_sequence,departure_time\nt,between,3,\n"
+                f"t,496732,1,\nt,start,2,18:59:59\nt,end,20,{end}\nt,trailing,21,\n",
+            )
+            if frequency:
+                archive.writestr(
+                    "frequencies.txt",
+                    "trip_id,start_time,end_time,headway_secs\nt,18:59:59,19:00:02,2\n",
+                )
+        prepare(db, tmp_path, SecondEvidence())
+        departures = 2 if frequency else 1
+        assert db.sql("""
+            SELECT lat, lon, departures FROM area_sfca_supply ORDER BY lat, lon
+        """).fetchall() == [(42.1, 9.1, departures), (42.2, 9.2, 2 * departures)]
+        assert db.sql("""
+            SELECT id, weekday, evening FROM area_stops WHERE mode = 'bus' ORDER BY id
+        """).fetchall() == [
+            ("between", departures, 1), ("end", departures, departures),
+            ("start", departures, departures - 1),
+        ]
+        urban = _metric(db, "a3_walking_distance", "sfca_score_norm", urban_rural="urban")
+        assert urban.value == 0.5

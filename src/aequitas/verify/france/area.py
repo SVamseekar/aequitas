@@ -432,8 +432,15 @@ def _archive_index(path: Path, used_routes: set[str]) -> _ArchiveIndex:
             source, encoding="utf-8-sig",
         ) as stream:
             columns = set(next(csv.reader(stream), ()))
-        if not {"trip_id", "stop_id", "departure_time"} <= columns:
-            raise ValueError("stop_times.txt has no fixed stop IDs and departure times")
+        if "trip_id" not in columns:
+            raise ValueError("stop_times.txt is missing trip_id")
+        group_fields = {
+            "location_group_id", "start_pickup_drop_off_window", "end_pickup_drop_off_window",
+        }
+        group_tables = {"location_groups.txt", "location_group_stops.txt"}
+        has_groups = group_fields <= columns and group_tables <= members.keys()
+        if "stop_id" not in columns and not has_groups:
+            raise ValueError("stop_times.txt requires fixed stop IDs or location group windows")
         stops = {}
         for row in _rows(archive, members["stops.txt"]):
             stop = row["stop_id"]
@@ -455,6 +462,7 @@ def _archive_index(path: Path, used_routes: set[str]) -> _ArchiveIndex:
         tables = {
             "routes.txt", "trips.txt", "stops.txt", "stop_times.txt", "calendar.txt",
             "calendar_dates.txt", "frequencies.txt", "shapes.txt",
+            "location_groups.txt", "location_group_stops.txt",
         }
         signature = tuple(
             (name, entry.CRC, entry.file_size)
@@ -534,14 +542,14 @@ def _shape_geometry(path: Path) -> frozenset[Points] | tuple[int, int] | None:
 def _extract_archive(
     db: duckdb.DuckDBPyConnection, path: Path, scratch: Path, *, calendar_only: bool,
 ) -> None:
-    from aequitas.verify.second import CALENDAR_MEMBERS, CSV_COLUMNS, _csv_view
+    from aequitas.verify.second import CALENDAR_MEMBERS, CSV_COLUMNS, FRANCE_CSV_COLUMNS, _csv_view
 
     with ZipFile(path) as archive:
         members = _members(archive)
         for required in ("routes.txt", "trips.txt", "stops.txt", "stop_times.txt"):
             if required not in members:
                 raise ValueError(f"missing {required}")
-        for table in CALENDAR_MEMBERS if calendar_only else CSV_COLUMNS:
+        for table in CALENDAR_MEMBERS if calendar_only else CSV_COLUMNS | FRANCE_CSV_COLUMNS:
             name = f"{table}.txt"
             if name in members:
                 with archive.open(members[name]) as source, (scratch / name).open("wb") as target:
@@ -553,7 +561,7 @@ def _extract_archive(
                     SELECT trip_id, min(route_id) AS route_id, min(service_id) AS service_id
                     FROM read_csv(
                         ?, all_varchar=true, header=true, delim=',', quote='"', escape='"',
-                        strict_mode=false
+                        strict_mode=false, nullstr=''
                     )
                     GROUP BY trip_id
                     HAVING nullif(trim(trip_id), '') IS NOT NULL
@@ -778,21 +786,37 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
         FROM area_trip_modes t JOIN active a USING (mode, service_id) GROUP BY t.mode, t.trip_id;
 
         CREATE OR REPLACE TEMP TABLE area_stop_rows AS
-        WITH sequenced AS (
-            SELECT trip_id, stop_id, gtfs_seconds(departure_time) AS seconds,
-                   gtfs_clock_minute(coalesce(departure_time, arrival_time)) AS fp_minute,
-                   try_cast(stop_sequence AS DOUBLE) AS sequence, row_number() OVER () AS row_id
+        WITH classified AS (
+            SELECT *,
+                   start_pickup_drop_off_window IS NOT NULL
+                       OR end_pickup_drop_off_window IS NOT NULL AS has_window,
+                   gtfs_seconds(end_pickup_drop_off_window)
+                       > gtfs_seconds(start_pickup_drop_off_window)
+                       AND coalesce(pickup_type, '') != '1' AND location_id IS NULL AS flex_pickup
             FROM feed_stop_times
+        ), sequenced AS (
+            SELECT trip_id, stop_id, has_window,
+                   CASE WHEN NOT has_window AND stop_id IS NOT NULL
+                        THEN gtfs_seconds(departure_time) END AS seconds,
+                   CASE WHEN NOT has_window
+                        THEN gtfs_clock_minute(coalesce(departure_time, arrival_time))
+                   END AS fp_minute,
+                   nullif(try_cast(stop_sequence AS DOUBLE), 'NaN'::DOUBLE) AS sequence,
+                   row_number() OVER () AS row_id,
+                   flex_pickup AND location_group_id IS NULL AS fixed_flex_pickup,
+                   CASE WHEN flex_pickup AND stop_id IS NULL
+                        THEN location_group_id END AS boarding_group
+            FROM classified
         )
         SELECT * FROM sequenced JOIN (SELECT DISTINCT trip_id FROM area_trip_modes) USING (trip_id);
 
         CREATE OR REPLACE TEMP TABLE area_trip_meta AS
         WITH endpoints AS (
             SELECT r.trip_id,
-                   round_even(first(s.lat ORDER BY r.sequence NULLS LAST, r.row_id), 3) AS a,
-                   round_even(first(s.lon ORDER BY r.sequence NULLS LAST, r.row_id), 3) AS b,
-                   round_even(last(s.lat ORDER BY r.sequence NULLS LAST, r.row_id), 3) AS c,
-                   round_even(last(s.lon ORDER BY r.sequence NULLS LAST, r.row_id), 3) AS d,
+                   gtfs_endpoint_cell(first(s.lat ORDER BY r.sequence NULLS LAST, r.row_id)) AS a,
+                   gtfs_endpoint_cell(first(s.lon ORDER BY r.sequence NULLS LAST, r.row_id)) AS b,
+                   gtfs_endpoint_cell(last(s.lat ORDER BY r.sequence NULLS LAST, r.row_id)) AS c,
+                   gtfs_endpoint_cell(last(s.lon ORDER BY r.sequence NULLS LAST, r.row_id)) AS d,
                    first(r.fp_minute ORDER BY r.sequence NULLS LAST, r.row_id) AS start_minute,
                    last(r.fp_minute ORDER BY r.sequence NULLS LAST, r.row_id) AS end_minute,
                    count(*) AS n_stops
@@ -813,19 +837,43 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
         SELECT getvariable('area_feed'), mode, trip_id, signature, weekday, sunday
         FROM area_trip_meta JOIN area_trip_dates USING (mode, trip_id);
 
-        CREATE OR REPLACE TEMP TABLE area_call_minutes AS
-        WITH anchors AS (
-            SELECT r.trip_id,
-                   first(seconds ORDER BY sequence NULLS LAST, row_id) AS origin
-            FROM area_stop_rows r JOIN frequency_weights USING (trip_id) GROUP BY r.trip_id
-        ), active AS (
-            SELECT r.* FROM area_stop_rows r SEMI JOIN area_trip_dates d USING (trip_id)
+        -- Place untimed fixed stops only inside their trip's timed intervals.
+        -- Positions are computed before filtering out any stop-time rows.
+        CREATE OR REPLACE TEMP TABLE area_placed_calls AS
+        WITH ordered AS (
+            SELECT *, row_number() OVER (
+                PARTITION BY trip_id ORDER BY sequence NULLS LAST, row_id
+            ) AS position
+            FROM area_stop_rows
+        ), intervals AS (
+            SELECT trip_id, position, seconds,
+                   lead(position) OVER clock_order AS next_position,
+                   lead(seconds) OVER clock_order AS next_seconds,
+                   min_by(seconds, position) OVER (PARTITION BY trip_id) AS origin
+            FROM ordered WHERE seconds IS NOT NULL
+            WINDOW clock_order AS (PARTITION BY trip_id ORDER BY position)
+        ), placed AS (
+            SELECT t.trip_id, t.stop_id, i.origin,
+                   CASE WHEN t.seconds IS NOT NULL THEN t.seconds
+                        WHEN t.position < i.next_position THEN
+                            i.seconds + (i.next_seconds - i.seconds) * (t.position - i.position)
+                                        / (i.next_position - i.position)
+                   END AS seconds
+            FROM ordered t ASOF JOIN intervals i
+              ON t.trip_id = i.trip_id AND t.position >= i.position
+            WHERE NOT t.has_window
         )
-        SELECT trip_id, stop_id, seconds // 60 AS minute
-        FROM active ANTI JOIN anchors USING (trip_id)
+        SELECT * FROM placed WHERE seconds IS NOT NULL AND stop_id IS NOT NULL;
+
+        CREATE OR REPLACE TEMP TABLE area_call_minutes AS
+        WITH active AS (
+            SELECT c.* FROM area_placed_calls c SEMI JOIN area_trip_dates USING (trip_id)
+        )
+        SELECT trip_id, stop_id, floor(seconds / 60)::BIGINT AS minute
+        FROM active ANTI JOIN frequency_weights USING (trip_id)
         UNION ALL
-        SELECT trip_id, stop_id, (seconds - origin + departure) // 60 AS minute
-        FROM active JOIN anchors USING (trip_id) JOIN frequency_windows USING (trip_id),
+        SELECT trip_id, stop_id, floor((seconds - origin + departure) / 60)::BIGINT AS minute
+        FROM active JOIN frequency_windows USING (trip_id),
              unnest(range(starts, ends, headway)) times(departure);
 
         CREATE OR REPLACE TEMP TABLE area_feed_stop_info AS
@@ -835,10 +883,22 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
         WHERE s.lat BETWEEN 41.30 AND 51.20 AND s.lon BETWEEN -5.20 AND 9.70;
     """)
     stops = db.execute("""
-        SELECT DISTINCT m.mode, i.*, EXISTS (SELECT 1 FROM regular_service WHERE starts <= ends)
-            OR EXISTS (SELECT 1 FROM exceptions) AS dated
-        FROM area_stop_rows r JOIN area_trip_modes m USING (trip_id)
+        -- Coverage uses the reference weekday. Keep Sunday-only scheduled
+        -- stops for Sunday departure counts.
+        WITH served AS (
+            SELECT trip_id, stop_id, false AS flex FROM area_placed_calls
+            UNION ALL
+            SELECT trip_id, stop_id, true FROM area_stop_rows WHERE fixed_flex_pickup
+            UNION ALL
+            SELECT t.trip_id, m.stop_id, true FROM area_stop_rows t
+            JOIN feed_location_group_stops m ON t.boarding_group = m.location_group_id
+            SEMI JOIN feed_location_groups g USING (location_group_id)
+        )
+        SELECT d.mode, i.*, bool_or(d.weekday) AS weekday_covered
+        FROM served r JOIN area_trip_dates d USING (trip_id)
         JOIN area_feed_stop_info i USING (stop_id)
+        WHERE d.weekday OR (d.sunday AND NOT r.flex)
+        GROUP BY ALL
     """).df()
     _project(stops)
     db.execute("INSERT INTO area_feed_stops SELECT ?, * FROM stops", [path.name])
@@ -879,7 +939,7 @@ def _gtfs(db: duckdb.DuckDBPyConnection, root: Path, raw: Path, evidence: Second
     db.execute("""
         CREATE TEMP TABLE area_feed_stops (
             feed VARCHAR, mode VARCHAR, stop_id VARCHAR, lat DOUBLE, lon DOUBLE, name VARCHAR,
-            dated BOOLEAN, x DOUBLE, y DOUBLE
+            weekday_covered BOOLEAN, x DOUBLE, y DOUBLE
         );
         CREATE TEMP TABLE area_calls (
             feed VARCHAR, mode VARCHAR, trip_id VARCHAR, stop_id VARCHAR,

@@ -21,6 +21,7 @@ from aequitas.netherlands.process import (
     join_stops_to_buurt,
     load_buurt_polygons,
     load_ovapi_stop_times,
+    load_ovapi_stops,
 )
 
 # One degree of latitude on a 6371 km sphere.
@@ -284,12 +285,29 @@ def test_on_demand_trips_are_not_stop_visits(tmp_path: Path) -> None:
     assert service["evening"].sum() == 0
 
 
-def test_stop_service_cache_with_on_demand_visits_is_rebuilt(tmp_path: Path) -> None:
+def test_ovapi_preserves_literal_na_stop_and_route_ids(tmp_path: Path) -> None:
+    feed = tmp_path / "gtfs-nl.zip"
+    with ZipFile(feed, "w") as zf:
+        zf.writestr("routes.txt", "route_id,route_type\nNA,3\nrail,2\n")
+        zf.writestr("trips.txt", "route_id,service_id,trip_id\nNA,wd,bus\nrail,wd,train\n")
+        zf.writestr("stops.txt", "stop_id,stop_lat,stop_lon\nNA,52,5\n001,52.01,5\nrail,52.02,5\n")
+        zf.writestr(
+            "stop_times.txt",
+            "trip_id,stop_sequence,stop_id,departure_time\n"
+            "bus,1,NA,08:00:00\nbus,2,001,08:10:00\ntrain,1,rail,08:00:00\n",
+        )
+        zf.writestr("calendar_dates.txt", "service_id,date,exception_type\nwd,20260106,1\n")
+    assert set(load_ovapi_stops(feed, mode="bus")["stop_id"]) == {"NA", "001"}
+    service = load_ovapi_stop_times(feed, mode="bus").set_index("stop_id")
+    assert service["weekday"].to_dict() == {"NA": 1, "001": 1}
+
+
+def test_stop_service_cache_with_old_gtfs_parser_is_rebuilt(tmp_path: Path) -> None:
     from aequitas.core.gtfs_calendar import write_cached_counts
 
     feed = _flex_feed(tmp_path / "gtfs-nl.zip")
     fresh = load_ovapi_stop_times(feed, mode="bus")
-    stale = fresh.drop(columns=["on_demand_excluded_v2"]).assign(weekday=99)
+    stale = fresh.drop(columns=["stop_service_v3"]).assign(weekday=99, on_demand_excluded_v2=True)
     write_cached_counts(stale, tmp_path / "stop_service_bus.parquet", feed, {})
     assert load_ovapi_stop_times(feed, mode="bus")["weekday"].max() == 2
 

@@ -34,3 +34,12 @@ describe('reference equity composition',()=>{
   expect(count).toHaveTextContent('—')
  })
 })
+
+it('shows the same rounded England coefficient in the ethnicity inspector and its label', () => {
+  render(<MemoryRouter><EquityEvidence section={{
+    ...source, section_id: 'f3_ethnic_access',
+    stats: { r: 0.2996, strength: 'negligible', direction: 'positive' },
+  }} /></MemoryRouter>)
+  expect(screen.getByRole('heading', { name: 'Correlation (Pearson’s r)' }).nextElementSibling).toHaveTextContent(/^0\.300$/)
+  expect(screen.getByRole('region', { name: 'Chart insight' })).toHaveTextContent('weak positive association (r = 0.300)')
+})

@@ -3,6 +3,7 @@ import * as Plot from '@observablehq/plot'
 import type { FieldState } from '@/api/types'
 import { useChartWidth } from '@/hooks/useChartWidth'
 import { fieldNumber } from '@/components/fieldState/fieldState'
+import { formatMaxDigits } from '@/lib/serviceData'
 import { hasScenarioMark } from './scenarioEvidenceFields'
 
 export interface ScenarioPlotRow {
@@ -12,8 +13,8 @@ export interface ScenarioPlotRow {
   vintage?: string
 }
 
-export function ScenarioPlot({ rows, name, unit, domain }: {
-  rows: ScenarioPlotRow[]; name: string; unit: string; domain?: [number, number]
+export function ScenarioPlot({ rows, name, unit, domain, maxDigits }: {
+  rows: ScenarioPlotRow[]; name: string; unit: string; domain?: [number, number]; maxDigits?: number
 }) {
   const container = useRef<HTMLDivElement>(null)
   const target = useRef<HTMLDivElement>(null)
@@ -37,8 +38,11 @@ export function ScenarioPlot({ rows, name, unit, domain }: {
     const scalars = data.filter(row => row.value !== undefined && row.low === undefined && row.high === undefined && !row.partial)
     const endpoints = points.filter(row => row.low !== undefined || row.high !== undefined || row.position === 0 || row.partial)
     const labels = new Map(rows.map(row => [row.id, row]))
+    const formatValue = (value: number) => maxDigits === undefined
+      ? value.toLocaleString('en-GB')
+      : formatMaxDigits(value, maxDigits)
     const tooltip = (row: { name: string; vintage?: string }, value: number | undefined) => [
-      row.name, value === undefined ? undefined : `${value.toLocaleString('en-GB')} ${unit}`, row.vintage,
+      row.name, value === undefined ? undefined : `${formatValue(value)} ${unit}`, row.vintage,
     ].filter(Boolean).join('\n')
     const chart = Plot.plot({
       width, height: Math.max(135, rows.length * 44 + 48),
@@ -63,7 +67,7 @@ export function ScenarioPlot({ rows, name, unit, domain }: {
     })
     target.current?.replaceChildren(chart)
     return () => chart.remove()
-  }, [rows, unit, width, domain])
+  }, [rows, unit, width, domain, maxDigits])
 
   return <div ref={container}><div ref={target} role="img" aria-label={name} /></div>
 }

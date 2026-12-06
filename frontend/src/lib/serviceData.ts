@@ -1,6 +1,33 @@
 import type { SectionItem } from '@/api/types'
 
 export const finiteObservation = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
+export function roundDisplay(value: unknown, digits: number): number | undefined {
+  if (!finiteObservation(value)) return undefined
+  // Python rounded exact halfway values to even when creating the older packs.
+  const halfway = Math.abs(value) * 2 ** (digits + 1)
+  if (Number.isSafeInteger(halfway) && halfway % 2 === 1) {
+    const scale = 10 ** digits
+    return Math.round(value * scale / 2) * 2 / scale
+  }
+  return Number(value.toFixed(digits))
+}
+export function formatMaxDigits(value: number, maxDigits: number, grouping = true): string {
+  const rounded = roundDisplay(value, maxDigits) ?? value
+  return rounded.toLocaleString('en-GB', { maximumFractionDigits: maxDigits, useGrouping: grouping })
+}
+
+export function displayedDistributionSkew(stats: Record<string, unknown>): string | undefined {
+  const { mean, median, std, skew_label: label } = stats
+  if (typeof label !== 'string') return undefined
+  const values = [mean, median, std].map(value => roundDisplay(value, 2))
+  if (!values.every(finiteObservation)) return label
+  const [displayedMean, displayedMedian, displayedStd] = values.map(value => Math.round(value * 100))
+  const difference = 5 * (displayedMean - displayedMedian)
+  if (displayedStd === 0) return 'approximately symmetric'
+  if (difference > displayedStd) return 'right-skewed (positive)'
+  if (difference < -displayedStd) return 'left-skewed (negative)'
+  return 'approximately symmetric'
+}
 export const serviceNumber = (value: unknown, digits = 0) => finiteObservation(value) ? value.toLocaleString('en-GB', { minimumFractionDigits: digits, maximumFractionDigits: digits }) : '—'
 
 /** Null/NaN/non-finite (e.g. no GTFS reference date for that day type) reads "Unavailable", never 0. */

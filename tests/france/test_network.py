@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import zipfile
+from functools import partial
 from pathlib import Path
 
 import geopandas as gpd
@@ -14,8 +15,11 @@ from shapely import box
 
 from aequitas.france import network as nw
 from aequitas.france import process as pr
-from aequitas.france.sections import _route_sections
+from aequitas.france.policy import population_weighted_median_tpc
+from aequitas.france.schemes import _a7_gap
+from aequitas.france.sections import _chart_sources, _route_sections
 from aequitas.processing.route_geometry import _haversine_km
+from aequitas.warehouse.chart_dispatch import build_chart_data
 
 NATIONAL = {"weekday": "2026-12-02", "saturday": "2026-12-05", "sunday": "2026-12-06"}
 STOPS = {  # id: (lat, lon)
@@ -362,19 +366,36 @@ def test_hhi_regional_and_national(tmp_path: Path):
     )
     b = write_feed(  # same operator name in another feed + one more operator, in another region
         tmp_path / "602.zip", stops=stops, agencies=[("B1", "ALPHA"), ("B2", "Béta Cars")],
-        routes=[("Q1", 3, "q1", "B1"), ("Q2", 3, "q2", "B2")],
-        trips=[("u1", "Q1", ""), ("u2", "Q2", "")],
+        routes=[("Q1", 3, "q1", "B1"), ("Q2", 3, "q2", "B2"), ("Q3", 3, "q3", "B1")],
+        trips=[("u1", "Q1", ""), ("u2", "Q2", ""), ("u3", "Q3", "")],
         stop_times=[("u1", 1, "S4", "08:00:00"), ("u1", 2, "S5", "08:10:00"),
-                    ("u2", 1, "S4", "11:00:00"), ("u2", 2, "S5", "11:10:00")],
+                    ("u2", 1, "S4", "11:00:00"), ("u2", 2, "S5", "11:10:00"),
+                    ("u3", 1, "S4", "12:00:00"), ("u3", 2, "S5", "12:10:00")],
     )
     tables = nw.build_route_tables({"601": scan(a), "602": scan(b)}, geography(), mode="bus")
     ex = tables.extras
-    # Alpha: 4 of 5 routes (matched across feeds on normalised name), Béta: 1 of 5
-    assert ex["n_agencies"] == 2 and ex["n_routes"] == 5
-    assert ex["hhi"] == pytest.approx(80.0**2 + 20.0**2)
+    # Alpha: 5 of 6 routes (matched across feeds on normalised name), Béta: 1 of 6
+    assert ex["n_agencies"] == 2 and ex["n_routes"] == 6
+    assert ex["hhi"] == pytest.approx(10_000 * 26 / 36, abs=1e-10, rel=0)
     by = {r["region"]: r for r in ex["hhi_by_region"]}
     assert by["Île-de-France"]["hhi"] == 10_000.0 and by["Île-de-France"]["n_operators"] == 1
-    assert by["Centre-Val de Loire"]["hhi"] == pytest.approx(50.0**2 + 50.0**2)
+    regional_hhi = pytest.approx(10_000 * 5 / 9, abs=1e-10, rel=0)
+    assert by["Centre-Val de Loire"]["hhi"] == regional_hhi
+
+    routes = tables.route_geometries
+    areas = pd.DataFrame({"region": ["ile-de-france", "centre-val-de-loire"], "area_km2": [10, 20]})
+    sources = _chart_sources(pd.DataFrame(), routes, tables.route_urban_rural)
+    for region, name in (("all", "France"), ("centre-val-de-loire", "Centre-Val de Loire")):
+        shared_chart = partial(
+            build_chart_data, region=region, region_name=name, urban_rural="all",
+            filtered=pd.DataFrame(), region_df=pd.DataFrame(), sources=sources,
+            lsoa_cds=pd.Series(dtype=str),
+        )
+        section = _route_sections(tables, routes, areas, region, "all", shared_chart)[
+            "bsa2_operator_concentration"
+        ]
+        markers = {row["label"]: row["value"] for row in section["chart_data"]["markers"]}
+        assert markers["Centre-Val de Loire"] == regional_hhi
 
 
 def test_dedup_counts_overlapping_feed_once(tmp_path: Path):
@@ -679,6 +700,115 @@ def test_harvest_one_gtfs_skips_duplicate_trips(feed_a: Path):
     assert meta2["duplicate_weekday_trips"] == 2
 
 
+def test_literal_gtfs_ids_restore_only_the_affected_bus_a7_gap(tmp_path: Path) -> None:
+    areas = pd.DataFrame({
+        "iris_code": ["600090000", "750560000", "450000000"],
+        "lat": [48.8, 48.9, 47.0], "lon": [2.3, 2.4, 1.0],
+        "population": [100, 300, 100], "density_level": [2, 1, 3],
+    })
+    stops = {"NA": STOPS["S1"], "003": STOPS["S3"], "004": STOPS["S4"]}
+
+    def run(route_id: str | None) -> tuple[pd.DataFrame, float]:
+        trips = [(f"p{i}", "pivot", "") for i in range(6)] + [("other", "control", "")]
+        times = [(f"p{i}", 1, "003", "08:00:00") for i in range(6)] + [
+            ("other", 1, "004", "08:00:00"),
+        ]
+        routes = [("pivot", 3, "P", "NA"), ("control", 3, "C", "NA")]
+        if route_id is not None:
+            routes.append((route_id, 3, "N", "NA"))
+            trips.append(("NA", route_id, ""))
+            times.append(("NA", 1, "NA", "20:03:00"))
+        path = write_feed(
+            tmp_path / f"{route_id}.zip", routes=routes, trips=trips, stop_times=times,
+            stops=stops, agencies=[("NA", "Test Bus")],
+        )
+        points, service, meta = pr.harvest_one_gtfs(
+            path, "81074", mode="bus", national_dates=NATIONAL,
+        )
+        assert meta["agencies"][0]["agency_id"] == "81074:NA"
+        counts = pr._nap_reference_counts(path, "bus")
+        assert counts.loc[pd.Timestamp(NATIONAL["weekday"])] == len(trips)
+        iris = pr.build_fr_areas(areas=areas, stops=points, stop_times=service)
+        target = population_weighted_median_tpc(iris)
+        assert target == pytest.approx(0.02)
+        gap = _a7_gap(iris, target, 2026)["weekday_departure_gap"]
+        return iris, gap
+
+    ordinary, ordinary_gap = run("R")
+    literal, literal_gap = run("NA")
+    omitted, omitted_gap = run(None)
+    pd.testing.assert_frame_equal(literal, ordinary)
+    assert literal["weekday_trips"].tolist() == [1, 6, 1]
+    assert literal["evening_trips"].tolist() == [1, 0, 0]
+    assert literal["within_400m"].tolist() == [True, True, True]
+    assert omitted["weekday_trips"].tolist() == [0, 6, 1]
+    assert literal_gap == ordinary_gap == pytest.approx(2.0)
+    assert omitted_gap == pytest.approx(3.0)
+
+
+def test_flex_group_boards_at_member_stops_without_inventing_departures(tmp_path: Path) -> None:
+    path = tmp_path / "flex.zip"
+    with zipfile.ZipFile(path, "w") as feed:
+        feed.writestr("agency.txt", "agency_id,agency_name\nA,Test Bus\n")
+        feed.writestr("routes.txt", "route_id,route_type,agency_id\nF,3,A\n")
+        feed.writestr("trips.txt", "trip_id,route_id,service_id\nT,F,NA\n")
+        feed.writestr("calendar_dates.txt", "service_id,date,exception_type\nNA,20261202,1\n")
+        feed.writestr(
+            "stops.txt", "stop_id,stop_name,stop_lat,stop_lon\n"
+            "001,St-Aldric,48.01,0.21\nNULL,Market,48.02,0.22\nU,Unserved,48.03,0.23\n"
+            "D,Terminus,48.04,0.24\n",
+        )
+        feed.writestr("location_groups.txt", "location_group_id\nNA\nunused\n")
+        feed.writestr(
+            "location_group_stops.txt",
+            "location_group_id,stop_id\nNA,001\nNA,NULL\nunused,U\n",
+        )
+        feed.writestr(
+            "stop_times.txt",
+            "trip_id,stop_sequence,stop_id,location_group_id,departure_time,arrival_time,"
+            "start_pickup_drop_off_window,end_pickup_drop_off_window,pickup_type,drop_off_type\n"
+            "T,1,,NA,,,19:00:00,21:00:00,2,1\n"
+            "T,2,D,,21:10:00,21:10:00,,,1,0\n"
+            "T,3,U,,,,,,,\n",
+        )
+    points, service, _ = pr.harvest_one_gtfs(path, "flex", mode="bus", national_dates=NATIONAL)
+    assert set(points["stop_id"]) == {"flex:001", "flex:NULL", "flex:D"}
+    assert service.set_index("stop_id")["weekday"].to_dict() == {"flex:D": 1}
+    iris = pd.DataFrame({"lat": [48.01, 48.02, 48.03], "lon": [0.21, 0.22, 0.23]})
+    assert pr.join_iris_stops(iris, points)["within_400m"].tolist() == [True, True, False]
+
+
+def test_primary_region_uses_placed_stop_count_then_lowest_insee_code(tmp_path: Path) -> None:
+    path = write_feed(
+        tmp_path / "11681.zip", agencies=[("FL", "FlixBus")],
+        stops={
+            "Paris": (48.8566, 2.3522), "Chamonix": (45.9237, 6.8694), "Passy": (45.9241, 6.6864),
+        },
+        routes=[("479", 3, "479", "FL"), ("480", 3, "480", "FL")],
+        trips=[("out", "479", ""), ("back", "479", ""), ("majority", "480", "")],
+        stop_times=[
+            ("out", 1, "Chamonix", "08:00:00"), ("out", 2, "Paris", "15:00:00"),
+            ("back", 1, "Paris", "10:00:00"), ("back", 2, "Chamonix", "17:00:00"),
+            ("majority", 1, "Paris", "07:00:00"), ("majority", 2, "Passy", "14:00:00"),
+            ("majority", 3, "Chamonix", "14:30:00"),
+        ],
+    )
+    centres = pd.DataFrame({
+        "com": ["75056", "74056", "74208"], "lat": [48.8566, 45.9237, 45.9241],
+        "lon": [2.3522, 6.8694, 6.6864],
+        "region": ["ile-de-france", "auvergne-rhone-alpes", "auvergne-rhone-alpes"],
+    })
+    geography = nw.FrGeography.from_tables(_polygons(centres), None, None)
+    scanned = scan(path)
+    for route_stops in (scanned["route_stops"], scanned["route_stops"].iloc[::-1]):
+        reordered_scan = {**scanned, "route_stops": route_stops}
+        tables = nw.build_route_tables({"11681": reordered_scan}, geography)
+        regions = tables.route_geometries.set_index("route_id")["primary_region_slug"]
+        assert regions.to_dict() == {
+            "11681:479": "ile-de-france", "11681:480": "auvergne-rhone-alpes",
+        }
+
+
 # --------------------------------------------------------------------------- FR-2 follow-ups
 
 
@@ -948,3 +1078,46 @@ def test_all_mode_bus_priority_uses_bus_reference_weekend(tmp_path: Path) -> Non
         routes = network.route_geometries.set_index("route_id")
         assert routes.loc["b:bus", "n_trips_per_day"] == 1
         assert routes.reindex(["a:bus"])["n_trips_per_day"].fillna(0).iloc[0] == 0
+
+
+def test_topology_stats_retain_full_precision() -> None:
+    routes = pd.DataFrame({
+        "cross_aom": [True, False, False],
+        "length_km": [1.012345, 2.123456, 3.234567],
+        "primary_region": ["Île-de-France"] * 3,
+    })
+    stats = nw.topology_stats(routes)
+    assert stats["pct_cross_aom"] == pytest.approx(100 / 3)
+    assert stats["mean_length"] == pytest.approx(2.123456)
+    assert stats["median_length"] == pytest.approx(2.123456)
+
+
+def test_france_correlation_strength_uses_rounded_r() -> None:
+    import math
+    from aequitas.france.demographics import _correlation
+
+    target_r = 0.29996
+    a = np.array([-1.0, 0.0, 1.0, 0.0])
+    b = np.array([0.0, -1.0, 0.0, 1.0])
+    y = target_r * a + math.sqrt(1.0 - target_r * target_r) * b
+    frame = pd.DataFrame({"iris_code": ["I1", "I2", "I3", "I4"], "x": a, "y": y})
+    res = _correlation(frame, "iris_code", "x", "y", "X", "Y", "Title")
+    assert res["stats"]["r"] == pytest.approx(target_r, abs=1e-12)
+    assert res["stats"]["strength"] == "weak"
+
+
+def test_france_section_strength_matches_three_decimal_narrative() -> None:
+    from aequitas.france.sections import _correlation_sections
+
+    target_r = 0.2996
+    a = np.array([-1.0, 0.0, 1.0, 0.0])
+    b = np.array([0.0, -1.0, 0.0, 1.0])
+    frame = pd.DataFrame({
+        "iris_code": ["I1", "I2", "I3", "I4"],
+        "fedi_score": a,
+        "stops_per_1k": 2 + target_r * a + np.sqrt(1 - target_r**2) * b,
+    })
+    section = _correlation_sections(frame, "all", "all", {})["d1_coverage_deprivation"]
+    assert section["stats"]["r"] == pytest.approx(target_r)
+    assert section["stats"]["strength"] == "weak"
+    assert "r = 0.300" in section["narrative"]

@@ -138,3 +138,48 @@ def test_real_zeros_stay_zero() -> None:
     assert st["pct_sunday_deserts"] == 0.0 and st["n_sunday_deserts"] == 0
     ps2 = _row(_with("evening_isolated", lambda i: False), "ps2_evening_extension")
     assert ps2["stats"]["scenario"]["population_affected"] == 0.0
+
+
+def test_corr_finding_keeps_pre_precision_display() -> None:
+    from aequitas.netherlands.sections import _corr_finding
+
+    text = _corr_finding(
+        {
+            "x_label": "SES-WOA",
+            "y_label": "Stops per 1,000",
+            "r": 0.10046,
+            "p_value": 0.0009999,
+            "n": 500,
+            "strength": "negligible",
+        },
+        "the Netherlands",
+    )
+    assert "r = 0.101" in text
+    assert "p = 0.001" in text
+
+
+def test_corr_finding_strength_matches_displayed_three_decimal_r() -> None:
+    from aequitas.netherlands.sections import _corr_finding
+
+    for r_val in (0.29996, 0.2996):
+        text = _corr_finding(
+            {
+                "x_label": "SES-WOA",
+                "y_label": "Stops per 1,000",
+                "r": r_val,
+                "p_value": 0.002,
+                "n": 500,
+                "strength": "negligible",
+            },
+            "the Netherlands",
+        )
+        assert "r = 0.300" in text
+        assert ", weak)" in text
+        assert "negligible" not in text
+
+
+def test_netherlands_hhi_narrative_matches_one_decimal_display() -> None:
+    rows = precompute_netherlands(_with("sunday_desert", lambda i: False), extras={**EXTRAS, "hhi": 1500.4})
+    by_id = {row["section_id"]: row for row in rows if row["region"] == "all" and row["urban_rural"] == "all"}
+    assert "1,500.4" in by_id["c3_operator_hhi"]["narrative"]
+    assert "1,500.4" in by_id["bsa2_operator_concentration"]["narrative"]

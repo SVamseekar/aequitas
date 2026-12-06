@@ -18,12 +18,12 @@ from scipy.spatial.distance import cdist
 
 from aequitas.france.constants import COG_GEOGRAPHY_YEAR, FR_REGIONS, IRIS_TABLE_FILE
 from aequitas.france.process import ARRONDISSEMENT_PARENT
-from aequitas.intelligence.calculators import calculate_correlation
 from aequitas.intelligence.chart_data_builder import (
     build_horizontal_bar,
     build_kpi_tiles,
     build_scatter_regression,
 )
+from aequitas.warehouse.stats_builders.correlation import pearson_stats
 from aequitas.warehouse.stats_builders.ranking import build_ranking_stats
 
 REGIONS = {code: name for _slug, name, code in FR_REGIONS}
@@ -917,7 +917,7 @@ def _correlation(
             "stats": {**stats, "r": None, "p_value": None, "insufficient_data": True},
             "chart_data": {},
         }
-    result = calculate_correlation(pair[x], pair[y])
+    result = pearson_stats(pair[x], pair[y])
     chart = build_scatter_regression(pair, x, y, key, title, x_label, y_label)
     return {
         "stats": {

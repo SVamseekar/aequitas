@@ -77,7 +77,8 @@ def test_merge_tfl_route_lengths_scopes_to_london_bus_and_keeps_unmatched_null()
     assert stats["match_rate"] == pytest.approx(2 / 5)
 
 
-def test_compute_route_geometries_end_to_end_synthetic(tmp_path: Path):
+@pytest.mark.parametrize("london_stop_id", ["ST_LON", "NA"])
+def test_compute_route_geometries_end_to_end_synthetic(tmp_path: Path, london_stop_id: str) -> None:
     raw_dir = tmp_path / "raw"
     bods_dir = raw_dir / "bods"
     boundaries_dir = raw_dir / "boundaries"
@@ -108,12 +109,15 @@ def test_compute_route_geometries_end_to_end_synthetic(tmp_path: Path):
     # - Manchester routes "10", "11", "12" (real shapes -> preserved; used to check c1/c5/c7)
     zip_path = bods_dir / "bods_gtfs_all.zip"
     with zipfile.ZipFile(zip_path, "w") as zf:
-        zf.writestr("agency.txt", "agency_id,agency_name\nOP_LON,Go Ahead London\nOP_MAN,Stagecoach Manchester\n")
+        zf.writestr(
+            "agency.txt",
+            "agency_id,agency_name\nNA,Go Ahead London\nOP_MAN,Stagecoach Manchester\n",
+        )
         zf.writestr(
             "routes.txt",
             "route_id,agency_id,route_short_name,route_long_name,route_type\n"
-            "R_LON_1,OP_LON,1,Route 1,3\n"
-            "R_LON_MISS,OP_LON,999,Missing,3\n"
+            "NA,NA,1,Route 1,3\n"
+            "R_LON_MISS,NA,999,Missing,3\n"
             "R_MAN_1,OP_MAN,1,Manchester 1,3\n"
             "R_MAN_ZERO,OP_MAN,2,Manchester Zero,3\n"
             "R_MAN_10,OP_MAN,10,Manchester 10,3\n"
@@ -123,7 +127,7 @@ def test_compute_route_geometries_end_to_end_synthetic(tmp_path: Path):
         zf.writestr(
             "trips.txt",
             "route_id,service_id,trip_id,shape_id\n"
-            "R_LON_1,S1,T_LON_1,\n"
+            "NA,S1,T_LON_1,\n"
             "R_LON_MISS,S1,T_LON_MISS,\n"
             "R_MAN_1,S1,T_MAN_1,\n"
             "R_MAN_ZERO,S1,T_MAN_ZERO,SH_ZERO\n"
@@ -134,7 +138,7 @@ def test_compute_route_geometries_end_to_end_synthetic(tmp_path: Path):
         zf.writestr(
             "stops.txt",
             "stop_id,stop_lat,stop_lon\n"
-            "ST_LON,51.55,-0.12\n"
+            f"{london_stop_id},51.55,-0.12\n"
             "ST_MAN1,53.45,-2.25\n"
             "ST_MAN2,53.46,-2.24\n"
             "ST_MAN3,53.47,-2.23\n",
@@ -142,8 +146,8 @@ def test_compute_route_geometries_end_to_end_synthetic(tmp_path: Path):
         zf.writestr(
             "stop_times.txt",
             "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
-            "T_LON_1,08:00:00,08:00:00,ST_LON,1\n"
-            "T_LON_MISS,08:10:00,08:10:00,ST_LON,1\n"
+            f"T_LON_1,08:00:00,08:00:00,{london_stop_id},1\n"
+            f"T_LON_MISS,08:10:00,08:10:00,{london_stop_id},1\n"
             "T_MAN_1,08:20:00,08:20:00,ST_MAN1,1\n"
             "T_MAN_ZERO,08:25:00,08:25:00,ST_MAN1,1\n"
             "T_MAN_10,08:30:00,08:30:00,ST_MAN1,1\n"
@@ -182,10 +186,11 @@ def test_compute_route_geometries_end_to_end_synthetic(tmp_path: Path):
     full_df = compute_route_geometries(cfg)
     result = full_df.set_index("route_id")
 
-    assert result.loc["R_LON_1", "primary_region"] == "London"
-    assert result.loc["R_LON_1", "agency_name"] == "Go Ahead London"
-    assert result.loc["R_LON_1", "length_km"] == pytest.approx(expected_km, rel=1e-9)
-    assert bool(result.loc["R_LON_1", "has_geometry"]) is True
+    assert result.loc["NA", "primary_region"] == "London"
+    assert result.loc["NA", "agency_id"] == "NA"
+    assert result.loc["NA", "agency_name"] == "Go Ahead London"
+    assert result.loc["NA", "length_km"] == pytest.approx(expected_km, rel=1e-9)
+    assert bool(result.loc["NA", "has_geometry"]) is True
 
     # Unmatched London route stays null (NaN), never 0.0
     assert result.loc["R_LON_MISS", "primary_region"] == "London"
@@ -212,12 +217,12 @@ def test_compute_route_geometries_end_to_end_synthetic(tmp_path: Path):
         "c1_route_length", "all", "all", "all",
         pd.DataFrame(), None, None, non_lon, None, None,
     )
-    assert c1["mean"] == pytest.approx(round(float(real_lengths.mean()), 4))
-    assert c1["median"] == pytest.approx(round(float(real_lengths.median()), 4))
+    assert c1["mean"] == pytest.approx(real_lengths.mean())
+    assert c1["median"] == pytest.approx(real_lengths.median())
 
     c5 = build_correlation_stats("c5_length_vs_frequency", non_lon)
     assert c5["n"] == 3
 
     c7 = _build_network_topology(non_lon, "all", "all")
-    assert c7["mean_length"] == pytest.approx(round(float(real_lengths.mean()), 1))
-    assert c7["median_length"] == pytest.approx(round(float(real_lengths.median()), 1))
+    assert c7["mean_length"] == pytest.approx(real_lengths.mean())
+    assert c7["median_length"] == pytest.approx(real_lengths.median())

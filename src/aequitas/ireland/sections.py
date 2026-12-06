@@ -8,13 +8,13 @@ import numpy as np
 import pandas as pd
 
 from aequitas.analytics.route_distributions import LENGTH_OMIT, STOPS_OMIT, network_charts
-from aequitas.intelligence.calculators import calculate_correlation
 from aequitas.intelligence.chart_data_builder import (
     build_horizontal_bar,
     build_kpi_tiles,
     build_scatter_regression,
 )
 from aequitas.ireland.constants import COUNTY_NAME_BY_SLUG, IRELAND_EVENING_NOTE
+from aequitas.warehouse.stats_builders.correlation import display_coefficient, pearson_stats
 from aequitas.warehouse.stats_builders.economic import apply_country_appraisals
 from aequitas.warehouse.stats_builders.equity import (
     _population_weighted_gini,
@@ -462,11 +462,12 @@ def _ie1_correlation(
     validation = ""
     message = f"Pearson correlation in {place} is unavailable (n={n:,} paired Small Areas)."
     if n >= 3 and pair[x].nunique() > 1 and pair[y].nunique() > 1:
-        result = calculate_correlation(pair[x], pair[y])
+        result = pearson_stats(pair[x], pair[y], country="ireland")
         stats.update(r=result.r, p_value=result.p_value, strength=result.strength,
                      direction=result.direction, insufficient_data=False)
         chart = build_scatter_regression(pair, x, y, "sa_code", TITLES[sid], x_label, y_label)
-        message = f"{x_label} and {y_label} in {place} have Pearson r = {result.r:.4f} (n={n:,})."
+        display_r = display_coefficient(result.r, "ireland")
+        message = f"{x_label} and {y_label} in {place} have Pearson r = {display_r:.4f} (n={n:,})."
     if sid == "d1_coverage_deprivation":
         source += (
             " Official Small Area scores joined by published Small Area ID."
@@ -1131,7 +1132,7 @@ def _section_bundle(
                 ),
                 "c3_operator_hhi": _brief(
                     (
-                        f"TFI operator HHI is {hhi:.0f} / 10,000"
+                        f"TFI operator HHI is {round(hhi, 1):,.1f} / 10,000"
                         + (f"; {top_agency_name} has {top_agency_share:.1f}% of routes." if top_agency_share is not None else ".")
                     )
                     if hhi is not None
@@ -1259,7 +1260,7 @@ def _section_bundle(
                     caveat_base,
                 ),
                 "bsa2_operator_concentration": _brief(
-                    f"Same TFI HHI as Network: {hhi:.0f} / 10,000." if hhi is not None else "HHI unavailable.",
+                    f"Same TFI HHI as Network: {round(hhi, 1):,.1f} / 10,000." if hhi is not None else "HHI unavailable.",
                     "Hidden on the Policy door so HHI is not shown twice.",
                     caveat_base,
                 ),

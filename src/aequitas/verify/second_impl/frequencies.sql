@@ -10,6 +10,11 @@ CREATE OR REPLACE TEMP MACRO gtfs_clock_minute(t) AS
     try_cast(regexp_extract(t, '^\s*(\d+):', 1) AS BIGINT) * 60
     + try_cast(regexp_extract(t, '^\s*\d+:(\d+)', 1) AS BIGINT);
 
+-- Pandas scales the binary float before ties-to-even rounding. DuckDB's
+-- decimal-place rounding can send 48.6705 to a different cell.
+CREATE OR REPLACE TEMP MACRO gtfs_endpoint_cell(coord) AS
+    round_even(coord * 1000, 0) / 1000;
+
 CREATE OR REPLACE TEMP TABLE frequency_windows AS
 WITH parsed AS (
     SELECT trip_id, gtfs_seconds(start_time) AS starts, gtfs_seconds(end_time) AS ends,

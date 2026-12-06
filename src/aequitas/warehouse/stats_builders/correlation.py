@@ -6,13 +6,15 @@ c5_length_vs_frequency, f3_ethnic_access, d9a_health_access,
 d9b_employment_access, d9c_crime_access, d9d_environment_access,
 d9e_barriers_access.
 
-Reuses aequitas.intelligence.calculators.calculate_correlation — the Pearson
-r/p-value/strength/direction logic already exists and is tested there.
+Computes unrounded Pearson statistics for warehouse storage.
 """
 
-import pandas as pd
+from typing import Literal
 
-from aequitas.intelligence.calculators import calculate_correlation
+import pandas as pd
+from scipy.stats import pearsonr
+
+from aequitas.intelligence.calculators import _STRENGTH_THRESHOLDS, CorrelationResult
 
 CORRELATION_CONFIG: dict[str, dict] = {
     "d1_coverage_deprivation": {
@@ -106,6 +108,48 @@ NL_CORRELATION_CONFIG: dict[str, dict] = {
 }
 
 
+def display_coefficient(r: float, country: str) -> float:
+    """Return Pearson's r at the section's display precision."""
+    if country in {"netherlands", "france"}:
+        # Preserve the published precision of charts built with a four-place r.
+        r = round(r, 4)
+    return round(r, 4 if country == "ireland" else 3)
+
+
+def correlation_display_values(r: float, p_value: float, country: str) -> tuple[float, float]:
+    return display_coefficient(r, country), round(p_value, 3 if country == "netherlands" else 4)
+
+
+def classify_correlation(
+    r: float, p_value: float, *, country: str = "england",
+) -> tuple[str, Literal["positive", "negative", "none"], bool]:
+    """Classify Pearson correlation from the rounded values shown to users."""
+    rounded_r, rounded_p = correlation_display_values(r, p_value, country)
+    strength = next(
+        (label for threshold, label in _STRENGTH_THRESHOLDS if abs(rounded_r) >= threshold),
+        "negligible",
+    )
+    direction: Literal["positive", "negative", "none"] = (
+        "positive" if rounded_r > 0.01 else "negative" if rounded_r < -0.01 else "none"
+    )
+    return strength, direction, rounded_p < 0.05
+
+
+def pearson_stats(x: pd.Series, y: pd.Series, *, country: str = "england") -> CorrelationResult:
+    """Compute Pearson statistics for an already filtered complete-case pair."""
+    coefficient, probability = pearsonr(x.to_numpy(), y.to_numpy())
+    r, p_value = float(coefficient), float(probability)
+    strength, direction, significant = classify_correlation(r, p_value, country=country)
+    return CorrelationResult(
+        r=r,
+        p_value=p_value,
+        n=len(x),
+        significant=significant,
+        strength=strength,
+        direction=direction,
+    )
+
+
 def _build_national(cfg: dict, df: pd.DataFrame) -> dict:
     """Complete-case Pearson r for a non-England frame.
 
@@ -123,7 +167,7 @@ def _build_national(cfg: dict, df: pd.DataFrame) -> dict:
     if n < 3 or (pair.nunique() < 2).any():
         return {"r": None, "p_value": None, "n": n, "n_observations": n, **labels,
                 "strength": None, "direction": None, "insufficient_data": True}
-    result = calculate_correlation(pair[cfg["x_col"]], pair[cfg["y_col"]])
+    result = pearson_stats(pair[cfg["x_col"]], pair[cfg["y_col"]], country="netherlands")
     return {"r": result.r, "p_value": result.p_value, "n": result.n, "n_observations": result.n,
             **labels, "strength": result.strength, "direction": result.direction}
 
@@ -137,9 +181,7 @@ def build_correlation_stats(section_id: str, df: pd.DataFrame, *, country: str =
     describe the default England contract.
 
     Computes a Pearson correlation between the two columns configured for
-    `section_id` in CORRELATION_CONFIG, using the shared
-    `calculate_correlation` calculator (single source of truth for r,
-    p-value, strength, and direction labels).
+    `section_id` in CORRELATION_CONFIG and stores r and p-value at full precision.
 
     Args:
         section_id: One of the keys in CORRELATION_CONFIG. The caller is
@@ -174,7 +216,7 @@ def build_correlation_stats(section_id: str, df: pd.DataFrame, *, country: str =
     if len(pair) < 3:
         return {}
 
-    result = calculate_correlation(pair[x_col], pair[y_col])
+    result = pearson_stats(pair[x_col], pair[y_col], country="england")
 
     return {
         "r": result.r,

@@ -8,6 +8,7 @@ export interface EvidenceMetric {
   field: FieldState
   unit?: string
   digits?: number
+  maxDigits?: number
   grouping?: boolean
   divisor?: number
   prefix?: string

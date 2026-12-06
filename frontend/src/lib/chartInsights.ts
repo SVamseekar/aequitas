@@ -1,8 +1,9 @@
 import type { SectionItem } from '@/api/types'
-import { finiteObservation as finite, serviceNumber as number } from './serviceData'
+import { displayedDistributionSkew, finiteObservation as finite, roundDisplay, serviceNumber as number } from './serviceData'
 import { modelFeatureLabel } from './modelLabels'
-import { sectionFields, sectionPresentation } from './sectionPresentation'
+import { sectionFields, sectionPresentation, sectionStatDisplayDigits } from './sectionPresentation'
 import {countryChartInsights} from './countryChartInsights'
+import { formatPearsonCoefficient, formatPearsonNarrative, pearsonLabels } from './pearsonPresentation'
 
 const record=(value:unknown):Record<string,unknown>=>value&&typeof value==='object'&&!Array.isArray(value)?value as Record<string,unknown>:{}
 const bold=(value:unknown,digits=0)=>`**${number(value,digits)}**`
@@ -13,7 +14,7 @@ export function chartInsights(section:SectionItem,country='england'):string[] {
  const s=section.stats,id=section.section_id,items:string[]=[]
  if(section.suppressed||s.omit)return []
  if(s.n_observed===0 && (id==='b2_operating_hours'||id==='b3_weekend_penalty'))return []
- if(country!=='england'){const native=countryChartInsights(section);if(native.length)return native}
+ if(country!=='england'){const native=countryChartInsights(section,country);if(native.length)return native}
  const add=(condition:boolean,line:string)=>{if(condition)items.push(line)}
  if(finite(s.pct_covered)){
   const areas=country==='england'
@@ -26,8 +27,9 @@ export function chartInsights(section:SectionItem,country='england'):string[] {
  if(finite(s.r)){
   const x=text(section.chart_data.x_label)||text(s.x_label)||'The source predictor'
   const y=id==='c5_length_vs_frequency'?'stops per route':text(section.chart_data.y_label)||text(s.y_label)||'the source service measure'
-  const association=[text(s.strength),text(s.direction)].filter(Boolean).join(' ')
-  items.push(`${x} and ${y} have ${association?`a **${association}**`:'a stored'} association (r = ${bold(s.r,4)}).`)
+  const { strength, direction } = pearsonLabels(s, country)
+  const association=[strength,direction === 'none' ? undefined : direction].filter(Boolean).join(' ')
+  items.push(`${x} and ${y} have ${association?`a **${association}**`:'a stored'} association (r = **${formatPearsonCoefficient(s.r,country)}**).`)
   add(finite(s.n),`The relationship describes ${bold(s.n)} ${id==='c5_length_vs_frequency'?'paired routes':'paired observations'} in the selected filter; the plotted points are the supplied display sample.`)
   items.push(id==='c5_length_vs_frequency'?'Stop count is a geometric characteristic, not measured service frequency.':'This area-level association does not establish causation.')
   return items
@@ -39,9 +41,11 @@ export function chartInsights(section:SectionItem,country='england'):string[] {
   return items
  }
  if(finite(s.most_deprived_value)||finite(s.least_deprived_value)){
-  add(finite(s.most_deprived_value),`The most-deprived group has ${bold(s.most_deprived_value,2)} ${text(s.unit)}.`)
-  add(finite(s.least_deprived_value),`The least-deprived group has ${bold(s.least_deprived_value,2)} ${text(s.unit)}.`)
-  add(finite(s.ratio)&&!s.ratio_undefined,`The least-deprived / most-deprived ratio is ${bold(s.ratio,2)}.`)
+  const digits=sectionStatDisplayDigits(id,'ratio',country)??2
+  const displayed=(value:unknown)=>bold(roundDisplay(value,digits),digits)
+  add(finite(s.most_deprived_value),`The most-deprived group has ${displayed(s.most_deprived_value)} ${text(s.unit)}.`)
+  add(finite(s.least_deprived_value),`The least-deprived group has ${displayed(s.least_deprived_value)} ${text(s.unit)}.`)
+  add(finite(s.ratio)&&!s.ratio_undefined,`The least-deprived / most-deprived ratio is ${displayed(s.ratio)}.`)
   return items
  }
  if(id==='c4_urban_rural_routes'){
@@ -85,22 +89,25 @@ export function chartInsights(section:SectionItem,country='england'):string[] {
   return items
  }
  if(finite(s.r2)){
-  items.push(`Held-out model R² is ${bold(s.r2,4)} on **log1p(trips per capita)**.`)
+  const digits=sectionStatDisplayDigits(id,'r2',country)??4
+  items.push(`Held-out model R² is ${bold(roundDisplay(s.r2,digits),digits)} on **log1p(trips per capita)**.`)
   add(Boolean(text(s.top_feature)),`The leading supplied feature is **${modelFeatureLabel(text(s.top_feature))}**${finite(s.top_importance)?` (mean absolute SHAP ${number(s.top_importance,4)})`:''}${finite(s.n_features)?` across ${number(s.n_features)} features`:''}.`)
   items.push('Predictive associations do not establish policy effects; unexplained variance cannot be assigned to policy choices.')
   return items
  }
  if(id==='c1_route_length'||id==='c2_stops_per_route'){
   const unit=id==='c1_route_length'?'km':'stops per route'
-  add(finite(s.median),`Median: ${bold(s.median,2)} ${unit}${finite(s.mean)?`; mean: ${number(s.mean,2)} ${unit}`:''}.`)
-  add(!finite(s.median)&&finite(s.mean),`The stored mean is ${bold(s.mean,2)} ${unit}.`)
-  add(finite(s.p10)&&finite(s.p90),`The 10th–90th percentile range is **${number(s.p10,2)}–${number(s.p90,2)} ${unit}**.`)
-  add(Boolean(text(s.skew_label)),`The source describes this distribution as **${text(s.skew_label)}**.`)
+  const summary=(value:unknown)=>roundDisplay(value,2)
+  add(finite(s.median),`Median: ${bold(summary(s.median),2)} ${unit}${finite(s.mean)?`; mean: ${number(summary(s.mean),2)} ${unit}`:''}.`)
+  add(!finite(s.median)&&finite(s.mean),`The stored mean is ${bold(summary(s.mean),2)} ${unit}.`)
+  add(finite(s.p10)&&finite(s.p90),`The 10th–90th percentile range is **${number(summary(s.p10),2)}–${number(summary(s.p90),2)} ${unit}**.`)
+  const skew=displayedDistributionSkew(s)
+  add(Boolean(skew),`The distribution is **${skew}**.`)
   return items
  }
  if(finite(s.hhi)){
-  items.push(`${text(s.region_name)||'Selected-filter'} operator HHI is ${bold(s.hhi,1)} / 10,000.`)
-  add(Boolean(text(s.top_operator)),`The largest supplied operator is **${text(s.top_operator)}**${finite(s.top_operator_share)?` with ${number(s.top_operator_share,1)}% of scheduled service`:''}.`)
+  items.push(`${text(s.region_name)||'Selected-filter'} operator HHI is ${bold(roundDisplay(s.hhi,1),1)} / 10,000.`)
+  add(Boolean(text(s.top_operator)),`The largest supplied operator is **${text(s.top_operator)}**${finite(s.top_operator_share)?` with ${number(roundDisplay(s.top_operator_share,1),1)}% of scheduled service`:''}.`)
   items.push('National and regional concentration use different geographic aggregations; HHI is not service quality or legal eligibility.')
   return items
  }
@@ -187,7 +194,8 @@ export function chartInsights(section:SectionItem,country='england'):string[] {
 }
 
 export function chartMethod(section:SectionItem,country:string):string {
- if(country==='france'&&['d9d_environment_access','j3_carbon'].includes(section.section_id)&&!section.stats.omit&&section.narrative)return section.narrative
+ if(country==='france'&&section.section_id==='d9d_environment_access'&&!section.stats.omit&&section.narrative)return formatPearsonNarrative(section.narrative,section.stats,country)
+ if(country==='france'&&section.section_id==='j3_carbon'&&!section.stats.omit&&section.narrative)return section.narrative
  const presentation=sectionPresentation(section,country)
  if(presentation.interpretation)return presentation.interpretation
  const type=section.chart_data.type

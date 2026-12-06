@@ -13,11 +13,20 @@ from loguru import logger
 from aequitas.core.gtfs_tables import feed_tables
 
 
-def _read_from_zip(zip_path: Path, filename: str, **kwargs: object) -> pd.DataFrame:
-    """Read a CSV file from inside a zip archive."""
-    with ZipFile(zip_path) as zf:
-        with zf.open(filename) as f:
-            return pd.read_csv(f, **kwargs)
+def _read_from_zip(
+    zip_path: Path,
+    filename: str,
+    id_columns: tuple[str, ...],
+    *,
+    usecols: list[str] | None = None,
+) -> pd.DataFrame:
+    """Read GTFS IDs as text and treat only empty IDs as missing."""
+    with ZipFile(zip_path) as zf, zf.open(filename) as f:
+        # Converters bypass pandas' NA tokens and type inference for IDs only.
+        return pd.read_csv(
+            f, converters=dict.fromkeys(id_columns, lambda value: value or None),
+            usecols=usecols,
+        )
 
 
 def load_bods_routes(zip_path: Path) -> pd.DataFrame:
@@ -27,7 +36,7 @@ def load_bods_routes(zip_path: Path) -> pd.DataFrame:
     Ground truth: 13,099 unique route_ids.
     """
     logger.info("Loading BODS routes from {}", zip_path)
-    df = _read_from_zip(zip_path, "routes.txt")
+    df = _read_from_zip(zip_path, "routes.txt", ("route_id", "agency_id", "network_id"))
     logger.info("BODS routes loaded: {}", len(df))
     return df
 
@@ -42,7 +51,8 @@ def load_bods_trips(zip_path: Path) -> pd.DataFrame:
         store.text_table(zf, "trips.txt")
         df = store.db.table("trips").df()
     # Infer numeric columns as pandas did, but keep join identifiers as written.
-    for col in df.columns.difference(["trip_id", "shape_id"]):
+    id_columns = ["route_id", "service_id", "trip_id", "block_id", "shape_id"]
+    for col in df.columns.difference(id_columns):
         try:
             df[col] = pd.to_numeric(df[col])
         except ValueError:
@@ -51,13 +61,19 @@ def load_bods_trips(zip_path: Path) -> pd.DataFrame:
     return df
 
 
-def load_bods_stops(zip_path: Path) -> pd.DataFrame:
+def load_bods_stops(zip_path: Path, *, coordinates_only: bool = False) -> pd.DataFrame:
     """Load stops.txt from BODS GTFS zip.
 
     Ground truth: 310,598 unique stop_ids.
     """
     logger.info("Loading BODS stops from {}", zip_path)
-    df = _read_from_zip(zip_path, "stops.txt")
+    coordinates = ["stop_lat", "stop_lon"]
+    df = _read_from_zip(
+        zip_path, "stops.txt", ("stop_id", "zone_id", "parent_station", "level_id"),
+        usecols=["stop_id", *coordinates] if coordinates_only else None,
+    )
+    for col in df.columns.intersection(coordinates):
+        df[col] = pd.to_numeric(df[col], errors="coerce")
     logger.info("BODS stops loaded: {} rows, {} unique stop_ids", len(df), df["stop_id"].nunique())
     return df
 
@@ -65,6 +81,6 @@ def load_bods_stops(zip_path: Path) -> pd.DataFrame:
 def load_bods_calendar(zip_path: Path) -> pd.DataFrame:
     """Load calendar.txt from BODS GTFS zip."""
     logger.info("Loading BODS calendar from {}", zip_path)
-    df = _read_from_zip(zip_path, "calendar.txt")
+    df = _read_from_zip(zip_path, "calendar.txt", ("service_id",))
     logger.info("BODS calendar loaded: {} services", len(df))
     return df

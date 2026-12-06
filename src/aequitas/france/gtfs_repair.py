@@ -1,8 +1,11 @@
 """Conservative GTFS repairs shared by France's schedule index, events and clips."""
 
+from __future__ import annotations
+
 import csv
 import re
-from collections.abc import Mapping
+from collections.abc import Iterator, Mapping
+from contextlib import contextmanager
 from io import BytesIO, TextIOWrapper
 from pathlib import Path
 from typing import BinaryIO
@@ -13,6 +16,7 @@ from zoneinfo import available_timezones
 import pandas as pd
 
 from aequitas.core.gtfs_calendar import WEEKDAYS
+from aequitas.core.gtfs_tables import FeedTables, feed_tables
 
 type Audit = dict[str, dict[str, int | str | list[str] | list[list[str]]]]
 
@@ -33,6 +37,42 @@ STOP_TIME_SERVICE_FIELDS = {
     "continuous_pickup", "continuous_drop_off", "start_pickup_drop_off_window",
     "end_pickup_drop_off_window", "pickup_booking_rule_id", "drop_off_booking_rule_id",
 }
+FLEX_WINDOW_FIELDS = {"start_pickup_drop_off_window", "end_pickup_drop_off_window"}
+
+
+@contextmanager
+def scheduled_stop_times(feed: ScheduleFeed) -> Iterator[FeedTables]:
+    """Expose scheduled rows to the shared stop-time loader and retain Flex windows for coverage."""
+    member = feed.members["stop_times.txt"]
+    columns = feed.stop_time_columns()
+    with feed_tables(feed) as store:
+        if FLEX_WINDOW_FIELDS & columns and "flex_windows" not in store.loaded:
+            store.stop_times(feed, member)
+            fields = {
+                "trip_id", "stop_id", "location_group_id", "location_id", "pickup_type",
+                *FLEX_WINDOW_FIELDS,
+            }
+            projection = ", ".join(
+                f"coalesce({col}, '') AS {col}" if col in columns else f"'' AS {col}"
+                for col in sorted(fields)
+            )
+            has_window = " OR ".join(f"trim({col}) <> ''" for col in sorted(FLEX_WINDOW_FIELDS))
+            # Use the same source row ordinal as the shared loader, even when stop sequences repeat.
+            with store.csv_rows(feed, member):
+                store.db.execute(f"""
+                    CREATE TEMP TABLE flex_windows AS
+                    SELECT * FROM (
+                        SELECT row_number() OVER () - 1 AS row_id, {projection} FROM csv_rows
+                    ) WHERE {has_window}
+                """)
+            # Keep sequence positions for neighboring fixed calls. A window provides neither
+            # a stop ID for departures nor a scheduled clock to anchor interpolation.
+            store.db.execute("""
+                UPDATE stop_times SET stop_id = '', sec = NULL FROM flex_windows
+                WHERE stop_times.row_id = flex_windows.row_id
+            """)
+            store.loaded.add("flex_windows")
+        yield store
 
 
 def _valid_url(value: str) -> bool:
@@ -118,6 +158,10 @@ class ScheduleFeed(ZipFile):
             return self._repaired[member]
         with self.open(member) as stream:
             return pd.read_csv(stream, dtype=str, keep_default_na=False)
+
+    def stop_time_columns(self) -> set[str]:
+        with self.open(self.members["stop_times.txt"]) as stream:
+            return set(pd.read_csv(stream, nrows=0, dtype=str, keep_default_na=False).columns)
 
     def _repair_agency(self, audit: Audit, fallback: tuple[str, str] | None) -> None:
         name = "agency.txt"
@@ -316,7 +360,7 @@ class ScheduleFeed(ZipFile):
                     keep_default_na=False,
                     chunksize=150_000,
                 ):
-                    if candidates:
+                    if candidates and "stop_id" in rows:
                         candidates.difference_update(rows.stop_id.unique())
                     if check_times and "stop_sequence" in rows:
                         matched = rows.loc[rows.trip_id.isin(check_times)]

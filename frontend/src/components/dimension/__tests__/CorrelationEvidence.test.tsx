@@ -9,7 +9,7 @@ describe('Correlation evidence limits',()=>{
   it('does not reconstruct a fit scatter from R² or imply a causal policy explanation',()=>{
     render(<CorrelationModel section={{...base,stats:{r2:0.4719,n_features:9,top_feature:'nocar_pct',top_importance:0.083}}} />)
     expect(screen.getByText('Fit scatter not stored for this pack')).toBeInTheDocument()
-    expect(screen.getAllByText('0.4719').length).toBeGreaterThan(0)
+    expect(screen.getAllByText('0.472').length).toBeGreaterThan(0)
     expect(screen.queryByRole('img')).toBeNull()
     expect(screen.getAllByText(/log1p\(trips per capita\)/).length).toBeGreaterThan(0)
   })
@@ -21,4 +21,17 @@ describe('Correlation evidence limits',()=>{
     expect(screen.getByText('Stored category').parentElement).toHaveTextContent('Actual stored category')
     expect(screen.getByText(/do not sum to the flagged anomaly count/)).toBeInTheDocument()
   })
+})
+
+it('uses French precision in the feature chart, its data table and its insight', async () => {
+  const features = [{ name: 'fedi_score', r: 0.2996 }]
+  render(<CorrelationModel country="france" section={{
+    ...base, section_id: 'd8_feature_importance', stats: { features },
+    chart_data: { type: 'shap_bar', title: 'French features', features },
+  }} />)
+  const table = await screen.findByRole('table', { name: 'Stored feature associations' })
+  expect.soft(table).toHaveTextContent('0.300')
+  expect.soft(screen.getByRole('region', { name: 'Key points' })).toHaveTextContent('stored correlation r = 0.300')
+  fireEvent.click(screen.getByText('View data table'))
+  expect(await screen.findByRole('table', { name: 'French features' })).toHaveTextContent('0.300')
 })

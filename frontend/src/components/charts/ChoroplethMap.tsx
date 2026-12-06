@@ -1,6 +1,8 @@
 import { useRef, useEffect, useMemo, useState } from "react"
 import maplibregl, { type StyleSpecification } from "maplibre-gl"
 import "maplibre-gl/dist/maplibre-gl.css"
+import { formatMaxDigits, roundDisplay } from "@/lib/serviceData"
+import { isPercentageMap } from "./chartPrecision"
 
 interface AreaDatum {
   area_code: string
@@ -53,7 +55,7 @@ function computeBounds(featureCollection: GeoJSON.FeatureCollection): [[number, 
 
 function formatHoverValue(value: number | null | undefined, metricLabel: string): string {
   if (value == null || !Number.isFinite(value)) return "—"
-  const compact = value.toLocaleString("en-GB", { maximumFractionDigits: value >= 100 ? 0 : 1 })
+  const compact = formatMaxDigits(value, value >= 100 && !metricLabel.includes("%") ? 0 : 1)
   if (metricLabel.includes("%")) return `${compact}%`
   return compact
 }
@@ -85,15 +87,17 @@ export default function ChoroplethMap({ chartData, onAreaClick, className,onStat
     const values = new Map<string, number | null>()
     const names = new Map<string, string>()
     const hovers = new Map<string, string | undefined>()
+    const colorMode = (chartData.color_mode as string | undefined) ?? "continuous"
     for (const d of data) {
+      const numeric = typeof d.value === 'number' && Number.isFinite(d.value) ? d.value : null
+      const value = isPercentageMap(colorMode) ? roundDisplay(numeric, 1) ?? null : numeric
       for (const key of choroplethLookupKeys(d.area_code, d.area_name)) {
-        values.set(key, typeof d.value === 'number' && Number.isFinite(d.value) ? d.value : null)
+        values.set(key, value)
         names.set(key, d.area_name)
         hovers.set(key, d.hover)
       }
     }
     const maxVal = Math.max(1, ...data.flatMap(d => typeof d.value === 'number' && Number.isFinite(d.value) ? [d.value] : []))
-    const colorMode = (chartData.color_mode as string | undefined) ?? "continuous"
 
     const inferredIreland = looksLikeIrelandCounties(data)
     const inferredNl = looksLikeNetherlandsProvinces(data)
@@ -652,7 +656,7 @@ function svgFromFeatures(
     const value = typeof rawValue === 'number' && Number.isFinite(rawValue) ? rawValue : null
     const name = String(f.properties?.area_name ?? "")
     const code = String(f.properties?.area_code ?? '')
-    const description = `${name}: ${value == null ? 'Unavailable' : value.toLocaleString('en-GB', { maximumFractionDigits: 1 }) + (colorMode === 'coverage' || colorMode === 'reach_rate' || colorMode === 'desert_rate' ? '%' : '')}`
+    const description = `${name}: ${value == null ? 'Unavailable' : formatMaxDigits(value, 1) + (isPercentageMap(colorMode) ? '%' : '')}`
     const geom = f.geometry
     const polys: number[][][][] = []
     if (geom?.type === "Polygon") polys.push(geom.coordinates as number[][][])

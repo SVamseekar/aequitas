@@ -12,7 +12,9 @@ import { evidenceReason, fieldRecord } from '@/components/fieldState/fieldState'
 import { economicContext, economyMetrics } from '@/lib/economicPresentation'
 import { CONCENTRATION_DEFINITION, PALMA_DEFINITION } from '@/lib/metricsCanon'
 import { statLabel } from '@/lib/constants'
-import { sectionFields } from '@/lib/sectionPresentation'
+import { sectionFields, sectionStatDisplayDigits } from '@/lib/sectionPresentation'
+import { formatMaxDigits } from '@/lib/serviceData'
+import { formatPearsonCoefficient, formatPearsonProbability } from '@/lib/pearsonPresentation'
 
 const economy = new Set(['j1_economic_value', 'j2_bcr', 'j3_carbon'])
 const scenarios = new Set(['ps1_freq_restoration', 'ps2_evening_extension', 'ps3_drt_rural', 'ps4_franchise'])
@@ -68,7 +70,7 @@ export function PublicExhibitDetails({ section, country }: { section: SectionIte
   const isEconomic = economy.has(id)
   const gini = id === 'f1_gini'
   const appraisal = fieldRecord(section.stats.appraisal)
-  const inputs = !isEconomic && !gini ? sectionFields(section) : []
+  const inputs = !isEconomic && !gini ? sectionFields(section, false, country) : []
   if (scenarios.has(id)) return <PublicScenarioDetails section={section} country={country} />
   if (gini) {
     const giniField = sectionMetric(section, 'gini')
@@ -85,9 +87,16 @@ export function PublicExhibitDetails({ section, country }: { section: SectionIte
   }
   return <>
     {isEconomic && <EvidenceDetails metrics={[...economyMetrics(section), ...economicContext(section)]} />}
-    {inputs.length > 0 && <dl className="network-summary">{inputs.map(({ key, name, group, state }) =>
-      <div key={key}><dt>{group && `${humanFieldName(group)} · `}{statLabel(name, country)}</dt><dd><FieldValue state={state} /></dd></div>,
-    )}</dl>}
+    {inputs.length > 0 && <dl className="network-summary">{inputs.map(({ key, name, group, state }) => {
+      const digits = sectionStatDisplayDigits(id, name, country)
+      return <div key={key}><dt>{group && `${humanFieldName(group)} · `}{statLabel(name, country)}</dt><dd>
+        <FieldValue state={state} format={digits === undefined ? undefined : value => {
+          if (name === 'r') return formatPearsonCoefficient(value, country)
+          if (name === 'p_value') return formatPearsonProbability(value, country)
+          return typeof value === 'number' ? formatMaxDigits(value, digits) : String(value)
+        }} />
+      </dd></div>
+    })}</dl>}
     {!gini && !isEconomic && !screen && !inputs.length && !Object.keys(section.chart_data).length && <p>
       <EvidenceValue field={missingEvidence(evidenceReason(section.stats) ?? 'This exhibit has no stored observations.')} />
     </p>}

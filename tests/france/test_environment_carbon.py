@@ -31,7 +31,7 @@ def test_environment_complete_pairs_and_existing_fedi_deciles() -> None:
     stats, chart = environment_result(
         areas, {"name": "INERIS", "year": 2024, "resolution": "commune"}, "France"
     )
-    assert stats["r"] == 1 and stats["n"] == 3
+    assert stats["r"] == pytest.approx(1.0) and stats["n"] == 3
     assert stats["median_pm25_by_decile"][0] == {"decile": 1, "median_pm25_ug_m3": 5.0, "n_iris": 2}
     assert stats["median_pm25_by_decile"][1]["median_pm25_ug_m3"] is None
     assert stats["median_pm25_by_decile"][9]["median_pm25_ug_m3"] == 25

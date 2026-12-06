@@ -155,3 +155,26 @@ def test_zero_urban_value_returns_insufficient_data():
     })
     stats = build_urban_rural_gap_stats("a6_urban_rural_gap", region_df=df, urban_rural="all")
     assert stats == {"insufficient_data": True, "n_lsoas": 2, "n_urban": 1, "n_rural": 1}
+
+
+def test_urban_rural_gap_narrative_band_matches_rounded_gap() -> None:
+    from aequitas.intelligence.engine import InsightEngine
+    from aequitas.warehouse.precompute import _section_narrative
+
+    narrative = _section_narrative(
+        InsightEngine(),
+        "a6_urban_rural_gap",
+        "all",
+        "all",
+        {
+            "urban_value": 10.0,
+            "rural_value": 4.999,
+            "gap_pct": 50.01,
+            "n_urban": 10,
+            "n_rural": 10,
+            "unit": "trips per capita",
+        },
+    )
+    assert "**50.0%**" in narrative
+    assert "20–50% urban premium" in narrative
+    assert "50%+ urban premium" not in narrative

@@ -286,4 +286,58 @@ describe('Legacy and scoped producer shapes', () => {
     expect(table).toHaveTextContent('No usable GTFS calendar.')
     expect(table).toHaveTextContent('Benefit inputs missing.')
   })
+
+  it('formats France readiness scores to two decimals and operator HHI to one decimal in summary and accessible tables', () => {
+    const readiness = exhibit('bsa1_franchising_readiness', {
+      stats: {
+        unit: 'Readiness score (0–100)',
+        region_name: 'Bretagne',
+        value: 62.75308314,
+        national_avg: 58.1249,
+        chart_rows: [
+          { label: 'Bretagne', value: 62.75308314 },
+          { label: 'Corse', value: 44.129 },
+        ],
+      },
+    })
+    const operators = exhibit('bsa2_operator_concentration', {
+      stats: {
+        region_name: 'Bretagne',
+        hhi: 1500.01234,
+        top_operator: 'Transdev',
+        top_operator_share: 54.32109,
+      },
+    })
+    render(<PolicyEvidence section={readiness} sections={[readiness, operators]} />)
+    expect(screen.getByText('58.12 / 100')).toBeInTheDocument()
+    expect(screen.getByText('62.75 / 100')).toBeInTheDocument()
+    expect(screen.getAllByText('1,500 / 10,000')).toHaveLength(2)
+    expect(screen.getByText('54.3 %')).toBeInTheDocument()
+    expect(screen.queryByText(/62\.75308314|58\.1249|1500\.01234|54\.32109/)).not.toBeInTheDocument()
+
+    const readinessTable = screen.getByRole('table', { name: 'Model readiness by region' })
+    expect(readinessTable).toHaveTextContent('62.75')
+    expect(readinessTable).toHaveTextContent('44.13')
+    expect(readinessTable).not.toHaveTextContent('62.75308314')
+
+    const hhiTable = screen.getByRole('table', { name: 'Selected-scope operator concentration' })
+    expect(hhiTable).toHaveTextContent('1,500 / 10,000')
+    expect(hhiTable).not.toHaveTextContent('1500.01234')
+  })
+
+  it('formats France bsa3 top readiness score to two decimals', () => {
+    const tiers = exhibit('bsa3_tier_distribution', {
+      stats: {
+        n_total: 10,
+        n_tier1: 4,
+        n_tier2: 4,
+        n_tier3: 2,
+        top_lad: 'IDFM',
+        top_score: 81.23456789,
+      },
+    })
+    render(<PolicyEvidence section={tiers} sections={[tiers]} />)
+    expect(screen.getByText('81.23')).toBeInTheDocument()
+    expect(screen.queryByText('81.23456789')).not.toBeInTheDocument()
+  })
 })

@@ -8,6 +8,7 @@ import type { CountryCode } from '@/lib/briefingCatalog'
 import { canonicalExhibitId, scopedExhibits } from '@/lib/uniqueExhibits'
 import { ScenarioComparison } from '@/components/dimension/ScenarioComparison'
 import { bcrEvidence } from '@/lib/economicPresentation'
+import { formatPearsonNarrative } from '@/lib/pearsonPresentation'
 import { sectionPresentation } from '@/lib/sectionPresentation'
 import { evidenceReason } from '@/components/fieldState/fieldState'
 import { FieldValue } from '@/components/fieldState/FieldValue'
@@ -61,7 +62,7 @@ export function PublicTopicEvidence({ slug, country }: { slug: string; country: 
               </>}
         </div>
       </div>
-      {!suppressed && (presentation.interpretation || selected.narrative) && <div className="public-topic-interpretation"><Markdown content={presentation.interpretation ?? selected.narrative} /></div>}
+      {!suppressed && (presentation.interpretation || selected.narrative) && <div className="public-topic-interpretation"><Markdown content={presentation.interpretation ?? formatPearsonNarrative(selected.narrative, selected.stats, country)} /></div>}
     </> : <p><EvidenceValue field={missingEvidence(requested
       ? 'The selected exhibit is unavailable for this scope.' : 'No observations are available for this topic and scope.')} /></p>}
     {sections.length > 0 && <nav className="public-topic-exhibits" aria-label="Explore this evidence"><h2>Explore this evidence</h2>{sections.map(section => {

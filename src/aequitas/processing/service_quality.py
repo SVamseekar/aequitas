@@ -26,6 +26,7 @@ from aequitas.core.gtfs_calendar import (
     write_cached_counts,
 )
 from aequitas.core.gtfs_tables import feed_tables
+from aequitas.ingestion.bods import load_bods_stops
 from aequitas.ingestion.boundaries import load_lsoa_boundaries
 
 # Time band thresholds (minutes from midnight) — matches Phase 0 notebook 04b exactly
@@ -152,10 +153,7 @@ def _stream_stop_times(
 
 def _build_bods_stop_lsoa(zip_path: Path, lsoa_gdf: gpd.GeoDataFrame) -> pd.DataFrame:
     """Spatial join BODS stops.txt → LSOAs (matches Phase 0 04b methodology)."""
-    with ZipFile(zip_path) as zf:
-        with zf.open("stops.txt") as f:
-            bods_stops = pd.read_csv(f, usecols=["stop_id", "stop_lat", "stop_lon"],
-                                     dtype={"stop_id": str})
+    bods_stops = load_bods_stops(zip_path, coordinates_only=True)
 
     bods_stops = bods_stops[
         bods_stops["stop_lat"].between(49.8, 55.9) &

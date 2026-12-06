@@ -3,6 +3,8 @@ import * as Plot from "@observablehq/plot"
 import { CATEGORICAL } from "@/lib/colours"
 import { useChartWidth } from '@/hooks/useChartWidth'
 import { groupedRows, plotObservation } from './chartTableData'
+import { formatMaxDigits } from '@/lib/serviceData'
+import { isHhi } from './chartPrecision'
 
 interface BarDatum {
   label: string
@@ -34,12 +36,14 @@ export default function HorizontalBarChart({ chartData }: Props) {
     if (!ref.current) return
     if (data.length === 0) { ref.current.replaceChildren(); return }
     const xLabel = (chartData.x_label as string | undefined) ?? "Value"
+    const hhi = isHhi(xLabel)
     const nationalAvg = chartData.national_avg as number | undefined
 
     const marks: Plot.Markish[] = []
     const vertical = variant === 'grouped_bar' && chartData.orientation === 'vertical' && width >= 500
     let x: Plot.PlotOptions['x'] = { label: xLabel,labelAnchor:'center',labelArrow:false,grid:true,line:true,ticks: width < 500 ? 3 : undefined }
-    const valueLabel = (value:number) => value.toLocaleString('en-GB', { maximumFractionDigits: Math.abs(value) < 1 ? 3 : Math.abs(value) < 10 ? 2 : 1 })
+    const valueLabel = (value:number) => hhi ? formatMaxDigits(value, 1)
+      : value.toLocaleString('en-GB', { maximumFractionDigits: Math.abs(value) < 1 ? 3 : Math.abs(value) < 10 ? 2 : 1 })
     const labelSpace = Math.max(44,...data.map(row=>valueLabel(row.value).length*6.5+12))
     const wrapLabel = (value: unknown) => {
       const limit = width < 500 ? 18 : 26, lines: string[] = []
@@ -98,7 +102,7 @@ export default function HorizontalBarChart({ chartData }: Props) {
           y: "label", x: "value", fill: chartData.color_by==='rank'?(row:BarDatum)=>{const ordered=[...data].sort((a,b)=>b.value-a.value);const rank=ordered.findIndex(item=>item.label===row.label);const position=ordered.length>1?rank/(ordered.length-1):0;return palette[Math.round((chartData.color_reverse?1-position:position)*(palette.length-1))]}:palette[0],
           ...(chartData.order==='source'?{}:{sort:{y:'x',reverse:chartData.order!=='ascending'}}),
           tip: true,
-          title: (d: BarDatum) => `${d.label}\n${xLabel}: ${d.value.toLocaleString(undefined, { maximumFractionDigits: 2 })}`,
+          title: (d: BarDatum) => `${d.label}\n${xLabel}: ${hhi ? formatMaxDigits(d.value, 1) : d.value.toLocaleString(undefined, { maximumFractionDigits: 2 })}`,
         }),
         Plot.text(data, {
           y: "label", x: "value",

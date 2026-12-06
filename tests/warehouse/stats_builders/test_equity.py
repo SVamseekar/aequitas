@@ -142,4 +142,40 @@ def test_country_decile_orientation(country: str) -> None:
             if (row["section_id"], row["region"], row["urban_rural"]) == ("f1_gini", "all", "all")
         )
     assert stats["concentration_index"] == pytest.approx(-0.3)
-    assert stats["palma"] == pytest.approx(round(1 / (10 + 9 + 8 + 7), 3))
+    assert stats["palma"] == pytest.approx(1 / (10 + 9 + 8 + 7))
+
+
+def test_equity_stats_keep_more_precision_than_narrative() -> None:
+    from aequitas.intelligence.engine import InsightEngine
+    from aequitas.warehouse.precompute import _section_narrative
+
+    df = _equity_df()
+    df.loc[df["imd_decile"] == 1, "trips_per_capita"] = 3.1
+    stats = build_equity_stats("f2_disparity_ratio", df)
+    assert stats["ratio"] == pytest.approx(10 / 3.1)
+    narrative = _section_narrative(InsightEngine(), "f2_disparity_ratio", "all", "all", stats)
+    assert "**3.2:1**" in narrative
+
+
+def test_f2_narrative_band_matches_rounded_ratio() -> None:
+    from aequitas.intelligence.engine import InsightEngine
+    from aequitas.warehouse.precompute import _section_narrative
+
+    narrative = _section_narrative(
+        InsightEngine(),
+        "f2_disparity_ratio",
+        "all",
+        "all",
+        {
+            "most_deprived_value": 1.0,
+            "least_deprived_value": 3.01,
+            "ratio": 3.01,
+            "ratio_undefined": False,
+            "bottom_20_pct": 15.01,
+            "unit": "trips per capita",
+        },
+    )
+    assert "**3.0:1**" in narrative
+    assert "a stark gap" not in narrative
+    assert "**15.0%**" in narrative
+    assert "underrepresentation of over 5 percentage points" not in narrative

@@ -137,7 +137,7 @@ def test_count_cache_round_trip_without_pandas_attrs(weekly_feed: Path) -> None:
     assert read_cached_counts(cache, weekly_feed, overrides) is None
 
 
-def test_france_loader_retains_dates_per_feed(weekly_feed: Path) -> None:
+def test_france_loader_retains_dates_for_feeds_active_on_shared_weekday(weekly_feed: Path) -> None:
     write_feed(weekly_feed.parent / "second.zip", {
         "calendar_dates": "service_id,date,exception_type\ns,20260203,1\n",
         "trips": "route_id,service_id,trip_id\nr,s,t\n",
@@ -146,14 +146,11 @@ def test_france_loader_retains_dates_per_feed(weekly_feed: Path) -> None:
         "stops": "stop_id,stop_lat,stop_lon\nA,48.85,2.35\n",
     })
     _, result, meta = merge_nap_feeds(weekly_feed.parent, mode="bus")
-    assert stop_counts(result) == {
-        **{f"weekly:{stop}": counts for stop, counts in EXPECTED.items()},
-        "second:A": {"weekday": 1, "evening": 0, "sunday": 0},
-    }
+    assert stop_counts(result) == {f"weekly:{stop}": counts for stop, counts in EXPECTED.items()}
     assert result.attrs["gtfs_reference_dates"] == meta["gtfs_reference_dates"] == {
         "weekly.zip": {"weekday": "2026-01-06", "saturday": "2026-01-10", "sunday": "2026-01-11"},
-        "second.zip": {"weekday": "2026-02-03", "saturday": None, "sunday": None},
     }
+    assert meta["feed_selection"]["second.zip"]["reason"] == "inactive_on_shared_reference_weekday"
 
 
 def test_calendar_dates_only_skips_holiday_and_maximises_trips(tmp_path: Path) -> None:
@@ -208,6 +205,26 @@ def test_england_route_frequency_uses_same_weekday(weekly_feed: Path, tmp_path: 
     assert result.attrs["gtfs_reference_dates"]["bods_gtfs_all.zip"]["weekday"] == "2026-01-06"
 
 
+@pytest.mark.parametrize(("route_id", "stored_id"), [("NA", "NA"), ("007", "007"), ("7", 7)])
+def test_england_route_frequency_joins_literal_ids(
+    tmp_path: Path, route_id: str, stored_id: str | int,
+) -> None:
+    bods = tmp_path / "bods"
+    bods.mkdir()
+    write_feed(bods / "bods_gtfs_all.zip", {
+        "calendar_dates": "service_id,date,exception_type\n001,20260106,1\n",
+        "trips": f"route_id,service_id,trip_id\n{route_id},001,NA\n",
+        "routes": f"route_id,route_type\n{route_id},3\n",
+    })
+    pd.DataFrame({"route_id": [stored_id], "primary_region": ["London"]}).to_parquet(
+        tmp_path / "route_geometries.parquet",
+    )
+    result = compute_route_trip_frequency(PipelineConfig(raw_dir=tmp_path, audit_dir=tmp_path))
+    assert result[["route_id", "n_trips_per_day", "primary_region"]].to_dict("records") == [
+        {"route_id": route_id, "n_trips_per_day": 1, "primary_region": "London"},
+    ]
+
+
 def test_england_processed_quality_keeps_sunday_only_stops(
     weekly_feed: Path, tmp_path: Path,
 ) -> None:
@@ -215,7 +232,8 @@ def test_england_processed_quality_keeps_sunday_only_stops(
     bods.mkdir()
     with ZipFile(weekly_feed) as zf:
         files = {Path(name).stem: zf.read(name).decode() for name in zf.namelist()}
-    files["stops"] = "stop_id,stop_lat,stop_lon\nA,51.5,-0.1\nB,51.5,-0.11\nC,51.6,-0.1\n"
+    files["stops"] = "stop_id,stop_lat,stop_lon\nNA,51.5,-0.1\nB,51.5,-0.11\nC,51.6,-0.1\n"
+    files["stop_times"] = files["stop_times"].replace(",A,", ",NA,")
     write_feed(bods / "bods_gtfs_all.zip", files)
     boundaries = tmp_path / "boundaries"
     boundaries.mkdir()
@@ -402,7 +420,7 @@ def test_england_december_uses_statutory_boxing_day_substitute(tmp_path: Path) -
     }
 
 
-def test_france_national_date_maximises_feeds_then_trips_and_persists_fallbacks(
+def test_france_national_date_maximises_feeds_then_trips_and_persists_dates(
     tmp_path: Path,
 ) -> None:
     for feed, services in {
@@ -424,8 +442,9 @@ def test_france_national_date_maximises_feeds_then_trips_and_persists_fallbacks(
             "stops": "stop_id,stop_lat,stop_lon\nA,48.85,2.35\n",
         })
     stops, service, meta = merge_nap_feeds(tmp_path, mode="bus")
-    assert service.set_index("stop_id")["weekday"].to_dict() == {"a:A": 2, "b:A": 1, "c:A": 1}
+    assert service.set_index("stop_id")["weekday"].to_dict() == {"a:A": 2, "c:A": 1}
     assert meta["gtfs_national_reference_dates"]["weekday"] == "2026-01-08"
+    assert meta["feed_selection"]["b.zip"]["reason"] == "inactive_on_shared_reference_weekday"
     areas = pd.DataFrame({
         "iris_code": ["area"], "lat": [48.85], "lon": [2.35], "population": [100],
         "density_level": [1],
@@ -435,9 +454,8 @@ def test_france_national_date_maximises_feeds_then_trips_and_persists_fallbacks(
     saved = loads(paths["gtfs_provenance"].read_text())
     assert saved["gtfs_national_reference_dates"]["weekday"] == "2026-01-08"
     assert {feed: dates["weekday"] for feed, dates in saved["gtfs_reference_dates"].items()} == {
-        "a.zip": "2026-01-08", "b.zip": "2026-01-07", "c.zip": "2026-01-08",
+        "a.zip": "2026-01-08", "c.zip": "2026-01-08",
     }
-    assert saved["gtfs_reference_date_reasons"]["b.zip"]["weekday"] == "national_date_inactive"
 
 
 def test_nl_pack_shares_large_members_across_both_modes(tmp_path, monkeypatch):

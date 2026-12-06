@@ -44,6 +44,20 @@ describe("ChoroplethMap empty / unmatched", () => {
     expect(map.querySelector('path')).toHaveAttribute('fill', '#d9d7d2')
     expect(map.querySelector('title')?.textContent).toContain('Unavailable')
   })
+  it.each([
+    ['coverage', 59.96, '60%', '#e5ae69'],
+    ['desert_rate', 9.96, '10%', '#9eb17f'],
+    ['reach_rate', 39.96, '40%', '#d85220'],
+  ])('uses the displayed percentage for the %s band', async (mode, value, label, fill) => {
+    vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ features: [{
+      properties: { RGN22CD: 'E12000005', RGN22NM: 'West Midlands' },
+      geometry: { type: 'Polygon', coordinates: [[[-2,52],[-1,52],[-1,53],[-2,52]]] },
+    }] }) }))
+    render(<ChoroplethMap chartData={{ geography: 'region', color_mode: mode, data: [{ area_code: 'E12000005', area_name: 'West Midlands', value }] }} />)
+    const map = await screen.findByTestId('choropleth-svg-fallback')
+    expect(map.querySelector('title')).toHaveTextContent(label)
+    expect(map.querySelector('path')).toHaveAttribute('fill', fill)
+  })
   it('opens the real area from the SVG map with mouse and keyboard', async () => {
     vi.stubGlobal('fetch', vi.fn().mockResolvedValue({ ok: true, json: async () => ({ features: [{ properties: { RGN22CD: 'E12000002', RGN22NM: 'North West' }, geometry: { type: 'Polygon', coordinates: [[[-3, 53], [-2, 53], [-2, 54], [-3, 54], [-3, 53]]] } }] }) }))
     const onAreaClick = vi.fn()

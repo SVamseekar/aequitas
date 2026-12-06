@@ -17,7 +17,7 @@ from aequitas.verify.golden import check_golden, snapshot
 from aequitas.verify.official_checks import check_official, references
 from aequitas.verify.registry import METRICS, Metric
 from aequitas.verify.samples import check_samples, generate, load
-from aequitas.verify.second import FEED_FILES, SecondEvidence, _prepare_national, prepare
+from aequitas.verify.second import FEED_FILES, SecondEvidence, _prepare_national, _run, prepare
 from aequitas.verify.warehouse import COUNTRIES, open_warehouse
 from aequitas.verify.warehouse import prepare as prepare_warehouse
 
@@ -211,6 +211,25 @@ def test_frequency_templates_expand_and_keep_late_departures(
     assert query(database, METRICS["evening_trips"].second_query, keyed=True)["A"] == 2
 
 
+def test_geographic_radius_counts_stops_across_grid_cells(
+    database: duckdb.DuckDBPyConnection,
+) -> None:
+    database.execute("""
+        CREATE TEMP TABLE source_areas AS
+        SELECT 'A' AS area_id, 53.00999 AS lat, -6.00001 AS lon;
+        CREATE TEMP TABLE proximity_stops AS
+        SELECT * FROM (VALUES
+            (53.01349, -5.99999, 3, 1),
+            (53.00999, -6.00001, 2, 0),
+            (53.01369, -5.99999, 9, 9),
+            (NULL, -6.00001, 9, 9)
+        ) stops(lat, lon, weekday, evening);
+    """)
+    # The northward offsets are roughly 390 m and 412 m and cross a grid cell.
+    _run(database, "radius_geographic")
+    assert database.sql("SELECT * FROM radius_counts").fetchall() == [("A", 2, 5, 1)]
+
+
 @pytest.mark.parametrize(
     ("country", "folder", "filename", "columns", "lat", "lon"),
     [
@@ -288,6 +307,39 @@ def test_france_national_trips_deduplicate_same_day_nap_copies(
         if "/" not in name
     } == dict.fromkeys(("local.zip", "regional.zip"), "2026-08-06")
     assert database.sql("SELECT nearby, weekday, evening FROM second_areas").fetchone() == (1, 2, 2)
+
+
+def test_france_national_radius_uses_lambert93(
+    database: duckdb.DuckDBPyConnection, tmp_path: Path,
+) -> None:
+    feeds = tmp_path / "data/raw/france/nap_gtfs"
+    feeds.mkdir(parents=True)
+    with ZipFile(feeds / "fixture.zip", "w") as archive:
+        # These points are 399.860 m and 400.100 m from the origin in Lambert-93.
+        # The legacy geographic approximation puts both outside.
+        archive.writestr(
+            "stops.txt", "stop_id,stop_lat,stop_lon\n"
+            "inside,46.099871317198868,5.825172713747775\n"
+            "outside,46.099871239891378,5.825175818455394\nsunday,46.1,5.82\n",
+        )
+        archive.writestr("routes.txt", "route_id,route_type\nr,3\n")
+        archive.writestr("trips.txt", "trip_id,route_id,service_id\nt,r,w\ns,r,sun\n")
+        archive.writestr(
+            "calendar_dates.txt", "service_id,date,exception_type\nw,20260806,1\nsun,20260809,1\n",
+        )
+        archive.writestr(
+            "stop_times.txt",
+            "trip_id,stop_id,departure_time,stop_sequence\nt,inside,19:00:00,1\n"
+            "t,outside,19:01:00,2\ns,sunday,19:00:00,1\n",
+        )
+    areas = tmp_path / "data/processed/france"
+    areas.mkdir(parents=True)
+    database.sql("""
+        SELECT '010530401' AS iris_code, 100 AS population, 1 AS fedi_score,
+               1 AS fedi_decile, 46.1 AS lat, 5.82 AS lon
+    """).write_parquet(str(areas / "iris_table_bus.parquet"))
+    _prepare_national(database, "france", tmp_path, SecondEvidence())
+    assert database.sql("SELECT nearby, weekday, evening FROM second_areas").fetchone() == (1, 1, 1)
 
 
 def test_inactive_override_has_no_service_observation(

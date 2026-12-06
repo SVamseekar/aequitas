@@ -3,7 +3,8 @@ import type { SectionItem } from '@/api/types'
 import { ChartRenderer } from '@/components/charts/ChartRenderer'
 import { FieldValue } from '@/components/fieldState/FieldValue'
 import { evidenceReason } from '@/components/fieldState/fieldState'
-import { sectionField, sectionPresentation } from '@/lib/sectionPresentation'
+import { sectionField, sectionPresentation, sectionStatDisplayDigits } from '@/lib/sectionPresentation'
+import { roundDisplay } from '@/lib/serviceData'
 
 const fitMetrics = [
   ['r2', 'R² (model fit)'],
@@ -21,7 +22,11 @@ export function CorrelationModel({ section, country = 'england' }: { section: Se
     {fit && <div className="service-metrics">
       {fitMetrics.map(([key, label]) => <section className="app-panel" key={key}>
         <h2>{label}</h2>
-        <strong><FieldValue state={sectionField(section, key)} format={value => typeof value === 'number' && key !== 'n_features' ? value.toFixed(4) : String(value)} /></strong>
+        <strong><FieldValue state={sectionField(section, key)} format={value => {
+          if (typeof value !== 'number' || key === 'n_features') return String(value)
+          const digits = sectionStatDisplayDigits(section.section_id, key, country) ?? 4
+          return (roundDisplay(value, digits) ?? value).toFixed(digits)
+        }} /></strong>
       </section>)}
       <section className="app-panel"><h2>Target variable</h2><strong>
         {england ? 'log1p(trips per capita)' : <FieldValue state={sectionField(section, 'r2_scale')} />}

@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import { FieldValue } from '@/components/fieldState/FieldValue'
+import { formatMaxDigits } from '@/lib/serviceData'
 import {
   evidenceReason, fieldPointer, fieldRecord, fieldText,
 } from '@/components/fieldState/fieldState'
@@ -9,7 +10,7 @@ import {
   type EvidenceFields, type EvidenceMetric,
 } from './evidenceFields'
 
-export function EvidenceValue({ field, unit, digits, grouping = true, divisor = 1, prefix = '' }: Omit<EvidenceMetric, 'label'>) {
+export function EvidenceValue({ field, unit, digits, maxDigits, grouping = true, divisor = 1, prefix = '' }: Omit<EvidenceMetric, 'label'>) {
   return <FieldValue state={{
     kind: field.state, unit,
     value: 'value' in field ? field.value ?? undefined : undefined,
@@ -19,9 +20,13 @@ export function EvidenceValue({ field, unit, digits, grouping = true, divisor = 
   }} format={value => {
     if (typeof value === 'boolean') return value ? 'Yes' : 'No'
     if (typeof value !== 'number') return value
+    const scaled = value / divisor
+    if (maxDigits !== undefined) {
+      return prefix + formatMaxDigits(scaled, maxDigits, grouping)
+    }
     const precision = digits === undefined ? { maximumSignificantDigits: 15 }
       : { minimumFractionDigits: digits, maximumFractionDigits: digits }
-    return prefix + (value / divisor).toLocaleString('en-GB', { ...precision, useGrouping: grouping })
+    return prefix + scaled.toLocaleString('en-GB', { ...precision, useGrouping: grouping })
   }} />
 }
 

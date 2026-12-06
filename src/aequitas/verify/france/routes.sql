@@ -22,7 +22,10 @@ WITH routes AS (
     FROM route_raw_routes WHERE route_id IS NOT NULL
     QUALIFY row_number() OVER (PARTITION BY route_id ORDER BY row_id) = 1
 ), operators AS (
-    SELECT agency_id, agency_name, count(*) OVER () AS agency_count
+    SELECT agency_id,
+           nullif(trim(regexp_replace(agency_name, '[\s\p{Z}\v\x{85}\x{1C}-\x{1F}]+', ' ', 'g')),
+                  '') AS agency_name,
+           count(*) OVER () AS agency_count
     FROM route_raw_agency WHERE agency_name IS NOT NULL
     QUALIFY row_number() OVER (PARTITION BY agency_id ORDER BY row_id) = 1
 ), modes AS (
@@ -89,10 +92,10 @@ FROM route_feed_calls c JOIN route_feed_trips t USING (trip_id);
 INSERT INTO route_trips
 WITH trip_geometry AS (
     SELECT trip_id, nullif(sum(leg), 0) AS stop_km, count(*) AS n,
-           round_even(first(lat ORDER BY seq, row_id), 3) AS a,
-           round_even(first(lon ORDER BY seq, row_id), 3) AS b,
-           round_even(last(lat ORDER BY seq, row_id), 3) AS c,
-           round_even(last(lon ORDER BY seq, row_id), 3) AS d,
+           gtfs_endpoint_cell(first(lat ORDER BY seq, row_id)) AS a,
+           gtfs_endpoint_cell(first(lon ORDER BY seq, row_id)) AS b,
+           gtfs_endpoint_cell(last(lat ORDER BY seq, row_id)) AS c,
+           gtfs_endpoint_cell(last(lon ORDER BY seq, row_id)) AS d,
            first(minute ORDER BY seq, row_id) AS start_minute,
            last(minute ORDER BY seq, row_id) AS end_minute
     FROM (
@@ -169,10 +172,10 @@ WITH alive AS (
     LEFT JOIN route_stop_places p USING (lat, lon)
 ), primary_regions AS (
     SELECT mode, feed, route_id, region, label
-    FROM placed WHERE region IS NOT NULL
-    GROUP BY mode, feed, route_id, region, label
+    FROM placed JOIN route_regions USING (region, label)
+    GROUP BY mode, feed, route_id, region, label, region_code
     QUALIFY row_number() OVER (PARTITION BY mode, feed, route_id
-                               ORDER BY count(DISTINCT stop_id) DESC, region) = 1
+                               ORDER BY count(DISTINCT stop_id) DESC, region_code) = 1
 ), catchments AS (
     SELECT mode, feed, route_id, count(DISTINCT stop_id) AS stop_count,
            CASE WHEN count(DISTINCT stop_id) FILTER (WHERE density BETWEEN 1 AND 7) > 0 THEN

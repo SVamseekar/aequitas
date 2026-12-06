@@ -49,9 +49,9 @@ export function evidenceList(fields: EvidenceFields | undefined, legacy: unknown
 }
 
 export function groupMetrics(group: EvidenceGroup,
-  rows: ReadonlyArray<readonly [key: string, label: string, unit?: string]>): EvidenceMetric[] {
-  return rows.filter(([key]) => group.has(key)).map(([key, label, unit]) => ({
-    label, field: group.read(key), unit, grouping: !key.endsWith('_year'),
+  rows: ReadonlyArray<readonly [key: string, label: string, unit?: string, options?: Partial<EvidenceMetric>]>): EvidenceMetric[] {
+  return rows.filter(([key]) => group.has(key)).map(([key, label, unit, options]) => ({
+    label, field: group.read(key), unit, grouping: !key.endsWith('_year'), ...options,
   }))
 }
 

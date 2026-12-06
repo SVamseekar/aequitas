@@ -46,7 +46,7 @@ WITH date_status AS (
     WINDOW copies AS (PARTITION BY mode, round_even(lat, 5), round_even(lon, 5), name
                       ORDER BY regexp_replace(feed, '\.zip$', ''), stop_id)
 ), canonical AS (
-    SELECT o.mode, o.dated, d.weekday, d.evening, d.sunday,
+    SELECT o.mode, o.weekday_covered, d.weekday, d.evening, d.sunday,
         CASE WHEN o.name != '' AND o.feed != o.owner_feed THEN o.owner_feed ELSE o.feed END AS feed,
         CASE WHEN o.name != '' AND o.feed != o.owner_feed THEN o.owner_stop ELSE o.stop_id END AS id,
         CASE WHEN o.name != '' AND o.feed != o.owner_feed THEN o.owner_x ELSE o.x END AS x,
@@ -56,9 +56,9 @@ WITH date_status AS (
     FROM owners o LEFT JOIN departures d USING (mode, feed, stop_id)
 )
 SELECT mode, feed, id, x, y, lat, lon,
-       sum(CASE WHEN dated THEN coalesce(weekday, 0) END) AS weekday,
-       sum(CASE WHEN dated THEN coalesce(evening, 0) END) AS evening,
-       sum(CASE WHEN dated THEN coalesce(sunday, 0) END) AS sunday
+       bool_or(weekday_covered) AS weekday_covered,
+       coalesce(sum(weekday), 0) AS weekday, coalesce(sum(evening), 0) AS evening,
+       coalesce(sum(sunday), 0) AS sunday
 FROM canonical GROUP BY mode, feed, id, x, y, lat, lon;
 
 -- The stop totals replace these feed-level tables. Release their spill blocks

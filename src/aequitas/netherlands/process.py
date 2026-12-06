@@ -5,7 +5,6 @@ from __future__ import annotations
 import math
 from collections.abc import Iterator, Mapping
 from contextlib import contextmanager
-from io import BytesIO
 from pathlib import Path
 from shutil import copyfileobj
 from tempfile import TemporaryDirectory
@@ -43,8 +42,8 @@ from aequitas.netherlands.constants import (
 
 WALK_M = 400.0
 SPAN_COLS = ("first_dep", "last_dep")
-# Marks a stop service cache built with the current on-demand trip rule.
-_FLEX_MARKER = "on_demand_excluded_v2"
+# Marks a stop service cache built with the current GTFS parsing rules.
+_STOP_SERVICE_MARKER = "stop_service_v3"
 # Share of a trip's stop rows that must need a phone booking. In the OVapi feed
 # of 2026-12-02 every bus trip sits at 0 or 1, so the exact value is not sensitive.
 _PHONE_ROW_SHARE = 0.9
@@ -78,22 +77,22 @@ def clip_nl_stops(stops: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def _route_types(gtfs_zip: Path) -> pd.DataFrame:
-    with ZipFile(gtfs_zip) as zf:
-        names = {Path(n).name.lower(): n for n in zf.namelist()}
-        routes = pd.read_csv(BytesIO(zf.read(names["routes.txt"])), dtype=str)
+def _route_types(zf: ZipFile, member: str) -> pd.DataFrame:
+    with zf.open(member) as stream:
+        routes = pd.read_csv(stream, dtype=str, keep_default_na=False, na_values=[""])
     routes["route_type"] = pd.to_numeric(routes.get("route_type"), errors="coerce")
     return routes
 
 
 def load_ovapi_stops(gtfs_zip: Path, *, mode: str = "bus") -> pd.DataFrame:
     """Stops used by `mode` (`bus` or `all`) inside the Netherlands bbox."""
-    routes = _route_types(gtfs_zip)
     allowed = BUS_ROUTE_TYPES if mode == "bus" else ALL_PT_ROUTE_TYPES
-    keep_routes = routes.loc[routes["route_type"].isin(allowed), "route_id"].tolist()
     with ZipFile(gtfs_zip) as zf, feed_tables(zf) as store:
         names = {Path(n).name.lower(): n for n in zf.namelist()}
-        stops = pd.read_csv(BytesIO(zf.read(names["stops.txt"])), dtype=str)
+        routes = _route_types(zf, names["routes.txt"])
+        keep_routes = routes.loc[routes["route_type"].isin(allowed), "route_id"].dropna().tolist()
+        with zf.open(names["stops.txt"]) as stream:
+            stops = pd.read_csv(stream, dtype=str, keep_default_na=False, na_values=[""])
         need = {"stop_id", "stop_lat", "stop_lon"}
         if missing := need - set(stops.columns):
             raise ValueError(f"OVapi stops.txt missing {missing}")
@@ -211,8 +210,7 @@ def load_ovapi_stop_times(gtfs_zip: Path, *, mode: str = "bus") -> pd.DataFrame:
     cache = gtfs_zip.parent / f"stop_service_{mode}.parquet"
     overrides = reference_date_overrides(gtfs_zip.name)
     cached = read_cached_counts(cache, gtfs_zip, overrides)
-    # A cache without first/last departures, or counting on-demand trips, is rebuilt.
-    if cached is not None and {*SPAN_COLS, _FLEX_MARKER} <= set(cached.columns):
+    if cached is not None and {*SPAN_COLS, _STOP_SERVICE_MARKER} <= set(cached.columns):
         logger.info("Using cached OVapi stop service {}", cache.name)
         return cached
     with ZipFile(gtfs_zip) as zf, feed_tables(zf) as store:
@@ -220,9 +218,8 @@ def load_ovapi_stop_times(gtfs_zip: Path, *, mode: str = "bus") -> pd.DataFrame:
         store.text_table(zf, names["trips.txt"])
         trips = store.db.execute("SELECT trip_id, service_id, route_id FROM trips").fetchdf().fillna("")
         trips = trips[~trips["trip_id"].isin(on_demand_trip_ids(zf, names["stop_times.txt"]))]
-        routes = pd.read_csv(BytesIO(zf.read(names["routes.txt"])), dtype=str)
+        routes = _route_types(zf, names["routes.txt"])
         allowed = BUS_ROUTE_TYPES if mode == "bus" else ALL_PT_ROUTE_TYPES
-        routes["route_type"] = pd.to_numeric(routes["route_type"], errors="coerce")
         keep_routes = routes.loc[routes["route_type"].isin(allowed), "route_id"]
         keep_trips = trips.loc[trips["route_id"].isin(keep_routes), "trip_id"]
         flags = load_trip_flags(zf, trips, country="netherlands", reference_dates=overrides)
@@ -234,7 +231,7 @@ def load_ovapi_stop_times(gtfs_zip: Path, *, mode: str = "bus") -> pd.DataFrame:
         span = weekday_service_span(zf, names["stop_times.txt"], mode_flags, read_frequencies(zf))
         result = counts.merge(span, on="stop_id", how="left")
         result[list(SPAN_COLS)] = result[list(SPAN_COLS)].astype("Int64")
-        result[_FLEX_MARKER] = True
+        result[_STOP_SERVICE_MARKER] = True
         result.attrs.update(counts.attrs)
     logger.info("OVapi per-stop service rows ({}): {}", mode, len(result))
     write_cached_counts(result, cache, gtfs_zip, overrides)

@@ -75,6 +75,7 @@ from aequitas.france.constants import (
     COG_GEOGRAPHY_YEAR,
     IRIS_POLYGONS_FILE,
     REGION_NAME_BY_SLUG,
+    REGION_SLUG_BY_CODE,
     URBAN_DENSITY_MAX,
 )
 from aequitas.france.destinations import atomic_json, atomic_parquet
@@ -295,7 +296,9 @@ def _iter_frames(
 ) -> Iterator[pd.DataFrame]:
     """Stream string columns of one GTFS table, optionally restricted to ``trip_id`` in ``keep_trips``."""
     with zf.open(member) as fh:
-        header = set(pd.read_csv(fh, nrows=0, dtype=str, encoding="utf-8-sig").columns)
+        header = set(pd.read_csv(
+            fh, nrows=0, dtype=str, keep_default_na=False, encoding="utf-8-sig",
+        ).columns)
     cols = [c for c in columns if c in header]
     if not cols:
         return
@@ -762,11 +765,11 @@ def _hhi_block(routes: pd.DataFrame) -> dict | None:
     names = routes.groupby("operator_key")["agency_name"].agg(lambda s: s.value_counts().index[0])
     total = int(counts.sum())
     return {
-        "hhi": round(hhi_from_counts(counts), 1),
+        "hhi": hhi_from_counts(counts),
         "n_routes": total,
         "n_operators": int(len(counts)),
         "top_operator": str(names[counts.index[0]]),
-        "top_operator_share": round(float(counts.iloc[0]) / total * 100, 1),
+        "top_operator_share": float(counts.iloc[0]) / total * 100,
     }
 
 
@@ -853,11 +856,18 @@ def build_route_tables(
             n_aoms=("aom_id", "nunique"), n_aom_known=("aom_id", "count"),
             n_communes=("com", "nunique"),
         )
-        prim = placed.dropna(subset=["region"]).groupby(["feed", "route_id"])["region"].agg(
-            lambda s: s.value_counts().index[0])
-        nreg = placed.dropna(subset=["region"]).groupby(["feed", "route_id"])["region"].nunique()
-        geo_agg["primary_region_slug"] = prim
-        geo_agg["n_regions"] = nreg
+        route_keys = ["feed", "route_id"]
+        counts = (
+            placed.groupby([*route_keys, "region"], observed=True)
+            .size().rename("stop_count").reset_index()
+        )
+        region_codes = {slug: code for code, slug in REGION_SLUG_BY_CODE.items()}
+        counts["region_code"] = counts["region"].map(region_codes)
+        primary = counts.sort_values(
+            ["stop_count", "region_code", "region"], ascending=[False, True, True],
+        ).drop_duplicates(route_keys)
+        geo_agg["primary_region_slug"] = primary.set_index(route_keys)["region"]
+        geo_agg["n_regions"] = counts.groupby(route_keys).size()
         geo_agg["urban_rural_classification"] = _classify_shares(
             geo_agg["u"].to_numpy(float), geo_agg["r"].to_numpy(float), geo_agg["k"].to_numpy(float))
         geo_agg["n_aoms"] = geo_agg["n_aoms"].where(geo_agg["n_aom_known"] > 0)
@@ -938,7 +948,7 @@ def _extras(
     ur_counts = {k: int(cls.get(k, 0)) for k in ("urban", "rural", "mixed")}
     return {
         "mode": mode,
-        "hhi": round(hhi_from_counts(counts), 1) if total else None,
+        "hhi": hhi_from_counts(counts) if total else None,
         "n_agencies": int(len(counts)),
         "n_routes": total,
         "agencies": agencies,
@@ -1001,11 +1011,14 @@ def topology_stats(rg: pd.DataFrame, region: str = "all", region_name: str = "Fr
     if df.empty:
         return {}
     cross = df[df["cross_aom"].astype(bool)]
-    stats: dict = {"n_cross_aom": int(len(cross)), "pct_cross_aom": round(len(cross) / len(df) * 100, 1)}
+    stats: dict = {
+        "n_cross_aom": int(len(cross)),
+        "pct_cross_aom": len(cross) / len(df) * 100,
+    }
     lengths = df["length_km"].dropna()
     if not lengths.empty:
-        stats["mean_length"] = round(float(lengths.mean()), 1)
-        stats["median_length"] = round(float(lengths.median()), 1)
+        stats["mean_length"] = float(lengths.mean())
+        stats["median_length"] = float(lengths.median())
     if region == "all":
         stats["cross_aom_by_region"] = {}
         if not cross.empty:

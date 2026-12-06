@@ -1,4 +1,5 @@
 import { evidenceReason, fieldNumber, fieldRecord, fieldText, isFieldEnvelope, readField, reasonFor } from '@/components/fieldState/fieldState'
+import { hhiBandLabel, isHhi } from './chartPrecision'
 
 export interface ChartTableData {
   rows: Record<string, unknown>[]
@@ -84,7 +85,12 @@ export function chartTableData(chart: Record<string, unknown>): ChartTableData {
       rows = [
         ...rowsFrom(chart.markers),
         ...(Array.isArray(chart.markers) && chart.markers.length ? [] : [{ label: 'Selected value', value: chart.value }]),
-        ...rowsFrom(chart.bands).map(({ label, min, max }) => ({ label, band: max === null && fieldNumber(min) ? `${min} and above` : { low: min, high: max } })),
+        ...rowsFrom(chart.bands).map(({ label, min, max }) => ({
+          label,
+          band: isHhi(unit ?? '') && fieldNumber(min) && (max === null || fieldNumber(max))
+            ? hhiBandLabel(min, max)
+            : max === null && fieldNumber(min) ? `${min} and above` : { low: min, high: max },
+        })),
       ]
       break
     case 'choropleth':

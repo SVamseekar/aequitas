@@ -402,13 +402,18 @@ def test_bsa1_ranking():
     readiness = P.build_aom_readiness(AOM, AREAS)
     s = P.build_bsa1_stats(readiness, PARAMS)
     assert s["best"]["name"] == "R3" and s["worst"]["name"] == "R2"
-    assert s["best"]["value"] == pytest.approx(78.95, abs=0.01)
-    assert s["worst"]["value"] == pytest.approx(56.14, abs=0.01)
-    assert s["national_avg"] == pytest.approx(69.57, abs=0.01)
+    scores = readiness.groupby("region")["franchising_readiness"].mean()
+    assert s["best"]["value"] == scores["R3"]
+    assert s["worst"]["value"] == scores["R2"]
+    assert s["national_avg"] == scores.mean()
     assert s["provenance"][0]["url"] == S.CEREMA_AOM_URL and s["provenance"][0]["year"] == 2026
     single = P.build_bsa1_stats(readiness, PARAMS, region="R1", region_name="R1")
-    assert single["value"] == pytest.approx(73.61, abs=0.01)
-    assert P.readiness_chart_rows(readiness)[0]["label"] == "R3"
+    assert single["value"] == scores["R1"]
+    assert single["national_avg"] == scores.mean()
+    rows = P.readiness_chart_rows(readiness)
+    assert rows[0]["label"] == "R3"
+    chart = P.policy_chart("bsa1_franchising_readiness", {"chart_rows": rows})
+    assert {row["label"]: row["value"] for row in chart["data"]} == scores.to_dict()
 
 
 def test_bsa1_insufficient_with_one_region():

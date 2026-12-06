@@ -564,3 +564,56 @@ def test_empty_inputs_return_empty():
     # a3 returns the insufficient_data sentinel (A17), not {}, for an empty filtered slice.
     assert build_misc_stats("a3_walking_distance", region="all", region_name="all", urban_rural="all", policy_df=empty, service_levels_df=None, service_quality_df=None, route_geometries_df=None, anomalies_df=None, lta_df=None) == {"insufficient_data": True, "n_lsoas": 0}
     assert build_misc_stats("g2_anomalies", region="all", region_name="all", urban_rural="all", policy_df=_policy_df(), service_levels_df=None, service_quality_df=None, route_geometries_df=None, anomalies_df=empty, lta_df=None) == {}
+
+
+def test_distribution_and_operating_hours_narratives_match_rounded_values() -> None:
+    from aequitas.intelligence.engine import InsightEngine
+    from aequitas.warehouse.precompute import _section_narrative
+
+    engine = InsightEngine()
+    dist = _section_narrative(
+        engine,
+        "c1_route_length",
+        "all",
+        "all",
+        {
+            "median": 10.0,
+            "p10": 5.0,
+            "p90": 20.0,
+            "cv": 0.50006,
+            "n_outliers": 0,
+            "metric_name": "route length",
+            "unit": "km",
+            "skew_label": "approximately symmetric",
+        },
+    )
+    assert "**50.0%**" in dist
+    assert "**moderate variation**" in dist
+    assert "high heterogeneity" not in dist
+
+    hours = _section_narrative(
+        engine,
+        "b2_operating_hours",
+        "all",
+        "all",
+        {
+            "median_first_service": "06:00",
+            "median_last_service": "22:00",
+            "n_evening_isolated": 10,
+            "pct_evening_isolated": 20.01,
+        },
+    )
+    assert "20.0%" in hours
+    assert "significant policy failure" in hours
+    assert "critical policy failure" not in hours
+
+
+def test_distribution_skew_uses_displayed_mean_median_and_deviation() -> None:
+    from aequitas.warehouse.stats_builders.misc import _build_distribution_section
+
+    routes = pd.DataFrame({"length_km": [0.95, 0.999, 0.999, 1.099]})
+    stats = _build_distribution_section(routes, "all", "England", "length_km", "route length", "km")
+    assert round(stats["mean"], 2) == 1.01
+    assert round(stats["median"], 2) == 1.00
+    assert round(stats["std"], 2) == 0.06
+    assert stats["skew_label"] == "approximately symmetric"

@@ -77,7 +77,12 @@ from aequitas.france.feed_selection import FeedSelection, select_nap_feeds
 from aequitas.france.feed_selection import keyed as _keyed
 from aequitas.france.feed_selection import nap_catalogue as _nap_catalogue
 from aequitas.france.feed_selection import services as _services
-from aequitas.france.gtfs_repair import ScheduleFeed, catalogue_agency_url
+from aequitas.france.gtfs_repair import (
+    FLEX_WINDOW_FIELDS,
+    ScheduleFeed,
+    catalogue_agency_url,
+    scheduled_stop_times,
+)
 
 if TYPE_CHECKING:
     import geopandas as gpd
@@ -110,8 +115,8 @@ MAX_TRAVEL_MINUTES = 45
 CACHED_UNREACHABLE = 255
 SITE_COORDS = ["lon", "lat"]
 # Bump when GTFS repair or event extraction changes feed admission or departures.
-GTFS_EVENT_VERSION = 5
-GTFS_CLIP_VERSION = 10
+GTFS_EVENT_VERSION = 6
+GTFS_CLIP_VERSION = 11
 OSM_CUT_VERSION = 3
 MOTOR_ONLY_HIGHWAYS = frozenset({"motorway", "motorway_link"})
 CLOSED_ACCESS = frozenset({"private", "no"})
@@ -150,21 +155,23 @@ def _events(path: Path, day: str, target: Path) -> None:
             stops[col] = pd.to_numeric(stops[col], errors="coerce")
         stops = stops.loc[metropolitan(stops)]
         keys = ["lat", "lon", "line", "dep_min"]
+        trip_lines = trips[["trip_id", "line"]]
         parts = []
-        for chunk in calendar.stop_departure_chunks(
-            feed,
-            feed.members["stop_times.txt"],
-            flags[["weekday"]],
-            calendar.read_frequencies(feed),
-            chunk_size=150_000,
-        ):
-            active = chunk.loc[chunk.weekday & chunk.dep_min.notna()]
-            rows = active.merge(trips[["trip_id", "line"]], on="trip_id", validate="many_to_one")
-            rows = rows.merge(stops, on="stop_id", validate="many_to_one")
-            if not rows.empty:
-                parts.append(
-                    rows.groupby(keys, sort=False).size().rename("departures").reset_index()
-                )
+        with scheduled_stop_times(feed):
+            for chunk in calendar.stop_departure_chunks(
+                feed,
+                feed.members["stop_times.txt"],
+                flags[["weekday"]],
+                calendar.read_frequencies(feed),
+                chunk_size=150_000,
+            ):
+                active = chunk.loc[chunk.weekday & chunk.dep_min.notna() & chunk.stop_id.ne("")]
+                rows = active.merge(trip_lines, on="trip_id", validate="many_to_one")
+                rows = rows.merge(stops, on="stop_id", validate="many_to_one")
+                if not rows.empty:
+                    parts.append(
+                        rows.groupby(keys, sort=False).size().rename("departures").reset_index()
+                    )
         if parts:
             events = (
                 pd.concat(parts, ignore_index=True)
@@ -581,6 +588,14 @@ def _regional_quarantined_trips(
     return sorted(rows.trip_id.unique())
 
 
+def _fixed_stop_rows(rows: pd.DataFrame) -> pd.DataFrame:
+    """Keep fixed-stop rows for the scheduled routing timetable."""
+    rows = rows.loc[rows["stop_id"].ne("")]
+    for column in FLEX_WINDOW_FIELDS.intersection(rows.columns):
+        rows = rows.loc[rows[column].str.strip().eq("")]
+    return rows
+
+
 def clip_gtfs(
     source: Path, bounds: Bounds, target: Path, day: str | None = None, *,
     excluded: list[str] | None = None,
@@ -599,6 +614,8 @@ def clip_gtfs(
         feed.repair(agency_url=agency_url)
         members = feed.members
         read = feed.table
+        if "stop_id" not in feed.stop_time_columns():
+            return False
 
         stops = read("stops.txt").drop_duplicates("stop_id")
         coords = stops[["stop_lon", "stop_lat"]].apply(pd.to_numeric, errors="coerce")
@@ -640,15 +657,17 @@ def clip_gtfs(
         trip_ids, stop_ids = set(trips.trip_id), set(stops_inside.stop_id)
         candidates = trip_ids | feed.quarantined_trips
         counts = pd.Series(dtype="int64")
+        stop_time_fields = {"trip_id", "stop_id", *FLEX_WINDOW_FIELDS}
         with feed.open(members["stop_times.txt"]) as stream:
             for chunk in pd.read_csv(
                 stream,
-                usecols=["trip_id", "stop_id"],
+                usecols=lambda col: col in stop_time_fields,
                 dtype=str,
                 keep_default_na=False,
                 chunksize=150_000,
             ):
-                inside = chunk.loc[chunk.stop_id.isin(stop_ids) & chunk.trip_id.isin(candidates)]
+                fixed = _fixed_stop_rows(chunk)
+                inside = fixed.loc[fixed.stop_id.isin(stop_ids) & fixed.trip_id.isin(candidates)]
                 counts = counts.add(inside.trip_id.value_counts(), fill_value=0)
         regional_ids = set(counts.index[counts >= 2])
         trips = trips.loc[trips.trip_id.isin(regional_ids)]
@@ -680,6 +699,7 @@ def clip_gtfs(
                 for chunk in pd.read_csv(
                     times, dtype=str, keep_default_na=False, chunksize=150_000
                 ):
+                    chunk = _fixed_stop_rows(chunk)
                     # Keep the full template, including its original first stop, across chunks.
                     keep = chunk.trip_id.isin(trip_ids) & chunk.stop_id.isin(stop_ids)
                     if active_templates:

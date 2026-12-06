@@ -16,14 +16,22 @@ import pandas as pd
 from aequitas.core import gtfs_calendar as calendar
 from aequitas.france.constants import ALL_PT_ROUTE_TYPES
 from aequitas.france.destinations import metropolitan, sha256
-from aequitas.france.gtfs_repair import Audit, ScheduleFeed, catalogue_agency_url
+from aequitas.france.gtfs_repair import (
+    FLEX_WINDOW_FIELDS,
+    Audit,
+    ScheduleFeed,
+    catalogue_agency_url,
+    scheduled_stop_times,
+)
 from aequitas.france.nap_harvest import MANIFEST_NAME
 
 CATALOGUE_NAME = "nap_gtfs_catalog.json"
 MODIFIED_COPIES = {"84305", "84306", "81943"}  # IDFM and TCL publisher copies
 GTFS_REQUIRED = {"routes.txt", "trips.txt", "stops.txt", "stop_times.txt"}
 CALENDAR_TABLES = {"calendar.txt", "calendar_dates.txt"}
-TIMETABLE_TABLES = GTFS_REQUIRED | CALENDAR_TABLES | {"frequencies.txt", "shapes.txt"}
+TIMETABLE_TABLES = GTFS_REQUIRED | CALENDAR_TABLES | {
+    "frequencies.txt", "shapes.txt", "location_groups.txt", "location_group_stops.txt",
+}
 type AgencyRoutes = tuple[tuple[str, int, str, str], ...]
 type StopPoints = tuple[tuple[float, float], ...]
 type Geography = tuple[AgencyRoutes, StopPoints]
@@ -195,6 +203,7 @@ def _select(
         return "flagged_unavailable" if info[resource].get("is_available") is False else "available"
 
     records, dates, seen = {}, {}, {}
+    scheduled_dates: dict[str, pd.Series] = {}
     identities: dict[Path, Geography] = {}
     candidates: list[Path] = []
     overrides = json.loads(_overrides) if _overrides is not None else {}
@@ -231,9 +240,15 @@ def _select(
                 if not members.keys() >= GTFS_REQUIRED:
                     row["reason"] = "incomplete_gtfs"
                     continue
-                with feed.open(members["stop_times.txt"]) as times:
-                    columns = pd.read_csv(times, nrows=0).columns
-                if not {"trip_id", "stop_id", "departure_time"} <= set(columns):
+                columns = feed.stop_time_columns()
+                fixed = {"trip_id", "stop_id", "departure_time"} <= columns
+                flex = {"trip_id", *FLEX_WINDOW_FIELDS} <= columns and (
+                    "stop_id" in columns or (
+                        "location_group_id" in columns
+                        and {"location_groups.txt", "location_group_stops.txt"} <= members.keys()
+                    )
+                )
+                if not (fixed or flex):
                     row["reason"] = "no_fixed_stop_departure_timetable"
                     continue
                 tables = sorted(TIMETABLE_TABLES & members.keys())
@@ -265,6 +280,18 @@ def _select(
                     points = tuple(sorted(coords.itertuples(index=False, name=None)))
                     identities[path] = identity, points
                 counts = calendar.eligible_trip_counts(feed, trips, country="france")
+                if FLEX_WINDOW_FIELDS & columns:
+                    if fixed:
+                        with scheduled_stop_times(feed) as store:
+                            timed = store.db.execute("""
+                                SELECT DISTINCT trip_id FROM stop_times
+                                WHERE stop_id <> '' AND sec IS NOT NULL
+                            """).fetchnumpy()["trip_id"]
+                        scheduled_dates[path.name] = calendar.eligible_trip_counts(
+                            feed, trips.loc[trips["trip_id"].isin(timed)], country="france",
+                        )
+                    else:
+                        scheduled_dates[path.name] = pd.Series(dtype="int64")
                 pinned = calendar.reference_date_overrides(path.name, overrides.get(path.name, {}))
                 if "weekday" in pinned:
                     counts = counts.loc[counts.index == pd.Timestamp(pinned["weekday"])]
@@ -298,11 +325,13 @@ def _select(
         if weekday is None:
             row["reason"] = "no_shared_reference_weekday"
             continue
-        departures = int(dates[name].get(pd.Timestamp(weekday), 0))
-        row["reference_day_departures"] = departures
-        if departures == 0:
+        day = pd.Timestamp(weekday)
+        active = int(dates[name].get(day, 0))
+        if not active:
+            row["reference_day_departures"] = 0
             row["reason"] = "inactive_on_shared_reference_weekday"
             continue
+        row["reference_day_departures"] = int(scheduled_dates.get(name, dates[name]).get(day, 0))
         identity = identities.get(path)
         if identity is not None:
             matches = owners.setdefault(identity, [])

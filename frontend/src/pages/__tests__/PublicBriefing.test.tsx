@@ -167,3 +167,54 @@ it('shares the scenario comparison with distinct annual and one-off evidence', a
   expect(screen.getByText('200–500 EUR one-off')).toBeInTheDocument()
   expect(screen.getAllByText('No recurring cost receipt.').length).toBeGreaterThan(0)
 })
+
+it('formats unrounded A4 Gini, HHI and France readiness scores in public exhibit details', async () => {
+  request.mockResolvedValue({
+    scope: { country: 'ireland', region: 'all', urban_rural: 'all', pack: 'archive', mode: 'bus' },
+    sections: [{
+      section_id: 'a4_coverage_equity',
+      stats: { gini: 0.23456789, palma: 1.23456, concentration_index: -0.123456 },
+      chart_data: {},
+      narrative: '',
+    }],
+  })
+  const ieView = render(<QueryClientProvider client={new QueryClient()}><MemoryRouter initialEntries={['/briefings/access?country=ireland&exhibit=a4_coverage_equity']}>
+    <TopicBriefingPage slug='access' />
+  </MemoryRouter></QueryClientProvider>)
+  expect(await screen.findByText('0.2346')).toBeInTheDocument()
+  expect(screen.getByText('1.235')).toBeInTheDocument()
+  expect(screen.getByText('-0.1235')).toBeInTheDocument()
+  expect(screen.queryByText('0.23456789')).not.toBeInTheDocument()
+  ieView.unmount()
+
+  request.mockResolvedValue({
+    scope: { country: 'france', region: 'bretagne', urban_rural: 'all', pack: 'archive', mode: 'bus' },
+    sections: [{
+      section_id: 'bsa1_franchising_readiness',
+      stats: { value: 62.75308314, national_avg: 58.1249 },
+      chart_data: {},
+      narrative: '',
+    }],
+  })
+  render(<QueryClientProvider client={new QueryClient()}><MemoryRouter initialEntries={['/briefings/policy?country=france&region=bretagne&exhibit=bsa1_franchising_readiness']}>
+    <TopicBriefingPage slug='policy' />
+  </MemoryRouter></QueryClientProvider>)
+  expect(await screen.findByText('62.75')).toBeInTheDocument()
+  expect(screen.getByText('58.12')).toBeInTheDocument()
+  expect(screen.queryByText('62.75308314')).not.toBeInTheDocument()
+})
+
+it('uses the Irish coefficient precision in legacy public briefing prose', async () => {
+  request.mockImplementation((path: string) => Promise.resolve(path === '/sections' ? { sections: [{
+    section_id: 'd1_coverage_deprivation', dimension: 'correlations', stats: { r: 0.2996 },
+    chart_data: {}, narrative: '**Key finding.** HP relative and stop density have Pearson r = 0.300.',
+  }] } : {}))
+  render(<QueryClientProvider client={new QueryClient({ defaultOptions: { queries: { retry: false } } })}>
+    <MemoryRouter initialEntries={['/briefings/correlations?country=ireland']}>
+      <TopicBriefingPage slug="correlations" />
+    </MemoryRouter>
+  </QueryClientProvider>)
+  const evidence = await screen.findByRole('region', { name: 'Selected exhibit evidence' })
+  await within(evidence).findByText('Key finding.')
+  expect(evidence).toHaveTextContent('HP relative and stop density have Pearson r = 0.2996.')
+})

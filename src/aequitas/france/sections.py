@@ -26,6 +26,10 @@ from aequitas.intelligence.chart_data_builder import build_kpi_tiles
 from aequitas.intelligence.section_registry import SECTION_REGISTRY
 from aequitas.warehouse.chart_dispatch import build_chart_data
 from aequitas.warehouse.precompute import SectionResult, _filter_routes_by_urban_rural, _Sources
+from aequitas.warehouse.stats_builders.correlation import (
+    classify_correlation,
+    display_coefficient,
+)
 from aequitas.warehouse.stats_builders.equity import build_deprivation_stats, build_equity_stats
 from aequitas.warehouse.stats_builders.market_concentration import build_market_concentration_stats
 from aequitas.warehouse.stats_builders.ranking import build_ranking_stats
@@ -418,7 +422,7 @@ def _environment_exhibit(
         else ""
     )
     finding = (
-        f"Weekday SQI and PM₂.₅ in {place} have Pearson r = {stats['r']:.3f} "
+        f"Weekday SQI and PM₂.₅ in {place} have Pearson r = {_france_display_r(stats):.3f} "
         f"across {stats['n_communes']:,} matched communes."
         if stats["r"] is not None
         else f"{stats['n_communes']:,} matched communes in {place}. {stats['reason']}"
@@ -767,6 +771,14 @@ def _area_sections(
     return out
 
 
+def _france_display_r(stats: dict) -> float:
+    r = stats["r"]
+    if stats.get("p_value") is not None:
+        strength, direction, _ = classify_correlation(r, stats["p_value"], country="france")
+        stats.update(strength=strength, direction=direction)
+    return display_coefficient(r, "france")
+
+
 def _correlation_sections(areas: pd.DataFrame, region: str, ur: str, extras: dict) -> dict:
     results = demographics.build_section_results(
         areas, region=region, urban_rural=ur, health=extras.get("health"), crime=extras.get("crime")
@@ -793,6 +805,8 @@ def _correlation_sections(areas: pd.DataFrame, region: str, ur: str, extras: dic
                     housing, "HLM household share and trips per capita need at least three "
                     "matched, varying observations.",
                 )
+            else:
+                _france_display_r(housing)
             stats["social_housing"] = housing
             if display:
                 display["social_housing"] = item["housing"]["chart_data"]
@@ -803,12 +817,13 @@ def _correlation_sections(areas: pd.DataFrame, region: str, ur: str, extras: dic
             )
             out[sid] = _unavailable(reason, **stats)
         else:
+            display_r = _france_display_r(stats)
             out[sid] = _payload(
                 stats,
                 display,
                 (
                     f"{stats['x_label']} versus {stats['y_label']} has Pearson "
-                    f"r = {stats['r']:.3f} across {stats['n']:,} matched observations."
+                    f"r = {display_r:.3f} across {stats['n']:,} matched observations."
                 ),
             )
     return out
@@ -1023,12 +1038,12 @@ def _route_sections(
                         },
                         {
                             "label": "Share crossing AOM boundaries",
-                            "value": st["pct_cross_aom"],
+                            "value": round(st["pct_cross_aom"], 1),
                             "unit": "%",
                         },
                         {
                             "label": "Mean route length",
-                            "value": st.get("mean_length"),
+                            "value": round(st["mean_length"], 1) if "mean_length" in st else None,
                             "unit": "km",
                         },
                     ],
@@ -1054,9 +1069,17 @@ def _route_sections(
                 )
             else:
                 exhibit = shared_chart(sid, st)
+                if sid == "bsa2_operator_concentration":
+                    hhi_by_label = (
+                        {row["name"]: row["hhi"] for row in st["by_region"]}
+                        if region == "all" else {st["region_name"]: st["hhi"]}
+                    )
+                    for marker in exhibit.get("markers", []):
+                        marker["value"] = hhi_by_label[marker["label"]]
             finding = f"{TITLES[sid]} for the selected NAP network and geography."
             if sid == "c5_length_vs_frequency":
-                finding = f"Route length and stop count have Pearson r = {st['r']:.3f}."
+                display_r = _france_display_r(st)
+                finding = f"Route length and stop count have Pearson r = {display_r:.3f}."
             if sid in _HHI_SECTIONS:
                 finding = f"Route-share HHI is {st['hhi']:.1f} out of 10,000."
         for field in _ROUTE_FIELDS[sid]:

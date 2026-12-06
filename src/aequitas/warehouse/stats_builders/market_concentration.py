@@ -35,10 +35,10 @@ def _build_from_routes(routes_df: pd.DataFrame, region_name: str) -> dict:
     top_share = float(top_count / total * 100)
 
     return {
-        "hhi": round(hhi, 1),
+        "hhi": hhi,
         "region_name": region_name,
         "top_operator": top_operator,
-        "top_operator_share": round(top_share, 1),
+        "top_operator_share": top_share,
     }
 
 

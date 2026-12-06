@@ -1,6 +1,7 @@
 """Ireland briefing: distinct exhibits, omit has no chart, narratives name the filter."""
 
 import pandas as pd
+import pytest
 
 from aequitas.ireland.process import build_ireland_areas
 from aequitas.ireland.sections import CATALOGUE, OMIT, precompute_ireland
@@ -185,7 +186,7 @@ def test_ie1_uses_england_exhibit_shapes_and_excludes_unknown_pairs():
         stats, chart = row["stats"], row["chart_data"]
         n = 5 if y == "stops_per_1k" else 4
         assert stats["n"] == stats["n_observations"] == chart["sample_size"] == n
-        assert stats["r"] == chart["r"] and stats["p_value"] == chart["p_value"]
+        assert round(stats["r"], 4) == chart["r"] and round(stats["p_value"], 6) == chart["p_value"]
         assert chart["type"] == "scatter_regression" and chart["regression_line"]
         assert {"strength", "direction", "x_label", "y_label"} <= stats.keys()
         assert "Sources" in row["narrative"]
@@ -252,3 +253,63 @@ def test_a2_narrative_states_unweighted_county_mean_and_d9d_cites_source():
     assert "grid only for NO₂" in rimm_text
     assert "Grid + residual IDW  24  0.722   0.752" in rimm_text
     assert "within 3 km" in rimm_text
+
+
+def test_ie1_correlation_stores_full_precision_and_keeps_narrative_display() -> None:
+    from scipy.stats import pearsonr
+    from aequitas.ireland.sections import _ie1_correlation, _ie1_values
+
+    areas = pd.DataFrame({
+        "sa_code": ["S1", "S2", "S3", "S4", "S5"],
+        "region": ["dublin"] * 5,
+        "saps_population": [100] * 5,
+        "weekday_trips": [10] * 5,
+        "hp_relative": [1.0, 2.0, 3.0, 4.0, 5.0],
+        "stops_per_1k": [1.0, 5.0, 2.0, 6.0, 4.0],
+    })
+    expected = pearsonr(areas["hp_relative"], areas["stops_per_1k"])
+    stats, chart, narrative = _ie1_correlation(
+        _ie1_values(areas), "d1_coverage_deprivation", "Dublin", pobal_at_sa=True,
+    )
+    assert stats["r"] == expected.statistic
+    assert stats["p_value"] == expected.pvalue
+    assert f"Pearson r = {round(expected.statistic, 4):.4f}" in narrative
+    assert chart["r"] == round(expected.statistic, 4)
+
+
+def test_ie1_correlation_strength_matches_rounded_r_and_hhi_narrative_matches_display() -> None:
+    import math
+    import numpy as np
+    from aequitas.ireland.sections import _ie1_correlation, _ie1_values, precompute_ireland
+
+    target_r = 0.29996
+    a = np.array([-1.0, 0.0, 1.0, 0.0])
+    b = np.array([0.0, -1.0, 0.0, 1.0])
+    y = target_r * a + math.sqrt(1.0 - target_r * target_r) * b
+    areas = pd.DataFrame({
+        "sa_code": ["S1", "S2", "S3", "S4"],
+        "region": ["dublin"] * 4,
+        "urban_rural": ["urban"] * 4,
+        "within_400m": [True] * 4,
+        "population": [100.0] * 4,
+        "saps_population": [100] * 4,
+        "weekday_trips": [10] * 4,
+        "trips_per_capita": [0.1, 0.2, 0.3, 0.4],
+        "sqi": [50.0] * 4,
+        "stop_count": [2] * 4,
+        "area_km2": [1.0] * 4,
+        "hp_decile": [5] * 4,
+        "hp_relative": a,
+        "stops_per_1k": y,
+    })
+    stats, _, narrative = _ie1_correlation(
+        _ie1_values(areas), "d1_coverage_deprivation", "Dublin", pobal_at_sa=True,
+    )
+    assert stats["r"] == pytest.approx(target_r, abs=1e-12)
+    assert stats["strength"] == "weak"
+    assert "Pearson r = 0.3000" in narrative
+
+    rows = precompute_ireland(areas, {"hhi": 1500.4, "n_agencies": 2, "n_routes": 10, "agencies": []})
+    by_id = {row["section_id"]: row for row in rows if row["region"] == "all" and row["urban_rural"] == "all"}
+    assert "1,500.4" in by_id["c3_operator_hhi"]["narrative"]
+    assert "1,500.4" in by_id["bsa2_operator_concentration"]["narrative"]

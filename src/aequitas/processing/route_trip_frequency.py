@@ -45,11 +45,6 @@ def compute_route_trip_frequency(cfg: PipelineConfig) -> pd.DataFrame:
         store.text_table(zf, "trips.txt")
         trips = store.db.execute("SELECT trip_id, service_id, route_id FROM trips").fetchdf()
         trips = trips.fillna("").drop_duplicates("trip_id")
-        # routes.txt uses inferred numeric IDs when the entire column is numeric.
-        try:
-            trips["route_id"] = pd.to_numeric(trips["route_id"])
-        except ValueError:
-            pass
         frequencies = read_frequencies(zf)
         flags = load_trip_flags(zf, trips, country="england", frequencies=frequencies)
     routes = load_bods_routes(zip_path)
@@ -71,6 +66,8 @@ def compute_route_trip_frequency(cfg: PipelineConfig) -> pd.DataFrame:
     )
 
     route_geometries = pd.read_parquet(cfg.audit_dir / "route_geometries.parquet")
+    # Older geometry parquets can contain IDs inferred as numbers.
+    route_geometries["route_id"] = route_geometries["route_id"].astype("string")
     join_cols = ["route_id", "route_short_name", "agency_name", "primary_region"]
     available_cols = [c for c in join_cols if c in route_geometries.columns]
     result = counts.merge(route_geometries[available_cols], on="route_id", how="left")

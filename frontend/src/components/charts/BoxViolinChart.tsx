@@ -1,6 +1,7 @@
 import { useRef, useEffect, useMemo } from 'react'
 import * as Plot from '@observablehq/plot'
 import { useChartWidth } from '@/hooks/useChartWidth'
+import { roundDisplay } from '@/lib/serviceData'
 
 interface BoxGroup { label: string; min: number; q1: number; median: number; q3: number; max: number; outliers?: unknown[] }
 const finite = (value: unknown): value is number => typeof value === 'number' && Number.isFinite(value)
@@ -17,18 +18,19 @@ export default function BoxViolinChart({ chartData }: { chartData: Record<string
     if (!data.length && !outliers.length) { target.current.replaceChildren(); return }
     const vertical = width >= 500
     const unit = typeof chartData.unit === 'string' ? chartData.unit : typeof chartData.x_label === 'string' ? chartData.x_label : 'Value'
-    const title = (row: BoxGroup) => `${row.label}\nMinimum: ${row.min}\n25th percentile: ${row.q1}\nMedian: ${row.median}\n75th percentile: ${row.q3}\nMaximum: ${row.max} ${unit}`
+    const labelValue = (value: number) => roundDisplay(value, 2)
+    const title = (row: BoxGroup) => `${row.label}\nMinimum: ${labelValue(row.min)}\n25th percentile: ${labelValue(row.q1)}\nMedian: ${labelValue(row.median)}\n75th percentile: ${labelValue(row.q3)}\nMaximum: ${labelValue(row.max)} ${unit}`
     const color = chartData.unit === 'stops' ? '#6a98b6' : '#819d79'
     const marks = vertical ? [
       Plot.ruleX(data,{x:'label',y1:'min',y2:'max',stroke:'#666',tip:true,title}),
       Plot.rectY(data,{x:'label',y1:'q1',y2:'q3',fill:color,fillOpacity:0.6,insetLeft:12,insetRight:12}),
       Plot.tickY(data,{x:'label',y:'median',stroke:'#333',strokeWidth:2,insetLeft:12,insetRight:12}),
-      Plot.dot(outliers,{x:'label',y:'value',fill:'#c6602d',r:2.5,tip:true,title:row=>`${row.label}\nStored outlier: ${row.value} ${unit}`}),
+      Plot.dot(outliers,{x:'label',y:'value',fill:'#c6602d',r:2.5,tip:true,title:row=>`${row.label}\nStored outlier: ${labelValue(row.value)} ${unit}`}),
     ] : [
       Plot.ruleY(data,{y:'label',x1:'min',x2:'max',stroke:'#666',tip:true,title}),
       Plot.rectX(data,{y:'label',x1:'q1',x2:'q3',fill:color,fillOpacity:0.6,insetTop:7,insetBottom:7}),
       Plot.tickX(data,{y:'label',x:'median',stroke:'#333',strokeWidth:2,insetTop:7,insetBottom:7}),
-      Plot.dot(outliers,{y:'label',x:'value',fill:'#c6602d',r:2.5,tip:true,title:row=>`${row.label}\nStored outlier: ${row.value} ${unit}`}),
+      Plot.dot(outliers,{y:'label',x:'value',fill:'#c6602d',r:2.5,tip:true,title:row=>`${row.label}\nStored outlier: ${labelValue(row.value)} ${unit}`}),
     ]
     const wrap = (value: unknown) => String(value).replace('Yorkshire and The Humber','Yorkshire and\nthe Humber').replace('East of England','East of\nEngland').replace(' Midlands','\nMidlands').replace(' West','\nWest').replace(' East','\nEast')
     const labels = [...new Set([...data.map(row=>row.label),...outliers.map(row=>row.label)])]

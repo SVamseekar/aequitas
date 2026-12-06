@@ -9,7 +9,7 @@ describe('Relationship reference summary',()=>{
   const plot=await screen.findByRole('img',{name:'IMD score and Stops per 1,000 residents'})
   expect(plot.querySelectorAll('[aria-label="dot"] circle')).toHaveLength(1)
   const aside=screen.getByRole('complementary')
-  expect(aside.querySelector('.correlation-value')).toHaveTextContent('0.0000')
+  expect(aside.querySelector('.correlation-value')).toHaveTextContent(/^0\.000$/)
   expect(within(aside).getByText('300')).toBeInTheDocument()
   expect(within(aside).getByText('< 0.0001')).toBeInTheDocument()
   expect(aside).toHaveTextContent('full selected filter')

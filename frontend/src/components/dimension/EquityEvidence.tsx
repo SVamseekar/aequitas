@@ -4,8 +4,9 @@ import {Info} from 'lucide-react'
 import type {SectionItem} from '@/api/types'
 import {ChartRenderer} from '@/components/charts/ChartRenderer'
 import {useFilters} from '@/api/hooks'
+import {formatPearsonCoefficient} from '@/lib/pearsonPresentation'
 import {sectionPresentation} from '@/lib/sectionPresentation'
-import {finiteObservation as finite,serviceNumber as number} from '@/lib/serviceData'
+import {finiteObservation as finite,roundDisplay,serviceNumber as number} from '@/lib/serviceData'
 import {CONCENTRATION_DEFINITION, formatConcentrationIndex, formatPalma, PALMA_DEFINITION} from '@/lib/metricsCanon'
 import {chartInsights} from '@/lib/chartInsights'
 import {ChartInsights} from './ChartInsights'
@@ -23,9 +24,9 @@ export function EquityEvidence({section}:{section:SectionItem}) {
   ['Concentration index',formatConcentrationIndex(s.concentration_index),CONCENTRATION_DEFINITION,'concentration_index'],
   ['Small area count',number(s.n_lsoas??s.n),'Number of source areas included in this analysis.',''],
  ]:deprivation?[
-  ['Most deprived areas',number(s.most_deprived_value,2),'Trips per capita',''],
-  ['Least deprived areas',number(s.least_deprived_value,2),'Trips per capita',''],
-  ['Disparity ratio',finite(s.ratio)?`${number(s.ratio,2)} ×`:'—','Least deprived / most deprived',''],
+  ['Most deprived areas',number(roundDisplay(s.most_deprived_value,1),1),'Trips per capita',''],
+  ['Least deprived areas',number(roundDisplay(s.least_deprived_value,1),1),'Trips per capita',''],
+  ['Disparity ratio',finite(s.ratio)?`${number(roundDisplay(s.ratio,1),1)} ×`:'—','Least deprived / most deprived',''],
  ]:[]
  const scopeNote='England BODS schedules · Census 2021 LSOAs · IMD 2025. Network dates and population/deprivation vintages are distinct.'
  return <div className={`equity-evidence${distribution?' equity-distribution':''}${regional?' equity-regional':''}${rural?' equity-rural':''}`}>
@@ -34,7 +35,7 @@ export function EquityEvidence({section}:{section:SectionItem}) {
    <section className='equity-plot'><h2>{regional?'Regional vulnerability ranking':distribution?'Distribution of bus service across the population':social?'Bus access by ethnicity':p.title}</h2><p>{distribution?'Lorenz curve: population ordered by trips per capita (lowest first)':deprivation?'Average trips per capita by IMD decile: 1 most deprived, 10 least deprived':social?'Area-level relationship between ethnicity and bus stop density':rural?'Service quality index by region and settlement type':''}</p><ChartRenderer chartData={chart} /></section>
    {!regional&&!rural&&<aside className='equity-inspector'>
     {stats.length>0&&<><h3>{distribution?'Key distribution statistics':'Key values'}</h3>{stats.map(([label,value,note,provenance])=><section className='equity-stat' key={label}><h4>{label}{provenance&&<button type='button' aria-label={`Show ${label} provenance`} onClick={()=>setMetric(provenance)}><Info size={14} /></button>}</h4><strong>{value}</strong><p>{note}</p></section>)}</>}
-    {social&&<><h3>Correlation (Pearson’s r)</h3><strong className='equity-correlation'>{number(s.r,4)}</strong><ChartInsights section={section} country={country} title={null} /><dl className='network-summary'><div><dt>Observations</dt><dd>{number(s.n)}</dd></div><div><dt>Significance (p)</dt><dd>{finite(s.p_value)&&s.p_value<0.0001?'< 0.0001':number(s.p_value,4)}</dd></div></dl><details><summary>Controls and methods</summary><p>{p.interpretation}</p></details></>}
+    {social&&<><h3>Correlation (Pearson’s r)</h3><strong className='equity-correlation'>{finite(s.r)?formatPearsonCoefficient(s.r,country):'—'}</strong><ChartInsights section={section} country={country} title={null} /><dl className='network-summary'><div><dt>Observations</dt><dd>{number(s.n)}</dd></div><div><dt>Significance (p)</dt><dd>{finite(s.p_value)&&s.p_value<0.0001?'< 0.0001':number(s.p_value,4)}</dd></div></dl><details><summary>Controls and methods</summary><p>{p.interpretation}</p></details></>}
     {rural&&<><h3>Key points</h3><ChartInsights section={section} country={country} title={null} /></>}
    </aside>}
   </div>

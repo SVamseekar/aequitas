@@ -1,5 +1,5 @@
 import {render,screen,within} from '@testing-library/react'
-import {MemoryRouter} from 'react-router'
+import {MemoryRouter, Route, Routes} from 'react-router'
 import {describe,expect,it} from 'vitest'
 import type {SectionItem} from '@/api/types'
 import {SectionCard} from '../SectionCard'
@@ -22,7 +22,7 @@ it('renders paired counts and nested reasons alongside observed metrics', () => 
  const {container}=render(<MemoryRouter initialEntries={['/app/france/correlations']}><SectionCard section={evidence} featured /></MemoryRouter>)
  expect(container.querySelector('[data-stat="social_housing.r"]')).toHaveTextContent('Too few matched housing observations')
  expect(container.querySelector('[data-stat="social_housing.n"]')).toHaveTextContent('2')
- expect(container.querySelector('[data-stat="r"]')).toHaveTextContent('0.0000')
+ expect(container.querySelector('[data-stat="r"] dd')).toHaveTextContent(/^0\.000$/)
 })
 
 it('keeps a typed chart cell associated with its source row and uses the supplied reason', async () => {
@@ -39,4 +39,57 @@ it('keeps a typed chart cell associated with its source row and uses the supplie
  const table = await screen.findByRole('table', { name: 'Sunday observations' })
  expect(within(table).getByRole('row', { name: 'Corse 0' })).toBeVisible()
  expect(within(table).getByRole('row', { name: /Bretagne.*no usable Sunday/ })).toBeVisible()
+})
+
+it('formats unrounded HHI, France readiness ranking, and C7 length stats in SectionCard', () => {
+ const hhiCard = render(<MemoryRouter initialEntries={['/app/france/network']}><SectionCard section={{
+  section_id: 'c3_operator_hhi', dimension: 'route_network', suppressed: false, narrative: '', chart_data: {},
+  stats: { hhi: 1500.01234, top_operator: 'Transdev', top_operator_share: 54.32109 },
+  fields: { '/hhi': { state: 'value', value: 1500.01234 } },
+ }} featured /></MemoryRouter>)
+ expect(hhiCard.container.querySelector('[data-stat="hhi"]')).toHaveTextContent('1,500 / 10,000')
+ expect(hhiCard.container.querySelector('[data-stat="top_operator_share"]')).toHaveTextContent('54.3%')
+ hhiCard.unmount()
+
+ render(<MemoryRouter initialEntries={['/app/france/policy']}><SectionCard section={{
+  section_id: 'bsa1_franchising_readiness', dimension: 'bus_services_act', suppressed: false, narrative: '', chart_data: {},
+  stats: {
+   best: { name: 'Bretagne', value: 62.75308314 },
+   worst: { name: 'Corse', value: 44.129 },
+   national_avg: 58.1249,
+   unit: 'Readiness score (0–100)',
+  },
+ }} featured /></MemoryRouter>)
+ expect(screen.getAllByText(/62\.75/).length).toBeGreaterThanOrEqual(2)
+ expect(screen.getAllByText(/44\.13/).length).toBeGreaterThanOrEqual(2)
+ expect(screen.queryByText(/62\.75308314/)).not.toBeInTheDocument()
+})
+
+it.each([
+  ['england', '0.300', 'weak'],
+  ['ireland', '0.2996', 'negligible'],
+  ['netherlands', '0.300', 'weak'],
+  ['france', '0.300', 'weak'],
+])('keeps %s scatter, details and association label in sync', async (country, coefficient, strength) => {
+  const stats = { r: 0.2996, strength: 'negligible', direction: 'positive' }
+  const scatter = { type: 'scatter_regression', r: stats.r, data: [{ x: 1, y: 2 }, { x: 2, y: 1 }] }
+  const evidence: SectionItem = {
+    ...section, section_id: country === 'france' ? 'd9e_barriers_access' : 'd1_coverage_deprivation',
+    dimension: 'correlations',
+    stats: { ...stats, ...(country === 'france' ? { social_housing: stats } : {}) },
+    chart_data: { ...scatter, title: 'Main relationship',
+      ...(country === 'france' ? { social_housing: { ...scatter, title: 'HLM relationship' } } : {}) },
+  }
+  const { container } = render(<MemoryRouter initialEntries={[`/app/${country}/correlations`]}>
+    <Routes><Route path="/app/:country/correlations" element={<SectionCard section={evidence} />} /></Routes>
+  </MemoryRouter>)
+  const plot = await screen.findByRole('img', { name: country === 'england' ? 'Source predictor and Source service measure' : 'Main relationship' })
+  expect(plot.querySelector('h3')?.textContent).toBe(`r = ${coefficient}`)
+  expect(container.querySelector('[data-stat="r"] dd')?.textContent).toBe(coefficient)
+  expect(screen.getByRole('region', { name: 'Key points' })).toHaveTextContent(`${strength} positive association (r = ${coefficient})`)
+  if (country === 'france') {
+    expect((await screen.findByRole('img', { name: 'HLM relationship' })).querySelector('h3')?.textContent).toBe('r = 0.300')
+    expect(container.querySelector('[data-stat="social_housing.r"] dd')).toHaveTextContent(/^0\.300$/)
+    expect(container.querySelector('[data-stat="social_housing.strength"] dd')).toHaveTextContent(/^weak$/)
+  }
 })

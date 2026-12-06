@@ -16,7 +16,6 @@ from contextlib import contextmanager
 from functools import cache
 from hashlib import sha256
 from importlib.metadata import version
-from io import BytesIO
 from json import dumps
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -31,6 +30,7 @@ from aequitas.core.gtfs_calendar import (
     NATIONAL_REFERENCE_DATES,
     REFERENCE_DATE_REASONS,
     REFERENCE_DATES,
+    _gtfs_seconds,
     choose_national_reference_dates,
     count_stop_service,
     eligible_trip_counts,
@@ -40,6 +40,7 @@ from aequitas.core.gtfs_calendar import (
     reference_provenance,
     unavailable_day_types,
 )
+from aequitas.core.gtfs_tables import FeedTables
 from aequitas.france.constants import (
     ALL_PT_ROUTE_TYPES,
     BUS_ROUTE_TYPES,
@@ -51,7 +52,7 @@ from aequitas.france.constants import (
 )
 from aequitas.france.destinations import atomic_parquet
 from aequitas.france.feed_selection import FeedSelection, select_nap_feeds
-from aequitas.france.gtfs_repair import ScheduleFeed
+from aequitas.france.gtfs_repair import ScheduleFeed, scheduled_stop_times
 from aequitas.france.nap_harvest import MANIFEST_NAME as MANIFEST_NAME
 from aequitas.france.nap_harvest import sha256_file
 
@@ -150,7 +151,9 @@ def calendar_view(
             continue
         try:
             with zf.open(names[table]) as fh:
-                header = set(pd.read_csv(fh, nrows=0, dtype=str, encoding="utf-8-sig").columns)
+                header = set(pd.read_csv(
+                    fh, nrows=0, dtype=str, keep_default_na=False, encoding="utf-8-sig",
+                ).columns)
         except (pd.errors.EmptyDataError, pd.errors.ParserError):
             header = set()
         if not required <= header:
@@ -181,9 +184,13 @@ def _nap_reference_counts(zip_path: Path, mode: str = "all") -> pd.Series:
             names = {Path(n).name.lower(): n for n in zf.namelist()}
             if {"stops.txt", "routes.txt", "trips.txt", "stop_times.txt"}.issubset(names):
                 with zf.open(names["routes.txt"]) as fh:
-                    routes = pd.read_csv(fh, dtype=str, usecols=["route_id", "route_type"])
+                    routes = pd.read_csv(
+                        fh, dtype=str, keep_default_na=False, usecols=["route_id", "route_type"],
+                    )
                 route_types = pd.to_numeric(routes["route_type"], errors="coerce")
-                pt_routes = routes.loc[route_types.isin(route_types_for(mode)), "route_id"]
+                pt_routes = routes.loc[
+                    route_types.isin(route_types_for(mode)) & routes["route_id"].ne(""), "route_id",
+                ]
                 trips = _nap_trips(zf, names["trips.txt"])
                 pt_trips = trips.loc[trips["route_id"].isin(pt_routes)]
                 with calendar_view(zf) as (cal, _ignored):
@@ -523,6 +530,42 @@ def fallback_dates(
     return out
 
 
+def _flex_boarding_stops(feed: ScheduleFeed, store: FeedTables, trip_ids: pd.Index) -> set[str]:
+    """Resolve allowed pickup windows to fixed stops, without deriving departure times."""
+    if "flex_windows" not in store.loaded or trip_ids.empty:
+        return set()
+    fixed_stops: set[str] = set()
+    used_groups: set[str] = set()
+    store.db.register("flex_active_trips", pd.DataFrame({"trip_id": trip_ids.astype(str)}))
+    try:
+        cursor = store.db.execute("""
+            SELECT stop_id, location_group_id,
+                   start_pickup_drop_off_window, end_pickup_drop_off_window
+            FROM flex_windows SEMI JOIN flex_active_trips USING (trip_id)
+            WHERE trim(pickup_type) <> '1' AND location_id = ''
+        """)
+        while not (visits := cursor.fetch_df_chunk(vectors_per_chunk=64)).empty:
+            start = _gtfs_seconds(visits["start_pickup_drop_off_window"])
+            end = _gtfs_seconds(visits["end_pickup_drop_off_window"])
+            valid = visits.loc[end.gt(start)]
+            fixed_stops.update(valid.loc[valid["location_group_id"].eq(""), "stop_id"])
+            used_groups.update(valid.loc[valid["stop_id"].eq(""), "location_group_id"])
+    finally:
+        store.db.unregister("flex_active_trips")
+    used_groups.discard("")
+    if used_groups and {"location_groups.txt", "location_group_stops.txt"} <= feed.members.keys():
+        try:
+            groups = feed.table("location_groups.txt")["location_group_id"]
+            members = feed.table("location_group_stops.txt")[["location_group_id", "stop_id"]]
+            valid_groups = used_groups.intersection(groups)
+            fixed_stops.update(
+                members.loc[members["location_group_id"].isin(valid_groups), "stop_id"],
+            )
+        except (KeyError, pd.errors.EmptyDataError, pd.errors.ParserError) as exc:
+            logger.warning("Invalid Flex location group tables in {}: {}", feed.filename, exc)
+    return fixed_stops - {""}
+
+
 def harvest_one_gtfs(
     zip_path: Path, prefix: str, *, mode: str,
     national_dates: Mapping[str, str | None] | None = None,
@@ -546,18 +589,21 @@ def harvest_one_gtfs(
             names = {Path(n).name.lower(): n for n in zf.namelist()}
             if "stops.txt" not in names or "routes.txt" not in names:
                 return empty_stops, empty_svc, meta
-            stops = pd.read_csv(BytesIO(zf.read(names["stops.txt"])), dtype=str, low_memory=False)
-            routes = pd.read_csv(BytesIO(zf.read(names["routes.txt"])), dtype=str)
+            stops = zf.table("stops.txt")
+            routes = zf.table("routes.txt")
             if "stop_lat" not in stops.columns or "stop_id" not in stops.columns:
                 return empty_stops, empty_svc, meta
             routes["route_type"] = pd.to_numeric(routes.get("route_type"), errors="coerce")
-            keep_routes = set(routes.loc[routes["route_type"].isin(allowed), "route_id"].astype(str))
+            keep_routes = set(routes.loc[
+                routes["route_type"].isin(allowed) & routes["route_id"].ne(""), "route_id",
+            ])
             if not keep_routes:
                 return empty_stops, empty_svc, meta
             svc = empty_svc
+            eligible_stops: set[str] = set()
+            weekday_stops: set[str] = set()
             if {"trips.txt", "stop_times.txt"}.issubset(names):
                 trips = _nap_trips(zf, names["trips.txt"])
-                keep_trips = trips.loc[trips["route_id"].isin(keep_routes), "trip_id"]
                 # Reference dates follow this mode's own trips (bus date from bus trips, not from rail).
                 mode_trips = trips.loc[trips["route_id"].isin(keep_routes)]
                 with calendar_view(zf) as (cal, ignored):
@@ -565,7 +611,9 @@ def harvest_one_gtfs(
                     # No calendar table at all: stops exist but no day can be chosen (same rule as network.py).
                     undated = not usable
                     if undated:
-                        flags = pd.DataFrame(False, index=pd.Index(mode_trips["trip_id"]), columns=list(DAY_TYPES))
+                        flags = pd.DataFrame(
+                            False, index=pd.Index(mode_trips["trip_id"]), columns=list(DAY_TYPES),
+                        )
                         flags.attrs[REFERENCE_DATES] = {zip_path.name: dict.fromkeys(DAY_TYPES)}
                         flags.attrs[REFERENCE_DATE_REASONS] = {zip_path.name: dict.fromkeys(DAY_TYPES, "no_calendar")}
                     else:
@@ -579,10 +627,16 @@ def harvest_one_gtfs(
                     meta[f"duplicate_{day}_trips"] = int((hit & flags[day].to_numpy()).sum())
                     flags.loc[hit, day] = False
                 # A day type with no reference date is NULL, not 0 (callers decide per day type).
-                svc = count_stop_service(
-                    zf, names["stop_times.txt"], flags.loc[flags.index.isin(keep_trips)],
-                    evening_start=EVENING_START_MIN, unavailable_as_null=True,
-                )
+                active_flags = flags.loc[flags["weekday"] | flags["sunday"]]
+                with scheduled_stop_times(zf) as store:
+                    svc = count_stop_service(
+                        zf, names["stop_times.txt"], flags if undated else active_flags,
+                        evening_start=EVENING_START_MIN, unavailable_as_null=True,
+                    )
+                    weekday_stops = _flex_boarding_stops(zf, store, flags.index[flags["weekday"]])
+                svc = svc.loc[svc["stop_id"].ne("")].copy()
+                weekday_stops.update(svc.loc[svc["weekday"].gt(0), "stop_id"])
+                eligible_stops = weekday_stops | set(svc.loc[svc["sunday"].gt(0), "stop_id"])
                 fallback = fallback_dates(zip_path.name, svc.attrs, national_dates)
                 svc["weekday_fallback"] = (
                     svc["weekday"] if "weekday" in fallback else pd.Series(0, index=svc.index, dtype="Int64")
@@ -596,13 +650,13 @@ def harvest_one_gtfs(
                     meta["undated"] = True
                 meta.update(svc.attrs)
                 meta[FALLBACK_FEEDS] = {zip_path.name: fallback} if fallback else {}
-            if not svc.empty:
-                stops = stops[stops["stop_id"].isin(svc["stop_id"])].copy()
+            stops = stops[stops["stop_id"].isin(eligible_stops)].copy()
+            stops["weekday_covered"] = stops["stop_id"].isin(weekday_stops)
             stops["stop_id"] = prefix + ":" + stops["stop_id"]
             stops = clip_fr_stops(stops)
             svc["stop_id"] = prefix + ":" + svc["stop_id"]
             if "agency.txt" in names:
-                ag = pd.read_csv(BytesIO(zf.read(names["agency.txt"])), dtype=str)
+                ag = zf.table("agency.txt")
                 name_col = "agency_name" if "agency_name" in ag.columns else "agency_id"
                 meta["agencies"] = [
                     {"name": str(n), "agency_id": prefix + ":" + str(i), "n_routes": 1}
@@ -642,7 +696,7 @@ def collapse_cross_feed_stops(
     In all-mode, an existing bus owner keeps the point so the bus catchment is preserved.
     """
     report = {"stops_before": int(len(stops)), "stops_after": int(len(stops))}
-    if stops.empty or svc.empty or "stop_name" not in stops:
+    if stops.empty or "stop_name" not in stops:
         return stops, svc, report
     name = stops["stop_name"].fillna("").map(_clean_stop_name)
     named = name.ne("")
@@ -671,6 +725,9 @@ def collapse_cross_feed_stops(
     svc = svc.groupby("stop_id", as_index=False)[cols].sum(min_count=1)
     svc.attrs.update(attrs)
     kept = stops[~stops["stop_id"].isin(remap)].reset_index(drop=True)
+    if "weekday_covered" in stops:
+        covered_owners = stops.loc[stops["weekday_covered"], "stop_id"].map(remap).dropna()
+        kept["weekday_covered"] |= kept["stop_id"].isin(covered_owners)
     report["stops_after"] = int(len(kept))
     return kept, svc, report
 
@@ -720,7 +777,10 @@ def merge_nap_feeds(
         harvested = [_harvest_job(j) for j in jobs]
     for stops, svc, meta in harvested:
         if not stops.empty:
-            keep = [c for c in ("stop_id", "stop_lat", "stop_lon", "stop_name") if c in stops]
+            keep = [
+                c for c in ("stop_id", "stop_lat", "stop_lon", "stop_name", "weekday_covered")
+                if c in stops
+            ]
             stop_frames.append(stops[keep])
         if not svc.empty:
             svc_frames.append(svc)
@@ -759,6 +819,8 @@ def merge_nap_feeds(
                 )
             missing = bus_stops.loc[~bus_stops["stop_id"].isin(stops["stop_id"])]
             if not missing.empty:
+                if "weekday_covered" not in missing:
+                    missing = missing.assign(weekday_covered=True)
                 stops = pd.concat([stops, missing], ignore_index=True)
         stops, svc, stop_report = collapse_cross_feed_stops(
             stops, svc, bus_stop_ids=bus_stops["stop_id"] if mode == "all" else (),
@@ -783,6 +845,8 @@ def merge_nap_feeds(
 
 def join_iris_stops(areas: pd.DataFrame, stops: pd.DataFrame, *, walk_m: float = WALK_M) -> pd.DataFrame:
     out = areas.copy()
+    if "weekday_covered" in stops:
+        stops = stops.loc[stops["weekday_covered"]]
     if stops.empty:
         out["stop_count"] = 0
         out["nearest_stop_m"] = np.nan

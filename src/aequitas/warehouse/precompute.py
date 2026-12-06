@@ -12,14 +12,18 @@ from typing import Callable
 import pandas as pd
 from loguru import logger
 
+from aequitas.analytics.appraisal import load_schemes
 from aequitas.core.config import PipelineConfig
 from aequitas.core.types import RegionCode
 from aequitas.intelligence.engine import InsightEngine
 from aequitas.intelligence.section_registry import SECTION_REGISTRY
-from aequitas.warehouse.stats_builders.correlation import build_correlation_stats
-from aequitas.analytics.appraisal import load_schemes
-from aequitas.warehouse.stats_builders.economic import build_economic_stats
 from aequitas.warehouse.stats_builders import equity
+from aequitas.warehouse.stats_builders.correlation import (
+    build_correlation_stats,
+    classify_correlation,
+    correlation_display_values,
+)
+from aequitas.warehouse.stats_builders.economic import build_economic_stats
 from aequitas.warehouse.stats_builders.equity import build_equity_stats
 from aequitas.warehouse.stats_builders.market_concentration import build_market_concentration_stats
 from aequitas.warehouse.stats_builders.misc import build_misc_stats
@@ -442,12 +446,67 @@ def precompute_all_sections(cfg: PipelineConfig) -> list[dict]:
     return results
 
 
-def _section_narrative(engine, section_id: str, region: str, urban_rural: str, stats: dict) -> str:
+_NARRATIVE_STAT_DIGITS = {
+    "a4_coverage_equity": {"gini": 4, "palma": 3, "concentration_index": 4},
+    "a6_urban_rural_gap": {"gap_pct": 1},
+    "a8_coverage_prediction": {"r2": 3},
+    "b2_operating_hours": {"pct_evening_isolated": 1},
+    "bsa2_operator_concentration": {"hhi": 1, "top_operator_share": 1},
+    "c1_route_length": {"median": 2, "p10": 2, "p90": 2, "cv": 3},
+    "c2_stops_per_route": {"median": 2, "p10": 2, "p90": 2, "cv": 3},
+    "c3_operator_hhi": {"hhi": 1, "top_operator_share": 1},
+    "c4_urban_rural_routes": {
+        "urban_value": 1, "rural_value": 1, "gap_pct": 1, "pct_mixed": 1, "pct_cross_la": 1,
+    },
+    "c7_network_topology": {"pct_cross_la": 1, "mean_length": 1, "median_length": 1},
+    "d8_feature_importance": {"r2": 3},
+    "f1_gini": {"gini": 4, "palma": 3, "concentration_index": 4},
+    "f2_disparity_ratio": {
+        "ratio": 1, "most_deprived_value": 1, "least_deprived_value": 1, "bottom_20_pct": 1,
+    },
+    "f5_rural_penalty": {"gap_pct": 1},
+    "g3_coverage_model": {"r2": 3},
+    "g4_shap": {"r2": 3},
+}
+
+
+def _section_narrative(
+    engine: InsightEngine, section_id: str, region: str, urban_rural: str, stats: dict,
+) -> str:
     if section_id == "ps2_evening_extension" and stats and stats["scenario"]["population_affected"] is None:
         return "Evening isolation is unavailable for this filter."
     if section_id == "ps5_scenario_comparison" and "scenarios" in stats:
         stats = {**stats, "scenarios": [row for row in stats["scenarios"] if row["population"] is not None]}
-    return engine.generate(section_id=section_id, region=region, urban_rural=urban_rural, stats=stats)["narrative"]
+    # Keep the existing narrative labels and threshold comparisons.
+    digits = _NARRATIVE_STAT_DIGITS.get(section_id, {})
+    stats = {
+        **stats,
+        **{key: round(stats[key], places) for key, places in digits.items()
+           if stats.get(key) is not None},
+    }
+    if (
+        section_id in _CORRELATION_SECTIONS
+        and stats.get("r") is not None
+        and stats.get("p_value") is not None
+    ):
+        r, p_value = stats["r"], stats["p_value"]
+        strength, direction, significant = classify_correlation(r, p_value)
+        display_r, display_p = correlation_display_values(r, p_value, "england")
+        stats.update(r=display_r, p_value=display_p, strength=strength,
+                     direction=direction, significant=significant)
+    narrative = engine.generate(
+        section_id=section_id, region=region, urban_rural=urban_rural, stats=stats,
+    )["narrative"]
+    if section_id in _MARKET_CONCENTRATION_SECTIONS and (hhi := stats.get("hhi")) is not None:
+        # The legacy template prints an integer even when given a one-place HHI.
+        formatted_hhi = f"{hhi:,.1f}".removesuffix(".0")
+        narrative = narrative.replace(
+            f"(HHI) of **{round(hhi)}**", f"(HHI) of **{formatted_hhi}**", 1,
+        )
+        narrative = narrative.replace("An HHI below 1,500", "An HHI of 1,500 or below", 1)
+        band = "moderately concentrated" if hhi > 1500 else "competitive"
+        narrative = narrative.replace("The moderately competitive market", f"The {band} market", 1)
+    return narrative
 
 
 def _dispatch(
@@ -584,7 +643,7 @@ def _build_network_topology(routes_df: pd.DataFrame, region: str, region_name: s
     n_total = len(df)
     stats: dict = {
         "n_cross_la": int(len(cross_la)),
-        "pct_cross_la": round(len(cross_la) / n_total * 100, 1),
+        "pct_cross_la": len(cross_la) / n_total * 100,
     }
 
     # London: all routes have has_geometry=False -> length_km 100% null for
@@ -593,8 +652,8 @@ def _build_network_topology(routes_df: pd.DataFrame, region: str, region_name: s
     # mean_length/median_length being defined.
     lengths = df["length_km"].dropna()
     if not lengths.empty:
-        stats["mean_length"] = round(float(lengths.mean()), 1)
-        stats["median_length"] = round(float(lengths.median()), 1)
+        stats["mean_length"] = float(lengths.mean())
+        stats["median_length"] = float(lengths.median())
 
     if region == "all" and not cross_la.empty and "primary_region" in cross_la.columns:
         by_region = cross_la.groupby("primary_region").size()

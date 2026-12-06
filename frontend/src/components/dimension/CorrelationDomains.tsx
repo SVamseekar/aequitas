@@ -3,6 +3,7 @@ import { ChartRenderer } from '@/components/charts/ChartRenderer'
 import { FieldValue } from '@/components/fieldState/FieldValue'
 import { evidenceReason, fieldText } from '@/components/fieldState/fieldState'
 import { sectionField, sectionPresentation } from '@/lib/sectionPresentation'
+import { formatPearsonCoefficient } from '@/lib/pearsonPresentation'
 
 export function CorrelationDomains({ sections, country = 'england' }: { sections: SectionItem[]; country?: string }) {
   return <div className="correlation-domains">
@@ -16,7 +17,7 @@ export function CorrelationDomains({ sections, country = 'england' }: { sections
         <h2>{x} and {y}</h2>
         <dl className="network-summary">
           <div><dt>Paired observations</dt><dd><FieldValue state={sectionField(section, 'n')} /></dd></div>
-          <div><dt>Pearson’s r</dt><dd><FieldValue state={sectionField(section, 'r')} format={value => typeof value === 'number' ? value.toFixed(4) : String(value)} /></dd></div>
+          <div><dt>Pearson’s r</dt><dd><FieldValue state={sectionField(section, 'r')} format={value => formatPearsonCoefficient(value, country)} /></dd></div>
         </dl>
         {chartData.type && !stats.omit
           ? <ChartRenderer chartData={{ ...chartData, height: 250, show_summary: false, point_color: '#8eac83', point_opacity: .45, point_radius: 2, line_color: '#d65b2d' }} />

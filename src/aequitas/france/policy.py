@@ -1189,7 +1189,9 @@ def build_bsa1_stats(
     score or no région are left out of the ranking, not scored 0.
     """
     frame = readiness.dropna(subset=["franchising_readiness", "region"])[["region", "franchising_readiness"]]
-    ranking = build_ranking_stats("bsa1_franchising_readiness", frame, frame, region, region_name)
+    ranking = build_ranking_stats(
+        "bsa1_franchising_readiness", frame, frame, region, region_name, full_precision=True,
+    )
     prov = _official_sources(params, "cerema_aom", "nap")
     if not ranking:
         return {
@@ -1334,13 +1336,21 @@ def build_policy_section_stats(
 # --------------------------------------------------------------------------- charts
 
 
-def _bar(rows: list[dict[str, Any]], section_id: str, x_label: str, y_label: str = "Région") -> dict[str, Any]:
+def _bar(
+    rows: list[dict[str, Any]], section_id: str, x_label: str, y_label: str = "Région",
+    *, full_precision: bool = False,
+) -> dict[str, Any]:
     if not rows:
         return {}
     data = pd.DataFrame({"label": [r["label"] for r in rows], "value": [r["value"] for r in rows]})
-    return chart_data_builder.build_horizontal_bar(
+    exhibit = chart_data_builder.build_horizontal_bar(
         data=data, title=SECTION_TITLES[section_id], x_label=x_label, y_label=y_label
     )
+    if full_precision:
+        values = {row["label"]: row["value"] for row in rows}
+        for item in exhibit["data"]:
+            item["value"] = values[item["label"]]
+    return exhibit
 
 
 def policy_chart(section_id: str, stats: dict[str, Any]) -> dict[str, Any]:
@@ -1401,7 +1411,10 @@ def policy_chart(section_id: str, stats: dict[str, Any]) -> dict[str, Any]:
         rows = [{"label": r["name"], "value": r["value"]} for r in stats.get("by_region") or []]
         return _bar(rows, section_id, "Net CO₂ saved (t/yr)")
     if section_id == "bsa1_franchising_readiness":
-        return _bar(stats.get("chart_rows") or [], section_id, "Readiness score (0-100)")
+        return _bar(
+            stats.get("chart_rows") or [], section_id, "Readiness score (0-100)",
+            full_precision=True,
+        )
     if section_id == "bsa3_tier_distribution":
         if stats.get("insufficient_data"):
             return {}

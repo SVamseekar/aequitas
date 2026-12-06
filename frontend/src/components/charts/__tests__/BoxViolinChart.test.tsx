@@ -1,6 +1,7 @@
 import { render, screen } from '@testing-library/react'
 import { describe, expect, it } from 'vitest'
 import BoxViolinChart from '../BoxViolinChart'
+import { DataTable } from '../DataTable'
 
 describe('Stored route distributions',()=>{
   it('preserves zero minima and plots only supplied finite outliers without inventing a density',()=>{
@@ -26,4 +27,36 @@ describe('Stored route distributions',()=>{
     expect(plot).toHaveTextContent('Bretagne')
     expect(plot).toHaveTextContent('km')
   })
+})
+
+it('rounds full-precision boxplot values in the accessible table', () => {
+  render(<DataTable chartData={{
+    type: 'box_violin',
+    unit: 'km',
+    groups: [{
+      label: 'Bretagne', min: 2.012345, q1: 4.125, median: 6.234567,
+      q3: 8.345678, max: 10.789012, outliers: [10.789012],
+    }],
+  }} />)
+  expect(screen.getByText('4.12 km')).toBeInTheDocument()
+  expect(screen.getAllByText('10.79 km')).toHaveLength(2)
+})
+
+it('formats unrounded HHI and France readiness scores in the accessible DataTable', () => {
+  const hhi = render(<DataTable chartData={{
+    type: 'gauge',
+    unit: 'HHI',
+    markers: [{ label: 'Grand Est', value: 1500.01234 }],
+  }} />)
+  expect(screen.getByText('1,500 HHI')).toBeInTheDocument()
+  hhi.unmount()
+
+  render(<DataTable chartData={{
+    type: 'horizontal_bar',
+    title: 'AOM governance readiness',
+    x_label: 'Readiness score (0–100)',
+    data: [{ label: 'Bretagne', value: 62.75308314 }],
+  }} />)
+  expect(screen.getByText('62.75')).toBeInTheDocument()
+  expect(screen.queryByText('62.75308314')).not.toBeInTheDocument()
 })

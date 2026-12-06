@@ -38,8 +38,16 @@ CSV_COLUMNS = {
     "frequencies": "trip_id, start_time, end_time, headway_secs",
     "stop_times": "trip_id, stop_id, departure_time, stop_sequence",
 }
+FRANCE_CSV_COLUMNS = {
+    "location_groups": "location_group_id",
+    "location_group_stops": "location_group_id, stop_id",
+}
+FLEX_CALL_COLUMNS = (
+    "location_group_id", "location_id", "pickup_type",
+    "start_pickup_drop_off_window", "end_pickup_drop_off_window",
+)
 CALENDAR_MEMBERS = ("trips", "routes", "calendar", "calendar_dates", "frequencies")
-OPTIONAL_MEMBERS = {"calendar", "calendar_dates", "frequencies"}
+OPTIONAL_MEMBERS = {"calendar", "calendar_dates", "frequencies", *FRANCE_CSV_COLUMNS}
 DAY_TYPES = ("weekday", "saturday", "sunday")
 
 
@@ -71,7 +79,7 @@ def _feed_csv(
     """
     return db.read_csv(
         str(path),
-        all_varchar=True,
+        all_varchar=True,  # Blank fields are null. IDs such as NA and 001 are text.
         header=True,
         delimiter=",",
         quotechar='"',
@@ -86,17 +94,20 @@ def _csv_view(
     db: duckdb.DuckDBPyConnection, folder: Path, member: str, alias: str, *, france: bool,
 ) -> None:
     path = folder / f"{member}.txt"
+    columns = (CSV_COLUMNS | FRANCE_CSV_COLUMNS)[member]
     if path.is_file():
         relation = _feed_csv(db, path, france=france)
-        columns = CSV_COLUMNS[member]
         if member == "stop_times":
-            missing = {"departure_time", "stop_sequence"} - set(relation.columns)
+            optional = {"departure_time", "stop_sequence"}
             if france:
                 db.execute(
-                    "SET VARIABLE fr_stop_sequence_missing = ?", ["stop_sequence" in missing]
+                    "SET VARIABLE fr_stop_sequence_missing = ?",
+                    ["stop_sequence" not in relation.columns],
                 )
-                columns += ", arrival_time"
-                missing |= {"arrival_time"} - set(relation.columns)
+                france_fields = ("arrival_time", *FLEX_CALL_COLUMNS)
+                columns += ", " + ", ".join(france_fields)
+                optional.update(("stop_id", *france_fields))
+            missing = optional - set(relation.columns)
             columns = ", ".join(
                 f"NULL::VARCHAR AS {name}" if name in missing else name
                 for name in columns.split(", ")
@@ -108,9 +119,7 @@ def _csv_view(
         kind = "TABLE" if member == "stop_times" else "VIEW"
         db.execute(f"CREATE OR REPLACE TEMP {kind} {alias} AS {query}")
     elif member in OPTIONAL_MEMBERS or member == "routes":
-        columns = ", ".join(
-            f"NULL::VARCHAR AS {name.strip()}" for name in CSV_COLUMNS[member].split(",")
-        )
+        columns = ", ".join(f"NULL::VARCHAR AS {name}" for name in columns.split(", "))
         db.execute(f"CREATE OR REPLACE TEMP VIEW {alias} AS SELECT {columns} WHERE false")
     else:
         raise ValueError(f"missing {member}.txt")
@@ -243,8 +252,24 @@ def _national_france_supply(
     db.execute("""
         INSERT INTO proximity_stops
         SELECT feed || ':' || id, lat, lon, weekday, evening
-        FROM area_stops WHERE mode = 'bus'
+        FROM area_stops WHERE mode = 'bus' AND weekday_covered
     """)
+
+
+def _national_france_radius(db: duckdb.DuckDBPyConnection) -> None:
+    from aequitas.verify.france.area import _project
+
+    origins = db.sql("SELECT area_id, lat, lon FROM source_areas").df()
+    stops = db.sql("SELECT lat, lon, weekday, evening FROM proximity_stops").df()
+    _project(origins)
+    _project(stops)
+    db.register("radius_origins", origins)
+    db.register("radius_stops", stops)
+    try:
+        _run(db, "radius")
+    finally:
+        db.unregister("radius_origins")
+        db.unregister("radius_stops")
 
 
 def prepare(db: duckdb.DuckDBPyConnection, country: str, root: Path) -> SecondEvidence:
@@ -379,5 +404,8 @@ def _prepare_national(
         )
     db.execute("SET VARIABLE proximity_available = ?", [proximity])
     db.execute("SET VARIABLE service_available = ?", [service])
-    _run(db, "radius")
+    if country == "france":
+        _national_france_radius(db)
+    else:
+        _run(db, "radius_geographic")
     _run(db, "metrics")

@@ -5,17 +5,21 @@ from __future__ import annotations
 from typing import Any
 
 import numpy as np
-from aequitas.warehouse.stats_builders.economic import apply_country_appraisals
-
 import pandas as pd
 from loguru import logger
 
 from aequitas.analytics.route_distributions import LENGTH_OMIT, STOPS_OMIT, network_charts
 from aequitas.netherlands.constants import NL_EVENING_NOTE, PROVINCE_NAME_BY_SLUG
-from aequitas.warehouse.stats_builders.correlation import NL_CORRELATION_CONFIG, build_correlation_stats
+from aequitas.warehouse.stats_builders.correlation import (
+    NL_CORRELATION_CONFIG,
+    build_correlation_stats,
+    classify_correlation,
+    correlation_display_values,
+)
+from aequitas.warehouse.stats_builders.economic import apply_country_appraisals
 from aequitas.warehouse.stats_builders.equity import (
-    build_deprivation_stats,
     _population_weighted_gini,
+    build_deprivation_stats,
 )
 
 SAME = "same"
@@ -189,8 +193,12 @@ def _corr_finding(stats: dict[str, Any], place: str) -> str:
     pair = f"{stats['x_label']} vs {stats['y_label']} in {place}"
     if stats["r"] is None:
         return f"{pair}: not identified (n = {stats['n']:,})."
-    p = "p < 0.001" if stats["p_value"] < 0.001 else f"p = {stats['p_value']:.3f}"
-    return f"{pair}: r = {stats['r']:.3f} (n = {stats['n']:,}, {p}, {stats['strength']})."
+    coefficient, probability = stats["r"], stats["p_value"]
+    r, p_value = correlation_display_values(coefficient, probability, "netherlands")
+    r_text = f"{r:.3f}"
+    p = "p < 0.001" if p_value < 0.001 else f"p = {p_value:.3f}"
+    strength, _, _ = classify_correlation(coefficient, probability, country="netherlands")
+    return f"{pair}: r = {r_text} (n = {stats['n']:,}, {p}, {strength})."
 
 
 def _omit(reason: str) -> dict[str, Any]:
@@ -554,7 +562,7 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
                     "Histogram of stops per OVapi route for this mode.",
                     caveat_base,
                 ),
-                "c3_operator_hhi": _brief(f"OVapi operator HHI is {hhi:.0f} / 10,000." if hhi is not None else "HHI needs agency.txt.", "One 0–10,000 concentration exhibit.", caveat_base),
+                "c3_operator_hhi": _brief(f"OVapi operator HHI is {round(hhi, 1):,.1f} / 10,000." if hhi is not None else "HHI needs agency.txt.", "One 0–10,000 concentration exhibit.", caveat_base),
                 "c4_urban_rural_routes": _brief(f"Stop mass in {place} splits urban vs rural under stedelijkheid.", "Infrastructure location, not 400 m people coverage.", caveat_base),
                 "c5_length_vs_frequency": _brief(f"Stop mass vs weekday SQI in {place}.", "Stops per 1,000 vs SQI.", caveat_base),
                 "c6_route_archetypes": _brief("Two archetypes: urban frequent vs rural sparse (stedelijkheid).", "OVapi inputs.", caveat_base),
@@ -575,7 +583,7 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
                 "j2_bcr": _brief(f"No published MKBA € for {place}. People-gap is {int(pop_zero):,}.", "People-gap only.", caveat_base),
                 "j4_investment_priority": _brief(f"Provincies ranked by people beyond 400 m and SES disadvantage ({place}).", "Priority is a people-gap.", caveat_base),
                 "bsa1_franchising_readiness": _brief(f"OV-wet and provincie concessies in {place}: {pct_covered:.1f}% of people within 400 m.", "EU TEN-T / CEF is funding context, not this gap.", caveat_base),
-                "bsa2_operator_concentration": _brief(f"Same OVapi HHI as Network: {hhi:.0f} / 10,000." if hhi is not None else "HHI unavailable.", "Hidden so HHI is not shown twice.", caveat_base),
+                "bsa2_operator_concentration": _brief(f"Same OVapi HHI as Network: {round(hhi, 1):,.1f} / 10,000." if hhi is not None else "HHI unavailable.", "Hidden so HHI is not shown twice.", caveat_base),
                 "bsa3_tier_distribution": _brief(f"Concession tiers in {place}: urban concession, regional, rural flex, unserved.", "Dutch concession tiers.", caveat_base),
                 "ps1_freq_restoration": _brief(f"{int(ps1_pop):,} people in {place} live in buurten below median weekday trips." if ps1_pop is not None else f"Weekday trips in {place} are unavailable.", "Restore OV weekday frequency — people only.", caveat_base),
                 "ps2_evening_extension": _brief(f"{int(ps2_pop):,} people in {place} have no departure after 19:00." if ps2_pop is not None else f"Evening service in {place} is unavailable (no GTFS reference date).", "Evening OV.", caveat_base),

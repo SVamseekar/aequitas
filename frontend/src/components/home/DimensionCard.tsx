@@ -58,7 +58,7 @@ export function DimensionCard({ dim }: Props) {
       </h3>
       <p className="text-2xl font-bold tabular-nums mt-2" style={{ color: severityColor }}>
         <EvidenceValue field={evidenceField(undefined, 'value', {
-          value: dim.headline_stat.value == null || !Number.isFinite(dim.headline_stat.value) ? null : formatHeadline(dim),
+          value: dim.headline_stat.value == null || !Number.isFinite(dim.headline_stat.value) ? null : formatHeadline(dim, country),
         }, 'The selected scope does not supply this headline measure.')} />
       </p>
       <p className="text-sm text-muted-foreground mt-1 leading-snug">{dim.headline_stat.label}</p>

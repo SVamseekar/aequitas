@@ -64,8 +64,8 @@ def build_deprivation_stats(df: pd.DataFrame, rank_col: str) -> dict:
         palma = compute_palma_ratio(service, ranks, population)
         ci = compute_concentration_index(service, ranks, population)
     return {
-        "palma": round(palma, 3) if palma is not None else None,
-        "concentration_index": round(ci, 4) if ci is not None else None,
+        "palma": palma,
+        "concentration_index": ci,
         "deprivation_rank_order": DEPRIVATION_RANK_ORDER,
     }
 
@@ -80,7 +80,7 @@ def _build_distribution(equity_df: pd.DataFrame) -> dict:
 
     gini = _population_weighted_gini(equity_df["trips_per_capita"], equity_df["population"])
     return {
-        "gini": round(gini, 4) if gini is not None else None,
+        "gini": gini,
         **build_deprivation_stats(equity_df, "imd_decile"),
         "n_lsoas": n_lsoas,
     }
@@ -105,15 +105,15 @@ def _build_disparity_ratio(equity_df: pd.DataFrame) -> dict:
     # mathematically undefined (division by zero) — surface a sentinel
     # rather than a misleading 0 or raising.
     ratio: float | None = (
-        round(least_deprived_value / most_deprived_value, 2) if most_deprived_value > 0 else None
+        least_deprived_value / most_deprived_value if most_deprived_value > 0 else None
     )
 
     return {
-        "most_deprived_value": round(most_deprived_value, 2),
-        "least_deprived_value": round(least_deprived_value, 2),
+        "most_deprived_value": most_deprived_value,
+        "least_deprived_value": least_deprived_value,
         "ratio": ratio,
         "ratio_undefined": ratio is None,
-        "bottom_20_pct": round(bottom_20_pct, 1),
+        "bottom_20_pct": bottom_20_pct,
         "unit": "trips per capita",
     }
 

@@ -5,9 +5,11 @@ from __future__ import annotations
 import json
 from types import SimpleNamespace
 
+import geopandas as gpd
 import numpy as np
 import pandas as pd
 import pytest
+from shapely import box
 
 from aequitas.core.config import PipelineConfig
 
@@ -127,20 +129,27 @@ def test_france_pack_records_stages(cfg, tmp_path, monkeypatch):
 
     raw_fr = cfg.raw_dir / "france"
     raw_fr.mkdir(parents=True)
-    (raw_fr / "fr1_iris_polygons_2154.parquet").touch()
+    (raw_fr / p.IRIS_POLYGONS_FILE).touch()
     n = 20_000
     areas = pd.DataFrame({
         "iris_code": [f"{i:09d}" for i in range(n)],
         "com": "75056",
         "fedi_score": np.linspace(0, 1, n),
     })
+    polygons = gpd.GeoDataFrame(
+        areas[["iris_code", "com"]].head(1),
+        geometry=[box(2.3, 48.8, 2.4, 48.9)],
+        crs=4326,
+    )
     stops = pd.DataFrame({"stop_id": ["s"]})
     service_info = {
         "n_feeds": 1,
         p.NATIONAL_REFERENCE_DATES: {},
         "n_fallback_feeds": 0,
         "n_undated_feeds": 0,
+        "feed_selection": {},
     }
+    monkeypatch.setattr(p, "_load_iris_geography", lambda _: (polygons, {"sha256": "fixture"}))
     monkeypatch.setattr(p, "_load_demographics", lambda *args: (areas, {"density": pd.DataFrame()}))
     monkeypatch.setattr(p.FrGeography, "from_tables", lambda *args: None)
     monkeypatch.setattr(p, "_service_fingerprint", lambda *args: "fixture")

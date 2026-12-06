@@ -42,29 +42,29 @@ def test_france_gtfs_readers_keep_rows_with_publisher_csv_quirks(tmp_path: Path)
 
     with ZipFile(tmp_path / "fixture.zip", "w") as archive:
         archive.writestr(
-            "stops.txt", "stop_id,stop_lat,stop_lon,stop_accessible\na,42,9,1\nb,42,9.01\n"
+            "stops.txt", "stop_id,stop_lat,stop_lon,stop_accessible\nNA,42,9,1\n001,42,9.01\n"
         )
         archive.writestr(
             "trips.txt",
             'trip_id,route_id,service_id,trip_headsign,shape_id\n'
-            't,r,w,"Centre "Terminus" Nord",s\n',
+            'NA,001,NULL,"Centre "Terminus" Nord",0001\n',
         )
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     with duckdb.connect() as db:
         routes._feed_members(db, tmp_path / "fixture.zip", scratch)
         assert db.sql("SELECT stop_id FROM route_raw_stops ORDER BY row_id").fetchall() == [
-            ("a",), ("b",),
+            ("NA",), ("001",),
         ]
         assert db.sql("SELECT trip_id, service_id, shape_id FROM route_raw_trips").fetchall() == [
-            ("t", "w", "s"),
+            ("NA", "NULL", "0001"),
         ]
         _csv_view(db, scratch, "stops", "feed_stops", france=True)
         _csv_view(db, scratch, "trips", "raw_trips", france=True)
         assert db.sql("SELECT * FROM feed_stops ORDER BY stop_id").fetchall() == [
-            ("a", 42.0, 9.0), ("b", 42.0, 9.01),
+            ("001", 42.0, 9.01), ("NA", 42.0, 9.0),
         ]
-        assert db.sql("SELECT * FROM raw_trips").fetchall() == [("t", "r", "w")]
+        assert db.sql("SELECT * FROM raw_trips").fetchall() == [("NA", "001", "NULL")]
 
 
 def _write_feed(path: Path, *, placeholders: bool = False) -> None:
@@ -482,3 +482,70 @@ def test_route_dedup_drops_the_first_copy_before_geographic_scope(tmp_path: Path
             SELECT feed, route_id FROM route_lines WHERE mode = 'bus' AND feed IN ('a.zip', 'z.zip')
             ORDER BY feed, route_id
         """).fetchall() == [("z.zip", "02")]
+
+
+def test_route_region_ties_use_lowest_insee_code(tmp_path: Path) -> None:
+    raw = _raw_inputs(tmp_path)
+    # AURA sorts before Île-de-France by slug, but its INSEE code is higher.
+    (raw / "fr1_cog_2025.csv").write_text(
+        "TYPECOM,COM,COMPARENT,REG\nCOM,2A001,,84\nCOM,35001,,11\n",
+        encoding="utf-8",
+    )
+    with ZipFile(raw / "nap_gtfs/tied.zip", "w") as archive:
+        archive.writestr("stops.txt", "stop_id,stop_lat,stop_lon\na,42,9\nb,42,9.06\n")
+        archive.writestr("routes.txt", "route_id,route_type\nr,3\n")
+        archive.writestr("trips.txt", "trip_id,route_id,service_id\nt,r,w\n")
+        archive.writestr("calendar_dates.txt", "service_id,date,exception_type\nw,20261208,1\n")
+        archive.writestr(
+            "stop_times.txt", "trip_id,stop_id,stop_sequence,departure_time\n"
+            "t,a,1,07:00:00\nt,b,2,07:30:00\n",
+        )
+    with duckdb.connect() as db:
+        routes.prepare(db, tmp_path, SecondEvidence())
+        assert db.sql("""
+            SELECT region FROM route_lines WHERE mode = 'bus' AND feed = 'tied.zip'
+        """).fetchall() == [("ile-de-france",)]
+        assert db.sql("""
+            SELECT region FROM route_lines
+            WHERE mode = 'bus' AND feed = 'fixture.zip' AND route_id = 'm'
+        """).fetchall() == [("auvergne-rhone-alpes",)]
+
+
+def test_mirror_routes_share_pandas_endpoint_cell(tmp_path: Path) -> None:
+    raw = _raw_inputs(tmp_path)
+    for feed, latitude in (("a", "48.6704999"), ("z", "48.6705")):
+        with ZipFile(raw / f"nap_gtfs/{feed}.zip", "w") as archive:
+            archive.writestr(
+                "stops.txt", f"stop_id,stop_lat,stop_lon\na,{latitude},2.4\nb,48.68,2.5\n"
+            )
+            archive.writestr("routes.txt", "route_id,route_type\nr,3\n")
+            archive.writestr("trips.txt", "trip_id,route_id,service_id\nt,r,w\n")
+            archive.writestr("calendar_dates.txt", "service_id,date,exception_type\nw,20261208,1\n")
+            archive.writestr(
+                "stop_times.txt",
+                "trip_id,stop_id,stop_sequence,departure_time\nt,a,1,08:00:00\nt,b,2,08:10:00\n",
+            )
+    with duckdb.connect() as db:
+        routes.prepare(db, tmp_path, SecondEvidence())
+        assert db.sql("""
+            SELECT feed FROM route_kept_days
+            WHERE mode = 'bus' AND kind = 'weekday' AND feed IN ('a.zip', 'z.zip')
+            ORDER BY feed
+        """).fetchall() == [("a.zip",)]
+
+
+def test_operator_display_whitespace_is_normalized(tmp_path: Path) -> None:
+    raw = _raw_inputs(tmp_path)
+    with ZipFile(raw / "nap_gtfs/fixture.zip") as original:
+        members = {name: original.read(name) for name in original.namelist()}
+    members["gtfs/agency.txt"] = (
+        "agency_id,agency_name\na,\t Alpha\u00a0 \t Transit \nb,Beta\n".encode()
+    )
+    with ZipFile(raw / "nap_gtfs/fixture.zip", "w") as archive:
+        for name, contents in members.items():
+            archive.writestr(name, contents)
+    with duckdb.connect() as db:
+        routes.prepare(db, tmp_path, SecondEvidence())
+        rows = _read(db, "b4_route_frequency", "top_routes")
+        operator = next(r["agency_name"] for r in rows if r["route_short_name"] == "U")
+        assert operator == "Alpha Transit"

@@ -9,29 +9,28 @@ CREATE TEMP TABLE area_service AS
 WITH stop_cells AS (
     SELECT *, floor(x / 400)::INTEGER AS col, floor(y / 400)::INTEGER AS row FROM area_stops
 ), catchments AS (
-    SELECT s.mode, a.iris_code, count(*) AS stops, sum(s.weekday) AS weekday,
+    SELECT s.mode, a.iris_code, count(*) FILTER (WHERE s.weekday_covered) AS stops,
+           sum(s.weekday) AS weekday,
            sum(s.evening) AS evening, sum(s.sunday) AS sunday
     FROM area_origin_cells a JOIN stop_cells s USING (col, row)
     WHERE (a.x - s.x)^2 + (a.y - s.y)^2 <= 160000 GROUP BY s.mode, a.iris_code
-), available AS (
-    SELECT mode, count(*) > 0 AS proximity FROM area_stops GROUP BY mode
 ), dates AS (
     SELECT d.mode, bool_or(kind = 'weekday') AS weekday, bool_or(kind = 'sunday') AS sunday
     FROM area_feed_dates d SEMI JOIN area_readable_feeds USING (feed)
     WHERE d.day IS NOT NULL GROUP BY d.mode
 ), counts AS (
     SELECT m.mode, g.*,
-           CASE WHEN a.proximity AND isfinite(g.x) AND isfinite(g.y)
+           CASE WHEN d.weekday AND isfinite(g.x) AND isfinite(g.y)
                 THEN coalesce(c.stops, 0) END AS stops,
-           CASE WHEN d.weekday AND a.proximity AND isfinite(g.x) AND isfinite(g.y)
-                THEN CASE WHEN c.stops IS NULL THEN 0 ELSE c.weekday END END AS weekday,
-           CASE WHEN d.weekday AND a.proximity AND isfinite(g.x) AND isfinite(g.y)
-                THEN CASE WHEN c.stops IS NULL THEN 0 ELSE c.evening END END AS evening,
-           CASE WHEN d.sunday AND a.proximity AND isfinite(g.x) AND isfinite(g.y)
-                THEN CASE WHEN c.stops IS NULL THEN 0 ELSE c.sunday END END AS sunday
+           CASE WHEN d.weekday AND isfinite(g.x) AND isfinite(g.y)
+                THEN coalesce(c.weekday, 0) END AS weekday,
+           CASE WHEN d.weekday AND isfinite(g.x) AND isfinite(g.y)
+                THEN coalesce(c.evening, 0) END AS evening,
+           CASE WHEN d.sunday AND isfinite(g.x) AND isfinite(g.y)
+                THEN coalesce(c.sunday, 0) END AS sunday
     FROM area_geography g CROSS JOIN (VALUES ('bus'), ('all')) m(mode)
     LEFT JOIN catchments c USING (mode, iris_code)
-    LEFT JOIN available a USING (mode) LEFT JOIN dates d USING (mode)
+    LEFT JOIN dates d USING (mode)
 )
 SELECT *, stops > 0 AS covered,
        CASE WHEN population > 0 THEN weekday / population END AS trips_per_capita,

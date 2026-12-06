@@ -1,6 +1,8 @@
 import type { SectionItem } from '@/api/types'
 import { coveragePresentation } from './coverage'
 import { HIDDEN_STAT_KEYS } from './constants'
+import { pearsonDigits, pearsonLabels, pearsonPDigits } from './pearsonPresentation'
+import { displayedDistributionSkew } from './serviceData'
 import { evidenceReason, fieldPointer, fieldRecord, fieldText, indexFieldPaths, isFieldEnvelope, readField, reasonFor, type FieldState } from '@/components/fieldState/fieldState'
 
 interface Presentation { title?: string; interpretation?: string; chartData: Record<string, unknown> }
@@ -8,6 +10,16 @@ interface Presentation { title?: string; interpretation?: string; chartData: Rec
 /** Label stored exhibits by their actual measure; never replace observations. */
 export function sectionPresentation(section: SectionItem, country: string): Presentation {
   let chartData = sectionChartData(section)
+  if (chartData.type === 'scatter_regression' || chartData.type === 'shap_bar') {
+    chartData = { ...chartData, pearson_country: country }
+  }
+  if (chartData.type === 'scatter_regression' && typeof section.stats.r === 'number' && typeof section.stats.strength === 'string') {
+    chartData = { ...chartData, r: section.stats.r, p_value: section.stats.p_value }
+  }
+  const housing = fieldRecord(chartData.social_housing)
+  if (housing.type === 'scatter_regression') {
+    chartData = { ...chartData, social_housing: { ...housing, pearson_country: country } }
+  }
   if (country !== 'england') {
     if (section.section_id === 'd7_deprivation_urban_rural' && chartData.type === 'heatmap') {
       chartData = { ...chartData, measure: 'population_400m_pct', height: 236 }
@@ -20,6 +32,7 @@ export function sectionPresentation(section: SectionItem, country: string): Pres
     }
     return { chartData }
   }
+  if (chartData.type === 'shap_bar') chartData = { ...chartData, r2_digits: 3 }
   if (['d8_feature_importance','g3_coverage_model','g4_shap'].includes(section.section_id)) return {
     title: section.section_id === 'g3_coverage_model' ? 'National model fit' : 'Predictive feature importance',
     interpretation: 'National Random Forest regression target: log1p(trips per capita). Held-out model fit and SHAP importance describe predictive associations, not causal effects. Region and area filters do not refit this model. Unexplained variance does not identify policy effects.',
@@ -129,6 +142,40 @@ function mergeChartFields(chart: Record<string, unknown>, fields: Record<string,
   return Object.fromEntries(Object.entries(chart).map(([key, raw]) => [key, chartRows.has(key) ? merge(raw, [key]) : raw]))
 }
 
+/** Decimal precision used by section detail labels. */
+export function sectionStatDisplayDigits(sectionId: string, key: string, country: string): number | undefined {
+  if (key === 'palma') return 3
+  if (key === 'concentration_index') return 4
+  if (key === 'r2') return country === 'england' ? 3 : 4
+  if (['f1_gini', 'a4_coverage_equity'].includes(sectionId) && key === 'gini') return 4
+  if (key === 'r') return pearsonDigits(country)
+  if (key === 'p_value' && /^(a8_|b5_|c5_|d[1-5]_|d8_|d9[a-e]_|f3_|g3_|g4_)/.test(sectionId)) {
+    return pearsonPDigits(country)
+  }
+  if (['c3_operator_hhi', 'bsa2_operator_concentration'].includes(sectionId)
+      && ['hhi', 'top_operator_share', 'top_agency_share_pct'].includes(key)) return 1
+  if (country === 'france' && sectionId === 'bsa1_franchising_readiness'
+      && ['value', 'national_avg', 'vs_national_pct'].includes(key)) {
+    return key === 'vs_national_pct' ? 1 : 2
+  }
+  if (country === 'france' && sectionId === 'bsa3_tier_distribution' && key === 'top_score') return 2
+  if (country !== 'england' && country !== 'france') return undefined
+  if (sectionId === 'f2_disparity_ratio') {
+    if (['ratio', 'most_deprived_value', 'least_deprived_value'].includes(key)) return country === 'england' ? 1 : 2
+    if (key === 'bottom_20_pct') return 1
+  }
+  if (['c1_route_length', 'c2_stops_per_route'].includes(sectionId)) {
+    if (key === 'cv') return 3
+    if (['mean', 'median', 'std', 'iqr', 'p10', 'p90'].includes(key)) return 2
+  }
+  if (['a6_urban_rural_gap', 'f5_rural_penalty'].includes(sectionId) && key === 'gap_pct') return 1
+  if (sectionId === 'c4_urban_rural_routes'
+      && ['urban_value', 'rural_value', 'pct_mixed', 'pct_cross_la', 'pct_cross_aom'].includes(key)) return 1
+  if (sectionId === 'c7_network_topology'
+      && ['mean_length', 'median_length', 'pct_cross_la', 'pct_cross_aom'].includes(key)) return 1
+  return undefined
+}
+
 export interface PresentedField {
   key: string
   name: string
@@ -139,11 +186,12 @@ export interface PresentedField {
 const statMetadata = new Set(['unavailable', 'partial', 'omit_reason', 'scheme_screen', 'appraisal'])
 
 /** Keep a nested field's identity and reason with its source group. */
-export function sectionFields(section: SectionItem, featured = false): PresentedField[] {
+export function sectionFields(section: SectionItem, featured = false, country?: string): PresentedField[] {
   const chartReason = evidenceReason(section.chart_data)
   const typed = section.fields ?? {}
   const keysByParent = indexFieldPaths(typed)
   function collect(record: Record<string, unknown>, path: string[] = [], inheritedReason = chartReason): PresentedField[] {
+    const labels = country === undefined ? {} : pearsonLabels(record, country)
     const unavailable = fieldRecord(record.unavailable)
     const keys = new Set([
       ...Object.keys(record), ...Object.keys(unavailable), ...(keysByParent.get(path.length ? fieldPointer(path) : '') ?? []),
@@ -163,11 +211,15 @@ export function sectionFields(section: SectionItem, featured = false): Presented
       if (value && typeof value === 'object' && !isFieldEnvelope(value)) return []
       const unit = ['value', 'national_avg', 'urban_value', 'rural_value', 'most_deprived_value', 'least_deprived_value'].includes(name)
         ? fieldText(record.unit) : undefined
+      const state = readField({
+        ...record, [name]: typed[fieldPointer([...path, name])] ?? value,
+      }, name, { unit: fieldText(fieldRecord(value).unit) ?? unit, fallbackReason: scopeReason })
+      const label = name === 'strength' || name === 'direction' ? labels[name]
+        : name === 'skew_label' && (country === 'england' || country === 'france') ? displayedDistributionSkew(record)
+          : undefined
       return [{
         key: [...path, name].join('.'), name, group: path.length ? path.join(' · ') : undefined,
-        state: readField({
-          ...record, [name]: typed[fieldPointer([...path, name])] ?? value,
-        }, name, { unit: fieldText(fieldRecord(value).unit) ?? unit, fallbackReason: scopeReason }),
+        state: state.kind === 'value' && label !== undefined ? { ...state, value: label } : state,
       }]
     })
   }

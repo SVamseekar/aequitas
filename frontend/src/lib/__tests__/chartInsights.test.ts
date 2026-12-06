@@ -12,7 +12,7 @@ describe('Source-backed chart findings',()=>{
  })
  it('does not substitute missing measurements or unsupported model conclusions',()=>{
   const findings=chartInsights({...base,section_id:'g3_coverage_model',stats:{r2:0.4719,top_feature:'nocar_pct',top_importance:0.083,n_features:9}}).join(' ')
-  expect(findings).toContain('0.4719')
+  expect(findings).toContain('0.472')
   expect(findings).toContain('log1p(trips per capita)')
   expect(findings).toContain('Car-free households')
   expect(findings).toContain('cannot be assigned to policy choices')
@@ -22,9 +22,18 @@ describe('Source-backed chart findings',()=>{
  it('keeps stop-count associations distinct from measured temporal frequency',()=>{
   const findings=chartInsights({...base,section_id:'c5_length_vs_frequency',stats:{r:0,n:27,strength:'negligible',direction:'none'},chart_data:{x_label:'Route length',y_label:'Frequency proxy'}}).join(' ')
   expect(findings).toContain('stops per route')
-  expect(findings).toContain('**0.0000**')
+  expect(findings).toContain('**0.000**')
   expect(findings).toContain('27')
   expect(findings).toContain('not measured service frequency')
+ })
+ it.each([
+  ['england', '0.300', 'weak'],
+  ['ireland', '0.2996', 'negligible'],
+  ['netherlands', '0.300', 'weak'],
+  ['france', '0.300', 'weak'],
+ ])('describes the displayed %s coefficient for existing packs', (country, coefficient, strength) => {
+  const section = {...base, section_id:'d1_coverage_deprivation', stats:{r:0.2996, strength:'negligible', direction:'positive'}}
+  expect(chartInsights(section, country).join(' ')).toContain(`**${strength} positive** association (r = **${coefficient}**)`)
  })
  it('retains zero-valued heatmap cells and never fills null cells',()=>{
   const findings=chartInsights({...base,section_id:'d7_deprivation_urban_rural',chart_data:{type:'heatmap',values:[[0,null],[80,100]]}},'ireland').join(' ')
@@ -82,4 +91,17 @@ it('keeps an empty service sample distinct from an observed count of zero', () =
   const section = { ...base, section_id: 'b3_weekend_penalty', stats: { n_observed: 0, n_sunday_desert: 0, pct_sunday_desert: null } }
   expect(chartInsights(section, 'france')).toEqual([])
   expect(chartInsights({ ...section, stats: { ...section.stats, n_observed: 15, pct_sunday_desert: 0 } }, 'france').join(' ')).toContain('**0** areas')
+})
+
+it('formats England HHI 1500.4 and rounded Pearson r consistently', () => {
+  const hhi = chartInsights({ ...base, section_id: 'c3_operator_hhi', stats: { hhi: 1500.4, region_name: 'England' } }).join(' ')
+  expect(hhi).toContain('**1,500.4** / 10,000')
+  const corr = chartInsights({ ...base, section_id: 'd1_coverage_deprivation', stats: { r: 0.29996, n: 100, strength: 'weak', direction: 'positive' } }).join(' ')
+  expect(corr).toContain('**weak positive**')
+  expect(corr).toContain('**0.300**')
+})
+
+it('uses the same England disparity ratio precision as the narrative band', () => {
+  const section = {...base, section_id:'f2_disparity_ratio', stats:{ratio:3.01, most_deprived_value:1, least_deprived_value:3.01}}
+  expect(chartInsights(section).join(' ')).toContain('ratio is **3.0**')
 })

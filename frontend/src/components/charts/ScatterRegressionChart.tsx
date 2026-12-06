@@ -2,6 +2,7 @@ import { useRef, useEffect, useMemo } from "react"
 import * as Plot from "@observablehq/plot"
 import { CATEGORICAL } from "@/lib/colours"
 import { useChartWidth, useViewportHeight } from "@/hooks/useChartWidth"
+import { formatPearsonCoefficient, formatPearsonProbability, pearsonChartCountry } from "@/lib/pearsonPresentation"
 
 interface ScatterDatum {
   x: number
@@ -58,8 +59,10 @@ export default function ScatterRegressionChart({ chartData }: Props) {
       marks.push(Plot.line(lineData, { x: "x", y: "y", stroke: typeof chartData.line_color==='string'?chartData.line_color:'#e15759', strokeWidth: 2 }))
     }
 
+    const country = pearsonChartCountry(chartData)
+    const probability = typeof pValue === 'number' && Number.isFinite(pValue) ? formatPearsonProbability(pValue, country) : ''
     const subtitle = chartData.show_summary !== false && typeof r === 'number' && Number.isFinite(r)
-      ? `r = ${r.toFixed(4)}${typeof pValue === 'number' && Number.isFinite(pValue) ? pValue < 0.0001 ? ', p < 0.0001' : `, p = ${pValue.toFixed(4)}` : ''}`
+      ? `r = ${formatPearsonCoefficient(r, country)}${probability ? `, p ${probability.startsWith('<') ? probability : `= ${probability}`}` : ''}`
       : ""
 
     const chart = Plot.plot({

@@ -2251,3 +2251,26 @@ def test_service_deserts_choropleth_insufficient_data_returns_empty() -> None:
         lsoa_cds=pd.Series(dtype=str),
     )
     assert chart == {}
+
+
+def test_route_distribution_and_boxplot_retain_full_precision() -> None:
+    from aequitas.warehouse.stats_builders.misc import _build_distribution_section
+
+    routes = pd.DataFrame({
+        "primary_region": ["London"] * 4,
+        "length_km": [1.012345, 2.123456, 3.234567, 4.345678],
+    })
+    stats = _build_distribution_section(routes, "all", "England", "length_km", "route length", "km")
+    chart = build_chart_data(
+        section_id="c1_route_length",
+        stats=stats,
+        region="all",
+        region_name="England",
+        urban_rural="all",
+        filtered=pd.DataFrame(),
+        region_df=pd.DataFrame(),
+        sources=_empty_sources(route_geometries_df=routes),
+        lsoa_cds=pd.Series(dtype=str),
+    )
+    assert stats["mean"] == routes["length_km"].mean()
+    assert chart["groups"][0]["q1"] == routes["length_km"].quantile(0.25)

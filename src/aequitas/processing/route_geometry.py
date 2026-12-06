@@ -17,7 +17,7 @@ from loguru import logger
 
 from aequitas.core.config import PipelineConfig
 from aequitas.core.gtfs_tables import feed_tables
-from aequitas.ingestion.bods import load_bods_routes, load_bods_trips
+from aequitas.ingestion.bods import load_bods_routes, load_bods_stops, load_bods_trips
 from aequitas.ingestion.boundaries import load_region_boundaries
 from aequitas.ingestion.tfl_routes import load_tfl_route_lengths, normalise_route_name
 
@@ -281,13 +281,15 @@ def compute_route_geometries(cfg: PipelineConfig) -> pd.DataFrame:
     logger.info("Computing cross-LA analysis via spatial join of stops to LSOA boundaries")
 
     # Load BODS stops (England bbox filter)
+    bods_stops = load_bods_stops(zip_path, coordinates_only=True)
     with ZipFile(zip_path) as zf:
-        with zf.open("stops.txt") as f:
-            bods_stops = pd.read_csv(f, usecols=["stop_id", "stop_lat", "stop_lon"], dtype={"stop_id": str})
         agency_df: pd.DataFrame | None = None
         if "agency.txt" in zf.namelist():
             with zf.open("agency.txt") as f:
-                agency_df = pd.read_csv(f, usecols=["agency_id", "agency_name"], dtype=str)
+                agency_df = pd.read_csv(
+                    f, usecols=["agency_id", "agency_name"], dtype=str,
+                    keep_default_na=False, na_values=[""],
+                )
 
     # England bbox filter
     bods_stops = bods_stops[

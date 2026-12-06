@@ -2,6 +2,8 @@ import HorizontalBarChart from './HorizontalBarChart'
 import { ChartDataDisclosure } from './DataTable'
 import { FieldValue } from '@/components/fieldState/FieldValue'
 import { evidenceReason, fieldRecord, fieldText, readField, reasonFor } from '@/components/fieldState/fieldState'
+import { formatMaxDigits } from '@/lib/serviceData'
+import { isHhi } from './chartPrecision'
 
 export default function KpiTiles({ chartData }: { chartData: Record<string, unknown> }) {
   const tiles = Array.isArray(chartData.tiles) ? chartData.tiles.map(fieldRecord) : []
@@ -23,7 +25,11 @@ export default function KpiTiles({ chartData }: { chartData: Record<string, unkn
           return <div key={index} className="rounded-lg border border-border bg-muted/30 p-4 text-center">
             <dt className="text-sm text-muted-foreground">{label}</dt>
             <dd className="mt-1 text-lg font-semibold text-foreground">
-              <FieldValue state={{ ...state, unit: undefined }} />
+              <FieldValue state={{ ...state, unit: undefined }} format={
+                isHhi(`${label} ${state.unit ?? ''}`) || label.startsWith('Top operator share')
+                  ? value => typeof value === 'number' ? formatMaxDigits(value, 1) : String(value)
+                  : undefined
+              } />
               {state.unit && <div className="mt-1 text-xs font-normal">{state.unit}</div>}
             </dd>
           </div>

@@ -49,13 +49,14 @@ export function PolicyEvidence({ section, sections }: { section: SectionItem; se
   }
   const hasGauge = operators && selectedGauge.markers.length > 0 && hasGaugeBands(section.chart_data)
   const scoreUnit = /0[–-]100/.test(unit) ? '/ 100' : unit
-  const operatorMetric = { label: 'Operator HHI', field: hhi, unit: '/ 10,000' }
+  const scoreDigits = coverage ? 1 : 2
+  const operatorMetric = { label: 'Operator HHI', field: hhi, unit: '/ 10,000', maxDigits: 1 }
   const metrics = tiers ? [
     ...rows.filter(row => row.id !== 'unclassified').slice(0, 3).map(row => ({ label: row.name, field: row.field })),
     ...groupMetrics(stats, [['n_total', 'Total authorities or areas']]),
   ] : operators ? [operatorMetric]
-    : [{ label: coverage ? 'Programme coverage' : 'National readiness score', field: stats.read('national_avg'), unit: scoreUnit },
-      ...(stats.has('value') ? [{ label: 'Regional readiness score', field: stats.read('value'), unit: scoreUnit }] : []),
+    : [{ label: coverage ? 'Programme coverage' : 'National readiness score', field: stats.read('national_avg'), unit: scoreUnit, maxDigits: scoreDigits },
+      ...(stats.has('value') ? [{ label: 'Regional readiness score', field: stats.read('value'), unit: scoreUnit, maxDigits: scoreDigits }] : []),
       ...(concentration ? [operatorMetric] : [])]
   const selectedHhi = concentration && !operators && !tiers ? {
     ...concentration.chart_data, type: 'gauge', title: 'Selected-scope operator concentration', unit: 'HHI',
@@ -80,10 +81,11 @@ export function PolicyEvidence({ section, sections }: { section: SectionItem; se
         <h2>{title}</h2>
         {hasGauge ? <ChartRenderer chartData={selectedGauge} /> : hasIndicators &&
           <ScenarioPlot rows={rows} name={title} unit={unit}
-            domain={operators ? hhiDomain : !tiers && /0[–-]100/.test(unit) ? readinessDomain : undefined} />}
+            domain={operators ? hhiDomain : !tiers && /0[–-]100/.test(unit) ? readinessDomain : undefined}
+            maxDigits={operators ? 1 : tiers ? undefined : scoreDigits} />}
         {rows.length ? <EvidenceTable name={title} columns={[tiers ? 'Tier' : 'Area', unit]}>
           {rows.map(row => <tr key={row.id}><th scope="row">{row.name}</th>
-            <td><EvidenceValue field={row.field} unit={operators ? '/ 10,000' : tiers && unit === 'Count' ? undefined : unit} /></td></tr>)}
+            <td><EvidenceValue field={row.field} maxDigits={operators ? 1 : tiers ? undefined : scoreDigits} unit={operators ? '/ 10,000' : tiers && unit === 'Count' ? undefined : unit} /></td></tr>)}
         </EvidenceTable> : <p><EvidenceValue field={{ state: 'null', value: null,
           reason: evidenceReason(section.chart_data) ?? evidenceReason(section.stats) ?? 'The selected pack does not supply observations for this exhibit.' }} /></p>}
       </section>
@@ -94,16 +96,16 @@ export function PolicyEvidence({ section, sections }: { section: SectionItem; se
         <EvidenceDetails metrics={[
           ...groupMetrics(stats, [['tier_basis', 'Classification basis'], ['method', 'Method'], ['programme', 'Programme'],
             ['region_name', 'Source geography'], ['n_aom_scored', 'AOMs scored'], ['n_aom_total', 'AOMs in source'],
-            ['top_lad', 'Highest-scored authority or area'], ['top_score', 'Highest readiness score']]),
-          ...(!tiers && concentration ? groupMetrics(operatorStats, [['top_operator', 'Largest operator'], ['top_operator_share', 'Largest operator share', '%']]) : []),
+            ['top_lad', 'Highest-scored authority or area'], ['top_score', 'Highest readiness score', undefined, { maxDigits: 2 }]]),
+          ...(!tiers && concentration ? groupMetrics(operatorStats, [['top_operator', 'Largest operator'], ['top_operator_share', 'Largest operator share', '%', { maxDigits: 1 }]]) : []),
         ]} />
         {selectedHhi && <div className="mt-3">
           <h3>Selected-scope operator concentration</h3>
           {hhiValue !== undefined && (hasGaugeBands(selectedHhi) ? <ChartRenderer chartData={selectedHhi} />
             : <ScenarioPlot rows={[{ id: 'selected', name: operatorHeading, field: hhi }]} name="Selected-scope operator concentration"
-              unit="HHI" domain={hhiDomain} />)}
+              unit="HHI" domain={hhiDomain} maxDigits={1} />)}
           <EvidenceTable name="Selected-scope operator concentration" columns={['Area', 'HHI']}>
-            <tr><th scope="row">{operatorHeading}</th><td><EvidenceValue field={hhi} unit="/ 10,000" /></td></tr>
+            <tr><th scope="row">{operatorHeading}</th><td><EvidenceValue field={hhi} unit="/ 10,000" maxDigits={1} /></td></tr>
           </EvidenceTable>
         </div>}
         {tiers && <p>Tier labels describe the supplied governance classification.</p>}

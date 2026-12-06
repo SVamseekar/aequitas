@@ -1,10 +1,12 @@
 import { ChartInsights } from '@/components/dimension/ChartInsights'
 import type {SectionItem} from '@/api/types'
 import {ChartRenderer} from '@/components/charts/ChartRenderer'
+import {formatPearsonCoefficient,pearsonLabels} from '@/lib/pearsonPresentation'
 import {finiteObservation,serviceNumber} from '@/lib/serviceData'
 
 export function NetworkRelationship({section}:{section:SectionItem}){
- const {r,n,p_value:p,strength,direction}=section.stats
+ const {r,n,p_value:p}=section.stats
+ const {strength,direction}=pearsonLabels(section.stats,'england')
  const association=[strength,direction].filter(value=>typeof value==='string').join(' ')
  const probability=finiteObservation(p)?p<0.0001?'< 0.0001':serviceNumber(p,4):'Unavailable'
  return <div className='network-relationship'>
@@ -12,7 +14,7 @@ export function NetworkRelationship({section}:{section:SectionItem}){
    <ChartRenderer chartData={{...section.chart_data,title:'Route length vs stop count',x_label:'Route length (km)',y_label:'Stops per route (stop count)',height:260,show_summary:false}} />
   </section>
   <div className='network-relationship-statistics'>
-   <section className='app-panel'><h3>Correlation (r)</h3><strong>{finiteObservation(r)?serviceNumber(r,4):'Unavailable'}</strong>{association&&<p>{association} relationship</p>}</section>
+   <section className='app-panel'><h3>Correlation (r)</h3><strong>{finiteObservation(r)?formatPearsonCoefficient(r,'england'):'Unavailable'}</strong>{association&&<p>{association} relationship</p>}</section>
    <section className='app-panel'><h3>Sample size</h3><strong>{finiteObservation(n)?serviceNumber(n):'Unavailable'}</strong><p>routes in the selected filter</p></section>
    <section className='app-panel'><h3>Significance (p)</h3><strong>{probability}</strong><p>Stored probability</p></section>
   </div>

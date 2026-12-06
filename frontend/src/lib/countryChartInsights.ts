@@ -1,12 +1,13 @@
 import type {SectionItem} from '@/api/types'
-import {finiteObservation as finite,serviceNumber as number} from './serviceData'
+import {finiteObservation as finite,roundDisplay,serviceNumber as number} from './serviceData'
+import {formatPearsonCoefficient} from './pearsonPresentation'
 import {modelFeatureLabel} from './modelLabels'
 const record=(v:unknown):Record<string,unknown>=>v&&typeof v==='object'&&!Array.isArray(v)?v as Record<string,unknown>:{}
 const text=(v:unknown)=>typeof v==='string'?v:''
 const b=(v:unknown,d=0)=>`**${number(v,d)}**`
 
 /** Foreign packs have different contracts; never relabel them as England's measures. */
-export function countryChartInsights(section:SectionItem):string[]{
+export function countryChartInsights(section:SectionItem,country:string):string[]{
  const s=section.stats,id=section.section_id,out:string[]=[]
  if(id==='a7_investment_gap'&&finite(s.people_gap))return [`The stored people-gap is ${b(s.people_gap)} residents${finite(s.local_pct_covered)?`; local population coverage is ${number(s.local_pct_covered,1)}%`:''}.`,...(finite(s.national_pct_covered)?[`The national coverage benchmark is ${b(s.national_pct_covered,1)}%.`]:[]),'This is a people-gap measure; no currency cost is inferred.']
  if(id==='b2_operating_hours'&&finite(s.n_evening_isolated))return [`${b(s.n_evening_isolated)} areas${finite(s.pct_evening_isolated)?` (${number(s.pct_evening_isolated,1)}%)`:''} have no scheduled service after 19:00.`, 'This is an evening-service observation, not a supplied first/last-service time range.']
@@ -23,7 +24,7 @@ export function countryChartInsights(section:SectionItem):string[]{
  }
  if(id==='d6_transport_poverty'&&typeof s.method==='string')return [`Stored selection: **${s.method}**.`,...(finite(s.n_sas)?[`${b(s.n_sas)} source areas meet this criterion.`]:[]),...(finite(s.population)?[`These areas contain ${b(s.population)} residents; this is not an individual poverty classification.`]:[])]
  if(Array.isArray(s.features)&&!finite(s.r2)){
-  for(const row of s.features.map(record))if(finite(row.r))out.push(`**${modelFeatureLabel(text(row.name))}**: stored correlation r = ${b(row.r,4)}.`)
+  for(const row of s.features.map(record))if(finite(row.r))out.push(`**${modelFeatureLabel(text(row.name))}**: stored correlation r = **${formatPearsonCoefficient(row.r,country)}**.`)
   out.push('This pack supplies feature associations or rules, not numerical SHAP importance. Missing correlations remain unavailable.')
   return out
  }
@@ -34,7 +35,7 @@ export function countryChartInsights(section:SectionItem):string[]{
   const rows=s.by_decile.map(record).filter(row=>finite(row.pct_covered)),first=rows[0],last=rows.at(-1)
   if(first)out.push(`Source decile **${String(first.decile)}** has ${b(first.pct_covered,1)}% population coverage within 400 m.`)
   if(last&&last!==first)out.push(`Source decile **${String(last.decile)}** has ${b(last.pct_covered,1)}% coverage. Deciles remain within **${text(s.index)||'this country'}**.`)
-  if(finite(s.ratio))out.push(`Stored disparity ratio: ${b(s.ratio,3)}.`)
+  if(finite(s.ratio))out.push(`Stored disparity ratio: ${b(finite(s.most_deprived_value)?roundDisplay(s.ratio,2):s.ratio,3)}.`)
   return out
  }
  if(id==='j4_investment_priority'&&Array.isArray(s.ranking)){

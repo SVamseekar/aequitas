@@ -2,6 +2,9 @@ import { useState } from 'react'
 import { FieldValue } from '@/components/fieldState/FieldValue'
 import { fieldNumber, fieldText, readField } from '@/components/fieldState/fieldState'
 import { chartTableData } from './chartTableData'
+import { formatMaxDigits, roundDisplay } from '@/lib/serviceData'
+import { formatPearsonCoefficient, pearsonChartCountry } from '@/lib/pearsonPresentation'
+import { isHhi, isPercentageMap } from './chartPrecision'
 
 const PAGE_SIZE = 25
 
@@ -35,16 +38,28 @@ export function DataTable({ chartData, fallback = 'No data available' }: {
             <tr key={start + index} className={String(row.Scenario ?? '').includes('My Custom Scenario') ? 'bg-primary/10 font-semibold border-b border-border' : 'border-b border-border'}>
               {columns.map(col => {
                 const raw = row[col]
-                const value = Array.isArray(raw) ? raw.filter(fieldNumber).join(', ') : raw
+                const boxValue = chartData.type === 'box_violin' && ['min', 'q1', 'median', 'q3', 'max', 'outliers'].includes(col)
+                const valueUnit = fieldText(row.unit) ?? unit ?? ''
+                const colContext = `${labels[col] ?? ''} ${valueUnit} ${title} ${chartData.type === 'kpi_tiles' ? fieldText(row.label) ?? '' : ''}`
+                const scalarDigits = boxValue ? 2 : col === 'value'
+                  ? (isHhi(colContext) || (chartData.type === 'choropleth' && isPercentageMap(chartData.color_mode)) ? 1
+                    : /readiness|0[–-]100/i.test(colContext) ? 2 : undefined)
+                  : undefined
+                const value = Array.isArray(raw)
+                  ? raw.filter(fieldNumber).map(item => boxValue ? roundDisplay(item, 2) : item).join(', ')
+                  : raw
                 const state = readField({ ...row, [col]: value }, col, {
                   reason: fieldText(fieldReasons[col]),
                   fallbackReason: reason,
-                  unit: ['value', 'band'].includes(col) || (chartData.type === 'box_violin' && ['min', 'q1', 'median', 'q3', 'max', 'outliers'].includes(col))
+                  unit: ['value', 'band'].includes(col) || boxValue
                     ? fieldText(row.unit) ?? unit : undefined,
                 })
                 const Cell = ['label', 'name', 'id', 'Scenario'].includes(col) ? 'th' : 'td'
                 return <Cell key={col} scope={Cell === 'th' ? 'row' : undefined} className="px-3 py-2 text-left align-top">
-                  {chartData.type === 'gauge' && !(col in row) ? null : <FieldValue state={state} />}
+                  {chartData.type === 'gauge' && !(col in row) ? null : <FieldValue state={state} format={
+                    col === 'r' ? value => formatPearsonCoefficient(value, pearsonChartCountry(chartData))
+                      : scalarDigits === undefined ? undefined : value => fieldNumber(value) ? formatMaxDigits(value, scalarDigits) : String(value)
+                  } />}
                 </Cell>
               })}
             </tr>
