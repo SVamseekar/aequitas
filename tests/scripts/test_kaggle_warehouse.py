@@ -66,21 +66,39 @@ def _write_snapshot_artifacts(data: Path) -> None:
     )
     scores.to_parquet(processed / "iris_2sfca.parquet")
     metadata = {
-        "bus_service_sha256": schemes.scheme_service_sha256(areas),
+        "service_sha256_by_mode": {
+            mode: schemes.scheme_service_sha256(
+                pd.read_parquet(processed / f"iris_table_{mode}.parquet"),
+            )
+            for mode in ("bus", "all")
+        },
         "service_snapshot": service_snapshot,
     }
-    table = pa.table({"record_type": ["section"]})
+    table = pa.Table.from_pylist([
+        {"record_type": "section", "mode": mode, "section_id": section,
+         "region": "all", "urban_rural": "all"}
+        for mode in ("bus", "all") for section in schemes.SCHEME_SECTIONS
+    ])
     pq.write_table(
         table.replace_schema_metadata({schemes.SCHEME_METADATA: json.dumps(metadata).encode()}),
         processed / "schemes.parquet",
     )
 
 
-def test_warehouse_bundle_rejects_stale_scheme_input(warehouse_data: Path) -> None:
+@pytest.mark.parametrize("mode", ["bus", "all"])
+def test_warehouse_bundle_rejects_stale_scheme_input(warehouse_data: Path, mode: str) -> None:
     processed = warehouse_data / "processed/france"
-    bus = processed / "iris_table_bus.parquet"
-    pd.read_parquet(bus).assign(trips_per_capita=0.1).to_parquet(bus)
+    service = processed / f"iris_table_{mode}.parquet"
+    pd.read_parquet(service).assign(trips_per_capita=0.1).to_parquet(service)
     with pytest.raises(ValueError, match="Stale France scheme service snapshot"):
+        build_bundle.warehouse_inputs(warehouse_data)
+
+
+def test_warehouse_bundle_requires_all_mode_sections(warehouse_data: Path) -> None:
+    path = warehouse_data / "processed/france/schemes.parquet"
+    table = pq.read_table(path, filters=[("mode", "=", "bus")])
+    pq.write_table(table, path)
+    with pytest.raises(ValueError, match="Incomplete France scheme screens"):
         build_bundle.warehouse_inputs(warehouse_data)
 
 
@@ -508,3 +526,14 @@ pipeline.run_france_pack = fixture_build
     assert (out / run_reach.WAREHOUSE_NAME).stat().st_size > 0
     bands = pd.read_parquet(out / "iris_access_bands.parquet")
     assert bands.to_dict("records") == [{"lsoa": "IRIS"}]
+
+
+def test_warehouse_bundle_rejects_all_mode_missing_bus_departures(warehouse_data: Path) -> None:
+    processed = warehouse_data / "processed/france"
+    for mode, departures in (("bus", 18), ("all", 17)):
+        path = processed / f"iris_table_{mode}.parquet"
+        areas = pd.read_parquet(path).assign(iris_code="120260000", weekday_trips=departures)
+        areas.to_parquet(path)
+    _write_snapshot_artifacts(warehouse_data)
+    with pytest.raises(ValueError, match="120260000"):
+        build_bundle.warehouse_inputs(warehouse_data)

@@ -717,6 +717,19 @@ def scan_network(
     return {r["feed"]: r for r in results}
 
 
+def weekday_bus_feed_sizes(selection: FeedSelection, cache_dir: Path, workers: int) -> pd.Series:
+    """Use the bus scan's feed sizes, including trips on its reference weekends."""
+    dates = supply_reference_dates(selection, cache_dir=cache_dir, workers=workers, mode="bus")
+    scans = scan_network(
+        selection.paths, dates, cache_dir,
+        workers=workers, mode="bus", repaired_feeds=selection.repaired_feeds,
+    )
+    return pd.Series(
+        {feed: len(scan["trips"]) for feed, scan in scans.items() if scan["status"] == "ok"},
+        dtype="int64",
+    ).rename_axis("feed")
+
+
 # --------------------------------------------------------------------------- assembly
 
 
@@ -770,6 +783,7 @@ def _probe(ok: list[dict]) -> pd.DataFrame:
 def build_route_tables(
     scans: Mapping[str, dict], geo: FrGeography | None, *, mode: str = "all",
     national: Mapping[str, str | None] | None = None,
+    weekday_bus_sizes: pd.Series | None = None,
 ) -> NetworkTables:
     """Assemble route tables from per-feed scans: dedup, geography, classification, HHI."""
     t0 = perf_counter()
@@ -783,6 +797,7 @@ def build_route_tables(
 
     with_dups, dedup_report = deduplicate_trips(
         trips, off_date=off_date_feeds(_probe(ok).attrs[REFERENCE_DATES], national),
+        weekday_bus_sizes=weekday_bus_sizes,
     )
     # Departures per day are NULL (not 0) where the date is unknown: a feed with no calendar,
     # or a day type no feed has a reference date for.
@@ -1108,8 +1123,11 @@ def build_network(
         selection.paths, national, cache_dir,
         workers=workers, mode=mode, repaired_feeds=selection.repaired_feeds,
     )
+    bus_sizes = weekday_bus_feed_sizes(selection, cache_dir, workers) if mode == "all" else None
     t2 = perf_counter()
-    tables = build_route_tables(scans, geo, mode=mode, national=national)
+    tables = build_route_tables(
+        scans, geo, mode=mode, national=national, weekday_bus_sizes=bus_sizes,
+    )
     tables.extras[NATIONAL_REFERENCE_DATES] = national
     tables.extras["feed_selection"] = selection.catalogue_provenance
     tables.extras["timings_s"] = {

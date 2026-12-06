@@ -1,4 +1,4 @@
-"""Build France bus scheme screens from the local NAP snapshot and reviewed outturn."""
+"""Build France scheme screens from the pinned NAP snapshot and reviewed outturn."""
 
 from __future__ import annotations
 
@@ -40,7 +40,8 @@ from aequitas.core.gtfs_calendar import (
     read_frequencies,
 )
 from aequitas.core.gtfs_tables import CLOCK_PATTERN, FeedTables, feed_tables
-from aequitas.france.demographics import BUS_SERVICE_FILE, iris_snapshot_sha256
+from aequitas.france.constants import FR_MODES
+from aequitas.france.demographics import iris_snapshot_sha256
 from aequitas.france.environment_download import load_snapshot, parse_ademe
 from aequitas.france.feed_selection import CATALOGUE_NAME, FeedSelection, select_nap_feeds
 from aequitas.france.gtfs_repair import Audit, ScheduleFeed
@@ -52,13 +53,19 @@ from aequitas.france.network import (
     _l93_xy,
     _sane_coords,
     load_commune_aom,
+    read_route_tables,
+    route_table_paths,
 )
 from aequitas.france.policy import (
+    A7_OBSERVED_GAP,
+    A7_UNKNOWN_SCOPE,
+    a7_service_inputs,
     elderly_q3_threshold,
     population_weighted_median_tpc,
     ps1_scope,
     ps2_scope,
     ps3_scope,
+    scheme_for_appraisal,
     top_underserved_aoms,
 )
 from aequitas.france.process import (
@@ -67,7 +74,9 @@ from aequitas.france.process import (
     WALK_M,
     calendar_view,
     deduplicate_trips,
+    nap_cache_version,
     route_types_for,
+    verify_weekday_bus_subset,
 )
 
 NAP_URL = "https://transport.data.gouv.fr/"
@@ -100,9 +109,18 @@ MIXED_OUTTURN_REASON = (
 )
 A7_PATTERN_KEYS = ["feed", "route_id", "pattern"]
 SCHEME_METADATA = b"aequitas_france_schemes"
+SCHEME_SECTIONS = ("a7", "j1", "j2", "j3", "ps1", "ps2", "ps3", "ps4", "ps5")
+CAR_DIVERSION_REASON = "Needs a reviewed car-diversion share for the added service mix."
+CAR_DIVERSION_FIELDS = ("avoided_car_", "car_trips_replaced_", "diversion_", "car_diversion_share")
 A7_TARGET_METHOD = (
-    "National population-weighted median of bus trips per capita over IRIS with population > 0"
+    "National population-weighted median of {service} trips per capita "
+    "over IRIS with population > 0"
 )
+ALL_DEMAND_REASON = (
+    "Needs scope-matched commercial mileage and boarding outturn plus a service-response "
+    "elasticity for each contributing mode."
+)
+MISSING_BOARDING_PATTERN = "Needs boardable weekday patterns for every IRIS with a departure gap."
 PS1_COST_RANGE_REASON = "Cerema publishes a range of EUR per bus vehicle-km."
 PS1_COST_INPUTS_REASON = (
     "Needs timed weekday headways in minutes and annual bus vehicle-km "
@@ -203,28 +221,47 @@ def scheme_service_sha256(areas: pd.DataFrame) -> str:
 
 
 def verify_scheme_snapshot(
-    path: Path, *, areas: pd.DataFrame, selection: FeedSelection | None = None,
+    path: Path, *, areas_by_mode: dict[str, pd.DataFrame], selection: FeedSelection | None = None,
 ) -> None:
-    _verify_scheme_metadata(pq.read_metadata(path), path, areas, selection)
+    _verify_scheme_metadata(pq.read_metadata(path), path, areas_by_mode, selection)
+    national = pq.read_table(
+        path, columns=["mode", "section_id"],
+        filters=[
+            ("record_type", "=", "section"), ("region", "=", "all"), ("urban_rural", "=", "all"),
+        ],
+    )
+    expected = {(mode, section) for mode in FR_MODES for section in SCHEME_SECTIONS}
+    if len(national) != len(expected) or set(zip(
+        national["mode"].to_pylist(), national["section_id"].to_pylist(), strict=True,
+    )) != expected:
+        raise ValueError(f"Incomplete France scheme screens in {path}. Rebuild both modes.")
 
 
 def _verify_scheme_metadata(
-    parquet: pq.FileMetaData, path: Path, areas: pd.DataFrame, selection: FeedSelection | None,
-) -> None:
+    parquet: pq.FileMetaData, path: Path, areas_by_mode: dict[str, pd.DataFrame],
+    selection: FeedSelection | None, *, allow_bus_only: bool = False,
+) -> dict[str, str]:
     metadata = json.loads((parquet.metadata or {}).get(SCHEME_METADATA, b"{}"))
-    expected = metadata.get("bus_service_sha256")
+    pins = metadata.get("service_sha256_by_mode")
+    if pins is None and allow_bus_only:
+        pins = {"bus": metadata.get("bus_service_sha256")}
+        areas_by_mode = {mode: areas for mode, areas in areas_by_mode.items() if mode == "bus"}
     service_changed = (
         selection is not None and metadata.get("service_snapshot") != selection.service_snapshot()
     )
-    if expected != scheme_service_sha256(areas) or service_changed:
+    if service_changed or not pins or not areas_by_mode or any(
+        pins.get(mode) != scheme_service_sha256(areas) for mode, areas in areas_by_mode.items()
+    ):
         raise ValueError(
             f"Stale France scheme service snapshot in {path}. Rebuild schemes.parquet "
-            "from the matching warehouse bus service and NAP feeds."
+            "from the matching warehouse service tables for both modes and NAP feeds."
         )
+    return pins
 
 
 def load_france_scheme_data(
-    directory: Path, *, areas: pd.DataFrame | None = None, selection: FeedSelection | None = None,
+    directory: Path, *, areas_by_mode: dict[str, pd.DataFrame] | None = None,
+    selection: FeedSelection | None = None,
 ) -> dict:
     """Read exact-scope screens and reviewed Scheme records for France precompute."""
     path = directory / "france" / "schemes.parquet"
@@ -232,9 +269,12 @@ def load_france_scheme_data(
     screens: dict[ScreenKey, dict] = {}
     built = path.is_file()
     if built:
+        pins = None
         with path.open("rb") as source:
-            if areas is not None:
-                _verify_scheme_metadata(pq.read_metadata(source), path, areas, selection)
+            if areas_by_mode is not None:
+                pins = _verify_scheme_metadata(
+                    pq.read_metadata(source), path, areas_by_mode, selection, allow_bus_only=True,
+                )
                 source.seek(0)
             rows = pd.read_parquet(
                 source, filters=[("record_type", "in", ["section", "appraisal_input"])]
@@ -251,6 +291,8 @@ def load_france_scheme_data(
                     raise ValueError(f"Wrong country, scope or duplicate France appraisal: {key}")
                 studies[key] = _common_price_scheme(study)
             else:
+                if pins is not None and not pins.get(row.mode):
+                    raise ValueError(f"Unpinned France scheme screen: {key}")
                 if key in screens or row.price_year != price_year():
                     raise ValueError(f"Wrong price year or duplicate France scheme screen: {key}")
                 screens[key] = {
@@ -479,10 +521,11 @@ def read_feed(
     path: Path,
     week: pd.DatetimeIndex,
     *,
+    mode: str = "bus",
     reference_day: int | None = None,
     route_lengths: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
-    """Read fixed-stop bus schedules, retaining an unknown distance when geometry is absent.
+    """Read fixed-stop schedules, retaining an unknown distance when geometry is absent.
 
     The archive is read through the shared conservative GTFS repair, as for
     reach: a trip ID listed with different routes or services is quarantined
@@ -490,6 +533,9 @@ def read_feed(
     every repaired row. Calendar tables with usable headers keep their readable
     rows. ``ignored_calendar_tables`` records tables without usable headers.
     """
+    if mode not in FR_MODES:
+        raise ValueError(f"Unknown France scheme mode: {mode}")
+    service = "bus" if mode == "bus" else "public transport"
     with ScheduleFeed(path) as source, feed_tables(source) as store:
         names = source.members
         if not {"trips.txt", "routes.txt", "stop_times.txt"} <= names.keys():
@@ -533,7 +579,7 @@ def read_feed(
         )
         db = store.db
         db.execute("SET threads = 1")
-        store.text_table(source, names["routes.txt"])
+        feed_routes = store.text_table(source, names["routes.txt"]).df()
         db.register(
             "service_masks",
             pd.DataFrame(active.items(), columns=["service_id", "days"]).astype(
@@ -542,7 +588,7 @@ def read_feed(
         )
         with store.csv_rows(source, names["trips.txt"]) as fields:
             shape = "shape_id" if "shape_id" in fields else "NULL::VARCHAR AS shape_id"
-            types = ", ".join(map(str, sorted(route_types_for("bus"))))
+            types = ", ".join(map(str, sorted(route_types_for(mode))))
             db.execute(f"""
                 CREATE TABLE bus_trips AS
                 SELECT t.trip_id, t.route_id, {shape}, m.days,
@@ -553,11 +599,14 @@ def read_feed(
             """)
         trips = db.table("bus_trips").df()
         route_ids = sorted(trips["route_id"].dropna().unique())
+        bus_routes = sorted(trips.loc[
+            trips["route_type"].isin(route_types_for("bus")), "route_id",
+        ].unique())
         if trips.empty:
             trips.attrs.update(route_ids=route_ids, repair_audit=audit)
             return trips, pd.DataFrame()
         if trips["trip_id"].isna().any() or trips["trip_id"].duplicated().any():
-            raise ValueError("non-unique or missing bus trip identifier")
+            raise ValueError(f"non-unique or missing {service} trip identifier")
         stops = pd.DataFrame(columns=["stop_id", "lat", "lon"])
         if "stops.txt" in names:
             store.text_table(source, names["stops.txt"])
@@ -578,9 +627,9 @@ def read_feed(
         if reference_day is not None:
             observed = (trips["days"].fillna(0).astype(int) & (1 << reference_day)).ne(0)
             if not observed.any():
-                exclusion = exclusion or "no bus service on reference date"
+                exclusion = exclusion or f"no {service} service on reference date"
         elif not active_trips.any():
-            exclusion = exclusion or "no bus service in representative week"
+            exclusion = exclusion or f"no {service} service in representative week"
         if exclusion is None:
             db.execute("DELETE FROM bus_trips WHERE days IS NULL")
         visits = _stop_visits(source, names["stop_times.txt"], store, stops)
@@ -590,11 +639,15 @@ def read_feed(
             empty = pd.DataFrame()
             empty.attrs.update(
                 route_ids=route_ids,
-                excluded_reason=exclusion or "no usable bus stop times",
+                bus_routes=bus_routes,
+                excluded_reason=exclusion or f"no usable {service} stop times",
                 repair_audit=audit,
             )
             return empty, stops
         trips = trips.loc[active_trips].astype({"days": "int64"})
+        classification = _classify_cost_routes(feed_routes, path.stem)
+        for field in classification:
+            trips[field] = trips["route_id"].map(classification[field])
         trips = trips.merge(visits, on="trip_id", how="left", validate="one_to_one")
         lengths = pd.Series(np.nan, index=trips.index)
         if "shapes.txt" in names and trips["shape_id"].notna().any():
@@ -630,7 +683,7 @@ def read_feed(
             for trip, anchor in zip(trips["trip_id"], trips["anchor"], strict=True)
         ]
         result = trips.sort_values("trip_id").reset_index(drop=True)
-        result.attrs.update(route_ids=route_ids, repair_audit=audit)
+        result.attrs.update(route_ids=route_ids, bus_routes=bus_routes, repair_audit=audit)
         return result, stops
 
 
@@ -716,6 +769,7 @@ def _feed_supply(
     weights: pd.DataFrame,
     routes: pd.DataFrame,
     *,
+    mode: str = "bus",
     scratch: Path | None = None,
     catchments: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame]:
@@ -736,7 +790,8 @@ def _feed_supply(
         db.register("run_weights", weights)
         db.register("scoped_routes", routes.astype({"route_id": "string", "aom_id": "string"}))
         db.register("locations", stop_iris.astype({"stop_id": "string", "iris_code": "string"}))
-        db.execute("""
+        bus_types = ", ".join(map(str, sorted(route_types_for("bus"))))
+        db.execute(f"""
             CREATE TEMP VIEW trip_rows AS
             SELECT t.*, w.annual, w.reference, r.aom_id
             FROM feed_trips t
@@ -744,17 +799,25 @@ def _feed_supply(
                 SELECT trip_row, sum(annual) AS annual, sum(reference::INT) AS reference
                 FROM run_weights GROUP BY trip_row
             ) w USING (trip_row)
-            LEFT JOIN scoped_routes r USING (route_id)
+            LEFT JOIN scoped_routes r ON t.route_id = r.route_id AND t.route_type IN ({bus_types})
         """)
-        supply = db.execute("""
+        route_type = "route_type" if mode == "all" else "3 AS route_type"
+        # Historical synthetic inputs can omit the network classification.
+        network_type = (
+            "network_type"
+            if "network_type" in db.table("feed_trips").columns else "'unknown' AS network_type"
+        )
+        supply = db.execute(f"""
             WITH shares AS (
-                SELECT route_id, aom_id, length_km, length_source,
+                SELECT route_id, aom_id, {route_type}, cost_mode, {network_type},
+                       length_km, length_source,
                        unnest(coalesce(stops::VARCHAR[], [NULL])) AS stop_id,
                        annual / greatest(coalesce(len(stops), 1), 1) AS run_share,
                        reference / greatest(coalesce(len(stops), 1), 1) AS ref_share
                 FROM trip_rows WHERE annual > 0
             )
-            SELECT iris_code, aom_id, sum(run_share * length_km) AS scheduled_km,
+            SELECT iris_code, aom_id, route_type, cost_mode, network_type,
+                   sum(run_share * length_km) AS scheduled_km,
                    sum(CASE WHEN length_source IN ('straight_line', 'route_stop_sequence')
                             THEN run_share * length_km
                             WHEN length_km IS NOT NULL THEN 0 END) AS straight_line_km,
@@ -769,7 +832,7 @@ def _feed_supply(
                    sum(CASE WHEN length_source IN ('straight_line', 'route_stop_sequence')
                             THEN ref_share * length_km ELSE 0 END) AS reference_straight_line_km
             FROM shares LEFT JOIN locations USING (stop_id)
-            GROUP BY iris_code, aom_id
+            GROUP BY iris_code, aom_id, route_type, cost_mode, network_type
         """).df()
         ref = weights.loc[weights["reference"], ["trip_row"]].copy()
         # Recover the ordinal before filtering so frequency departures retain their clock offset.
@@ -778,13 +841,13 @@ def _feed_supply(
         db.register("reference_runs", ref)
         gaps = db.execute(f"""
             WITH times AS (
-                SELECT route_id, list_extract(stops, -1) AS destination,
+                SELECT route_id, aom_id, list_extract(stops, -1) AS destination,
                        unnest(stops::VARCHAR[]) AS stop_id, unnest(boardable) AS boardable,
                        unnest(seconds) + list_extract(shifts, shift_index) AS clock,
                        generate_subscripts(stops, 1) < len(stops) AS has_onward_stop
                 FROM trip_rows JOIN reference_runs USING (trip_row)
             ), periods AS (
-                SELECT DISTINCT route_id, destination, stop_id, clock,
+                SELECT DISTINCT route_id, aom_id, destination, stop_id, clock,
                                 clock >= {EVENING_START} AS evening
                 FROM times WHERE clock >= {DAY_START} AND clock < {DAY_END}
                              AND boardable AND has_onward_stop
@@ -794,18 +857,18 @@ def _feed_supply(
                 )) / 60 AS gap
                 FROM periods
             )
-            SELECT l.iris_code, g.stop_id, g.evening, avg(gap) AS headway,
+            SELECT l.iris_code, g.stop_id, g.aom_id, g.evening, avg(gap) AS headway,
                    count(gap) AS intervals
             FROM gaps g JOIN locations l USING (stop_id)
             WHERE l.iris_code IS NOT NULL
-            GROUP BY l.iris_code, g.route_id, g.destination, g.stop_id, g.evening
+            GROUP BY l.iris_code, g.route_id, g.aom_id, g.destination, g.stop_id, g.evening
         """).df()
         patterns = pd.DataFrame()
         if catchments is not None and not catchments.empty:
             db.register("catchments", catchments)
-            patterns = db.execute("""
+            patterns = db.execute(f"""
                 WITH patterns AS (
-                    SELECT route_id, stops, boardable,
+                    SELECT route_id, route_type, cost_mode, {network_type}, stops, boardable,
                            sum(reference)::BIGINT AS weekday_runs,
                            CASE WHEN count(length_km) = count(*) THEN
                                sum(reference * length_km) / sum(reference)
@@ -816,10 +879,10 @@ def _feed_supply(
                                AS uses_stop_distances
                     FROM trip_rows
                     WHERE reference > 0 AND len(stops) > 1
-                    GROUP BY route_id, stops, boardable
+                    GROUP BY ALL
                 ), calls AS (
-                    SELECT route_id, pattern, weekday_runs, length_km,
-                           uses_route_parquet, uses_stop_distances,
+                    SELECT route_id, route_type, cost_mode, network_type, pattern, weekday_runs,
+                           length_km, uses_route_parquet, uses_stop_distances,
                            unnest(list_filter(stops, (stop, i) ->
                                stop IS NOT NULL AND boardable[i] AND i < len(stops))) AS stop_id
                     FROM (
@@ -827,8 +890,9 @@ def _feed_supply(
                         FROM patterns
                     )
                 )
-                SELECT iris_code, route_id, pattern, weekday_runs, length_km,
-                       uses_route_parquet, uses_stop_distances, count(*) AS boardable_stops
+                SELECT iris_code, route_id, route_type, cost_mode, network_type, pattern,
+                       weekday_runs, length_km, uses_route_parquet, uses_stop_distances,
+                       count(*) AS boardable_stops
                 FROM calls JOIN catchments USING (stop_id)
                 GROUP BY ALL
             """).df()
@@ -839,11 +903,22 @@ def _sum_supply(frame: pd.DataFrame, keys: list[str]) -> pd.DataFrame:
     return frame.groupby(keys, dropna=False, as_index=False)[MILEAGE_COLUMNS].sum(min_count=1)
 
 
-def read_route_lengths(path: Path) -> dict[str, pd.DataFrame]:
-    """Read unique, positive route lengths keyed by feed and raw GTFS route ID."""
-    if not path.is_file():
+def route_fallback_inputs(selection: FeedSelection, polygon_sha256: str) -> dict:
+    return {
+        "service_snapshot": selection.service_snapshot(),
+        "polygon_sha256": polygon_sha256,
+        "nap_cache_version": nap_cache_version(),
+    }
+
+
+def read_route_lengths(
+    processed: Path, mode: str, fingerprint: str | None,
+) -> dict[str, pd.DataFrame]:
+    """Read route lengths only from the matching, complete network generation."""
+    tables = read_route_tables(processed.parent, mode, fingerprint) if fingerprint else None
+    if tables is None:
         return {}
-    lengths = pd.read_parquet(path, columns=["feed", "route_id", "length_km", "length_source"])
+    lengths = tables.route_geometries[["feed", "route_id", "length_km", "length_source"]].copy()
     # The route builder prefixes each raw ID with the feed identifier.
     lengths["route_id"] = [
         route.removeprefix(f"{feed}:")
@@ -873,6 +948,7 @@ def collect_supply(
     reference_day: int,
     scratch: Path,
     *,
+    mode: str = "bus",
     route_lengths: dict[str, pd.DataFrame] | None = None,
     access_areas: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, pd.DataFrame, dict]:
@@ -906,6 +982,7 @@ def collect_supply(
             trips, stops = read_feed(
                 path,
                 week,
+                mode=mode,
                 reference_day=reference_day,
                 route_lengths=(route_lengths or {}).get(path.stem),
             )
@@ -922,15 +999,19 @@ def collect_supply(
             continue
         if trips.attrs.get("repair_audit"):
             repairs[path.name] = trips.attrs["repair_audit"]
+        bus_routes = set(trips.attrs.get("bus_routes", ()))
         for route in trips.attrs["route_ids"]:
-            aom = aom_by_route.get((path.stem, route))
+            aom = aom_by_route.get((path.stem, route)) if route in bus_routes else None
             route_inventory.append(
                 {
                     "feed": path.stem,
                     "route_id": route,
                     "aom_id": aom,
                     "scope": "unscoped" if aom is None else OUTTURN_SCOPE,
-                    "scope_reason": reasons.get((path.stem, route), UNSCOPED_ROUTE)
+                    "scope_reason": reasons.get(
+                        (path.stem, route),
+                        UNSCOPED_ROUTE if mode == "bus" else "No reviewed route-to-AOM match.",
+                    )
                     if aom is None
                     else None,
                 }
@@ -983,6 +1064,7 @@ def collect_supply(
             pd.read_parquet(scratch / f"{feed}_stops.parquet"),
             rows,
             routes,
+            mode=mode,
             scratch=scratch,
             catchments=pd.read_parquet(scratch / f"{feed}_catchments.parquet")
             if centroid_tree is not None else None,
@@ -995,10 +1077,11 @@ def collect_supply(
             logger.info(
                 "Measured supply for {}/{} active NAP archives", index, weights["feed"].nunique()
             )
+    dimensions = [*GEO_COLUMNS, "route_type", "cost_mode", "network_type"]
     measured = (
-        _sum_supply(pd.concat(supply), GEO_COLUMNS)
+        _sum_supply(pd.concat(supply), dimensions)
         if supply
-        else pd.DataFrame(columns=[*GEO_COLUMNS, *MILEAGE_COLUMNS], dtype=float)
+        else pd.DataFrame(columns=[*dimensions, *MILEAGE_COLUMNS], dtype=float)
     )
     if excluded_mileage:
         excluded = pd.DataFrame(excluded_mileage).reindex(
@@ -1014,6 +1097,7 @@ def collect_supply(
         else pd.DataFrame(
             {
                 "iris_code": pd.Series(dtype=str),
+                "aom_id": pd.Series(dtype=str),
                 "evening": pd.Series(dtype=bool),
                 "headway": pd.Series(dtype=float),
                 "intervals": pd.Series(dtype=int),
@@ -1023,7 +1107,7 @@ def collect_supply(
         {
             "feed_count": len(paths),
             "active_feeds": int(weights["feed"].nunique()),
-            "inactive_or_no_bus": inactive,
+            "inactive_or_no_bus" if mode == "bus" else "inactive_or_no_service": inactive,
             "feeds_failed": failures,
             "excluded_feeds": excluded_feeds,
             "gtfs_repairs": repairs,
@@ -1034,7 +1118,7 @@ def collect_supply(
 
 
 def calibrate_outturn(
-    supply: pd.DataFrame, outturn: pd.DataFrame
+    supply: pd.DataFrame, outturn: pd.DataFrame, *, mode: str = "bus",
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Apply comparable AOM rates to scheduled shares only after the coverage check.
 
@@ -1060,6 +1144,16 @@ def calibrate_outturn(
     historical_bus = scope.eq(BUS_DEADHEAD_SCOPE)
     scope_reason = report.get("scope_reason", pd.Series(None, index=report.index, dtype=object))
     scope_reason = scope_reason.replace("", None).fillna(MIXED_OUTTURN_REASON)
+    if mode == "all":
+        scope_reason = scope.map({
+            NETWORK_DEADHEAD_SCOPE: (
+                "Network mileage includes deadheading and needs a scope-matched commercial split."
+            ),
+            NETWORK_CONTEXT_SCOPE: (
+                "Published network context needs reviewed matching routes and evidence that "
+                "boardings and commercial vehicle-km cover the same fixed-route services."
+            ),
+        }).fillna(scope_reason)
     km = report["vehicle_km"].where(report["vehicle_km"].gt(0) & compatible)
     report["coverage_ratio"] = report["scheduled_km"] / km
     report["raw_implied_boardings"] = report["scheduled_km"] * report["boardings"] / km
@@ -1129,7 +1223,7 @@ def outturn_provenance(validation: pd.DataFrame) -> dict[str, dict]:
     return provenance
 
 
-def outturn_reason(outturn: list[dict], iris_without_outturn: int) -> str:
+def outturn_reason(outturn: list[dict], iris_without_outturn: int, *, mode: str = "bus") -> str:
     """Name each contributing AOM whose reported outturn could not calibrate demand."""
     reasons = [
         f"AOM {item['aom_id']} ({item.get('year')}, {item.get('scope')}): "
@@ -1137,7 +1231,9 @@ def outturn_reason(outturn: list[dict], iris_without_outturn: int) -> str:
         for item in outturn
         if item.get("calibration_reason")
     ]
-    if iris_without_outturn or not reasons:
+    if mode == "all":
+        reasons.insert(0, ALL_DEMAND_REASON)
+    elif iris_without_outturn or not reasons:
         reasons.append(OUTTURN_REASON)
     return " ".join(reasons)
 
@@ -1260,40 +1356,202 @@ def _complete_sum(values: pd.Series) -> float | None:
     return float(values.sum()) if len(values) and values.notna().all() else None
 
 
-def operating_cost_band(km: float | None, year: int, mode: str = "bus") -> dict:
-    """Price vehicle-km at the published mode-specific Cerema endpoints."""
+def _cost_mode(route_type: int) -> str:
+    if route_type in route_types_for("bus"):
+        return "unclassified bus"
+    if route_type in {0, 900, 901, 902, 903, 906}:
+        return "tram"
+    if route_type in {1, 401, 402}:
+        return "metro"
+    return f"GTFS route type {route_type}"
+
+
+def _classify_cost_routes(routes: pd.DataFrame, feed: str) -> pd.DataFrame:
+    """Use producer route descriptions and reviewed feed/agency line lists."""
+    route_types = pd.to_numeric(routes["route_type"], errors="coerce")
+    modes = route_types.map(_cost_mode)
+    network = parameters("france")["opex_network_classification"].value.get(feed, {})
+    description = routes.get("route_desc", pd.Series("", index=routes.index))
+    descriptions = description.str.strip().str.casefold()
+    agencies = routes.get("agency_id", pd.Series("", index=routes.index)).fillna("")
+    named_agency = agencies.ne("") & agencies.eq(network.get("agency_id"))
+    short_names = routes.get("route_short_name", pd.Series("", index=routes.index))
+    bus = modes.eq("unclassified bus")
+    standard = descriptions.isin({"bus standard", "autobus standard"}) | (
+        named_agency & short_names.isin(network.get("standard_bus_short_names", []))
+    )
+    bhns = descriptions.isin({"bhns", "bus à haut niveau de service", "busway"}) | (
+        named_agency & routes["route_id"].isin(network.get("bhns_route_ids", []))
+    )
+    modes = modes.mask(bus & standard, "bus").mask(bus & bhns, "bhns")
+    uses_tcsp = modes.isin({"bhns", "tram", "metro"})
+    network_type = pd.Series("unknown", index=routes.index).mask(
+        named_agency, network.get("network_type", "unknown")
+    )
+    network_type = network_type.mask(uses_tcsp, "with_tcsp")
+    return pd.DataFrame({
+        "cost_mode": modes.to_numpy(), "network_type": network_type.to_numpy(),
+    }, index=routes["route_id"])
+
+
+def operating_cost_band(
+    km: float | None, year: int, mode: str = "bus", *, network_type: str = "without_tcsp",
+) -> dict:
+    """Apply Cerema vehicle bands and real growth for the operating network."""
     profile = parameters("france")
     bounds = profile["opex_mode_bounds"]
-    growth = profile["opex_growth"]
-    rates = [
-        rebase_euros(rate * (1 + growth.value) ** (year - bounds.price_base), bounds.price_base)
-        for rate in bounds.value[mode]
-    ]
-    low, high = [None if km is None else km * rate for rate in rates]
+    growth_key = {"without_tcsp": "opex_growth", "with_tcsp": "opex_tcsp_growth"}.get(network_type)
+    rates = []
+    sources = []
+    if mode == "unclassified bus":
+        reason = "Needs an official line classification as standard bus or BHNS."
+    elif mode == "unclassified service":
+        reason = "Needs an official operating mode for this service."
+    elif mode not in bounds.value:
+        reason = f"No applicable Cerema operating-cost rate for {mode}."
+    elif growth_key is None:
+        reason = "Needs evidence of whether the operating network has TCSP."
+    else:
+        growth = profile[growth_key]
+        rates = [
+            rebase_euros(rate * (1 + growth.value) ** (year - bounds.price_base), bounds.price_base)
+            for rate in bounds.value[mode]
+        ]
+        sources = [item.model_dump(exclude={"value"}) for item in (bounds, growth)]
+        reason = "Needs traced commercial vehicle-km."
+    rate_low, rate_high = rates or (None, None)
+    fields = {
+        "opex_low_eur": None if km is None or rate_low is None else km * rate_low,
+        "opex_high_eur": None if km is None or rate_high is None else km * rate_high,
+        "unit_rate_low_eur_per_vehicle_km": rate_low,
+        "unit_rate_high_eur_per_vehicle_km": rate_high,
+    }
     return {
-        "opex_low_eur": low,
-        "opex_high_eur": high,
-        "unit_rate_low_eur_per_vehicle_km": rates[0],
-        "unit_rate_high_eur_per_vehicle_km": rates[1],
-        "cost_sources": [item.model_dump(exclude={"value"}) for item in (bounds, growth)],
+        **fields, "cost_sources": sources,
+        "unavailable": {field: reason for field, value in fields.items() if value is None},
     }
 
 
+_COST_TOTAL_FIELDS = ("opex_low_eur", "opex_high_eur")
+_COST_RATE_FIELDS = ("unit_rate_low_eur_per_vehicle_km", "unit_rate_high_eur_per_vehicle_km")
+_COST_GROUPS = ["cost_mode", "network_type"]
+
+
+def _sum_known(values: pd.Series) -> float | None:
+    total = values.sum(min_count=1)
+    return None if pd.isna(total) else float(total)
+
+
+def _modal_cost_band(
+    contributions: pd.DataFrame, year: int, *, coverage_reason: str | None = None,
+) -> dict:
+    bands: dict[str, dict] = {}
+    rates: dict[tuple[str, str], dict] = {}
+    unpriced: set[str] = set()
+    sources: list[dict] = []
+    for mode, parts in contributions.groupby("cost_mode", dropna=False):
+        costs = []
+        reasons = []
+        mode_sources: list[dict] = []
+        distance_reason = coverage_reason
+        if parts["missing_length"].any() or parts["vehicle_km"].isna().any():
+            distance_reason = "Some commercial vehicle-km for this mode are untraced."
+            if coverage_reason:
+                distance_reason = f"{coverage_reason} {distance_reason}"
+        for network_type, group in parts.groupby("network_type", dropna=False):
+            band = operating_cost_band(_sum_known(group["vehicle_km"]), year, mode,
+                                       network_type=network_type)
+            rates[mode, network_type] = band
+            costs.append({field: band[field] for field in _COST_TOTAL_FIELDS})
+            for source in band["cost_sources"]:
+                if source not in mode_sources:
+                    mode_sources.append(source)
+            if band[_COST_RATE_FIELDS[0]] is None:
+                unpriced.add(band["unavailable"][_COST_RATE_FIELDS[0]])
+            reasons.extend(band["unavailable"].values())
+        mileage = _sum_known(parts["vehicle_km"])
+        covered_costs = {
+            field: _sum_known(values) for field, values in pd.DataFrame(costs).items()
+        }
+        if distance_reason:
+            reasons.append(distance_reason)
+        cost_reason = " ".join(dict.fromkeys(reasons))
+        component = {
+            "vehicle_km": None if distance_reason else mileage,
+            **{field: None if cost_reason else cost for field, cost in covered_costs.items()},
+            "cost_sources": mode_sources,
+        }
+        component["unavailable"] = {
+            field: distance_reason if field == "vehicle_km" else cost_reason
+            for field, value in component.items() if value is None
+        }
+        if distance_reason and mileage is not None:
+            component["partial_vehicle_km"] = mileage
+            component.setdefault("partial", {})["partial_vehicle_km"] = distance_reason
+        if cost_reason:
+            for field, cost in covered_costs.items():
+                if cost is not None:
+                    component[f"partial_{field}"] = cost
+                    component.setdefault("partial", {})[f"partial_{field}"] = cost_reason
+        bands[mode] = component
+        sources.extend(source for source in mode_sources if source not in sources)
+
+    complete = bool(bands) and all(
+        band["opex_low_eur"] is not None for band in bands.values()
+    )
+    single = next(iter(rates.values())) if len(rates) == 1 else {}
+    covered = {
+        field: _sum_known(pd.Series([
+            band.get(f"partial_{field}", band[field]) for band in bands.values()
+        ], dtype=float))
+        for field in _COST_TOTAL_FIELDS
+    }
+    classification = parameters("france")["opex_network_classification"]
+    if bands:
+        sources.append(classification.model_dump())
+    return {
+        "costs_by_mode": bands,
+        "unpriced_rate_reasons": sorted(unpriced),
+        **{field: single.get(field) for field in _COST_RATE_FIELDS},
+        "cost_sources": sources,
+        **{field: cost if complete else None for field, cost in covered.items()},
+        **{f"covered_{field}": cost for field, cost in covered.items()},
+    }
+
+
+def _empty_modal_mileage() -> pd.DataFrame:
+    return pd.DataFrame(columns=["iris_code", *_COST_GROUPS, "vehicle_km", "missing_length"])
+
+
 def a7_cost_screen(
-    runs: int | None, route_km: float | None, year: int, *, departure_gap: float | None = None,
+    runs: int | None, route_km: float | None, year: int, *,
+    departure_gap: float | None = None, mode: str = "bus",
 ) -> dict:
     km = None if runs is None or route_km is None else runs * route_km
+    cost = (
+        operating_cost_band(km, year)
+        if mode == "bus"
+        else _modal_cost_band(_empty_modal_mileage(), year)
+    )
+    if mode == "all" and km == 0:
+        cost.update(opex_low_eur=0.0, opex_high_eur=0.0)
     return {
         "weekday_departure_gap": departure_gap,
         "additional_vehicle_runs": runs,
         "route_km": route_km,
         "additional_vehicle_km": km,
+        "covered_weekday_departure_gap": None,
+        "covered_additional_vehicle_runs": None,
+        "covered_additional_vehicle_km": None,
+        "covered_opex_low_eur": None,
+        "covered_opex_high_eur": None,
+        "complete_cost_scope": cost["opex_low_eur"] is not None,
         "unit": "EUR per reference weekday",
-        **operating_cost_band(km, year),
+        **cost,
     }
 
 
-def procurement_screen(lots: int | None) -> dict:
+def procurement_screen(lots: int | None, *, mode: str = "bus") -> dict:
     evidence = parameters("france")["procurement_compensation"]
     low, high = [None if lots is None else rate * lots for rate in evidence.value]
     return {
@@ -1306,6 +1564,11 @@ def procurement_screen(lots: int | None) -> dict:
         "procurement_source": evidence.model_dump(),
         "evidence_label": "upper quote observed in Île-de-France",
         "evidence_caveat": (
+            "The Senate report quotes first-procedure compensation for unsuccessful "
+            "candidates in conventioned rail tenders: Pays de la Loire €200,000 and "
+            "IDFM €250,000. The package excludes Île-de-France Mobilités. "
+            "The rail quotes are context for the selected AOMs' tender package."
+            if mode == "all" else
             "The Senate report quotes first-procedure compensation for unsuccessful "
             "candidates in conventioned rail tenders: Pays de la Loire €200,000 and "
             "IDFM €250,000. The bus package excludes Île-de-France Mobilités, so the "
@@ -1345,10 +1608,12 @@ def carbon_screen(
         ),
         "metro": "Métro 8 extension realised car transfer of 4.9–7.2% (Bilan LOTI, p. 21).",
     }
+    endpoints = shares.value.get(mode)
     out = {
-        "diversion_label": "observed in Île-de-France",
-        "diversion_caveat": caveats.get(mode, "Sensitivity based on Île-de-France projects."),
-        "car_diversion_share": shares.value[mode],
+        "diversion_label": "observed in Île-de-France" if endpoints else None,
+        "diversion_caveat": caveats.get(mode, "Sensitivity based on Île-de-France projects.")
+        if endpoints else None,
+        "car_diversion_share": endpoints,
         "car_diversion_sources": [
             item.model_dump()
             for item in (
@@ -1362,8 +1627,8 @@ def carbon_screen(
         "unstored_sources": unstored_sources("carbon", "carbon_growth"),
         "gross_bus_tonnes": gross_tonnes,
     }
-    for endpoint, share in zip(("low", "high"), shares.value[mode], strict=True):
-        displaced = None if trips is None else trips * share
+    for endpoint, share in zip(("low", "high"), endpoints or (None, None), strict=True):
+        displaced = None if trips is None or share is None else trips * share
         km = (
             None
             if displaced is None
@@ -1445,6 +1710,8 @@ def frequency_screen(
     benchmark: float | None,
     year: int,
     *,
+    mode: str = "bus",
+    modal_supply: pd.DataFrame | None = None,
     bus_factor: float | None = None,
     avoided_car_km: float | None = None,
     avoided_car_evidence: Evidence | None = None,
@@ -1461,17 +1728,60 @@ def frequency_screen(
     headway = float(cohort["headway_min"].median()) if len(cohort) else None
     uplift = headway / benchmark - 1 if headway is not None else None
     supply = _complete_sum(cohort["scheduled_km"])
-    untraced = cohort.get("untraced_run_share", pd.Series(0.0, index=cohort.index)).gt(0)
-    untraced |= cohort.get("excluded_schedule", pd.Series(False, index=cohort.index)).eq(True)
-    complete_cost_scope = headway is not None and len(cohort) == len(slow) and not untraced.any()
+    untraced = slow.get("untraced_run_share", pd.Series(0.0, index=slow.index)).gt(0).any()
+    excluded = slow.get("excluded_schedule", pd.Series(False, index=slow.index)).eq(True).any()
+    complete_supply = (
+        headway is not None and len(cohort) == len(slow) and not (untraced or excluded)
+    )
     boardings = _complete_sum(cohort["baseline_boardings"])
     km = supply * uplift if supply is not None else None
-    gross = km * bus_factor / 1000 if km is not None and bus_factor is not None else None
+    gross = (
+        km * bus_factor / 1000
+        if km is not None and bus_factor is not None and mode == "bus" else None
+    )
     profile = parameters("france")
-    cost_band = operating_cost_band(km, year)
+    bus_km = km
+    coverage_reason = (
+        "Some schedules in the below-target cohort are excluded."
+        if excluded else None
+    )
+    distance_reason = coverage_reason or (
+        "Some below-target IRIS lack traced commercial vehicle-km."
+        if headway is not None else "Needs observed headways and commercial vehicle-km."
+    )
+    classified_mileage = mode == "all" or modal_supply is not None
+    if not classified_mileage:
+        cost_band = operating_cost_band(km, year)
+    else:
+        mileage = _empty_modal_mileage()
+        if modal_supply is not None and uplift is not None:
+            mileage = modal_supply.loc[modal_supply["iris_code"].isin(slow["iris_code"])].copy()
+            mileage["vehicle_km"] = mileage["scheduled_km"] * uplift
+            mileage["missing_length"] = mileage["untraced_run_share"].gt(0)
+        if len(cohort) != len(slow) and not slow["iris_code"].isin(mileage["iris_code"]).all():
+            coverage_reason = distance_reason
+        cost_band = _modal_cost_band(mileage, year, coverage_reason=coverage_reason)
+        bus_modes = mileage["cost_mode"].isin({"bus", "bhns", "unclassified bus"})
+        bus_km = _sum_known(mileage.loc[bus_modes, "vehicle_km"])
+    partial_distance = {}
+    if classified_mileage and not complete_supply:
+        partial_distance = {
+            field: amount for field, amount in {
+                "partial_baseline_scheduled_km": supply,
+                **({"partial_added_vehicle_km": km} if mode == "all" else {}),
+                "partial_added_bus_km": bus_km,
+            }.items() if amount is not None
+        }
+        supply = km = bus_km = None
     wait_hours = (
         _schedule_time_hours(cohort, uplift) if uplift is not None else pd.Series(dtype=float)
     )
+    covered_wait_hours = wait_hours
+    if "covered_headway_min" in cohort and uplift is not None:
+        covered_wait_hours = _schedule_time_hours(cohort.assign(
+            headway_min=cohort["covered_headway_min"],
+            gtfs_wait_intervals=cohort["covered_gtfs_wait_intervals"],
+        ), uplift)
     avoided_car_km = avoided_car_km if avoided_car_evidence is not None else None
     net = (
         avoided_car_km * profile["car_factor"].value / 1000 - gross
@@ -1484,7 +1794,7 @@ def frequency_screen(
     for idf, part in cohort.groupby(cohort["region"].eq("ile-de-france")):
         baseline = _complete_sum(part["baseline_boardings"])
         times = wait_hours.loc[part.index]
-        part_km = _complete_sum(part["scheduled_km"])
+        part_km = _complete_sum(part["scheduled_km"]) if mode == "bus" else None
         # All parts use the same service multiplier and demand elasticity,
         # so baseline boarding weights also weight the rule-of-half benefits.
         time_and_demand = times.notna() & part["baseline_boardings"].notna()
@@ -1518,11 +1828,14 @@ def frequency_screen(
             ),
         )
         appraisal_rows.append(appraise("france", "ps1", scheme))
-        if time_and_demand.any():
-            n = float(observed_boardings.sum())
-            selected_times = times[time_and_demand]
+        covered_boardings = part.get("covered_baseline_boardings", part["baseline_boardings"])
+        selected_times = covered_wait_hours.loc[part.index]
+        covered = selected_times.notna() & covered_boardings.notna()
+        if covered.any():
+            covered_boardings, selected_times = covered_boardings[covered], selected_times[covered]
+            n = float(covered_boardings.sum())
             hours = (
-                float((selected_times * observed_boardings).sum() / n)
+                float((selected_times * covered_boardings).sum() / n)
                 if n
                 else float(selected_times.mean())
             )
@@ -1544,14 +1857,18 @@ def frequency_screen(
         "headway_after_min": benchmark if headway is not None else None,
         "baseline_scheduled_km": supply,
         "baseline_boardings": boardings,
-        "added_bus_km": km,
-        "additional_trips": appraisal_total("additional_trips") if complete_cost_scope else None,
-        "annual_time_benefit_eur": appraisal_total("time_benefit") if complete_cost_scope else None,
+        "added_bus_km": bus_km,
+        **({"added_vehicle_km": km} if mode == "all" else {}),
+        **partial_distance,
+        "additional_trips": appraisal_total("additional_trips") if complete_supply else None,
+        "annual_time_benefit_eur": appraisal_total("time_benefit") if complete_supply else None,
         "covered_annual_time_benefit_eur": appraisal_total("time_benefit", covered_rows),
         "covered_additional_trips": appraisal_total("additional_trips", covered_rows),
-        "annual_operating_cost_eur": appraisal_total("operating_cost"),
+        "annual_operating_cost_eur": (
+            None if classified_mileage else appraisal_total("operating_cost")
+        ),
         **cost_band,
-        "complete_cost_scope": bool(complete_cost_scope),
+        "complete_cost_scope": bool(complete_supply and cost_band["opex_low_eur"] is not None),
         "schedule_wait_iris": int(wait_hours.notna().sum()),
         "generalised_time_change_min": float(wait_hours.mean() * 60)
         if wait_hours.notna().any()
@@ -1561,7 +1878,7 @@ def frequency_screen(
             if "gtfs_wait_intervals" in cohort
             else None
         ),
-        "gross_bus_tonnes": gross if complete_cost_scope else None,
+        "gross_bus_tonnes": gross if complete_supply else None,
         "covered_gross_bus_tonnes": gross,
         "avoided_car_km": avoided_car_km,
         "net_tonnes_saved": net,
@@ -1573,6 +1890,35 @@ def frequency_screen(
         "aom_outturn": _scope_outturn(cohort),
         "iris_without_outturn": _iris_without_outturn(cohort),
     }
+    if classified_mileage:
+        cost_reason = " ".join(cost_band["unpriced_rate_reasons"]) or distance_reason
+        if not complete_supply:
+            result.update(dict.fromkeys(_COST_TOTAL_FIELDS))
+        result["unavailable"] = {
+            field: why for field, why in {
+                "baseline_scheduled_km": distance_reason,
+                "added_vehicle_km": distance_reason,
+                "added_bus_km": (
+                    distance_reason if not complete_supply else "No bus contribution is observed."
+                ),
+                **dict.fromkeys(_COST_TOTAL_FIELDS, cost_reason),
+            }.items() if field in result and result[field] is None
+        }
+        result["partial"] = {
+            **dict.fromkeys(partial_distance, distance_reason),
+            **{
+                f"covered_{field}": cost_reason for field in _COST_TOTAL_FIELDS
+                if result[field] is None and result[f"covered_{field}"] is not None
+            },
+        }
+    for covered, full in (
+        ("covered_annual_time_benefit_eur", "annual_time_benefit_eur"),
+        ("covered_additional_trips", "additional_trips"),
+    ):
+        if result[covered] is not None and result[full] is None:
+            result.setdefault("partial", {})[covered] = (
+                "Covers only the IRIS and routes with matching boardings and timetable evidence."
+            )
     if net is not None:
         carbon_scheme = scheme.model_copy(update={"annual": AnnualInputs(net_tonnes_saved=net)})
         result["annual_carbon_benefit_eur"] = appraise("france", "ps1", carbon_scheme)[
@@ -1602,21 +1948,39 @@ def _scope_outturn(areas: pd.DataFrame) -> list[dict]:
 
 def _a7_gap(
     areas: pd.DataFrame, target: float, year: int, patterns: pd.DataFrame | None = None,
+    *, mode: str = "bus",
 ) -> dict:
     if not {"trips_per_capita", "population"} <= set(areas) or pd.isna(target):
-        return a7_cost_screen(None, None, year)
-    observed = areas.dropna(subset=["trips_per_capita", "population"])
-    if observed.empty:
-        return a7_cost_screen(None, None, year)
-    deficit = (target - observed["trips_per_capita"]).clip(lower=0) * observed["population"]
+        return a7_cost_screen(None, None, year, mode=mode)
+    population, service, scored = a7_service_inputs(areas)
+    unknown = ~population.eq(0).fillna(False) & ~scored
+    scope_gap = A7_UNKNOWN_SCOPE if unknown.any() else None
+    deficit = (target - service[scored]).clip(lower=0) * population[scored]
     deficit = deficit[deficit.gt(0)]
+    n_scored = int(scored.sum())
+    departures = float(deficit.sum()) if n_scored or (not areas.empty and not scope_gap) else None
+    zero_gap = departures == 0 and not scope_gap
+    gap = a7_cost_screen(
+        0 if zero_gap else None, 0.0 if zero_gap else None, year,
+        departure_gap=departures if not scope_gap else None, mode=mode,
+    )
+    gap.update(n_scored=n_scored, n_unscored=len(areas) - n_scored)
+    unavailable = gap.setdefault("unavailable", {})
+    if scope_gap:
+        gap[A7_OBSERVED_GAP] = departures
+        unavailable.update({field: scope_gap for field, value in gap.items() if value is None})
+        if departures is not None:
+            gap["partial"] = {A7_OBSERVED_GAP: f"Scored cohort only. {scope_gap}"}
     if deficit.empty:
-        return a7_cost_screen(0, 0.0, year, departure_gap=0.0)
-    by_iris = pd.Series(deficit.to_numpy(), index=observed.loc[deficit.index, "iris_code"])
-    departures = float(deficit.sum())
+        return gap
+    by_iris = pd.Series(deficit.to_numpy(), index=areas.loc[deficit.index, "iris_code"])
     if patterns is None or patterns.empty:
+        unavailable.update({
+            field: scope_gap or MISSING_BOARDING_PATTERN for field, value in gap.items()
+            if value is None
+        })
         return {
-            **a7_cost_screen(None, None, year, departure_gap=departures),
+            **gap,
             "missing_route_length_iris_count": len(by_iris),
             "missing_route_length_iris": sorted(by_iris.index),
         }
@@ -1630,31 +1994,69 @@ def _a7_gap(
     # Each additional run delivers a call at every boardable stop on the
     # pattern. The largest assigned requirement sets the pattern's uplift.
     serving["runs_needed"] = departure_gaps / serving["boardable_stops"]
-    runs = serving.groupby(A7_PATTERN_KEYS, as_index=False).agg(
+    classified_patterns = mode == "all" or "cost_mode" in serving
+    if classified_patterns:
+        serving = serving.reindex(columns=serving.columns.union(_COST_GROUPS, sort=False))
+        serving[_COST_GROUPS] = serving[_COST_GROUPS].fillna({
+            "cost_mode": "unclassified bus" if mode == "bus" else "unclassified service",
+            "network_type": "unknown",
+        })
+    groups = A7_PATTERN_KEYS + (_COST_GROUPS if classified_patterns else [])
+    runs = serving.groupby(groups, as_index=False).agg(
         runs=("runs_needed", "max"), length_km=("length_km", "first")
     )
     runs["runs"] = np.ceil(runs["runs"])
-    priced = serving["length_km"].notna()
-    covered_departures = float(departure_gaps[priced].sum())
+    runs["vehicle_km"] = runs["runs"] * runs["length_km"]
+    runs["missing_length"] = runs["length_km"].isna()
+    traced = serving["length_km"].notna()
     no_pattern = by_iris.index.difference(serving["iris_code"])
-    missing = sorted(no_pattern.union(serving.loc[~priced, "iris_code"]))
-    covered_runs = int(runs.loc[runs["length_km"].notna(), "runs"].sum())
-    covered_km = (runs["runs"] * runs["length_km"]).sum(min_count=1)
-    covered_km = None if pd.isna(covered_km) else float(covered_km)
-    covered_cost = operating_cost_band(covered_km, year)
-    complete = not missing and covered_km is not None and covered_runs > 0
-    return {
-        **a7_cost_screen(
-            covered_runs if complete else None,
-            covered_km / covered_runs if complete else None,
-            year,
-            departure_gap=departures,
+    missing = sorted(no_pattern.union(serving.loc[~traced, "iris_code"]))
+    total_km = _sum_known(runs["vehicle_km"])
+    complete = not missing and not scope_gap and total_km is not None
+    if classified_patterns:
+        coverage_reason = scope_gap or (MISSING_BOARDING_PATTERN if len(no_pattern) else None)
+        cost = _modal_cost_band(runs, year, coverage_reason=coverage_reason)
+        bands = {
+            key for key in runs[_COST_GROUPS].drop_duplicates().itertuples(index=False, name=None)
+            if operating_cost_band(None, year, key[0], network_type=key[1])[_COST_RATE_FIELDS[0]]
+            is not None
+        }
+        priced = traced & pd.MultiIndex.from_frame(serving[_COST_GROUPS]).isin(bands)
+        priced_runs = runs.loc[~runs["missing_length"] & pd.MultiIndex.from_frame(
+            runs[_COST_GROUPS]
+        ).isin(bands)]
+    else:
+        priced = traced
+        priced_runs = runs.loc[~runs["missing_length"]]
+        covered_cost = operating_cost_band(total_km, year)
+        cost = {f"covered_{field}": covered_cost[field] for field in _COST_TOTAL_FIELDS}
+    if complete:
+        total_runs = int(runs["runs"].sum())
+        gap.update(a7_cost_screen(total_runs, total_km / total_runs, year,
+                                  departure_gap=departures, mode=mode))
+    gap.update(cost)
+    complete_cost = complete and gap["opex_low_eur"] is not None
+    reason = scope_gap or " ".join(cost.get("unpriced_rate_reasons", ())) or (
+        "Needs boardable weekday patterns and traced commercial vehicle-km for the full gap."
+    )
+    priced_fields = {
+        "covered_additional_vehicle_runs": (
+            int(priced_runs["runs"].sum()) if not priced_runs.empty else None
         ),
-        "covered_additional_vehicle_runs": covered_runs,
-        "covered_weekday_departure_gap": covered_departures,
-        "covered_additional_vehicle_km": covered_km,
-        "covered_opex_low_eur": covered_cost["opex_low_eur"],
-        "covered_opex_high_eur": covered_cost["opex_high_eur"],
+        "covered_weekday_departure_gap": _sum_known(departure_gaps[priced]),
+        "covered_additional_vehicle_km": _sum_known(priced_runs["vehicle_km"]),
+    }
+    gap.update(priced_fields, complete_cost_scope=complete_cost)
+    gap["unavailable"] = {
+        field: reason for field, value in gap.items() if value is None
+    }
+    if not complete_cost:
+        covered_fields = (*priced_fields, *(f"covered_{field}" for field in _COST_TOTAL_FIELDS))
+        gap.setdefault("partial", {}).update({
+            field: reason for field in covered_fields if gap[field] is not None
+        })
+    return {
+        **gap,
         "missing_route_length_iris_count": len(missing),
         "missing_route_length_iris": missing,
         "no_boarding_pattern_iris_count": len(no_pattern),
@@ -1711,7 +2113,7 @@ def _refresh_comparison(screen: dict, overrides: dict[str, Scheme]) -> None:
         scenario = row["section_id"]
         study = overrides.get(scenario)
         if study is not None:
-            result = appraise("france", study.scenario, study)
+            result = appraise("france", study.scenario, scheme_for_appraisal(study))
             cost = result["operating_cost"]
             reason = result["unavailable"].get("operating_cost")
             if scenario == "ps4":
@@ -1779,25 +2181,34 @@ def section_rows(
     year: int,
     studies: dict[SchemeKey, Scheme] | None = None,
     *,
+    mode: str = "bus",
     ademe: dict | None = None,
     boarding_patterns: pd.DataFrame | None = None,
+    modal_supply: pd.DataFrame | None = None,
 ) -> list[dict]:
-    """Emit one row per section and bus scope for the downstream section writer."""
+    """Emit one row per section and filter for the selected service mode."""
     profile = parameters("france")
     tad = profile["tad_cost_benchmark"]
     cost_evidence = profile["scheme_cost_evidence"].value
     base = price_year()
-    studies = {key: _common_price_scheme(study) for key, study in (studies or {}).items()}
-    reviewed = {key: appraise("france", study.scenario, study) for key, study in studies.items()}
+    studies = {
+        key: _common_price_scheme(study)
+        for key, study in (studies or {}).items() if key[2] == mode
+    }
+    reviewed = {
+        key: appraise("france", study.scenario, scheme_for_appraisal(study))
+        for key, study in studies.items()
+    }
     elderly = elderly_q3_threshold(areas)
     # IRIS populations vary widely, so the gap target weights IRIS by residents.
     target = population_weighted_median_tpc(areas)
+    service = "bus" if mode == "bus" else "public transport"
     target_reason = (
-        "Needs observed bus trips per capita and population for IRIS with population > 0."
+        f"Needs observed {service} trips per capita and population for IRIS with population > 0."
         if target is None
         else "The population-weighted national median of bus trips per capita is zero, "
         "so no weekday departure gap can be measured."
-        if target <= 0
+        if target <= 0 and mode == "bus"
         else None
     )
     top_aoms: list[str] = []
@@ -1820,10 +2231,12 @@ def section_rows(
                 region_areas.iloc[:0] if ps1 is None else ps1,
                 benchmark,
                 year,
+                mode=mode,
+                modal_supply=modal_supply,
                 bus_factor=factor.value if factor is not None else None,
             )
             carbon = carbon_screen(
-                screen["additional_trips"], "bus", year, gross_tonnes=screen["gross_bus_tonnes"]
+                screen["additional_trips"], mode, year, gross_tonnes=screen["gross_bus_tonnes"]
             )
             scope_outturn = _scope_outturn(region_areas)
             exhibit_outturn = {
@@ -1835,24 +2248,43 @@ def section_rows(
             if ademe is not None:
                 carbon["ademe_snapshot"] = ademe
             if factor is not None:
+                # This factor describes bus service only.
                 carbon["incremental_bus_factor"] = factor.model_dump()
             if (
                 screen["covered_additional_trips"] is not None
                 and screen["additional_trips"] is None
             ):
-                carbon["covered_avoided_car"] = carbon_screen(
-                    screen["covered_additional_trips"], "bus", year
+                covered_carbon = carbon_screen(
+                    screen["covered_additional_trips"], mode, year
                 )
+                if mode == "all":
+                    if covered_carbon["car_diversion_share"] is None:
+                        covered_carbon["unavailable"] = dict.fromkeys(
+                            (field for field, value in covered_carbon.items()
+                             if value is None and field.startswith(CAR_DIVERSION_FIELDS)),
+                            CAR_DIVERSION_REASON,
+                        )
+                    else:
+                        covered_carbon["partial"] = dict.fromkeys(
+                            (field for field in covered_carbon
+                             if field.startswith(("avoided_car_", "car_trips_replaced_"))),
+                            "Additional trips are available for only part of the selected cohort.",
+                        )
+                carbon["covered_avoided_car"] = covered_carbon
             gap = (
-                a7_cost_screen(None, None, year)
+                a7_cost_screen(None, None, year, mode=mode)
                 if target_reason
-                else _a7_gap(region_areas, target, year, boarding_patterns)
+                else _a7_gap(region_areas, target, year, boarding_patterns, mode=mode)
             )
+            if target_reason:
+                gap["unavailable"] = dict.fromkeys(
+                    (field for field, value in gap.items() if value is None), target_reason,
+                )
             gap["target_trips_per_capita"] = target
-            gap["target_method"] = A7_TARGET_METHOD
+            gap["target_method"] = A7_TARGET_METHOD.format(service=service)
             gap["aom_outturn"] = scope_outturn
             package_aoms = top_aoms if (region, area_type) == ("all", "all") else []
-            procurement = procurement_screen(len(package_aoms) or None)
+            procurement = procurement_screen(len(package_aoms) or None, mode=mode)
             if not package_aoms:
                 procurement_reason = (
                     "The national tender package requires identified AOMs and a lot count."
@@ -1866,19 +2298,32 @@ def section_rows(
                 if package_aoms
                 else []
             )
-            demand_reason = outturn_reason(screen["aom_outturn"], screen["iris_without_outturn"])
+            demand_reason = outturn_reason(
+                exhibit_sources if mode == "all" else screen["aom_outturn"],
+                screen["iris_without_outturn"],
+                mode=mode,
+            )
             j1_reason = (
                 demand_reason
                 if screen["schedule_wait_iris"] and screen["baseline_boardings"] is None
                 else "Needs boarding-eligible scheduled intervals (minutes) or a local waiting "
-                "study in the selected IRIS, plus annual bus boardings for the opening year."
+                f"study in the selected IRIS, plus annual {service} boardings for the opening year."
             )
             ps1_reason = (
-                PS1_COST_RANGE_REASON if screen["opex_low_eur"] is not None
-                else PS1_COST_INPUTS_REASON
+                "Cerema publishes a range of EUR per vehicle-km by mode."
+                if mode == "all" and screen["opex_low_eur"] is not None
+                else PS1_COST_RANGE_REASON if screen["opex_low_eur"] is not None
+                else f"Needs timed weekday headways and traced annual {service} vehicle-km "
+                "in below-target F-EDI decile-1 IRIS."
+                if mode == "all" else PS1_COST_INPUTS_REASON
+            )
+            if screen.get("unpriced_rate_reasons"):
+                ps1_reason = " ".join(screen["unpriced_rate_reasons"])
+            gap_cost_reason = gap.get("unavailable", {}).get("opex_low_eur") or (
+                MISSING_BOARDING_PATTERN if mode == "all" else cost_evidence["a7"]
             )
             ps2_reason = (
-                "The after-19:00 cohort needs annual incremental vehicle-km by bus mode "
+                "The after-19:00 cohort needs annual incremental vehicle-km by service mode "
                 "from an opening-year timetable serving the selected IRIS."
             )
             ps3_reason = (
@@ -1893,7 +2338,7 @@ def section_rows(
                 if amount is None
             }
             j3_reason = (
-                "Needs ADEME kgCO2e per vehicle-km for the added opening-year bus fleet "
+                f"Needs ADEME kgCO2e per vehicle-km for the added opening-year {service} fleet "
                 "and annual avoided car vehicle-km in the selected IRIS."
             )
             ps5_reason = "A ranking needs at least two comparable scoped annual costs."
@@ -1905,7 +2350,7 @@ def section_rows(
                     gap["unit"],
                     target_reason
                     or (
-                        cost_evidence["a7"]
+                        gap_cost_reason
                         if gap["opex_low_eur"] is None
                         else "Cerema publishes a range of costs per vehicle-km."
                     ),
@@ -1921,6 +2366,10 @@ def section_rows(
                         "covered_annual_time_benefit_eur": screen[
                             "covered_annual_time_benefit_eur"
                         ],
+                        "partial": {
+                            field: reason for field, reason in screen.get("partial", {}).items()
+                            if field == "covered_annual_time_benefit_eur"
+                        },
                         "generalised_time_change_min": screen["generalised_time_change_min"],
                         "time_method": screen["time_method"],
                     },
@@ -1928,7 +2377,9 @@ def section_rows(
                 "j2": (
                     None,
                     "ratio",
-                    cost_evidence["j2"],
+                    cost_evidence["j2"] if mode == "bus" else
+                    "Needs reviewed capital, residual value, operating costs, fares, taxes "
+                    "and complete benefits for the selected service modes.",
                     {
                         "aom_outturn": screen["aom_outturn"],
                         "unstored_sources": unstored_sources("carbon", "carbon_growth"),
@@ -1980,14 +2431,14 @@ def section_rows(
             }
             annual_costs = []
             for scenario in ("ps1", "ps2", "ps3"):
-                study = studies.get((region, area_type, "bus", scenario))
+                study = studies.get((region, area_type, mode, scenario))
                 value, unit, reason, stats = results[scenario]
                 if study is None:
                     low, high = stats.get("opex_low_eur"), stats.get("opex_high_eur")
                     comparable = stats.get("complete_cost_scope", False)
                     opening_year = year
                 else:
-                    result = reviewed[(region, area_type, "bus", scenario)]
+                    result = reviewed[(region, area_type, mode, scenario)]
                     value = result["operating_cost"]
                     costs = [case["operating_cost"] for case in result["sensitivity"].values()]
                     endpoints = [cost for cost in costs if cost is not None]
@@ -2001,6 +2452,8 @@ def section_rows(
                     comparable = low is not None
                     opening_year = study.opening_year
                     stats.update(opex_low_eur=low, opex_high_eur=high, appraisal_source=study.url)
+                    if scenario == "ps1":
+                        stats["complete_cost_scope"] = comparable
                     if scenario in {"ps2", "ps3"}:
                         stats["annual_additional_trips"] = result["additional_trips"]
                         annual = study.forecasts.get(study.opening_year, study.annual)
@@ -2049,12 +2502,12 @@ def section_rows(
             )
             for section, (value, unit, reason, stats) in results.items():
                 scenario = "ps1" if section.startswith("j") else section
-                study = studies.get((region, area_type, "bus", scenario))
+                study = studies.get((region, area_type, mode, scenario))
                 opening_year = year
                 if study is not None and section in {"ps1", "ps2", "ps3"}:
                     opening_year = study.opening_year
                 if study is not None and section in {"j1", "j2", "j3", "ps4"}:
-                    result = reviewed[(region, area_type, "bus", scenario)]
+                    result = reviewed[(region, area_type, mode, scenario)]
                     field = {
                         "j1": "time_benefit",
                         "j2": "bcr",
@@ -2086,10 +2539,26 @@ def section_rows(
                     if section == "j3" and result["carbon_benefit"] is not None:
                         stats["annual_carbon_benefit_eur"] = result["carbon_benefit"]
                 missing = {field: reason for field, amount in stats.items() if amount is None}
+                missing.update({
+                    field: why for field, why in stats.get("unavailable", {}).items()
+                    if field in missing
+                })
                 if section == "ps1" and ps1_scope_reason:
                     missing.update(dict.fromkeys(missing, ps1_scope_reason))
                 if section == "ps1":
                     _frequency_effect_reasons(missing)
+                    if mode == "all":
+                        for field in (
+                            "baseline_boardings", "additional_trips", "annual_time_benefit_eur",
+                        ):
+                            if field in missing:
+                                missing[field] = demand_reason
+                if mode == "all" and section in {"j1", "ps1"}:
+                    for field in ("covered_annual_time_benefit_eur", "covered_additional_trips"):
+                        if field in missing:
+                            missing[field] = (
+                                "Needs matching bus outturn and timed intervals on covered routes."
+                            )
                 if section == "ps2" and ps2_scope_reason:
                     missing["scoped_iris"] = ps2_scope_reason
                 if section == "ps3" and ps3_scope_reason:
@@ -2101,11 +2570,15 @@ def section_rows(
                         demand_reason
                         if screen["baseline_boardings"] is None
                         else "Some below-target IRIS have untraced, excluded or zero "
-                        "scheduled bus-km, so the full cohort cannot be priced."
+                        f"scheduled {service} vehicle-km, so the full cohort cannot be priced."
                     )
                     for field in missing:
                         if field.startswith(("avoided_car_", "car_trips_replaced_")):
                             missing[field] = trips_reason
+                if section == "j3" and mode == "all" and carbon["car_diversion_share"] is None:
+                    for field in missing:
+                        if field.startswith(CAR_DIVERSION_FIELDS):
+                            missing[field] = CAR_DIVERSION_REASON
                 if section == "ps3":
                     missing.update(
                         {
@@ -2122,7 +2595,7 @@ def section_rows(
                         "section_id": section,
                         "region": region,
                         "urban_rural": area_type,
-                        "mode": "bus",
+                        "mode": mode,
                         "opening_year": opening_year,
                         "price_year": base,
                         "unit": unit,
@@ -2141,50 +2614,57 @@ def _sha256(path: Path) -> str:
         return hashlib.file_digest(source, "sha256").hexdigest()
 
 
-def build(
+def _build_mode(
     raw: Path,
     processed: Path,
-    output: Path,
+    locator: IrisLocator,
+    outturn: pd.DataFrame,
+    routes: pd.DataFrame,
+    studies: dict[SchemeKey, Scheme],
     *,
+    mode: str,
     year: int,
     scratch: Path,
-    selection: FeedSelection | None = None,
-) -> None:
-    selection = selection if selection is not None else select_nap_feeds(raw / "nap_gtfs")
-    reference_date = selection.require_weekday()
-    week = sample_week(reference_date)
+    selection: FeedSelection,
+    week: pd.DatetimeIndex,
+    reference_day: int,
+    ademe: dict | None,
+    area_data: pd.DataFrame,
+    area_sha256: str,
+    fallback_inputs: dict,
+) -> tuple[pd.DataFrame, dict]:
     sources = raw / "schemes"
-    outturn, routes = read_outturn(sources, processed)
     polygons = raw / "fr1_iris_polygons_2154.parquet"
     aom_path = raw / "cerema_aom_2026" / "base-rt-2026.ods"
-    areas_path = processed / BUS_SERVICE_FILE
-    routes_path = processed / "route_geometries_bus.parquet"
-    if not routes_path.is_file():
-        routes_path = processed / "route_geometries_all.parquet"
-    locator = IrisLocator.load(polygons)
-    area_bytes = areas_path.read_bytes()
-    area_data = pd.read_parquet(BytesIO(area_bytes))
+    areas_path = processed / f"iris_table_{mode}.parquet"
+    routes_path = route_table_paths(processed.parent, mode)["route_geometries"]
+    receipt = area_data.attrs.get("route_fallback", {})
+    fingerprint = receipt.get("fingerprint") if receipt.get("inputs") == fallback_inputs else None
+    route_lengths = read_route_lengths(processed, mode, fingerprint)
     supply, gaps, boarding_patterns, coverage = collect_supply(
         selection.paths,
         locator,
         routes,
         week,
         year,
-        pd.Timestamp(reference_date).dayofweek,
+        reference_day,
         scratch,
-        route_lengths=read_route_lengths(routes_path),
+        mode=mode,
+        route_lengths=route_lengths,
         access_areas=area_data,
     )
-    allocated, validation = calibrate_outturn(supply, outturn)
+    # The reviewed route crosswalk attaches bus outturn only to its own routes.
+    # Network totals remain in the validation report with scope/coverage reasons.
+    allocated, validation = calibrate_outturn(supply, outturn, mode=mode)
     mapped = allocated.dropna(subset=["iris_code"])
     measures = mapped.groupby("iris_code")[MILEAGE_COLUMNS].sum(min_count=1)
     # Missing authority evidence on a positive-distance contribution makes the
     # whole IRIS boarding baseline unavailable.
-    boardings = (
-        mapped.loc[mapped["run_share"].gt(0)]
-        .groupby("iris_code")["baseline_boardings"]
-        .agg(_complete_sum)
-    )
+    contributing_boardings = mapped.loc[mapped["run_share"].gt(0)].groupby("iris_code")[
+        "baseline_boardings"
+    ]
+    boardings = contributing_boardings.agg(_complete_sum)
+    covered_boardings = contributing_boardings.sum(min_count=1)
     provenance = outturn_provenance(validation)
     day_gaps = gaps.loc[~gaps["evening"]]
     headways = day_gaps.groupby("iris_code")["headway"].median()
@@ -2197,6 +2677,15 @@ def build(
         )
         .join(headways.rename("headway_min"), on="iris_code")
         .join(wait_intervals, on="iris_code")
+        .join(covered_boardings.rename("covered_baseline_boardings"), on="iris_code")
+    )
+    calibrated_aoms = sorted(validation.loc[validation["calibration_factor"].notna(), "aom_id"])
+    covered_gaps = day_gaps.loc[day_gaps["aom_id"].isin(calibrated_aoms)].groupby("iris_code")
+    areas = areas.join(
+        covered_gaps.agg(
+            covered_headway_min=("headway", "median"),
+            covered_gtfs_wait_intervals=("intervals", "sum"),
+        ), on="iris_code",
     )
     if "excluded_feed" in mapped:
         areas["excluded_schedule"] = areas["iris_code"].isin(
@@ -2231,30 +2720,10 @@ def build(
     areas["evening_isolated"] = (~areas["iris_code"].isin(evening)).where(
         areas["iris_code"].isin(daytime)
     )
-    studies = (
-        {
-            key: _common_price_scheme(study)
-            for key, study in load_schemes(processed.parent, "france").items()
-        }
-        if processed.name == "france"
-        else {}
-    )
     rows = section_rows(
-        areas, year, studies, ademe=ademe_carbon_evidence(raw), boarding_patterns=boarding_patterns
+        areas, year, studies, mode=mode, ademe=ademe, boarding_patterns=boarding_patterns,
+        modal_supply=mapped.loc[mapped["run_share"].gt(0)],
     )
-    for key, study in studies.items():
-        section_rows_key = dict(
-            zip(("region", "urban_rural", "mode", "section_id"), key, strict=True)
-        )
-        rows.append(
-            {
-                **section_rows_key,
-                "record_type": "appraisal_input",
-                "opening_year": study.opening_year,
-                "price_year": study.price_year,
-                "stats_json": study.model_dump_json(),
-            }
-        )
     fields = [
         *GEO_COLUMNS,
         *MILEAGE_COLUMNS,
@@ -2262,21 +2731,103 @@ def build(
         "baseline_boardings",
         "headway_min",
     ]
-    fields.extend(c for c in ("excluded_feed", "mileage_reason") if c in allocated)
+    fields.extend(
+        c for c in ("route_type", "cost_mode", "excluded_feed", "mileage_reason") if c in allocated
+    )
     area_km = allocated.join(headways.rename("headway_min"), on="iris_code")[fields]
-    sections = pd.DataFrame(rows)
-    if "record_type" not in sections:
-        sections["record_type"] = "section"
-    else:
-        sections["record_type"] = sections["record_type"].fillna("section")
     combined = pd.concat(
         [
-            sections,
-            area_km.assign(record_type="iris_mileage", mode="bus", opening_year=year),
-            validation.assign(record_type="aom_validation", mode="bus", opening_year=year),
+            pd.DataFrame(rows).assign(record_type="section"),
+            area_km.assign(record_type="iris_mileage", mode=mode, opening_year=year),
+            validation.assign(record_type="aom_validation", mode=mode, opening_year=year),
         ],
         ignore_index=True,
     )
+    return combined, {
+        **coverage,
+        "service_sha256": scheme_service_sha256(area_data),
+        "outturn_scope": OUTTURN_SCOPE,
+        "outturn_rows": len(outturn),
+        "calibrated_aoms": calibrated_aoms,
+        "aom_coverage_band": [MIN_COVERAGE, MAX_COVERAGE],
+        "mileage_all_traces_km": float(supply["scheduled_km"].sum()),
+        "mileage_allocated_iris_km": float(mapped["scheduled_km"].sum()),
+        "mileage_straight_line_iris_km": float(mapped["straight_line_km"].sum()),
+        "annual_untraced_runs": float(supply["untraced_run_share"].sum()),
+        "source_files": {
+            p.name: _sha256(p)
+            for p in (
+                raw / MANIFEST_NAME,
+                raw / CATALOGUE_NAME,
+                polygons,
+                aom_path,
+                sources / "SOURCES.txt",
+                processed / "aom_outturn.csv",
+                processed / "bus_route_scope.csv",
+            )
+            if p.exists()
+        } | {areas_path.name: area_sha256},
+        "route_length_fallback_fingerprint": fingerprint if route_lengths else None,
+        "route_length_fallback_file": routes_path.name if route_lengths else None,
+    }
+
+
+def build(
+    raw: Path,
+    processed: Path,
+    output: Path,
+    *,
+    year: int,
+    scratch: Path,
+    selection: FeedSelection | None = None,
+) -> None:
+    selection = selection if selection is not None else select_nap_feeds(raw / "nap_gtfs")
+    reference_date = selection.require_weekday()
+    week = sample_week(reference_date)
+    outturn, routes = read_outturn(raw / "schemes", processed)
+    locator = IrisLocator.load(raw / "fr1_iris_polygons_2154.parquet")
+    studies = (
+        {key: _common_price_scheme(study)
+         for key, study in load_schemes(processed.parent, "france").items()}
+        if processed.name == "france"
+        else {}
+    )
+    ademe = ademe_carbon_evidence(raw)
+    fallback_inputs = route_fallback_inputs(
+        selection, _sha256(raw / "fr1_iris_polygons_2154.parquet"),
+    )
+    area_data, area_sha256 = {}, {}
+    for mode in FR_MODES:
+        contents = (processed / f"iris_table_{mode}.parquet").read_bytes()
+        area_data[mode] = pd.read_parquet(BytesIO(contents))
+        area_sha256[mode] = hashlib.sha256(contents).hexdigest()
+    verify_weekday_bus_subset(area_data)
+    frames, mode_metadata = [], {}
+    for mode in FR_MODES:
+        with TemporaryDirectory(dir=scratch) as directory:
+            frame, mode_metadata[mode] = _build_mode(
+                raw, processed, locator, outturn, routes, studies, mode=mode, year=year,
+                scratch=Path(directory), selection=selection, week=week,
+                reference_day=pd.Timestamp(reference_date).dayofweek, ademe=ademe,
+                area_data=area_data[mode], area_sha256=area_sha256[mode],
+                fallback_inputs=fallback_inputs,
+            )
+        frames.append(frame)
+    if studies:
+        frames.append(pd.DataFrame([
+            {
+                "region": study.region,
+                "urban_rural": study.urban_rural,
+                "mode": study.mode,
+                "section_id": study.scenario,
+                "record_type": "appraisal_input",
+                "opening_year": study.opening_year,
+                "price_year": study.price_year,
+                "stats_json": study.model_dump_json(),
+            }
+            for study in studies.values()
+        ]))
+    combined = pd.concat(frames, ignore_index=True)
     numeric = [
         "value",
         "benchmark_low",
@@ -2294,36 +2845,16 @@ def build(
     for column in numeric:
         combined[column] = pd.to_numeric(combined[column], errors="raise").astype(float)
     metadata = {
-        **coverage,
+        **mode_metadata["bus"],
         "feed_selection": selection.catalogue_provenance,
         "reference_date": reference_date,
         "service_snapshot": selection.service_snapshot(),
-        "bus_service_sha256": scheme_service_sha256(area_data),
+        "bus_service_sha256": mode_metadata["bus"]["service_sha256"],
+        "service_sha256_by_mode": {
+            mode: entry["service_sha256"] for mode, entry in mode_metadata.items()
+        },
+        "mode_coverage": mode_metadata,
         "sample_week": week.strftime("%Y-%m-%d").tolist(),
-        "outturn_scope": OUTTURN_SCOPE,
-        "outturn_rows": len(outturn),
-        "calibrated_aoms": sorted(validation.loc[
-            validation["calibration_factor"].notna(), "aom_id"
-        ]),
-        "aom_coverage_band": [MIN_COVERAGE, MAX_COVERAGE],
-        "mileage_all_traces_km": float(supply["scheduled_km"].sum()),
-        "mileage_allocated_iris_km": float(mapped["scheduled_km"].sum()),
-        "mileage_straight_line_iris_km": float(mapped["straight_line_km"].sum()),
-        "annual_untraced_runs": float(supply["untraced_run_share"].sum()),
-        "source_files": {
-            p.name: _sha256(p)
-            for p in (
-                raw / MANIFEST_NAME,
-                raw / CATALOGUE_NAME,
-                polygons,
-                routes_path,
-                aom_path,
-                sources / "SOURCES.txt",
-                processed / "aom_outturn.csv",
-                processed / "bus_route_scope.csv",
-            )
-            if p.exists()
-        } | {BUS_SERVICE_FILE: hashlib.sha256(area_bytes).hexdigest()},
         "source_urls": {"nap": NAP_URL, "aom": AOM_FILE_URL},
     }
     table = pa.Table.from_pandas(combined, preserve_index=False)
@@ -2340,10 +2871,10 @@ def build(
         pq.write_table(table, candidate)
         candidate.replace(output)
     logger.info(
-        "France schemes wrote {} rows to {} across {} active feeds. "
-        "Feed failures: {}. Calibrated AOMs: {}.",
-        len(combined), output, coverage["active_feeds"], coverage["feeds_failed"],
-        metadata["calibrated_aoms"],
+        "France schemes wrote {} rows to {}. Active feeds by mode: {}. Calibrated AOMs: {}.",
+        len(combined), output,
+        {mode: entry["active_feeds"] for mode, entry in mode_metadata.items()},
+        {mode: entry["calibrated_aoms"] for mode, entry in mode_metadata.items()},
     )
 
 

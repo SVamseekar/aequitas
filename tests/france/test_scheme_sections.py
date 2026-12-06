@@ -49,6 +49,155 @@ def _stats(areas: pd.DataFrame, extras: dict) -> dict[str, dict]:
             if row["region"] == "all" and row["urban_rural"] == "all"}
 
 
+@pytest.mark.parametrize("all_share", [None, [0.11, 0.15]], ids=["uncited", "cited"])
+def test_all_mode_carbon_requires_diversion_evidence_for_covered_trips(
+    areas: pd.DataFrame, monkeypatch: pytest.MonkeyPatch, all_share: list[float] | None,
+) -> None:
+    from aequitas.api.services.section_evidence import field_states
+    from aequitas.france import schemes
+
+    if all_share is not None:
+        profile = schemes.parameters("france").copy()
+        diversion = profile["car_diversion"]
+        profile["car_diversion"] = diversion.model_copy(
+            update={"value": {**diversion.value, "all": all_share}},
+        )
+        monkeypatch.setattr(schemes, "parameters", lambda _country: profile)
+
+    areas = areas.assign(
+        baseline_boardings=None,
+        covered_baseline_boardings=areas["baseline_boardings"],
+        gtfs_wait_intervals=2,
+    )
+    screens = {
+        row["section_id"]: json.loads(row["stats_json"])
+        for row in section_rows(areas, 2027, mode="all")
+        if row["region"] == row["urban_rural"] == "all"
+    }
+    assert screens["ps1"]["additional_trips"] is None
+    trips = screens["ps1"]["covered_additional_trips"]
+    assert trips > 0
+    carbon = screens["j3"]
+    assert carbon["covered_avoided_car"]["car_diversion_share"] == all_share
+    fields = field_states(carbon)
+    metrics = (
+        "car_trips_replaced", "avoided_car_km", "avoided_car_tonnes", "avoided_car_value_eur",
+    )
+    for metric in metrics:
+        field = fields[f"/covered_avoided_car/{metric}"]
+        if all_share is None:
+            assert field.state == "null"
+            assert "car-diversion share for the added service mix" in field.reason
+        else:
+            assert field.state == "partial"
+            assert "only part of the selected cohort" in field.reason
+    if all_share is not None:
+        replaced = fields["/covered_avoided_car/car_trips_replaced"]
+        expected = [trips * share for share in all_share]
+        assert [replaced.low, replaced.high] == pytest.approx(expected)
+
+
+def test_flattened_a7_covered_cost_preserves_partial_field_state() -> None:
+    from aequitas.api.services.section_evidence import field_states
+    from aequitas.france.sections import _screen_metrics
+
+    reason = "Some IRIS in scope have unknown weekday service."
+    screen = {
+        "covered_opex_low_eur": 5.0, "covered_opex_high_eur": 10.0,
+        "partial": {"covered_opex_low_eur": reason, "covered_opex_high_eur": reason},
+    }
+    stats = {}
+    _screen_metrics(stats, screen, "covered_opex_low_eur", "covered_opex_high_eur")
+    cost = field_states(stats)["/covered_opex_eur"]
+    assert cost.state == "partial"
+    assert cost.reason == reason
+
+
+@pytest.mark.parametrize("mode", ["bus", "all"])
+def test_a7_exhibit_and_api_keep_the_scored_cohort(areas: pd.DataFrame, mode: str) -> None:
+    from aequitas.api.models.sections import SectionScope
+    from aequitas.api.services.section_evidence import _evidence
+
+    areas.loc[2, "population"] = float("nan")
+    record = next(
+        row for row in section_rows(areas, 2027, mode=mode)
+        if (row["section_id"], row["region"], row["urban_rural"]) == ("a7", "all", "all")
+    )
+    screen = {
+        **json.loads(record["stats_json"]), "reason": record["reason"],
+        "price_year": record["price_year"],
+    }
+    row = next(
+        row for row in sections.precompute_france(areas, {
+            "mode": mode, "scheme_screens": {("all", "all", mode, "a7"): screen},
+        })
+        if (row["section_id"], row["region"], row["urban_rural"])
+        == ("a7_investment_gap", "all", "all")
+    )
+    stats = row["stats"]
+    assert stats["n_iris_scored"] == stats["n_scored"] == 2
+    assert stats["n_iris_null_tpc"] == stats["n_unscored"] == 1
+    assert stats["people_gap"] == 100
+    assert "scored" in stats["people_gap_label"].lower()
+    assert stats["gap_trips"] is None
+    assert stats["partial_observed_weekday_departure_gap"] == pytest.approx(10)
+    assert stats["insufficient_data"] is False
+    assert "scored cohort" in row["chart_data"]["x_label"].lower()
+
+    scope = SectionScope(country="france", region="all", urban_rural="all", mode=mode, pack=None)
+    evidence = _evidence({**row, "dimension": "access", "suppressed": False}, scope)
+    assert "scored cohort" in evidence.chart_fields["/x_label"].value.lower()
+    assert evidence.fields["/people_gap"].state == "partial"
+    assert evidence.fields["/people_gap"].value == 100
+    for fields in (evidence.fields, evidence.scheme_screen.fields):
+        observed = fields["/partial_observed_weekday_departure_gap"]
+        assert observed.state == "partial"
+        assert observed.value == pytest.approx(10)
+        assert "scored cohort" in observed.reason.lower()
+        assert "unknown" in observed.reason.lower()
+        assert fields["/n_scored"].value == 2
+        assert fields["/n_unscored"].value == 1
+        assert fields["/opex_eur"].state == "null"
+        assert "unknown" in fields["/opex_eur"].reason.lower()
+    assert evidence.fields["/gap_trips"].state == "null"
+    assert evidence.scheme_screen.fields["/weekday_departure_gap"].state == "null"
+
+
+@pytest.mark.parametrize(("unknown", "n_scored"), [
+    ("population", 29), ("trips_per_capita", 29), ("population", 0),
+])
+def test_all_mode_a7_fallback_publishes_partial_gap(
+    areas: pd.DataFrame, unknown: str, n_scored: int,
+) -> None:
+    from aequitas.api.models.sections import SectionScope
+    from aequitas.api.services.section_evidence import _evidence
+
+    areas = pd.concat([areas] * 10, ignore_index=True)
+    areas["iris_code"] = areas.index.astype(str)
+    areas[unknown] = areas[unknown].astype(float)
+    areas.loc[2 if n_scored else slice(None), unknown] = float("nan")
+    row = next(
+        row for row in sections.precompute_france(areas, {"mode": "all"})
+        if (row["section_id"], row["region"], row["urban_rural"])
+        == ("a7_investment_gap", "all", "all")
+    )
+    scope = SectionScope(country="france", region="all", urban_rural="all", mode="all", pack=None)
+    evidence = _evidence({**row, "dimension": "access", "suppressed": False}, scope)
+    fields = evidence.fields
+    assert fields["/n_scored"].value == n_scored
+    assert fields["/n_unscored"].value == len(areas) - n_scored
+    observed = fields["/partial_observed_weekday_departure_gap"]
+    if n_scored:
+        assert observed.state == "partial" and observed.value == pytest.approx(100)
+        assert "scored cohort" in observed.reason.lower()
+        assert "scored cohort" in evidence.chart_fields["/x_label"].value.lower()
+    else:
+        assert observed.state == "null" and "unknown" in observed.reason.lower()
+    for key in ("gap_trips", "total_annual_cost_m"):
+        assert fields[f"/{key}"].state == "null"
+        assert "unknown" in fields[f"/{key}"].reason.lower()
+
+
 def test_published_comparison_reasons_cover_unpriced_scenarios(areas: pd.DataFrame) -> None:
     screen_row = {
         "section_id": "ps2", "low": None, "high": None, "price_year": None,
@@ -117,16 +266,43 @@ def test_fr6_pack_passes_parquet_screens_into_section_stats(
     records = section_rows(
         areas, 2027, {("all", "all", "bus", "ps3"): rural}, boarding_patterns=patterns,
     )
+    all_areas = areas.assign(
+        trips_per_capita=areas["trips_per_capita"] * 2,
+        baseline_boardings=None,
+        covered_baseline_boardings=areas["baseline_boardings"],
+        gtfs_wait_intervals=2,
+    )
+    mixed_patterns = pd.concat([
+        patterns.assign(cost_mode="tram", network_type="with_tcsp"),
+        patterns.assign(route_id="train", cost_mode="GTFS route type 2", network_type="unknown"),
+    ], ignore_index=True)
+    modal_supply = pd.DataFrame({
+        "iris_code": ["350010001", "350010001"], "cost_mode": ["tram", "GTFS route type 2"],
+        "network_type": ["with_tcsp", "unknown"],
+        "scheduled_km": [60.0, 40.0], "untraced_run_share": [0.0, 0.0],
+    })
+    records += section_rows(
+        all_areas, 2027, mode="all", boarding_patterns=mixed_patterns, modal_supply=modal_supply,
+    )
     # Inject positive screen outputs to exercise the Parquet adapters without a YAML fallback.
     for row in records:
-        if row["region"] == row["urban_rural"] == "all" and row["section_id"] in {"j1", "j3"}:
+        if (row["mode"] == "bus" and row["region"] == row["urban_rural"] == "all"
+                and row["section_id"] in {"j1", "j3"}):
             row["value"] = {"j1": 1200.0, "j3": 18.0}[row["section_id"]]
             row["reason"] = None
     processed = build_pack.processed_dir / "france"
     service = pd.read_parquet(processed / "iris_table_bus.parquet")
+    service_all = service.assign(trips_per_capita=service["trips_per_capita"] * 2)
+    monkeypatch.setattr(pipeline, "FR_MODES", ("bus", "all"))
+    monkeypatch.setattr(
+        pipeline, "_read_service",
+        lambda path: (service_all if path.name.startswith("all-") else service, pd.DataFrame()),
+    )
     selection = select_nap_feeds(build_pack.raw_dir / "france/nap_gtfs")
     metadata = {
-        "bus_service_sha256": scheme_service_sha256(service),
+        "service_sha256_by_mode": {
+            "bus": scheme_service_sha256(service), "all": scheme_service_sha256(service_all),
+        },
         "service_snapshot": selection.service_snapshot(),
     }
     table = pa.Table.from_pandas(pd.DataFrame(records).assign(record_type="section"))
@@ -135,7 +311,7 @@ def test_fr6_pack_passes_parquet_screens_into_section_stats(
         processed / "schemes.parquet",
     )
     expected = {row["section_id"]: json.loads(row["stats_json"]) for row in records
-                if row["region"] == "all" and row["urban_rural"] == "all"}
+                if row["mode"] == "bus" and row["region"] == row["urban_rural"] == "all"}
     assert expected["ps1"]["opex_low_eur"] > 0
     seen = {}
 
@@ -143,10 +319,30 @@ def test_fr6_pack_passes_parquet_screens_into_section_stats(
         _by_mode: dict, dest: Path, *, extras_by_mode: dict, **_: object,
     ) -> Path:
         seen.update(_stats(areas, extras_by_mode["bus"]))
-        all_stats = _stats(areas, {**extras_by_mode["bus"], "mode": "all"})
+        all_stats = _stats(all_areas, {**extras_by_mode["all"], "mode": "all"})
         all_a7 = all_stats["a7_investment_gap"]
-        assert all_a7["people_gap"] is None
-        assert all_a7["scheme_screen"]["reason"] == "No scheme screen for this filter."
+        assert all_a7["n_iris_scored"] == 3
+        assert all_a7["target"] == pytest.approx(0.5)
+        assert all_a7["gap_trips"] == pytest.approx(50.0)
+        assert all_a7["covered_opex_low_eur"] == pytest.approx(60 * 6.5 * 1.019**12 * 1.1201)
+        assert all_a7["opex_low_eur"] is None
+        assert "GTFS route type 2" in all_a7["unavailable"]["opex_low_eur"]
+        for section in (
+            "a7_investment_gap", "j1_economic_value", "j2_bcr", "j3_carbon",
+            "ps1_freq_restoration", "ps2_evening_extension", "ps3_drt_rural",
+            "ps4_franchise", "ps5_scenario_comparison",
+        ):
+            screen = all_stats[section]["scheme_screen"]
+            assert screen["opening_year"] == 2027
+            for field, value in screen.items():
+                if value is None and field != "reason":
+                    assert screen["unavailable"][field], (section, field)
+        j1 = all_stats["j1_economic_value"]
+        assert j1["annual_benefit"] is None
+        assert j1["covered_annual_time_benefit_eur"] > 0
+        ps1 = all_stats["ps1_freq_restoration"]["scenario"]
+        assert ps1["opex_low_eur"] is None
+        assert "GTFS route type 2" in ps1["unavailable"]["opex_low_eur"]
         return dest
 
     monkeypatch.setattr(pipeline, "build_france_warehouse", build_warehouse)
@@ -185,8 +381,11 @@ def test_fr6_pack_passes_parquet_screens_into_section_stats(
         assert comparison[field] == expected["ps5"][field] > 0
     assert comparison["rows"][0] == ps1
 
-    fresh = service.assign(trips_per_capita=service.trips_per_capita * 2)
-    monkeypatch.setattr(pipeline, "_read_service", lambda *_: (fresh, pd.DataFrame()))
+    fresh = service_all.assign(trips_per_capita=service_all.trips_per_capita * 2)
+    monkeypatch.setattr(
+        pipeline, "_read_service",
+        lambda path: (fresh if path.name.startswith("all-") else service, pd.DataFrame()),
+    )
     with pytest.raises(ValueError, match="Stale France scheme service snapshot"):
         pipeline._build_pack(build_pack, tmp_path / "fixture.duckdb", cache_dir=tmp_path / "cache")
 
@@ -219,6 +418,17 @@ def test_missing_scheme_screens_have_explicit_reasons(
         assert rows[section]["scheme_screen"]["reason"] == reason
     scenario = rows["ps1_freq_restoration"]["scenario"]
     assert scenario["unavailable"]["estimated_annual_cost_m"] == reason
+
+
+def test_legacy_bus_screen_preserves_all_mode_a7_service_gap(areas: pd.DataFrame) -> None:
+    areas = pd.concat([areas] * 10, ignore_index=True)
+    areas["iris_code"] = [f"35001{i:04d}" for i in areas.index]
+    result = _stats(areas, {"mode": "all", "scheme_screens_built": True})["a7_investment_gap"]
+    assert result["n_iris_scored"] == 30
+    assert result["target"] == pytest.approx(0.2)
+    assert result["gap_trips"] == pytest.approx(100.0)
+    assert result["opex_low_eur"] is None
+    assert result["unavailable"]["opex_low_eur"] == "No scheme screen for this filter."
 
 
 def test_fr6_pack_rejects_2sfca_from_another_service_snapshot(

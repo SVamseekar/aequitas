@@ -420,6 +420,40 @@ def test_explicit_partial_values_and_incomplete_endpoint_fields() -> None:
     assert "/sensitivity/range" not in fields
 
 
+def test_all_mode_carbon_discards_legacy_bus_diversion() -> None:
+    from aequitas.api.models.sections import SectionScope
+    from aequitas.api.services.section_evidence import _evidence
+
+    endpoints = {
+        "car_trips_replaced": ("car_trips_replaced_low", "car_trips_replaced_high"),
+        "avoided_car_km": ("avoided_car_km_low", "avoided_car_km_high"),
+        "avoided_car_tonnes": ("avoided_car_tonnes_low", "avoided_car_tonnes_high"),
+        "avoided_car_value_eur": ("avoided_car_value_low_eur", "avoided_car_value_high_eur"),
+    }
+    covered = {
+        "car_diversion_share": [0.024, 0.038],
+        **{low: 2 for low, _ in endpoints.values()},
+        **{high: 4 for _, high in endpoints.values()},
+    }
+    scope = SectionScope(country="france", region="all", urban_rural="all", mode="all", pack=None)
+    evidence = _evidence({
+        "section_id": "j3_carbon",
+        "dimension": "economic",
+        "suppressed": False,
+        "stats": {"scheme_screen": {"car_diversion_share": None, "covered_avoided_car": covered}},
+        "chart_data": {},
+        "narrative": "Fixture",
+    }, scope)
+
+    assert evidence.scheme_screen is not None
+    for metric, (low, high) in endpoints.items():
+        field = evidence.scheme_screen.fields[f"/covered_avoided_car/{metric}"]
+        assert field.state == "null"
+        assert "car-diversion share for the added service mix" in field.reason
+        raw = evidence.stats["scheme_screen"]["covered_avoided_car"]
+        assert raw[low] is raw[high] is None
+
+
 def test_flat_reviewed_case_does_not_take_its_value_from_screen(scoped_sections: tuple) -> None:
     client, country, region = scoped_sections
     body = client.get(

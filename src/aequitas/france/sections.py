@@ -266,6 +266,8 @@ def _screen_metric(
     if value is not None:
         stats[field] = value if divisor == 1 else value / divisor
         unavailable.pop(field, None)
+        if partial := screen.get("partial", {}).get(key):
+            stats.setdefault("partial", {})[field] = partial
     else:
         stats[field] = None
         reason = screen["unavailable"].get(key)
@@ -379,7 +381,10 @@ def _carbon_exhibit(
     narrative = _brief(
         finding,
         (
-            "Carbon compares avoided car emissions with bus emissions for displaced passengers."
+            "The screen compares avoided car emissions with emissions from added service."
+            if mode == "all"
+            else "Carbon compares avoided car emissions with bus emissions "
+            "for displaced passengers."
             if scheme
             else "The screen compares avoided car emissions with emissions from added bus service."
         ),
@@ -1062,16 +1067,25 @@ def _route_sections(
     return results
 
 
-def _a7_scheme_stats(stats: dict, screen: dict, areas: pd.DataFrame) -> None:
+def _a7_scheme_stats(
+    stats: dict, screen: dict, areas: pd.DataFrame, *, mode: str,
+) -> None:
     stats["scheme_screen"] = screen
+    if mode == "all" and "target_trips_per_capita" not in screen:
+        _screen_metrics(
+            stats, screen, "price_year", "opex_low_eur", "opex_high_eur",
+            "covered_opex_low_eur", "covered_opex_high_eur",
+        )
+        return
     # The screen prices added weekday departures. Use its target for the resident
     # cohort and regional bars as well, rather than the legacy stop-proximity gap.
     target = screen.get("target_trips_per_capita")
+    service = "bus" if mode == "bus" else "public transport"
     stats.update(
         target=target, chart_rows=[], gap_trips=None, total_annual_cost_m=None,
         people_gap=None, n_below=None, n_iris_scored=None, n_iris_null_tpc=None,
         pct_below=None, mean_gap=None, price_year=screen.get("price_year"),
-        people_gap_label="Residents in IRIS below the national median weekday bus service",
+        people_gap_label=f"Residents in IRIS below the national median weekday {service} service",
     )
     _screen_metric(stats, "gap_trips", screen, "weekday_departure_gap")
     _screen_metric(stats, "target", screen, "target_trips_per_capita")
@@ -1079,22 +1093,26 @@ def _a7_scheme_stats(stats: dict, screen: dict, areas: pd.DataFrame) -> None:
         stats, screen, "price_year", "opex_low_eur", "opex_high_eur",
         "covered_opex_low_eur", "covered_opex_high_eur",
     )
-    if target is not None and stats["gap_trips"] is not None:
-        tpc = pd.to_numeric(areas["trips_per_capita"], errors="coerce")
-        population = pd.to_numeric(areas["population"], errors="coerce")
-        observed = tpc.notna() & population.notna()
-        n_observed = int(observed.sum())
-        if n_observed:
-            below = observed & tpc.lt(target)
+    _screen_metrics(stats, screen, *(field for field in (
+        "n_scored", "n_unscored", policy.A7_OBSERVED_GAP,
+    ) if field in screen))
+    stats["n_iris_scored"] = stats.get("n_scored")
+    stats["n_iris_null_tpc"] = stats.get("n_unscored")
+    observed_gap = stats.get(policy.A7_OBSERVED_GAP)
+    if target is not None and (stats["gap_trips"] is not None or observed_gap is not None):
+        population, tpc, scored = policy.a7_service_inputs(areas)
+        n_scored = int(scored.sum())
+        if n_scored:
+            below = scored & tpc.lt(target)
             stats.update(
                 people_gap=float(population[below].sum()),
                 n_below=int(below.sum()),
-                n_iris_scored=n_observed,
-                n_iris_null_tpc=len(areas) - n_observed,
-                pct_below=float(below.sum() * 100 / n_observed),
+                n_iris_scored=n_scored,
+                n_iris_null_tpc=len(areas) - n_scored,
+                pct_below=float(below.sum() * 100 / n_scored),
                 mean_gap=_number((target - tpc[below]).mean()),
             )
-            known_region = observed & areas["region"].isin(REGION_NAME_BY_SLUG)
+            known_region = scored & areas["region"].isin(REGION_NAME_BY_SLUG)
             local_gap = (target - tpc[known_region]).clip(lower=0) * population[known_region]
             deficits = local_gap.groupby(areas.loc[known_region, "region"], observed=True).sum()
             stats["chart_rows"] = [
@@ -1102,6 +1120,19 @@ def _a7_scheme_stats(stats: dict, screen: dict, areas: pd.DataFrame) -> None:
                 for slug, gap in deficits.sort_values(ascending=False).items()
             ]
     unavailable = stats["unavailable"]
+    if observed_gap is not None:
+        partial = stats.setdefault("partial", {})
+        gap_reason = unavailable.get("gap_trips", "")
+        reason = partial.setdefault(
+            policy.A7_OBSERVED_GAP, f"Scored cohort only. {gap_reason}".strip(),
+        )
+        for field in ("people_gap", "n_below", "pct_below", "mean_gap"):
+            if stats[field] is not None:
+                partial[field] = reason
+        stats["people_gap_label"] += " (scored cohort)"
+        stats["note"] = (
+            f"The scored cohort has a gap of {observed_gap:,.12g} departures per reference weekday."
+        )
     cohort_fields = (
         "people_gap", "n_below", "n_iris_scored", "n_iris_null_tpc", "pct_below", "mean_gap",
     )
@@ -1112,13 +1143,14 @@ def _a7_scheme_stats(stats: dict, screen: dict, areas: pd.DataFrame) -> None:
             unavailable[field] = (
                 unavailable.get("gap_trips") or "No observed IRIS below the weekday service target."
             )
+    annual_reason = unavailable.get("opex_low_eur") or screen["reason"]
     unavailable["total_annual_cost_m"] = (
         "The operating cost screen is per reference weekday."
         if screen.get("opex_low_eur") is not None
-        else screen["reason"] or "No scoped annual cost is available."
+        else annual_reason or "No scoped annual cost is available."
     )
     stats["reason"] = screen["reason"]
-    stats["insufficient_data"] = stats["gap_trips"] is None
+    stats["insufficient_data"] = stats["gap_trips"] is None and observed_gap is None
 
 
 def _policy_sections(
@@ -1139,6 +1171,10 @@ def _policy_sections(
         for (r, u, m, sid), study in (extras.get("bus_appraisals") or {}).items()
         if (r, u, m) == (region, ur, mode)
     }
+    screens = {
+        sid: _scheme_screen(extras, (region, ur, mode), sid)
+        for sid in ("a7", "j1", "j2", "j3", "ps1", "ps2", "ps3", "ps4", "ps5")
+    }
     stats = policy.build_policy_section_stats(
         areas,
         national,
@@ -1148,6 +1184,7 @@ def _policy_sections(
         region_name=name,
         urban_rural=ur,
         schemes=schemes,
+        a7_require_complete_scope=mode == "all" and "target_trips_per_capita" not in screens["a7"],
     )
     if aoms is not None:
         current = readiness if region == "all" else readiness.loc[readiness["region"].eq(name)]
@@ -1159,11 +1196,7 @@ def _policy_sections(
             area_type_scope="all",
         )
         stats["bsa3_tier_distribution"] = policy.build_bsa3_stats(current, params, ur)
-    screens = {
-        sid: _scheme_screen(extras, (region, ur, mode), sid)
-        for sid in ("a7", "j1", "j2", "j3", "ps1", "ps2", "ps3", "ps4", "ps5")
-    }
-    _a7_scheme_stats(stats["a7_investment_gap"], screens["a7"], areas)
+    _a7_scheme_stats(stats["a7_investment_gap"], screens["a7"], areas, mode=mode)
     for section, short_id, field in (
         ("j1_economic_value", "j1", "annual_benefit"), ("j2_bcr", "j2", "bcr"),
     ):

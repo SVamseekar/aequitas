@@ -362,6 +362,7 @@ def off_date_feeds(
 
 def deduplicate_trips(
     trips: pd.DataFrame, *, off_date: Mapping[str, set[str]] | None = None,
+    weekday_bus_sizes: pd.Series | None = None,
 ) -> tuple[pd.DataFrame, dict]:
     """Flag trips that another feed already publishes. Deterministic; nothing is deleted.
 
@@ -375,6 +376,9 @@ def deduplicate_trips(
     * Feeds are ranked by how many active trips they hold, fewest first, then by
       feed id: the narrower, more local feed keeps its trips and its operator
       names; the aggregate keeps only what the local feeds lack.
+      For weekday bus fingerprints in a mixed scan, use the same ranking over
+      all scanned bus trips. Supply callers pass the bus scan's sizes because
+      the weekend reference dates can differ between modes.
     * If a fingerprint occurs ``c_f`` times in ranked feed ``f``, the feed keeps
       ``max(0, c_f - max(c_g for earlier g))`` of them, so the total is the
       largest count any single feed holds: a real double-departure inside one
@@ -391,9 +395,23 @@ def deduplicate_trips(
     out = trips.copy()
     fp, valid = _fingerprints(out)
     out["_fp"] = fp
-    size = out.groupby("feed").size().rename("n").reset_index().sort_values(["n", "feed"], kind="stable")
+    size = out.groupby("feed").size().rename("n").reset_index()
+    size = size.sort_values(["n", "feed"], kind="stable")
     rank = pd.Series(range(len(size)), index=size["feed"].to_numpy())
     out["_rank"] = out["feed"].map(rank).to_numpy()
+    is_bus = out["route_type"].isin(BUS_ROUTE_TYPES)
+    weekday_rank = None
+    if is_bus.any() and (weekday_bus_sizes is not None or not is_bus.all()):
+        bus_sizes = weekday_bus_sizes
+        if bus_sizes is None:
+            bus_sizes = out.loc[is_bus].groupby("feed").size()
+        bus_order = bus_sizes.rename("n").reset_index().sort_values(["n", "feed"], kind="stable")
+        bus_rank = pd.Series(range(len(bus_order)), index=bus_order["feed"].to_numpy())
+        bus_feeds = out.loc[is_bus, "feed"]
+        weekday_rank = out["_rank"].copy()
+        weekday_rank.loc[is_bus] = bus_feeds.map(bus_rank).fillna(
+            bus_feeds.map(rank) + len(bus_rank)
+        )
     report: dict = {
         "method": (
             "cross-feed trip fingerprint (route_type, origin/destination cell at "
@@ -410,7 +428,9 @@ def deduplicate_trips(
         active = out[day].to_numpy() & valid
         if off_date and off_date.get(day):
             active = active & ~out["feed"].isin(off_date[day]).to_numpy()
-        sub =out.loc[active, ["trip_id", "_fp", "_rank"]].assign(_ix=out.index[active])
+        sub = out.loc[active, ["trip_id", "_fp", "_rank"]].assign(_ix=out.index[active])
+        if day == "weekday" and weekday_rank is not None:
+            sub["_rank"] = weekday_rank.loc[active].to_numpy()
         cnt = sub.groupby(["_fp", "_rank"]).size().rename("c").reset_index().sort_values(["_fp", "_rank"])
         earlier_max = cnt.groupby("_fp")["c"].cummax().groupby(cnt["_fp"]).shift(fill_value=0)
         cnt["dup_n"] = cnt["c"] - (cnt["c"] - earlier_max).clip(lower=0)
@@ -471,7 +491,12 @@ def feed_duplicates(
     for s in scans.values():
         if s.get("status") == "ok":
             ref_dates.update((s.get("meta") or {}).get(REFERENCE_DATES, {}))
-    flagged, report = deduplicate_trips(trips, off_date=off_date_feeds(ref_dates, national))
+    bus_sizes = (
+        network.weekday_bus_feed_sizes(selection, cache_dir, workers) if mode == "all" else None
+    )
+    flagged, report = deduplicate_trips(
+        trips, off_date=off_date_feeds(ref_dates, national), weekday_bus_sizes=bus_sizes,
+    )
     dups: dict[str, dict[str, set[str]]] = {}
     for day in DAY_TYPES:
         hit = flagged.loc[flagged[f"dup_{day}"], ["feed", "trip_id"]]
@@ -605,13 +630,16 @@ def _harvest_job(args: tuple) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     )
 
 
-def collapse_cross_feed_stops(stops: pd.DataFrame, svc: pd.DataFrame) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+def collapse_cross_feed_stops(
+    stops: pd.DataFrame, svc: pd.DataFrame, *, bus_stop_ids: Collection[str] = (),
+) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """One stop where several feeds publish the same point (identical to 1 m), as England dedups by id.
 
     The first feed (sorted prefix) owns a coordinate; copies from other feeds are
     folded into its id and their service counts summed. Same-feed stops are never merged.
     Only stops that also carry the same non-empty ``stop_name`` fold: two publishers
     naming the same point alike are one stop; unnamed or differently named stops stay apart.
+    In all-mode, an existing bus owner keeps the point so the bus catchment is preserved.
     """
     report = {"stops_before": int(len(stops)), "stops_after": int(len(stops))}
     if stops.empty or svc.empty or "stop_name" not in stops:
@@ -622,7 +650,12 @@ def collapse_cross_feed_stops(stops: pd.DataFrame, svc: pd.DataFrame) -> tuple[p
         _feed=stops.loc[named, "stop_id"].str.split(":", n=1).str[0],
         _lat=stops.loc[named, "stop_lat"].round(5), _lon=stops.loc[named, "stop_lon"].round(5),
         _name=name[named],
-    ).sort_values(["_lat", "_lon", "_name", "_feed", "stop_id"], kind="stable")
+    )
+    order = ["_lat", "_lon", "_name", "_feed", "stop_id"]
+    if len(bus_stop_ids):
+        work["_other"] = ~work["stop_id"].isin(bus_stop_ids)
+        order.insert(3, "_other")
+    work = work.sort_values(order, kind="stable")
     grp = work.groupby(["_lat", "_lon", "_name"], sort=False)
     owner_feed = grp["_feed"].transform("first")
     owner_id = grp["stop_id"].transform("first")
@@ -645,11 +678,13 @@ def collapse_cross_feed_stops(stops: pd.DataFrame, svc: pd.DataFrame) -> tuple[p
 def merge_nap_feeds(
     gtfs_dir: Path, *, mode: str, dedup: bool = True, workers: int = 1,
     cache_dir: Path | None = None, selection: FeedSelection | None = None,
+    bus_stops: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """Stops and per-stop service from the dated local NAP inputs.
 
     ``dedup`` removes trips (and cross-feed stop copies) that a narrower feed already
     publishes, so overlapping AOM/regional feeds do not double count departures.
+    All-mode can reuse the folded bus stops from the same selection to keep their locations.
     """
     from aequitas.france import network
 
@@ -717,7 +752,17 @@ def merge_nap_feeds(
             svc[col] = svc[col].astype("Int64")
     stop_report: dict = {}
     if dedup:
-        stops, svc, stop_report = collapse_cross_feed_stops(stops, svc)
+        if mode == "all":
+            if bus_stops is None:
+                bus_stops, _, _ = merge_nap_feeds(
+                    gtfs_dir, mode="bus", workers=workers, cache_dir=cache_dir, selection=selection,
+                )
+            missing = bus_stops.loc[~bus_stops["stop_id"].isin(stops["stop_id"])]
+            if not missing.empty:
+                stops = pd.concat([stops, missing], ignore_index=True)
+        stops, svc, stop_report = collapse_cross_feed_stops(
+            stops, svc, bus_stop_ids=bus_stops["stop_id"] if mode == "all" else (),
+        )
     svc.attrs.update({
         REFERENCE_DATES: reference_dates,
         REFERENCE_DATE_REASONS: reasons,
@@ -831,6 +876,23 @@ def attach_service_flags(
     with np.errstate(invalid="ignore", divide="ignore"):
         out["fallback_feed_share"] = np.where(weekday > 0, fallback_trips / weekday, np.nan)
     return mask_unavailable_service(out, unavailable_day_types(stop_times))
+
+
+def verify_weekday_bus_subset(areas_by_mode: Mapping[str, pd.DataFrame]) -> None:
+    """Reject service snapshots that lose observed bus departures in all-mode."""
+    if not {"all", "bus"} <= areas_by_mode.keys():
+        return
+    bus, all_modes = areas_by_mode["bus"], areas_by_mode["all"]
+    if "weekday_trips" not in bus or "weekday_trips" not in all_modes:
+        return
+    bus_counts = bus.set_index("iris_code")["weekday_trips"].dropna()
+    all_counts = all_modes.set_index("iris_code")["weekday_trips"].reindex(bus_counts.index)
+    lost = bus_counts[bus_counts.gt(all_counts) | (bus_counts.gt(0) & all_counts.isna())]
+    if not lost.empty:
+        examples = ", ".join(map(str, lost.index[:5]))
+        raise ValueError(
+            f"All-mode weekday service omits bus departures in {len(lost)} IRIS: {examples}"
+        )
 
 
 def fill_arrondissement_density(areas: pd.DataFrame, density: pd.DataFrame | None) -> pd.DataFrame:

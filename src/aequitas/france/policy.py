@@ -294,6 +294,27 @@ def _scheme_price_year() -> int:
     return int(parameters("france")["price_year"].value)
 
 
+def scheme_for_appraisal(scheme: Scheme) -> Scheme:
+    """Use reviewed all-mode forecasts without triggering default bus factors."""
+    if scheme.mode == "bus":
+        return scheme
+
+    def annual(inputs: AnnualInputs) -> AnnualInputs:
+        return inputs.model_copy(update={
+            "frequency_scales_service_km": False,
+            "service_km_before": None,
+            "service_km_after": None,
+            "additional_vehicle_km": None,
+            "added_bus_passenger_km": None,
+            "bus_trip_km": None,
+        })
+
+    return scheme.model_copy(update={
+        "annual": None if scheme.annual is None else annual(scheme.annual),
+        "forecasts": {year: annual(inputs) for year, inputs in scheme.forecasts.items()},
+    })
+
+
 def _common_price_scheme(scheme: Scheme) -> Scheme | None:
     target = _scheme_price_year()
     if scheme.price_year == target:
@@ -735,12 +756,25 @@ def build_ps5_stats(scenarios: Mapping[str, dict[str, Any]], params: PolicyParam
 # --------------------------------------------------------------------------- a7
 
 
+A7_OBSERVED_GAP = "partial_observed_weekday_departure_gap"
+A7_UNKNOWN_SCOPE = "Some IRIS in scope have unknown weekday service or population."
+
+
+def a7_service_inputs(areas: pd.DataFrame) -> tuple[pd.Series, pd.Series, pd.Series]:
+    """Population, weekday departures per person, and the scored IRIS mask."""
+    population = _num(areas["population"])
+    service = _num(areas["trips_per_capita"])
+    scored = population.gt(0) & np.isfinite(population) & service.ge(0) & np.isfinite(service)
+    return population, service, scored.fillna(False)
+
+
 def build_a7_stats(
     areas: pd.DataFrame,
     national_areas: pd.DataFrame,
     params: PolicyParameters,
     *,
     min_areas: int = MIN_AREAS_DEFAULT,
+    require_complete_scope: bool = False,
 ) -> dict[str, Any]:
     """a7 gap-to-target (gap_to_target.j2 shape; ``n_lsoas`` is kept as an alias of ``n_iris``).
 
@@ -762,6 +796,8 @@ def build_a7_stats(
 
     def unavailable(reason: str) -> dict[str, Any]:
         fields = ("gap_trips", "total_annual_cost_m")
+        if require_complete_scope:
+            fields += (A7_OBSERVED_GAP,)
         return {
             **base, **dict.fromkeys(fields), "insufficient_data": True, "reason": reason,
             "unavailable": {**reasons, **dict.fromkeys(fields, reason)},
@@ -772,29 +808,45 @@ def build_a7_stats(
     )
     if miss:
         return unavailable(miss)
+    work = pd.DataFrame({"tpc": _num(areas["trips_per_capita"]), "pop": _num(areas["population"])})
+    unknown = False
+    if require_complete_scope:
+        population, _, scored = a7_service_inputs(areas)
+        unknown = bool((~population.eq(0).fillna(False) & ~scored).any())
+        base.update(n_scored=int(scored.sum()), n_unscored=int((~scored).sum()))
+        work = work.loc[scored]
+    else:
+        work = work.dropna()
     if n < min_areas:
         return unavailable(f"fewer than {min_areas} IRIS in this filter")
     nat_tpc = _num(national_areas["trips_per_capita"]).dropna()
+    if require_complete_scope:
+        nat_tpc = nat_tpc[nat_tpc.ge(0) & np.isfinite(nat_tpc)]
     if nat_tpc.empty:
         return unavailable("no national trips_per_capita")
     target = float(nat_tpc.median())
 
-    work = pd.DataFrame(
-        {"tpc": _num(areas["trips_per_capita"]), "pop": _num(areas["population"])}
-    ).dropna()
     if work.empty:
-        return unavailable("No IRIS with observed weekday service and population in this filter.")
+        reason = "No IRIS with observed weekday service and population in this filter."
+        return unavailable(f"{A7_UNKNOWN_SCOPE} {reason}" if unknown else reason)
     gap = (target - work["tpc"]).clip(lower=0)
     below = gap > 0
     n_below = int(below.sum())
     gap_trips = float((work["pop"] * gap).sum())
-    cost_eur = None if params.cost_per_trip_eur is None else gap_trips * params.cost_per_trip_eur
+    cost_eur = (
+        gap_trips * params.cost_per_trip_eur
+        if params.cost_per_trip_eur is not None and not unknown else None
+    )
     if cost_eur is None:
         reasons["total_annual_cost_m"] = "no official operating cost per trip supplied"
         reasons["price_year"] = reasons["total_annual_cost_m"]
     if not n_below:
         reasons["mean_gap"] = "No observed IRIS below the weekday service target."
-    return {
+    chart_rows = (
+        a7_chart_rows(areas.loc[scored], national_areas, target=target)
+        if require_complete_scope else a7_chart_rows(areas, national_areas)
+    )
+    stats = {
         **base,
         "insufficient_data": False,
         "target": target,
@@ -806,9 +858,27 @@ def build_a7_stats(
         "gap_trips": gap_trips,
         "total_annual_cost_m": None if cost_eur is None else cost_eur / 1e6,
         "price_year": params.cost_price_year if cost_eur is not None else None,
-        "chart_rows": a7_chart_rows(areas, national_areas),
+        "chart_rows": chart_rows,
         "unavailable": reasons,
     }
+    if unknown:
+        reason = f"Scored cohort only. {A7_UNKNOWN_SCOPE}"
+        partial = {A7_OBSERVED_GAP: reason, "n_below": reason, "pct_below": reason}
+        if n_below:
+            partial["mean_gap"] = reason
+        stats.update(
+            gap_trips=None, total_annual_cost_m=None, price_year=None, reason=A7_UNKNOWN_SCOPE,
+            partial=partial,
+            note=(
+                f"The scored cohort has a gap of {gap_trips:,.12g} "
+                "departures per reference weekday."
+            ),
+        )
+        stats[A7_OBSERVED_GAP] = gap_trips
+        reasons.update(dict.fromkeys(
+            ("gap_trips", "total_annual_cost_m", "price_year"), A7_UNKNOWN_SCOPE,
+        ))
+    return stats
 
 
 def _people_gap(areas: pd.DataFrame, national: pd.DataFrame) -> tuple[float | None, str | None]:
@@ -830,14 +900,17 @@ def _people_gap(areas: pd.DataFrame, national: pd.DataFrame) -> tuple[float | No
     return max(0.0, nat[0] - loc[0]) * loc[1], None
 
 
-def a7_chart_rows(areas: pd.DataFrame, national_areas: pd.DataFrame) -> list[dict[str, Any]]:
+def a7_chart_rows(
+    areas: pd.DataFrame, national_areas: pd.DataFrame, *, target: float | None = None,
+) -> list[dict[str, Any]]:
     """Per-région service deficit (departures x people) for the a7 horizontal bar."""
     if _need(areas, "region", "trips_per_capita", "population") or _need(national_areas, "trips_per_capita"):
         return []
-    nat_tpc = _num(national_areas["trips_per_capita"]).dropna()
-    if nat_tpc.empty:
-        return []
-    target = float(nat_tpc.median())
+    if target is None:
+        nat_tpc = _num(national_areas["trips_per_capita"]).dropna()
+        if nat_tpc.empty:
+            return []
+        target = float(nat_tpc.median())
     rows = []
     for region, grp in areas.groupby("region"):
         d = pd.DataFrame({"t": _num(grp["trips_per_capita"]), "p": _num(grp["population"])}).dropna()
@@ -852,7 +925,10 @@ def a7_chart_rows(areas: pd.DataFrame, national_areas: pd.DataFrame) -> list[dic
 
 def _appraise_section(section_id: str, region_name: str, scheme: Scheme | None) -> dict[str, Any]:
     rebased = _common_price_scheme(scheme) if scheme is not None else None
-    stats = build_economic_stats(section_id, None, region_name, country="france", scheme=rebased)
+    stats = build_economic_stats(
+        section_id, None, region_name, country="france",
+        scheme=scheme_for_appraisal(rebased) if rebased is not None else None,
+    )
     reason = None
     if scheme is not None and rebased is None:
         reason = (
@@ -1012,10 +1088,16 @@ def _appraised_modal_shift(scheme: Scheme, params: PolicyParameters) -> tuple[fl
                 and annual.displaced_car_trip_km is not None):
             trips = annual.removed_car_passenger_km / annual.displaced_car_trip_km
         elif annual.displaced_car_share is not None:
-            additional = appraise("france", scheme.scenario, scheme)["additional_trips"]
+            additional = appraise(
+                "france", scheme.scenario, scheme_for_appraisal(scheme),
+            )["additional_trips"]
             if additional is not None and additional >= 0:
                 trips = additional * annual.displaced_car_share
-    if trips is None:
+    if scheme.mode == "all":
+        if annual is not None and annual.net_tonnes_saved is not None:
+            return trips, annual.net_tonnes_saved, {}
+        reason = "Needs reviewed net emissions covering the added service mix."
+    elif trips is None:
         reason = "Requires appraised displaced car passenger trips or evidence to derive them."
     else:
         bus, car = params.bus_gco2e_per_pkm, params.car_gco2e_per_pkm
@@ -1179,6 +1261,7 @@ def build_policy_section_stats(
     region_name: str = "France",
     urban_rural: str = "all",
     min_areas: int = MIN_AREAS_DEFAULT,
+    a7_require_complete_scope: bool = False,
     schemes: Mapping[str, Scheme] | None = None,
 ) -> dict[str, dict[str, Any]]:
     """Stats for all 12 FR-5 sections, keyed by section_id.
@@ -1216,7 +1299,10 @@ def build_policy_section_stats(
         )
     ps1 = build_ps_stats(scenarios["ps1"], params)
     stats: dict[str, dict[str, Any]] = {
-        "a7_investment_gap": build_a7_stats(areas, national_areas, params, min_areas=min_areas),
+        "a7_investment_gap": build_a7_stats(
+            areas, national_areas, params, min_areas=min_areas,
+            require_complete_scope=a7_require_complete_scope,
+        ),
         "g5_scenario_model": ps1,
         "j1_economic_value": build_j1_stats(areas, params, region_name, scheme=schemes.get("ps1")),
         "j2_bcr": build_j2_stats(areas, region_name, scheme=schemes.get("ps1")),
@@ -1306,7 +1392,11 @@ def policy_chart(section_id: str, stats: dict[str, Any]) -> dict[str, Any]:
             rows=rows, title=title,
         )
     if section_id == "a7_investment_gap":
-        return _bar(stats.get("chart_rows") or [], section_id, "Service deficit (departures × people)")
+        label = (
+            "Weekday departure gap (scored cohort)" if stats.get(A7_OBSERVED_GAP) is not None
+            else "Weekday departure gap"
+        )
+        return _bar(stats.get("chart_rows") or [], section_id, label)
     if section_id == "j3_carbon":
         rows = [{"label": r["name"], "value": r["value"]} for r in stats.get("by_region") or []]
         return _bar(rows, section_id, "Net CO₂ saved (t/yr)")

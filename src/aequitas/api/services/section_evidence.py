@@ -110,6 +110,8 @@ def _coverage_reason(
     key: str,
     reason: str | None,
 ) -> str | None:
+    if key.startswith("partial_"):
+        return _message(gaps.get(key.removeprefix("partial_")), reason) or _NO_PARTIAL_REASON
     if row.get("complete_cost_scope") is False and key in _PRICED_COHORT_FIELDS:
         return _message(gaps.get(key), reason) or _NO_PARTIAL_REASON
     if not key.startswith("covered_"):
@@ -182,6 +184,8 @@ def field_states(payload: dict[str, Any], reason: str | None = None) -> FieldSta
                 combined = _pointer(path, combined_key)
                 partial_reason = _message(
                     partials.get(key),
+                    partials.get(low_key),
+                    partials.get(high_key),
                     _coverage_reason(value, gaps, low_key, why),
                     _coverage_reason(value, gaps, high_key, why),
                 )
@@ -283,9 +287,39 @@ def _reach_status(stats: dict[str, Any]) -> ReachStatus | None:
     return ReachStatus.AVAILABLE if stats.get("reach_n_iris") else ReachStatus.MISSING_DATA
 
 
+def _guard_legacy_all_mode_carbon(stats: dict[str, Any]) -> dict[str, Any]:
+    screen = stats.get("scheme_screen")
+    if not isinstance(screen, dict):
+        return stats
+    covered = screen.get("covered_avoided_car")
+    if not isinstance(covered, dict):
+        return stats
+    share = covered.get("car_diversion_share")
+    if share is None or share == screen.get("car_diversion_share"):
+        return stats
+
+    # Older all-mode screens substituted the bus diversion share for the service mix.
+    cleared = dict.fromkeys(key for pair in _ranges(covered, {}).values() for key in pair)
+    cleared["car_diversion_share"] = None
+    return {
+        **stats,
+        "scheme_screen": {
+            **screen,
+            "covered_avoided_car": {
+                **cleared,
+                "unavailable": dict.fromkeys(
+                    cleared, "Needs a reviewed car-diversion share for the added service mix."
+                ),
+            },
+        },
+    }
+
+
 def _evidence(row: dict[str, Any], scope: SectionScope) -> SectionEvidence:
     stats, chart = row["stats"], row["chart_data"]
     exhibit = row["section_id"]
+    if exhibit == "j3_carbon" and scope.country == "france" and scope.mode == "all":
+        stats = _guard_legacy_all_mode_carbon(stats)
     primary_stats = {
         key: value for key, value in stats.items() if key not in {"appraisal", "scheme_screen"}
     }
@@ -297,7 +331,7 @@ def _evidence(row: dict[str, Any], scope: SectionScope) -> SectionEvidence:
     if reach_reason and isinstance(primary_stats.get("reach"), dict):
         primary_stats["reach"] = {**primary_stats["reach"], "reason": reach_reason}
     return SectionEvidence(
-        **row,
+        **{**row, "stats": stats},
         fields=field_states(primary_stats),
         chart_fields=field_states(chart, _message(stats.get("reason"), stats.get("empty_reason"))),
         scheme_screen=_screen(exhibit, stats.get("scheme_screen"), scope),

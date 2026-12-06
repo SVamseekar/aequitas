@@ -74,6 +74,45 @@ opex_growth:
   url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
   table_page: "cerema_guide_eval_socio_eco_tc_2021.pdf p. 128, observed real growth on networks without TCSP, used as a screening assumption"
 
+opex_tcsp_growth:
+  value: 0.019
+  unit: "fraction"
+  price_base: "not monetary"
+  source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
+  url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
+  table_page: "pp. 128–129, observed real growth on networks with TCSP, applied to all vehicle systems on those networks"
+
+opex_network_classification:
+  value:
+    "84101":
+      agency_id: "FR_NAOLIB:Operator:1"
+      network_type: with_tcsp
+      bhns_route_ids: ["FR_NAOLIB:Line:4", "FR_NAOLIB:Line:5"]
+      standard_bus_short_names: ["10", "11", "12", "23", "26", "27"]
+      sources:
+        - source_title: Nantes Métropole, La belle histoire du busway nantais
+          url: https://metropole.nantes.fr/actualites/la-belle-histoire-du-busway-nantais
+          table_page: Le Busway n°4 fait des petits (lines 4 and 5)
+        - source_title: Naolib general network map 2026–2027
+          url: https://naolib.fr/medias/fichier/plan-general-2026-2027_1784109449171?INLINE=FALSE
+          table_page: Busway and ordinary bus lines on the network map
+    "81175":
+      agency_id: "1"
+      network_type: without_tcsp
+      standard_bus_short_names: ["A", "B", "C", "D", "E", "F", "G", "H", "J", "K", "M", "S"]
+      sources:
+        - source_title: Rodez Agglomération, Le réseau de transport public et scolaire
+          url: https://www.rodezagglo.fr/informations-pratiques/mobilites/transports/
+          table_page: Agglobus urban bus network, with separate school, on-demand and interurban services
+        - source_title: Agglobus, Carte des transports
+          url: https://api.agglobus.rodezagglo.fr/storage/public_files/depliant-ligne-plan2015-v9.pdf
+          table_page: Regular bus routes on the network map, matched against the current feed by line name
+  unit: reviewed GTFS feed and agency classifications
+  price_base: not monetary
+  source_title: Point d’accès national aux données de transport
+  url: https://transport.data.gouv.fr/
+  table_page: Resource IDs and agency-specific evidence listed above
+
 air:
   value: {"very_dense":[11.6,83.7],"dense":[3.2,16.9],"urban":[1.3,8.3],"diffuse":[1.1,4.5],"interurban":[0.8,3.1]}
   unit: "EUR/100 vehicle-km"

@@ -78,10 +78,11 @@ from aequitas.france.process import (
     mark_cache_used,
     merge_nap_feeds,
     nap_cache_version,
+    verify_weekday_bus_subset,
     write_processed,
 )
 from aequitas.france.reach import load_national_reach, regional_reach_paths, verify_sfca_snapshot
-from aequitas.france.schemes import load_france_scheme_data
+from aequitas.france.schemes import load_france_scheme_data, route_fallback_inputs
 from aequitas.france.warehouse import build_france_warehouse, france_warehouse_path
 
 _C = "france"
@@ -569,6 +570,7 @@ def _build_pack(
             route_fingerprint = sha256(
                 f"{service_fingerprint}:{polygon_source['sha256']}".encode()
             ).hexdigest()
+            fallback_inputs = route_fallback_inputs(snapshot.selection, polygon_source["sha256"])
         for mode in FR_MODES:
             service_key = f"{mode}-{service_fingerprint}"
             service_path = cache_dir / "service" / service_key
@@ -583,6 +585,7 @@ def _build_pack(
                         cache_dir=cache_dir,
                         workers=workers,
                         selection=snapshot.selection,
+                        bus_stops=stops_by_mode.get("bus"),
                     )
                     if stops.empty:
                         logger.warning("No metropolitan France NAP stops for {}", mode)
@@ -609,11 +612,6 @@ def _build_pack(
             routes_rebuilt.append(rebuilt)
             if rebuilt:
                 snapshot.verify()
-            if refresh:
-                write_processed(built, cfg.processed_dir, mode=mode)
-                write_route_tables(
-                    network, cfg.processed_dir, mode=mode, fingerprint=route_fingerprint
-                )
             areas_by_mode[mode] = built
             extras_by_mode[mode] = {
                 **inputs,
@@ -622,6 +620,17 @@ def _build_pack(
                 "reach": reach,
                 "access_source": access_source,
             }
+        verify_weekday_bus_subset(areas_by_mode)
+        if refresh:
+            for mode, built in areas_by_mode.items():
+                built.attrs["route_fallback"] = {
+                    "fingerprint": route_fingerprint, "inputs": fallback_inputs,
+                }
+                write_processed(built, cfg.processed_dir, mode=mode)
+                write_route_tables(
+                    extras_by_mode[mode]["network"], cfg.processed_dir,
+                    mode=mode, fingerprint=route_fingerprint,
+                )
     default_areas = areas_by_mode.get("bus", areas_by_mode.get("all", pd.DataFrame()))
     n_iris = len(default_areas)
     if n_iris < 20_000:
@@ -629,7 +638,7 @@ def _build_pack(
     if not sfca.empty or access_source.get("2sfca"):
         verify_sfca_snapshot(sfca, default_areas, snapshot.selection)
     scheme_data = load_france_scheme_data(
-        cfg.processed_dir, areas=default_areas, selection=snapshot.selection,
+        cfg.processed_dir, areas_by_mode=areas_by_mode, selection=snapshot.selection,
     )
     for extras in extras_by_mode.values():
         extras.update(scheme_data)
@@ -907,6 +916,7 @@ def _rebuild_legacy_processed(cfg: PipelineConfig, dest: Path) -> Path:
         extras_by_mode["all"] = load_nap_network(
             gtfs_dir, mode="all", cache_dir=cache_dir, selection=selection,
         )
+    verify_weekday_bus_subset(areas_by_mode)
     terms_idf = _score_terms(bus[bus["region"] == "ile-de-france"])
     terms_occ = _score_terms(bus[bus["region"] == "occitanie"])
     score_idf = compute_score(terms_idf).score
@@ -930,7 +940,9 @@ def _rebuild_legacy_processed(cfg: PipelineConfig, dest: Path) -> Path:
         "n_with_index": str(n_with),
         "n_without_index": str(len(bus) - n_with),
     }
-    scheme_data = load_france_scheme_data(cfg.processed_dir, areas=bus, selection=selection)
+    scheme_data = load_france_scheme_data(
+        cfg.processed_dir, areas_by_mode=areas_by_mode, selection=selection,
+    )
     for extra in extras_by_mode.values():
         extra.update(scheme_data)
     _attach_environment_sources(cfg.raw_dir, areas_by_mode, extras_by_mode)
@@ -1000,13 +1012,16 @@ def _build_legacy_raw(cfg: PipelineConfig, dest: Path) -> Path:
     gtfs_dir = raw / "france" / "nap_gtfs"
     selection = select_nap_feeds(gtfs_dir)
     for mode in FR_MODES:
-        stops, stop_times, _ = merge_nap_feeds(gtfs_dir, mode=mode, selection=selection)
+        stops, stop_times, _ = merge_nap_feeds(
+            gtfs_dir, mode=mode, selection=selection, bus_stops=stops_by_mode.get("bus"),
+        )
         areas_by_mode[mode] = build_fr_areas(
             areas=areas, stops=stops, stop_times=stop_times, density=dens
         )
         stops_by_mode[mode] = stops
+    verify_weekday_bus_subset(areas_by_mode)
     scheme_data = load_france_scheme_data(
-        cfg.processed_dir, areas=areas_by_mode["bus"], selection=selection,
+        cfg.processed_dir, areas_by_mode=areas_by_mode, selection=selection,
     )
     extras_by_mode = {mode: scheme_data.copy() for mode in areas_by_mode}
     _attach_environment_sources(raw, areas_by_mode, extras_by_mode)

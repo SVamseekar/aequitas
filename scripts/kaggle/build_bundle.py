@@ -30,6 +30,7 @@ from aequitas.france.environment_download import (
     COMMUNE_AREAS_FILENAME,
 )
 from aequitas.france.feed_selection import CATALOGUE_NAME, MANIFEST_NAME, select_nap_feeds
+from aequitas.france.process import verify_weekday_bus_subset
 from aequitas.france.schemes import verify_scheme_snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
@@ -196,7 +197,7 @@ def warehouse_inputs(data: Path, *, allow_missing_schemes: bool = False) -> dict
 
     for mode in FR_MODES:
         service = processed / f"iris_table_{mode}.parquet"
-        if service.is_file():
+        if service.is_file() or schemes.name in inputs:
             add(service)
 
     # The worker builds service, stops and route tables from GTFS and the staged geography.
@@ -204,16 +205,19 @@ def warehouse_inputs(data: Path, *, allow_missing_schemes: bool = False) -> dict
     selection = select_nap_feeds(gtfs)
     if not selection.paths:
         raise FileNotFoundError(f"France service/network build has no active feeds under {gtfs}")
-    if schemes.name in inputs or "iris_2sfca.parquet" in inputs:
+    if schemes.name in inputs:
+        areas_by_mode = {
+            mode: pd.read_parquet(inputs[f"iris_table_{mode}.parquet"]) for mode in FR_MODES
+        }
+        verify_weekday_bus_subset(areas_by_mode)
+        verify_scheme_snapshot(schemes, areas_by_mode=areas_by_mode, selection=selection)
+    if "iris_2sfca.parquet" in inputs:
         if BUS_SERVICE_FILE not in inputs:
             add(processed / BUS_SERVICE_FILE)
         bus_areas = pd.read_parquet(inputs[BUS_SERVICE_FILE])
-        if schemes.name in inputs:
-            verify_scheme_snapshot(schemes, areas=bus_areas, selection=selection)
-        if "iris_2sfca.parquet" in inputs:
-            scores = pd.read_parquet(inputs["iris_2sfca.parquet"])
-            demand = apply_processed_origins(bus_areas, processed)
-            reach.verify_sfca_snapshot(scores, demand, selection)
+        scores = pd.read_parquet(inputs["iris_2sfca.parquet"])
+        demand = apply_processed_origins(bus_areas, processed)
+        reach.verify_sfca_snapshot(scores, demand, selection)
     for name in (CATALOGUE_NAME, MANIFEST_NAME):
         if (raw / name).is_file():
             add(raw / name)

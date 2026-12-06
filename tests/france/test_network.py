@@ -32,7 +32,9 @@ def km(a: str, b: str) -> float:
 def write_feed(
     path: Path, *, routes: list[tuple], trips: list[tuple], stop_times: list[tuple],
     agencies: list[tuple] | None = None, shapes: list[tuple] | None = None,
-    frequencies: list[tuple] | None = None, weekday_only: bool = True, stops=STOPS,
+    frequencies: list[tuple] | None = None, weekday_only: bool = True,
+    stops: dict[str, tuple[float, float]] = STOPS,
+    weekend_trips: set[str] | None = None, named_stops: bool = False,
 ) -> Path:
     """routes: (route_id, route_type, short, agency_id); trips: (trip_id, route_id, shape_id|'');
     stop_times: (trip_id, seq, stop_id, 'HH:MM:SS')."""
@@ -55,6 +57,15 @@ def write_feed(
     if frequencies:
         files["frequencies.txt"] = "trip_id,start_time,end_time,headway_secs\n" + "".join(
             f"{t},{a},{b},{h}\n" for t, a, b, h in frequencies)
+    if weekend_trips:
+        files["trips.txt"] = "trip_id,route_id,service_id,shape_id\n" + "".join(
+            f"{t},{r},{'WE' if t in weekend_trips else 'SV'},{sh}\n" for t, r, sh in trips
+        )
+        files["calendar.txt"] += "WE,0,0,0,0,0,1,1,20261101,20261231\n"
+    if named_stops:
+        files["stops.txt"] = "stop_id,stop_lat,stop_lon,stop_name\n" + "".join(
+            f"{s},{la},{lo},{s}\n" for s, (la, lo) in stops.items()
+        )
     with zipfile.ZipFile(path, "w") as zf:
         for name, text in files.items():
             zf.writestr(name, text)
@@ -658,30 +669,6 @@ def test_copied_loop_does_not_double_supply_or_network(tmp_path: Path) -> None:
     assert network.extras[pr.NATIONAL_REFERENCE_DATES] == extras[pr.NATIONAL_REFERENCE_DATES]
 
 
-def test_collapse_cross_feed_stops_sums_service_and_keeps_same_feed_stops():
-    stops = pd.DataFrame({
-        "stop_id": ["1:a", "1:b", "2:a", "2:c"], "stop_lat": [48.0] * 4, "stop_lon": [2.0] * 4,
-        "stop_name": ["Gare", "Gare", "GARE ", "Mairie"],
-    })
-    svc = pd.DataFrame({
-        "stop_id": ["1:a", "1:b", "2:a", "2:c"], "weekday": [3, 1, 2, 4], "evening": [1, 0, 1, 0],
-        "sunday": [0, 0, 1, 0],
-    })
-    kept, merged, report = pr.collapse_cross_feed_stops(stops, svc)
-    # feed 2's copy of "Gare" folds into feed 1's; feed 1's own pair and the differently named stop stay
-    assert set(kept["stop_id"]) == {"1:a", "1:b", "2:c"}
-    assert merged.set_index("stop_id").loc["1:a", "weekday"] == 5
-    assert report == {"stops_before": 4, "stops_after": 3}
-    assert merged["weekday"].sum() == svc["weekday"].sum()  # no departure lost
-
-
-def test_collapse_cross_feed_stops_needs_a_name_to_fold():
-    stops = pd.DataFrame({"stop_id": ["1:a", "2:a"], "stop_lat": [48.0, 48.0], "stop_lon": [2.0, 2.0]})
-    svc = pd.DataFrame({"stop_id": ["1:a", "2:a"], "weekday": [1, 1], "evening": [0, 0], "sunday": [0, 0]})
-    kept, merged, report = pr.collapse_cross_feed_stops(stops, svc)
-    assert len(kept) == 2 and len(merged) == 2 and report["stops_after"] == 2
-
-
 def test_harvest_one_gtfs_skips_duplicate_trips(feed_a: Path):
     stops, svc, meta = pr.harvest_one_gtfs(feed_a, "100", mode="bus", national_dates=NATIONAL)
     full = int(svc["weekday"].sum())
@@ -792,3 +779,172 @@ def test_undated_feed_keeps_routes_with_null_trips(tmp_path: Path):
     assert rg["stop_count"].tolist() == [3] and rg["n_trips_per_day"].isna().all()
     assert tables.extras["trips_per_day_national"] is None and tables.extras["n_routes_undated"] == 1
     assert tables.route_trip_frequency.empty  # unknown departures are not ranked as zero
+
+
+def test_all_mode_keeps_bus_duplicate_winner_and_weekday_catchments() -> None:
+    from aequitas.france.process import attach_service_flags, deduplicate_trips
+
+    # The narrower coach feed has the stop inside both catchments. Adding its
+    # rail trips used to make the regional bus feed win the same fingerprint.
+    trips = pd.DataFrame([
+        {"feed": "83582", "trip_id": "coach", "route_type": 3},
+        {"feed": "81026", "trip_id": "regional", "route_type": 3},
+        {"feed": "81026", "trip_id": "other", "route_type": 3},
+        {"feed": "83582", "trip_id": "rail-1", "route_type": 2},
+        {"feed": "83582", "trip_id": "rail-2", "route_type": 2},
+    ]).assign(
+        first_lat=44.38, first_lon=2.82, last_lat=44.39, last_lon=2.78,
+        first_dep_min=[480, 480, 490, 480, 490],
+        weekday=True, saturday=False, sunday=False, weight=1,
+    )
+    stops = pd.DataFrame({
+        "stop_id": ["coach", "regional", "other", "rail-1", "rail-2"],
+        "stop_lat": [44.38, 44.39, 44.39, 44.40, 44.40],
+        "stop_lon": [2.82] * 5,
+    })
+    areas = pd.DataFrame({
+        "iris_code": ["120260000", "121200000"], "lat": [44.38, 44.381], "lon": [2.82, 2.82],
+    })
+    counts = {}
+    for mode, scope in (("bus", trips[trips.route_type.eq(3)]), ("all", trips)):
+        kept, _ = deduplicate_trips(scope)
+        service = kept.loc[~kept.dup_weekday, ["trip_id"]].rename(columns={"trip_id": "stop_id"})
+        service = service.assign(weekday=1, evening=0, sunday=0)
+        measured = attach_service_flags(areas, service, stops).set_index("iris_code")
+        counts[mode] = measured["weekday_trips"]
+    assert counts["bus"].tolist() == [1, 1]
+    assert counts["all"].ge(counts["bus"]).all()
+
+
+def test_weekday_bus_duplicate_winner_uses_all_scanned_bus_trips() -> None:
+    trips = pd.DataFrame({
+        "feed": ["a", "b", "b", "a", "a", "a"],
+        "trip_id": ["a-bus", "b-bus", "b-other", "a-weekend-1", "a-weekend-2", "a-rail"],
+        "route_type": [3, 3, 700, 3, 3, 2],
+        "first_dep_min": [480, 480, 490, 480, 490, 480],
+        "weekday": [True, True, True, False, False, True],
+    }).assign(
+        first_lat=48.0, first_lon=2.0, last_lat=48.01, last_lon=2.01,
+        saturday=lambda frame: ~frame.weekday, sunday=False, weight=1,
+    )
+    for scope in (trips.iloc[:5], trips, trips.iloc[::-1]):
+        flagged, _ = pr.deduplicate_trips(scope)
+        assert flagged.loc[flagged.dup_weekday, "trip_id"].tolist() == ["a-bus"]
+
+
+def test_gtfs_weekday_bus_replay_matches_all_mode_bus_slice(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aequitas.france.feed_selection import FeedSelection
+
+    local = write_feed(
+        tmp_path / "local.zip", routes=[("bus", 3, "B", "A1"), ("train", 2, "T", "A1")],
+        trips=[("same", "bus", ""), ("w1", "bus", ""), ("w2", "bus", ""), ("rail", "train", "")],
+        stop_times=[
+            (trip, seq, stop, time)
+            for trip in ("same", "w1", "w2", "rail")
+            for seq, stop, time in [(1, "A", "08:00:00"), (2, "B", "08:10:00")]
+        ],
+        stops={"A": (48.003598, 2.0), "B": (48.02, 2.0)},
+        weekend_trips={"w1", "w2"}, named_stops=True,
+    )
+    aggregate = write_feed(
+        tmp_path / "aggregate.zip", routes=[("bus", 3, "B", "A1")],
+        trips=[("same", "bus", ""), ("extra", "bus", "")],
+        stop_times=[
+            ("same", 1, "A", "08:00:00"), ("same", 2, "B", "08:10:00"),
+            ("extra", 1, "C", "09:00:00"), ("extra", 2, "B", "09:10:00"),
+        ],
+        stops={"A": (48.003602, 2.0), "B": (48.02, 2.0), "C": (48.04, 2.0)},
+        named_stops=True,
+    )
+    selection = FeedSelection((aggregate, local), weekday=NATIONAL["weekday"])
+    cache = tmp_path / "cache"
+    monkeypatch.setattr(
+        pr, "_l93_xy", lambda lat, lon: np.column_stack((lon, (lat - 48) * 400 / 0.0036)),
+    )
+    areas = pd.DataFrame({
+        "iris_code": ["inside", "coincident"], "lat": [48.0, 48.02], "lon": [2.0, 2.0],
+    })
+    bus_stops, bus_service, _ = pr.merge_nap_feeds(
+        tmp_path, mode="bus", selection=selection, cache_dir=cache,
+    )
+    all_stops, all_service, all_metadata = pr.merge_nap_feeds(
+        tmp_path, mode="all", selection=selection, cache_dir=cache,
+    )
+    all_dates = all_metadata[pr.NATIONAL_REFERENCE_DATES]
+    all_dups, _ = pr.feed_duplicates(
+        tmp_path, mode="all", selection=selection, cache_dir=cache, national=all_dates,
+    )
+    assert all_dups["local"]["weekday"] == {"same"}
+    bus_slice = [
+        pr.harvest_one_gtfs(path, path.stem, mode="bus", national_dates=all_dates,
+                            duplicates=all_dups.get(path.stem), repair=True)
+        for path in selection.paths
+    ]
+    slice_stops = pd.concat([stops for stops, _, _ in bus_slice], ignore_index=True)
+    slice_service = pd.concat([service for _, service, _ in bus_slice], ignore_index=True)
+    slice_stops, slice_service, _ = pr.collapse_cross_feed_stops(slice_stops, slice_service)
+    pd.testing.assert_frame_equal(
+        bus_stops.set_index("stop_id").sort_index(), slice_stops.set_index("stop_id").sort_index(),
+    )
+    fields = ["weekday", "evening"]
+    pd.testing.assert_frame_equal(
+        bus_service.set_index("stop_id")[fields].sort_index(),
+        slice_service.set_index("stop_id")[fields].sort_index(),
+    )
+    bus = pr.attach_service_flags(areas, bus_service, bus_stops)
+    all_modes = pr.attach_service_flags(areas, all_service, all_stops)
+    assert bus.weekday_trips.tolist() == [0, 2]
+    assert all_modes.weekday_trips.tolist() == [0, 3]
+    assert bus_stops["stop_id"].tolist() == all_stops["stop_id"].tolist() == [
+        "aggregate:A", "aggregate:B", "aggregate:C",
+    ]
+    pr.verify_weekday_bus_subset({"bus": bus, "all": all_modes})
+
+
+def test_all_mode_stop_fold_preserves_bus_catchment(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aequitas.france.feed_selection import FeedSelection
+
+    for feed, route_type, lat in (("a-rail", 2, 48.003602), ("b-bus", 3, 48.003598)):
+        write_feed(
+            tmp_path / f"{feed}.zip", routes=[("R", route_type, "R", "A1")],
+            trips=[("t", "R", "")], stops={"A": (lat, 2.0), "B": (48.02, 2.0)},
+            stop_times=[("t", 1, "A", "08:00:00"), ("t", 2, "B", "08:10:00")],
+            named_stops=True,
+        )
+    selection = FeedSelection(tuple(sorted(tmp_path.glob("*.zip"))), weekday=NATIONAL["weekday"])
+    monkeypatch.setattr(
+        pr, "_l93_xy", lambda lat, lon: np.column_stack((lon, (lat - 48) * 400 / 0.0036)),
+    )
+    areas = pd.DataFrame({"iris_code": ["inside"], "lat": [48.0], "lon": [2.0]})
+    stops, service, _ = pr.merge_nap_feeds(tmp_path, mode="all", selection=selection)
+    assert stops["stop_id"].tolist() == ["b-bus:A", "b-bus:B"]
+    assert pr.join_iris_stops(areas, stops)["stop_count"].tolist() == [1]
+    assert pr.attach_service_flags(areas, service, stops)["weekday_trips"].tolist() == [2]
+
+
+def test_all_mode_bus_priority_uses_bus_reference_weekend(tmp_path: Path) -> None:
+    from aequitas.france.feed_selection import FeedSelection
+
+    dates = {"WD": ["20261202"], "WE": ["20261205", "20261212"]}
+    a = _mini_feed(
+        tmp_path / "a.zip", dates={**dates, "busy": ["20261205"]}, routes={"bus": "3"},
+        trips=[("shared", "bus", "WD"), ("weekend", "bus", "WE")]
+        + [(f"extra-{i}", "bus", "busy") for i in range(2)],
+    )
+    b = _mini_feed(
+        tmp_path / "b.zip", dates={**dates, "rail": ["20261212"]},
+        routes={"bus": "3", "train": "2"},
+        trips=[("shared", "bus", "WD"), ("weekend", "bus", "WE")]
+        + [(f"train-{i}", "train", "rail") for i in range(4)],
+    )
+    selection = FeedSelection((a, b), weekday=NATIONAL["weekday"])
+    for mode, saturday in (("bus", "2026-12-05"), ("all", "2026-12-12")):
+        network = nw.build_network(tmp_path, mode=mode, selection=selection)
+        assert network.extras[pr.NATIONAL_REFERENCE_DATES]["saturday"] == saturday
+        routes = network.route_geometries.set_index("route_id")
+        assert routes.loc["b:bus", "n_trips_per_day"] == 1
+        assert routes.reindex(["a:bus"])["n_trips_per_day"].fillna(0).iloc[0] == 0

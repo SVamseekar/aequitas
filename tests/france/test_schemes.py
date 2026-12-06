@@ -23,7 +23,7 @@ from aequitas.france.schemes import (
 def test_calendar_and_geometry_preserve_missing_and_expand_frequencies(tmp_path: Path) -> None:
     path = tmp_path / "sample.zip"
     with ZipFile(path, "w") as feed:
-        feed.writestr("routes.txt", "route_id,route_type\nr,3\nrail,2\n")
+        feed.writestr("routes.txt", "route_id,route_type,route_desc\nr,3,BHNS\nrail,2,\n")
         feed.writestr(
             "trips.txt",
             "route_id,service_id,trip_id,shape_id\nr,s,a,trace\nr,s,b,\nr,s,c,\nrail,s,d,\n",
@@ -56,6 +56,11 @@ def test_calendar_and_geometry_preserve_missing_and_expand_frequencies(tmp_path:
     assert trips["length_km"].iloc[:2].tolist() == pytest.approx([1.112, 1.112], abs=0.001)
     assert pd.isna(trips["length_km"].iloc[2])
     assert trips["shifts"].tolist() == [[0, 1200, 2400], [0], [0]]
+    multimodal, _ = read_feed(path, sample_week("2026-12-02"), mode="all")
+    assert multimodal.set_index("trip_id")["route_type"].to_dict() == {
+        "a": 3, "b": 3, "c": 3, "d": 2,
+    }
+    assert multimodal["cost_mode"].tolist() == ["bhns"] * 3 + ["GTFS route type 2"]
 
 
 def test_calibration_conserves_totals_and_rejects_bad_or_unmatched_coverage() -> None:
@@ -151,20 +156,30 @@ def test_real_entry_point_conserves_mileage_and_writes_null_section_reasons(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from aequitas.france import schemes
-    from aequitas.france.network import _l93_xy
+    from aequitas.france.feed_selection import select_nap_feeds
+    from aequitas.france.network import NetworkTables, _l93_xy, write_route_tables
 
     raw = tmp_path / "raw"
+    processed = tmp_path / "france"
     (raw / "nap_gtfs").mkdir(parents=True)
     with ZipFile(raw / "nap_gtfs" / "a.zip", "w") as feed:
-        feed.writestr("routes.txt", "route_id,route_type\nr,3\n")
-        feed.writestr("trips.txt", "route_id,service_id,trip_id\nr,s,a\nr,s,b\n")
+        feed.writestr("routes.txt", "route_id,route_type\nr,3\ntrain,2\n")
+        feed.writestr("trips.txt", "route_id,service_id,trip_id\nr,s,a\nr,s,b\ntrain,s,c\n")
         feed.writestr("calendar_dates.txt", "service_id,date,exception_type\ns,20261202,1\n")
-        feed.writestr("stops.txt", "stop_id,stop_lat,stop_lon\nx,48,2\ny,48.01,2\n")
+        feed.writestr("stops.txt", "stop_id,stop_lat,stop_lon\nx,48,2\ny,48.01,2\nz,,\n")
         feed.writestr(
             "stop_times.txt",
             "trip_id,stop_sequence,stop_id,departure_time\n"
-            "a,1,x,07:00:00\na,2,y,07:10:00\nb,1,x,07:30:00\nb,2,y,07:40:00\n",
+            "a,1,x,07:00:00\na,2,y,07:10:00\nb,1,x,07:30:00\nb,2,y,07:40:00\n"
+            "c,1,x,08:00:00\nc,2,z,08:10:00\n",
         )
+    geometry = pd.DataFrame({
+        "feed": ["a"], "route_id": ["a:train"], "length_km": [4.0], "length_source": ["shapes"],
+    })
+    write_route_tables(
+        NetworkTables(geometry, pd.DataFrame(), pd.DataFrame(), {}),
+        tmp_path, mode="all", fingerprint="fixture-network",
+    )
     x, y = _l93_xy([48.0], [2.0])[0]
     polygon = shapely.box(x - 100, y - 100, x + 100, y + 100)
     pd.DataFrame(
@@ -183,22 +198,40 @@ def test_real_entry_point_conserves_mileage_and_writes_null_section_reasons(
             "urban_rural": ["rural"],
             "region": ["bretagne"],
         }
-    ).to_parquet(tmp_path / "iris_table_bus.parquet")
+    ).to_parquet(processed / "iris_table_bus.parquet")
+    all_areas = pd.read_parquet(processed / "iris_table_bus.parquet").assign(
+        trips_per_capita=0.3,
+    )
+    selection = select_nap_feeds(raw / "nap_gtfs")
+    polygon_bytes = (raw / "fr1_iris_polygons_2154.parquet").read_bytes()
+    all_areas.attrs["route_fallback"] = {
+        "fingerprint": "fixture-network",
+        "inputs": schemes.route_fallback_inputs(
+            selection, hashlib.sha256(polygon_bytes).hexdigest(),
+        ),
+    }
+    all_areas.to_parquet(processed / "iris_table_all.parquet")
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     output = tmp_path / "schemes.parquet"
-    build(raw, tmp_path, output, year=2027, scratch=scratch)
+    build(raw, processed, output, year=2027, scratch=scratch)
     metadata = json.loads(pq.read_metadata(output).metadata[b"aequitas_france_schemes"])
     assert metadata["reference_date"] == "2026-12-02"
     rows = pd.read_parquet(output)
-    mileage = rows[rows["record_type"].eq("iris_mileage")]
+    assert set(rows.loc[rows["record_type"].eq("section"), "mode"]) == {"bus", "all"}
+    assert set(metadata["service_sha256_by_mode"]) == {"bus", "all"}
+    mileage = rows[rows["record_type"].eq("iris_mileage") & rows["mode"].eq("bus")]
     assert len(mileage) == 2
     assert mileage["scheduled_km"].sum() == pytest.approx(1.112 * 104, rel=0.001)
     assert mileage["scheduled_km"].nunique() == 1
     assert mileage["straight_line_km"].sum() == mileage["scheduled_km"].sum()
     assert mileage["baseline_boardings"].isna().all()
     assert mileage.loc[mileage["iris_code"].notna(), "headway_min"].item() == 30
-    assert rows.loc[rows["record_type"].eq("section"), "reason"].notna().all()
+    rail = rows[rows["record_type"].eq("iris_mileage") & rows["route_type"].eq(2)]
+    assert rail["mode"].eq("all").all()
+    assert rail["scheduled_km"].sum() == pytest.approx(4 * 52)
+    missing_sections = rows["record_type"].eq("section") & rows["value"].isna()
+    assert rows.loc[missing_sections, "reason"].notna().all()
     assert rows.loc[rows["record_type"].eq("section"), "price_year"].eq(2022).all()
 
     source_dir = raw / "schemes"
@@ -215,19 +248,26 @@ def test_real_entry_point_conserves_mileage_and_writes_null_section_reasons(
     monkeypatch.setattr(schemes, "load_commune_aom", lambda _: pd.DataFrame({
         "com": ["12345"], "aom_id": ["987654321"], "aom_name": ["Brest fixture"],
     }))
-    (tmp_path / "aom_outturn.csv").write_text(
+    (processed / "aom_outturn.csv").write_text(
         "aom,year,voyages,veh_km,source_file,page,scope\n"
         "123456789,2025,200,120,official.csv,row 2,urban_regular_bus_commercial\n"
         "987654321,2016,100,20,official.csv,row 3,published_network_context\n"
     )
-    (tmp_path / "bus_route_scope.csv").write_text(
+    (processed / "bus_route_scope.csv").write_text(
         "feed,route_id,aom_id,scope,scope_reason\na,r,123456789,urban_regular_bus_commercial,\n"
     )
-    build(raw, tmp_path, output, year=2027, scratch=scratch)
+    all_areas.attrs["route_fallback"]["inputs"]["polygon_sha256"] = "stale"
+    all_areas.to_parquet(processed / "iris_table_all.parquet")
+    build(raw, processed, output, year=2027, scratch=scratch)
     rows = pd.read_parquet(output)
-    mileage = rows[rows["record_type"].eq("iris_mileage")]
+    rail = rows[rows["record_type"].eq("iris_mileage") & rows["route_type"].eq(2)]
+    assert rail["scheduled_km"].isna().all()
+    mileage = rows[rows["record_type"].eq("iris_mileage") & rows["mode"].eq("bus")]
     assert mileage["calibrated_km"].sum() == pytest.approx(120.0)
     assert mileage["baseline_boardings"].sum() == pytest.approx(200.0)
+    all_mileage = rows[rows["record_type"].eq("iris_mileage") & rows["mode"].eq("all")]
+    assert all_mileage["baseline_boardings"].sum() == pytest.approx(200.0)
+    assert all_mileage.loc[all_mileage["route_type"].eq(2), "baseline_boardings"].isna().all()
     aom = rows.loc[rows["record_type"].eq("aom_validation") & rows["aom_id"].eq("123456789")].iloc[
         0
     ]
@@ -615,6 +655,7 @@ def test_outturn_reader_selects_latest_year_per_aom(tmp_path: Path) -> None:
 
 
 def test_route_parquet_fallback_prices_only_traced_positive_a7_gaps(tmp_path: Path) -> None:
+    from aequitas.france import network
     from aequitas.france.schemes import _a7_gap, read_route_lengths
 
     path = tmp_path / "sample.zip"
@@ -627,16 +668,19 @@ def test_route_parquet_fallback_prices_only_traced_positive_a7_gaps(tmp_path: Pa
             "stop_times.txt",
             "trip_id,stop_sequence,stop_id,departure_time\nt,1,x,07:00:00\nt,2,y,07:30:00\n",
         )
-    geometry = tmp_path / "route_geometries_bus.parquet"
-    pd.DataFrame(
+    geometry = pd.DataFrame(
         {
             "feed": ["sample", "other", "sample", "sample"],
             "route_id": ["sample:r", "other:r", "sample:ambiguous", "sample:ambiguous"],
             "length_km": [4.0, 10.0, 3.0, 5.0],
             "length_source": ["stop_sequence", "shapes", "shapes", "shapes"],
         }
-    ).to_parquet(geometry)
-    routes = read_route_lengths(geometry)
+    )
+    network.write_route_tables(
+        network.NetworkTables(geometry, pd.DataFrame(), pd.DataFrame(), {}),
+        tmp_path, mode="bus", fingerprint="test-network",
+    )
+    routes = read_route_lengths(tmp_path / "france", "bus", "test-network")
     assert "ambiguous" not in routes["sample"].index
     trips, _ = read_feed(path, sample_week("2026-12-02"), route_lengths=routes["sample"])
     assert trips["length_km"].item() == 4
@@ -1086,9 +1130,18 @@ def test_reviewed_costs_rank_intervals_and_bcr_requires_complete_streams() -> No
     assert rows["ps2"]["value"] is None
     assert ps2["opex_low_eur"] == pytest.approx(operating_cost_band(100, 2027)["opex_low_eur"])
     assert ps2["opex_high_eur"] > ps2["opex_low_eur"]
-    assert operating_cost_band(1, 2027, "bhns")["opex_low_eur"] == pytest.approx(
-        4.5 * 1.013**12 * 1.1201
+    bhns = operating_cost_band(1, 2027, "bhns", network_type="with_tcsp")
+    assert bhns["opex_low_eur"] == pytest.approx(4.5 * 1.019**12 * 1.1201)
+    evening_all = evening.model_copy(update={"mode": "all"})
+    all_rows = section_rows(areas, 2027, {("all", "all", "all", "ps2"): evening_all}, mode="all")
+    multimodal_ps2 = next(
+        json.loads(row["stats_json"])
+        for row in all_rows
+        if row["section_id"] == "ps2" and row["region"] == row["urban_rural"] == "all"
     )
+    assert multimodal_ps2["added_vehicle_km"] == 100
+    assert multimodal_ps2["opex_low_eur"] is None
+    assert multimodal_ps2["unavailable"]["opex_low_eur"]
     assert rows["ps3"]["value"] == 3000
     ps5 = json.loads(rows["ps5"]["stats_json"])
     assert ps5["ranking"] == [
@@ -1156,3 +1209,225 @@ def test_a7_one_added_run_serves_all_boarding_stops_and_iris() -> None:
     complete = _a7_gap(areas.iloc[:2], 1.0, 2027, patterns)
     assert complete["additional_vehicle_runs"] == 6
     assert complete["additional_vehicle_km"] == pytest.approx(60)
+
+
+def test_naolib_busways_and_unclassified_bus_have_distinct_cost_evidence(tmp_path: Path) -> None:
+    path = tmp_path / "84101.zip"
+    with ZipFile(path, "w") as feed:
+        feed.writestr("routes.txt", (
+            "route_id,agency_id,route_type,route_desc\n"
+            "FR_NAOLIB:Line:4,FR_NAOLIB:Operator:1,3,\n"
+            "FR_NAOLIB:Line:5,FR_NAOLIB:Operator:1,3,\n"
+            "standard,FR_NAOLIB:Operator:1,3,Bus standard\n"
+            "unknown,FR_NAOLIB:Operator:1,3,\n"
+        ))
+        feed.writestr("trips.txt", (
+            "trip_id,route_id,service_id\n"
+            "t4,FR_NAOLIB:Line:4,s\nt5,FR_NAOLIB:Line:5,s\n"
+            "ts,standard,s\ntu,unknown,s\n"
+        ))
+        feed.writestr("stops.txt", "stop_id,stop_lat,stop_lon\nx,48,2\ny,48,2.01\n")
+        feed.writestr("calendar_dates.txt", "service_id,date,exception_type\ns,20261202,1\n")
+        feed.writestr("stop_times.txt", "trip_id,stop_sequence,stop_id,departure_time\n" + "".join(
+            f"{trip},1,x,07:00:00\n{trip},2,y,07:30:00\n" for trip in ("t4", "t5", "ts", "tu")
+        ))
+    trips, _ = read_feed(path, sample_week("2026-12-02"), mode="all")
+    assert trips["cost_mode"].tolist() == ["bhns", "bhns", "bus", "unclassified bus"]
+    assert trips["network_type"].tolist() == ["with_tcsp"] * 4
+
+
+def test_cerema_growth_follows_network_type_for_same_standard_bus() -> None:
+    from aequitas.france.schemes import operating_cost_band
+
+    mixed = operating_cost_band(10, 2027, "bus", network_type="with_tcsp")
+    bus_only = operating_cost_band(10, 2027, "bus", network_type="without_tcsp")
+    unknown = operating_cost_band(10, 2027, "bus", network_type="unknown")
+    assert mixed["opex_low_eur"] == pytest.approx(20 * 1.019**12 * 1.1201)
+    assert bus_only["opex_low_eur"] == pytest.approx(20 * 1.013**12 * 1.1201)
+    assert unknown["opex_low_eur"] is None
+    assert "TCSP" in unknown["unavailable"]["opex_low_eur"]
+
+
+def test_bus_only_view_uses_reviewed_bhns_rate_when_route_evidence_is_present() -> None:
+    from aequitas.france.schemes import _a7_gap, operating_cost_band
+
+    areas = pd.DataFrame({
+        "iris_code": ["a"], "trips_per_capita": [0.0], "population": [4],
+        "headway_min": [20.0], "scheduled_km": [10.0], "baseline_boardings": [None],
+        "region": ["bretagne"],
+    })
+    patterns = pd.DataFrame({
+        "iris_code": ["a"], "feed": ["84101"], "route_id": ["FR_NAOLIB:Line:5"],
+        "pattern": [1], "boardable_stops": [1], "weekday_runs": [1], "length_km": [10.0],
+        "cost_mode": ["bhns"], "network_type": ["with_tcsp"],
+        "uses_route_parquet": [False], "uses_stop_distances": [True],
+    })
+    modal = patterns.assign(scheduled_km=10.0, untraced_run_share=0.0)
+    ps1 = frequency_screen(areas, 10, 2027, mode="bus", modal_supply=modal)
+    gap = _a7_gap(areas, 1.0, 2027, patterns, mode="bus")
+    assert ps1["opex_low_eur"] == operating_cost_band(10, 2027, "bhns", network_type="with_tcsp")[
+        "opex_low_eur"
+    ]
+    assert gap["opex_low_eur"] == operating_cost_band(40, 2027, "bhns", network_type="with_tcsp")[
+        "opex_low_eur"
+    ]
+
+
+@pytest.mark.parametrize("mode", ["bus", "all"])
+def test_a7_unknown_service_does_not_turn_observed_zero_gap_into_full_zero(mode: str) -> None:
+    from aequitas.france.schemes import _a7_gap
+
+    areas = pd.DataFrame({
+        "iris_code": ["120260000", "121200000"],
+        "trips_per_capita": [0.2, None],
+        "population": [100, 100],
+    })
+    gap = _a7_gap(areas, 0.1, 2027, mode=mode)
+    for field in ("weekday_departure_gap", "opex_low_eur", "opex_high_eur"):
+        assert gap[field] is None
+        assert "unknown" in gap["unavailable"][field].lower()
+    assert gap["partial_observed_weekday_departure_gap"] == 0.0
+    assert (gap["n_scored"], gap["n_unscored"]) == (1, 1)
+
+
+@pytest.mark.parametrize("mode", ["bus", "all"])
+def test_a7_without_scored_iris_has_no_observed_gap(mode: str) -> None:
+    from aequitas.france.schemes import _a7_gap
+
+    areas = pd.DataFrame({
+        "iris_code": ["120260000", "121200000"],
+        "trips_per_capita": [0.2, None],
+        "population": pd.array([None, 100], dtype="Int64"),
+    })
+    gap = _a7_gap(areas, 0.1, 2027, mode=mode)
+    assert (gap["n_scored"], gap["n_unscored"]) == (0, 2)
+    for field in (
+        "weekday_departure_gap", "partial_observed_weekday_departure_gap", "opex_low_eur",
+    ):
+        assert gap[field] is None
+        assert "unknown" in gap["unavailable"][field].lower()
+
+
+@pytest.mark.parametrize("priced_bus", [False, True])
+def test_a7_priced_figures_exclude_traced_but_unpriced_patterns(priced_bus: bool) -> None:
+    from aequitas.api.services.section_evidence import field_states
+    from aequitas.france.schemes import _a7_gap
+
+    areas = pd.DataFrame({"iris_code": ["a"], "trips_per_capita": [0.0], "population": [4]})
+    patterns = pd.DataFrame({
+        "iris_code": ["a", "a"], "feed": ["nap", "nap"], "route_id": ["rail", "bus"],
+        "pattern": [1, 1], "boardable_stops": [1, 1], "weekday_runs": [1, 1],
+        "length_km": [10.0, 5.0], "cost_mode": ["GTFS route type 2", "bus"],
+        "network_type": ["unknown", "without_tcsp" if priced_bus else "unknown"],
+        "uses_route_parquet": [True, False], "uses_stop_distances": [False, False],
+    })
+    gap = _a7_gap(areas, 1.0, 2027, patterns, mode="all")
+    assert gap["weekday_departure_gap"] == 4
+    assert gap["covered_weekday_departure_gap"] == (2 if priced_bus else None)
+    assert gap["covered_additional_vehicle_runs"] == (2 if priced_bus else None)
+    assert gap["covered_additional_vehicle_km"] == (10 if priced_bus else None)
+    assert gap["priced_iris_using_route_parquet"] == 0
+    assert gap["opex_low_eur"] is None
+    assert field_states(gap)["/covered_weekday_departure_gap"].state == (
+        "partial" if priced_bus else "null"
+    )
+
+
+def test_ps1_partial_tram_distance_and_band_have_partial_field_names_and_states() -> None:
+    from aequitas.api.services.section_evidence import field_states
+
+    scope = pd.DataFrame({
+        "iris_code": ["a"], "headway_min": [20.0], "scheduled_km": [100.0],
+        "untraced_run_share": [1.0], "baseline_boardings": [None], "region": ["bretagne"],
+    })
+    modal = pd.DataFrame({
+        "iris_code": ["a", "a"], "cost_mode": ["tram", "tram"],
+        "network_type": ["with_tcsp", "with_tcsp"],
+        "scheduled_km": [100.0, None], "untraced_run_share": [0.0, 1.0],
+    })
+    screen = frequency_screen(scope, 10, 2027, mode="all", modal_supply=modal)
+    assert screen["added_vehicle_km"] is None
+    assert screen["partial_added_vehicle_km"] == 100
+    tram = screen["costs_by_mode"]["tram"]
+    assert tram["vehicle_km"] is None
+    assert tram["opex_low_eur"] is None
+    assert tram["partial_vehicle_km"] == 100
+    assert tram["partial_opex_low_eur"] > 0
+    fields = field_states(screen)
+    assert fields["/partial_added_vehicle_km"].state == "partial"
+    assert fields["/costs_by_mode/tram/partial_opex_eur"].state == "partial"
+
+
+def test_ps1_excluded_schedule_keeps_modal_cost_and_distance_partial() -> None:
+    from aequitas.api.services.section_evidence import field_states
+
+    scope = pd.DataFrame({
+        "iris_code": ["a"], "headway_min": [20.0], "scheduled_km": [100.0],
+        "excluded_schedule": [True], "baseline_boardings": [None], "region": ["bretagne"],
+    })
+    modal = pd.DataFrame({
+        "iris_code": ["a"], "cost_mode": ["tram"], "network_type": ["with_tcsp"],
+        "scheduled_km": [100.0], "untraced_run_share": [0.0],
+    })
+    screen = frequency_screen(scope, 10, 2027, mode="all", modal_supply=modal)
+    fields = field_states(screen)
+    assert "excluded" in fields["/added_vehicle_km"].reason
+    assert fields["/costs_by_mode/tram/vehicle_km"].state == "null"
+    assert fields["/costs_by_mode/tram/opex_eur"].state == "null"
+    partial_range = fields["/costs_by_mode/tram/partial_opex_eur"]
+    assert partial_range.state == "partial"
+    assert "excluded" in partial_range.reason
+
+
+def test_ps1_unclassified_bus_km_are_observed_but_cannot_be_priced() -> None:
+    scope = pd.DataFrame({
+        "iris_code": ["a"], "headway_min": [20.0], "scheduled_km": [100.0],
+        "baseline_boardings": [None], "region": ["bretagne"],
+    })
+    modal = pd.DataFrame({
+        "iris_code": ["a"], "cost_mode": ["unclassified bus"], "network_type": ["with_tcsp"],
+        "scheduled_km": [100.0], "untraced_run_share": [0.0],
+    })
+    result = frequency_screen(scope, 10, 2027, mode="all", modal_supply=modal)
+    assert result["added_bus_km"] == 100
+    assert result["opex_low_eur"] is None
+    bus = result["costs_by_mode"]["unclassified bus"]
+    assert "classification" in bus["unavailable"]["opex_low_eur"]
+
+
+def test_a7_partial_priced_tram_when_another_iris_has_no_observed_service() -> None:
+    from aequitas.api.services.section_evidence import field_states
+    from aequitas.france.schemes import _a7_gap
+
+    areas = pd.DataFrame({
+        "iris_code": ["a", "b"], "trips_per_capita": [0.0, None], "population": [4, 8],
+    })
+    patterns = pd.DataFrame({
+        "iris_code": ["a"], "feed": ["nap"], "route_id": ["tram"], "pattern": [1],
+        "boardable_stops": [1], "weekday_runs": [1], "length_km": [10.0],
+        "cost_mode": ["tram"], "network_type": ["with_tcsp"],
+        "uses_route_parquet": [False], "uses_stop_distances": [True],
+    })
+    gap = _a7_gap(areas, 1.0, 2027, patterns, mode="all")
+    fields = field_states(gap)
+    assert fields["/weekday_departure_gap"].state == "null"
+    assert fields["/covered_weekday_departure_gap"].state == "partial"
+    assert fields["/costs_by_mode/tram/opex_eur"].state == "null"
+    assert fields["/costs_by_mode/tram/partial_opex_eur"].state == "partial"
+
+
+def test_scheme_route_fallback_checks_network_fingerprint_and_generation(tmp_path: Path) -> None:
+    from aequitas.france import network
+    from aequitas.france.schemes import read_route_lengths
+
+    geometry = pd.DataFrame({
+        "feed": ["nap"], "route_id": ["nap:r"], "length_km": [4.0], "length_source": ["shapes"],
+    })
+    tables = network.NetworkTables(geometry, pd.DataFrame(), pd.DataFrame(), {})
+    paths = network.write_route_tables(tables, tmp_path, mode="all", fingerprint="current")
+    assert read_route_lengths(tmp_path / "france", "all", "stale") == {}
+    assert read_route_lengths(tmp_path / "france", "all", None) == {}
+    valid = read_route_lengths(tmp_path / "france", "all", "current")
+    assert valid["nap"].loc["r", "length_km"] == 4
+    geometry.assign(length_km=100).to_parquet(paths["route_geometries"])
+    assert read_route_lengths(tmp_path / "france", "all", "current") == {}
