@@ -535,11 +535,15 @@ def test_sfca_is_null_without_2sfca_and_never_binary():
     assert out2["sfca_score_norm"].isna().sum() == 3
 
 
-def test_per_capita_null_when_population_missing_or_zero():
+@pytest.mark.parametrize("population", [0.0, -1.0, np.nan, np.inf])
+def test_per_capita_null_when_population_is_unavailable(population: float) -> None:
     stops = pd.DataFrame({"stop_id": ["x"], "stop_lat": [48.86], "stop_lon": [2.34]})
-    out = pr.build_fr_areas(areas=_areas(), stops=stops).set_index("com")
-    assert out.loc["75101", "trips_per_capita"] == 0.0  # real zero: population 1,000, no service
-    assert pd.isna(out.loc["75102", "trips_per_capita"]) and pd.isna(out.loc["75103", "stops_per_1k"])
+    areas = _areas()
+    areas.loc[areas.com.eq("75101"), "population"] = population
+    out = pr.build_fr_areas(areas=areas, stops=stops).set_index("com")
+    assert out.loc["75101", "stop_count"] == 1
+    assert out.loc["75101", ["trips_per_capita", "stops_per_1k"]].isna().all()
+    assert out.loc["01001", ["trips_per_capita", "stops_per_1k"]].eq(0.0).all()
 
 
 def test_urban_rural_null_when_density_unknown_and_arrondissement_parent():

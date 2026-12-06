@@ -109,7 +109,7 @@ def _load_demographics(raw: Path, processed: Path) -> tuple[pd.DataFrame, dict]:
     cog = pd.read_csv(raw / f"fr1_cog_{COG_GEOGRAPHY_YEAR}.csv", dtype=str)
     geography = demo.build_iris_geography(polygons, cog)
     sources = {
-        theme: demo.read_census(raw / f"fr1_{theme}_2023_melodi.zip", theme)
+        theme: demo.read_rp2023_census(raw, theme)
         for theme in ("population", "employment", "activity", "housing")
     }
     sources.update(
@@ -847,13 +847,18 @@ def _rebuild_legacy_processed(cfg: PipelineConfig, dest: Path) -> Path:
     extras_by_mode: dict[str, dict] = {}
     gtfs_dir = cfg.raw_dir / "france" / "nap_gtfs"
     cache_dir = cfg.processed_dir / "france" / "nap_cache"
-    extras_by_mode["bus"] = load_nap_network(gtfs_dir, mode="bus", cache_dir=cache_dir)
+    selection = select_nap_feeds(gtfs_dir)
+    extras_by_mode["bus"] = load_nap_network(
+        gtfs_dir, mode="bus", cache_dir=cache_dir, selection=selection,
+    )
     if all_p.exists():
         areas_by_mode["all"] = _join_access(
             demo.apply_processed_origins(pd.read_parquet(all_p), cfg.processed_dir / "france"),
             pd.DataFrame(),
         )
-        extras_by_mode["all"] = load_nap_network(gtfs_dir, mode="all", cache_dir=cache_dir)
+        extras_by_mode["all"] = load_nap_network(
+            gtfs_dir, mode="all", cache_dir=cache_dir, selection=selection,
+        )
     terms_idf = _score_terms(bus[bus["region"] == "ile-de-france"])
     terms_occ = _score_terms(bus[bus["region"] == "occitanie"])
     score_idf = compute_score(terms_idf).score
@@ -877,7 +882,7 @@ def _rebuild_legacy_processed(cfg: PipelineConfig, dest: Path) -> Path:
         "n_with_index": str(n_with),
         "n_without_index": str(len(bus) - n_with),
     }
-    scheme_data = load_france_scheme_data(cfg.processed_dir, areas=bus)
+    scheme_data = load_france_scheme_data(cfg.processed_dir, areas=bus, selection=selection)
     for extra in extras_by_mode.values():
         extra.update(scheme_data)
     _attach_environment_sources(cfg.raw_dir, areas_by_mode, extras_by_mode)
@@ -944,13 +949,17 @@ def _build_legacy_raw(cfg: PipelineConfig, dest: Path) -> Path:
         areas["fedi_decile"] = np.nan
 
     areas_by_mode, stops_by_mode = {}, {}
+    gtfs_dir = raw / "france" / "nap_gtfs"
+    selection = select_nap_feeds(gtfs_dir)
     for mode in FR_MODES:
-        stops, stop_times, _ = merge_nap_feeds(raw / "france" / "nap_gtfs", mode=mode)
+        stops, stop_times, _ = merge_nap_feeds(gtfs_dir, mode=mode, selection=selection)
         areas_by_mode[mode] = build_fr_areas(
             areas=areas, stops=stops, stop_times=stop_times, density=dens
         )
         stops_by_mode[mode] = stops
-    scheme_data = load_france_scheme_data(cfg.processed_dir, areas=areas_by_mode["bus"])
+    scheme_data = load_france_scheme_data(
+        cfg.processed_dir, areas=areas_by_mode["bus"], selection=selection,
+    )
     extras_by_mode = {mode: scheme_data.copy() for mode in areas_by_mode}
     _attach_environment_sources(raw, areas_by_mode, extras_by_mode)
     return build_france_warehouse(

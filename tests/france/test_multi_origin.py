@@ -173,9 +173,9 @@ def test_run_reach_routes_every_origin_and_publishes_one_row_per_iris(
     tiny_gtfs(raw / "nap_gtfs/1.zip")
     (raw / "nap_gtfs_catalog.json").write_text('[{"resource_id":1,"url":"fixture"}]')
     (raw / "france-latest.osm.pbf").write_bytes(b"placeholder")
-    write_iris_inputs(processed, areas())
+    write_iris_inputs(processed, areas(), monkeypatch)
     origin_table().to_parquet(processed / "iris_origins.parquet")
-    reach.prepare_supply(raw, processed, areas())
+    reach.prepare_supply(raw, processed)
     for kind, frame in points().groupby("dest_type"):
         frame.to_parquet(processed / f"destinations_{kind}.parquet")
     monkeypatch.setattr(reach, "r5_jar_fingerprint", lambda: "fixture-jar")
@@ -218,17 +218,16 @@ def test_apply_processed_origins_replaces_old_coordinates(tmp_path: Path) -> Non
         demographics.apply_processed_origins(old, tmp_path)
 
 
-def test_supply_only_refreshes_origins_before_reading_them(
+def test_supply_only_refreshes_origins_before_preparing_supply(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("AEQUITAS_DATA_DIR", str(tmp_path))
     monkeypatch.setattr("sys.argv", ["reach", "--supply-only"])
     calls = []
     monkeypatch.setattr(reach, "write_processed_origins", lambda raw, out: calls.append("write"))
-    monkeypatch.setattr(reach, "load_origins", lambda out: calls.append("load"))
     monkeypatch.setattr(reach, "prepare_supply", lambda *args: calls.append("supply"))
     reach.main()
-    assert calls == ["write", "load", "supply"]
+    assert calls == ["write", "supply"]
 
 
 class Loaded(Exception):
@@ -274,7 +273,7 @@ def test_pipeline_loads_processed_origins_not_raw_ones(
         ("_load_filosofi", pd.DataFrame()),
     ):
         monkeypatch.setattr(pipeline, name, lambda path, value=value: value)
-    monkeypatch.setattr(pipeline, "merge_nap_feeds", lambda d, mode: (None, [], {}))
+    monkeypatch.setattr(pipeline, "merge_nap_feeds", lambda *_, **__: (None, [], {}))
     seen = {}
 
     def build(*, areas: pd.DataFrame, **_: object) -> None:

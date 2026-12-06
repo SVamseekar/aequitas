@@ -16,7 +16,7 @@ from affine import Affine
 from loguru import logger
 from scipy.spatial.distance import cdist
 
-from aequitas.france.constants import COG_GEOGRAPHY_YEAR, FR_REGIONS
+from aequitas.france.constants import COG_GEOGRAPHY_YEAR, FR_REGIONS, IRIS_TABLE_FILE
 from aequitas.france.process import ARRONDISSEMENT_PARENT
 from aequitas.intelligence.calculators import calculate_correlation
 from aequitas.intelligence.chart_data_builder import (
@@ -346,6 +346,11 @@ def read_census(path: Path, theme: str) -> pd.DataFrame:
     return select_census_counts(source, measures, totals=totals)
 
 
+def read_rp2023_census(raw: Path, theme: str) -> pd.DataFrame:
+    """Read the RP 2023 Mélodi release used by France warehouse demographics."""
+    return read_census(raw / f"fr1_{theme}_2023_melodi.zip", theme)
+
+
 def read_filosofi(path: Path) -> pd.DataFrame:
     """Read the 2021 disposable-income release and keep suppressed cells missing."""
     with ZipFile(path) as archive, archive.open(_zip_csv(archive, "_DISP.csv")) as csv:
@@ -618,10 +623,10 @@ def iris_snapshot_sha256(
 
 
 def write_processed_origins(raw: Path, processed: Path) -> None:
-    """Write the routing origin list and refresh the origin columns of the reach input."""
+    """Refresh routing coordinates and piece weights, preserving the input IRIS population."""
     from aequitas.france.destinations import atomic_parquet
 
-    path = processed / "iris_table.parquet"
+    path = processed / IRIS_TABLE_FILE
     table = pd.read_parquet(path)
     legacy = pd.read_parquet(raw / "iris_centroids_vertex_mean.parquet").set_index(
         "iris_code", verify_integrity=True
@@ -1028,7 +1033,7 @@ def run_france_demographics(
     shapes = gpd.read_parquet(folder / "fr1_iris_polygons_2154.parquet")
     geography = build_iris_geography(shapes, cog)
     sources = {
-        theme: read_census(folder / f"fr1_{theme}_2023_melodi.zip", theme)
+        theme: read_rp2023_census(folder, theme)
         for theme in ("population", "employment", "activity", "housing")
     }
     sources["filosofi"] = read_filosofi(folder / "fr1_filosofi_disposable_2021.zip")

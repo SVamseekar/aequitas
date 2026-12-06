@@ -9,12 +9,15 @@ import pandas as pd
 import pytest
 
 from aequitas.france import reach
-from aequitas.france.demographics import BUS_SERVICE_FILE
 
 
-def write_iris_inputs(processed: Path, areas: pd.DataFrame) -> None:
+def write_iris_inputs(
+    processed: Path, areas: pd.DataFrame, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     areas.to_parquet(processed / "iris_table.parquet")
-    areas.to_parquet(processed / BUS_SERVICE_FILE)
+    monkeypatch.setattr(
+        reach, "read_rp2023_census", lambda *_: areas[["iris_code", "population"]],
+    )
 
 
 def make_feed(path: Path, trips: int) -> None:
@@ -84,6 +87,10 @@ def fake_router(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> FakeRouter:
     monkeypatch.setattr(reach, "extract_osm", cut)
     monkeypatch.setattr(reach, "screen_gtfs", lambda paths, **kwargs: (paths, {}))
     monkeypatch.setattr(reach, "R5Router", make_router)
+    census = pd.DataFrame({
+        "iris_code": [str(i) for i in range(router.total_origins)], "population": 100,
+    })
+    monkeypatch.setattr(reach, "read_rp2023_census", lambda *_: census)
     return router
 
 
@@ -97,7 +104,6 @@ def run_small_reach(
             "region": "corse",
             "lon": [9.1 + i / 100 for i in range(router.total_origins)],
             "lat": 42.2,
-            "population": 100,
         }
     )
     if not processed.exists():
@@ -107,8 +113,8 @@ def run_small_reach(
         )
         (raw / "france-latest.osm.pbf").write_bytes(b"synthetic OSM")
         processed.mkdir()
-        write_iris_inputs(processed, origins)
-        reach.prepare_supply(raw, processed, origins)
+        origins.to_parquet(processed / "iris_table.parquet")
+        reach.prepare_supply(raw, processed)
         for i, kind in enumerate(reach.DEST_TYPES):
             pd.DataFrame(
                 {"dest_id": [kind], "dest_type": [kind], "lon": [9.1 + i / 100], "lat": [42.2]}

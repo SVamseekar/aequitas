@@ -17,8 +17,8 @@ import pandas as pd
 
 from aequitas.core.datastore import data_dir
 from aequitas.france import reach
-from aequitas.france.constants import FR_MODES
-from aequitas.france.demographics import BUS_SERVICE_FILE, ORIGINS_FILE
+from aequitas.france.constants import FR_MODES, IRIS_TABLE_FILE
+from aequitas.france.demographics import BUS_SERVICE_FILE, ORIGINS_FILE, apply_processed_origins
 from aequitas.france.environment_download import (
     COG_DATASET,
     COMMUNE_AREAS_DATASET,
@@ -61,7 +61,7 @@ def select_inputs(data: Path, regions: list[str]) -> dict[str, Path]:
         for path in (
             raw / "france-latest.osm.pbf",
             schedule,
-            processed / "iris_table.parquet",
+            processed / IRIS_TABLE_FILE,
             processed / "iris_2sfca.parquet",
             *(processed / f"destinations_{kind}.parquet" for kind in reach.DEST_TYPES),
         )
@@ -212,7 +212,8 @@ def warehouse_inputs(data: Path, *, allow_missing_schemes: bool = False) -> dict
             verify_scheme_snapshot(schemes, areas=bus_areas, selection=selection)
         if "iris_2sfca.parquet" in inputs:
             scores = pd.read_parquet(inputs["iris_2sfca.parquet"])
-            reach.verify_sfca_snapshot(scores, bus_areas, selection)
+            demand = apply_processed_origins(bus_areas, processed)
+            reach.verify_sfca_snapshot(scores, demand, selection)
     for name in (CATALOGUE_NAME, MANIFEST_NAME):
         if (raw / name).is_file():
             add(raw / name)

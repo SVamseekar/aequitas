@@ -59,11 +59,11 @@ from aequitas.analytics.reach import DEST_TYPES as ENGLAND_DEST_TYPES
 from aequitas.core import gtfs_calendar as calendar
 from aequitas.core.datastore import data_dir
 from aequitas.core.timing import StageTimer, run_timings
-from aequitas.france.constants import ALL_PT_ROUTE_TYPES, REGION_NAME_BY_SLUG
+from aequitas.france.constants import ALL_PT_ROUTE_TYPES, IRIS_TABLE_FILE, REGION_NAME_BY_SLUG
 from aequitas.france.demographics import (
-    BUS_SERVICE_FILE,
     ORIGINS_FILE,
     iris_snapshot_sha256,
+    read_rp2023_census,
     write_processed_origins,
 )
 from aequitas.france.destinations import (
@@ -195,20 +195,24 @@ def sfca_scores(origins: pd.DataFrame, supply: pd.DataFrame) -> pd.DataFrame:
     out = origins[["iris_code", "region"]].copy()
     valid = metropolitan(origins)
     demand = origins.loc[valid]
-    pop = pd.to_numeric(demand.population, errors="coerce").to_numpy(dtype=float)
-    known = np.isfinite(pop) & (pop >= 0)
+    pop = pd.to_numeric(demand.population, errors="coerce").to_numpy(dtype=float, na_value=np.nan)
+    known_demand = np.isfinite(pop) & (pop >= 0)
+    zero_population = pop == 0
     xy, stops = coords(demand), coords(supply)
     capacity = supply.departures.to_numpy(dtype=float)
     if not metropolitan(supply).all() or not np.isfinite(capacity).all() or (capacity < 0).any():
         raise ValueError("Invalid dated stop supply")
-    values = compute_2sfca(xy, np.where(known, pop, 0), stops, capacity, catchment_m=CATCHMENT_M)
+    values = compute_2sfca(
+        xy, np.where(known_demand, pop, 0), stops, capacity, catchment_m=CATCHMENT_M,
+    )
     # Unknown population contaminates both steps for stops sharing its catchment.
-    incomplete = ~known
+    incomplete = ~known_demand
     if incomplete.any():
         affected = cKDTree(xy[incomplete]).query(stops)[0] <= CATCHMENT_M
         if affected.any():
             incomplete = incomplete | (cKDTree(stops[affected]).query(xy)[0] <= CATCHMENT_M)
-    values[incomplete] = np.nan
+    # A recorded zero contributes known demand of zero, and has no per-resident score.
+    values[incomplete | zero_population] = np.nan
     out["sfca_score"] = np.nan
     out.loc[valid, "sfca_score"] = values
     scale = out.sfca_score.max()
@@ -217,10 +221,12 @@ def sfca_scores(origins: pd.DataFrame, supply: pd.DataFrame) -> pd.DataFrame:
     out["sfca_reason"] = pd.Series(pd.NA, index=out.index, dtype="string")
     out.loc[~valid, "sfca_reason"] = "missing_or_invalid_origin"
     out.loc[demand.index[incomplete], "sfca_reason"] = "unknown_catchment_population"
+    out.loc[demand.index[zero_population], "sfca_reason"] = "zero_population"
     return out
 
 
 def _sfca_demand_sha256(areas: pd.DataFrame) -> str:
+    """Hash the IRIS keys, primary coordinates and population used in the calculation."""
     return iris_snapshot_sha256(areas, text=(), numeric=("lat", "lon", "population"))
 
 
@@ -238,17 +244,26 @@ def verify_sfca_snapshot(
 
 
 def prepare_supply(
-    raw: Path, processed: Path, origins: pd.DataFrame, *, selection: FeedSelection | None = None,
+    raw: Path, processed: Path, *, selection: FeedSelection | None = None,
     cached_only: bool = False,
 ) -> dict:
     import duckdb
 
     cache = processed / "fr3_cache"
-    # The FR-6 bus table contains the same INSEE RP 2023 (Mélodi) population and
-    # primary origins as the warehouse. iris_table.parquet is for routing geometry.
-    demand = pd.read_parquet(
-        processed / BUS_SERVICE_FILE, columns=["iris_code", "region", "lat", "lon", "population"]
+    origin_bytes = (processed / IRIS_TABLE_FILE).read_bytes()
+    origins = _read_origins(BytesIO(origin_bytes))
+    origin_points = load_origin_points(processed, origins)
+    primary = origin_points.loc[
+        origin_points.origin_rank.eq(0), ["parent_iris", "lat", "lon"],
+    ].rename(columns={"parent_iris": "iris_code"})
+    if len(primary) != len(origins):
+        raise ValueError(f"Missing primary IRIS origins in {ORIGINS_FILE}. Re-run --supply-only.")
+    census = read_rp2023_census(raw, "population")
+    demand = origins[["iris_code", "region"]].merge(primary, on="iris_code", validate="one_to_one")
+    demand = demand.merge(
+        census[["iris_code", "population"]], on="iris_code", how="left", validate="one_to_one",
     )
+    demand_sha256 = _sfca_demand_sha256(demand)
     with StageTimer("france", "fr3.calendar"):
         selection = selection if selection is not None else select_nap_feeds(raw / "nap_gtfs")
         day = selection.require_weekday()
@@ -307,14 +322,15 @@ def prepare_supply(
         snapshot = {
             "event_version": GTFS_EVENT_VERSION,
             "weekday": day,
-            "origins_sha256": sha256(processed / "iris_table.parquet"),
-            "origin_geometry_sha256": _origin_geometry_sha(load_origin_points(processed, origins)),
+            "origins_sha256": hashlib.sha256(origin_bytes).hexdigest(),
+            "origin_geometry_sha256": _origin_geometry_sha(origin_points),
+            "demand_sha256": demand_sha256,
             "feeds": records,
         }
         scores.attrs["snapshot"] = hashlib.sha256(
             json.dumps(snapshot, sort_keys=True).encode()
         ).hexdigest()
-        scores.attrs["demand_sha256"] = _sfca_demand_sha256(demand)
+        scores.attrs["demand_sha256"] = demand_sha256
         scores.attrs["service_snapshot"] = selection.service_snapshot()
         atomic_parquet(scores, processed / "iris_2sfca.parquet")
         atomic_json(snapshot, cache / "schedule.json")
@@ -329,9 +345,13 @@ def _load_supply_schedule(cache: Path) -> dict:
 
 
 def load_origins(processed: Path) -> pd.DataFrame:
+    return _read_origins(processed / IRIS_TABLE_FILE)
+
+
+def _read_origins(source: Path | BytesIO) -> pd.DataFrame:
     origins = pd.read_parquet(
-        processed / "iris_table.parquet",
-        columns=["iris_code", "region", "lat", "lon", "population"],
+        source,
+        columns=["iris_code", "region", "lat", "lon"],
     )
     if origins.iris_code.isna().any() or origins.iris_code.duplicated().any():
         raise ValueError("IRIS origin keys must be unique and non-null")
@@ -1472,7 +1492,11 @@ def run_reach(
     schedule_id = hashlib.sha256(json.dumps(schedule, sort_keys=True).encode()).hexdigest()
     if (
         scores.attrs.get("snapshot") != schedule_id
-        or sha256(processed / "iris_table.parquet") != schedule["origins_sha256"]
+        or sha256(processed / IRIS_TABLE_FILE) != schedule["origins_sha256"]
+        or (
+            "demand_sha256" in schedule
+            and scores.attrs.get("demand_sha256") != schedule["demand_sha256"]
+        )
     ):
         raise ValueError("Origin or schedule snapshot changed. Re-run --supply-only.")
     all_starts = load_origin_points(processed, origins)
@@ -1777,7 +1801,7 @@ def main() -> None:
     )
     stages.add_argument(
         "--2sfca-only", dest="sfca_only", action="store_true",
-        help="Recompute 2SFCA from the warehouse IRIS service table and cached stop events",
+        help="Recompute 2SFCA from pinned IRIS origins, RP 2023 population and cached stop events",
     )
     stages.add_argument(
         "--gtfs-only", action="store_true", help="Prepare the dated GTFS cuts for --region"
@@ -1798,20 +1822,20 @@ def main() -> None:
         if args.supply_only:
             with StageTimer("france", "fr3.origins"):
                 write_processed_origins(raw, processed)
-        origins = load_origins(processed)
-        if args.supply_only:
-            prepare_supply(raw, processed, origins)
+            prepare_supply(raw, processed)
         elif args.sfca_only:
-            prepare_supply(raw, processed, origins, cached_only=True)
+            prepare_supply(raw, processed, cached_only=True)
         elif args.gtfs_only:
             if not args.region:
                 parser.error("--gtfs-only requires --region")
             cache = processed / "fr3_cache"
             schedule = _load_supply_schedule(cache)
+            origins = load_origins(processed)
             bounds = routing_bounds(origins.loc[origins.region.eq(args.region)])
             with StageTimer("france", "fr3.gtfs_clip") as timer:
                 timer.rows_out = len(regional_gtfs(raw, cache / "gtfs", bounds, schedule))
         else:
+            origins = load_origins(processed)
             with StageTimer("france", "fr3.reach"):
                 run_reach(raw, processed, origins, args.region, args.chunk_size)
 

@@ -2,6 +2,8 @@
 
 from __future__ import annotations
 
+IRIS_TABLE_FILE = "iris_table.parquet"
+
 # NAP catalog — format=gtfs is filtered client-side (API ignores ?format=).
 NAP_DATASETS_URL = "https://transport.data.gouv.fr/api/datasets"
 

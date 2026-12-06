@@ -9,9 +9,11 @@ from zipfile import ZipFile
 
 import duckdb
 import pandas as pd
+import pyarrow as pa
+import pyarrow.parquet as pq
 import pytest
 
-from aequitas.france import pipeline
+from aequitas.france import pipeline, reach, schemes
 from aequitas.france.feed_selection import select_nap_feeds
 from scripts.kaggle import build_bundle, rerun
 from scripts.kaggle.kernel import run_reach, warehouse_worker
@@ -43,11 +45,66 @@ def warehouse_data(tmp_path: Path) -> Path:
         regional = processed / "reach" / region
         regional.mkdir(parents=True)
         (regional / "reach_france.parquet").write_text(region)
-    for name in (
-        "reach_france.parquet", "iris_2sfca.parquet", "bus_appraisals.yaml", "schemes.parquet",
-    ):
+    for name in ("reach_france.parquet", "bus_appraisals.yaml"):
         (processed / name).write_text(name)
+    _write_snapshot_artifacts(tmp_path)
     return tmp_path
+
+
+def _write_snapshot_artifacts(data: Path) -> None:
+    processed = data / "processed/france"
+    areas = pd.read_parquet(processed / "iris_table_bus.parquet")
+    service_snapshot = select_nap_feeds(data / "raw/france/nap_gtfs").service_snapshot()
+    scores = areas[["iris_code"]].assign(sfca_score_norm=0.5)
+    scores.attrs.update(
+        demand_sha256=reach._sfca_demand_sha256(areas), service_snapshot=service_snapshot,
+    )
+    scores.to_parquet(processed / "iris_2sfca.parquet")
+    metadata = {
+        "bus_service_sha256": schemes.scheme_service_sha256(areas),
+        "service_snapshot": service_snapshot,
+    }
+    table = pa.table({"record_type": ["section"]})
+    pq.write_table(
+        table.replace_schema_metadata({schemes.SCHEME_METADATA: json.dumps(metadata).encode()}),
+        processed / "schemes.parquet",
+    )
+
+
+def test_warehouse_bundle_rejects_stale_scheme_input(warehouse_data: Path) -> None:
+    processed = warehouse_data / "processed/france"
+    bus = processed / "iris_table_bus.parquet"
+    pd.read_parquet(bus).assign(trips_per_capita=0.1).to_parquet(bus)
+    with pytest.raises(ValueError, match="Stale France scheme service snapshot"):
+        build_bundle.warehouse_inputs(warehouse_data)
+
+
+@pytest.mark.parametrize("drift", ["population", "service_snapshot"])
+def test_warehouse_bundle_rejects_stale_2sfca(warehouse_data: Path, drift: str) -> None:
+    processed = warehouse_data / "processed/france"
+    path = processed / "iris_2sfca.parquet"
+    assert build_bundle.warehouse_inputs(warehouse_data)[path.name] == path
+    scores = pd.read_parquet(path)
+    if drift == "population":
+        areas = pd.read_parquet(processed / "iris_table_bus.parquet").assign(population=100)
+        scores.attrs["demand_sha256"] = reach._sfca_demand_sha256(areas)
+    else:
+        scores.attrs["service_snapshot"]["weekday"] = "2026-12-01"
+    scores.to_parquet(path)
+    with pytest.raises(ValueError, match="Stale France 2SFCA snapshot"):
+        build_bundle.warehouse_inputs(warehouse_data)
+
+
+def test_warehouse_bundle_checks_2sfca_against_processed_origins(warehouse_data: Path) -> None:
+    processed = warehouse_data / "processed/france"
+    origins = processed / "iris_origins.parquet"
+    pd.read_parquet(origins).assign(lon=2.1).to_parquet(origins)
+    path = processed / "iris_2sfca.parquet"
+    scores = pd.read_parquet(path)
+    areas = pd.read_parquet(processed / "iris_table_bus.parquet").assign(lon=2.1)
+    scores.attrs["demand_sha256"] = reach._sfca_demand_sha256(areas)
+    scores.to_parquet(path)
+    assert build_bundle.warehouse_inputs(warehouse_data)[path.name] == path
 
 
 def test_warehouse_bundle_resolves_verified_reuse_and_excludes_unrelated_files(
@@ -189,6 +246,7 @@ def test_warehouse_worker_selects_catalogue_feeds_like_local(warehouse_data: Pat
     ]))
     local = select_nap_feeds(feeds)
     assert [path.name for path in local.paths] == ["kept.zip", "orphan.zip"]
+    _write_snapshot_artifacts(warehouse_data)
     worker_data, _ = _warehouse_mount(warehouse_data)
     worker = select_nap_feeds(worker_data / "raw/france/nap_gtfs")
     assert [path.name for path in worker.paths] == [path.name for path in local.paths]
@@ -204,6 +262,7 @@ def test_warehouse_worker_keeps_weekday_votes_from_rejected_feeds(warehouse_data
     local = select_nap_feeds(feeds)
     assert [path.name for path in local.paths] == ["kept.zip"]
     assert local.weekday == "2026-12-02"
+    _write_snapshot_artifacts(warehouse_data)
     worker_data, _ = _warehouse_mount(warehouse_data)
     worker = select_nap_feeds(worker_data / "raw/france/nap_gtfs")
     assert [path.name for path in worker.paths] == ["kept.zip"]
@@ -226,13 +285,14 @@ def test_warehouse_fresh_worker_passes_iris_guard_with_processed_cache_hit(
     for mode in ("bus", "all"):
         coords.to_parquet(processed / f"iris_table_{mode}.parquet")
 
+    _write_snapshot_artifacts(warehouse_data)
     worker_data, revision = _warehouse_mount(warehouse_data)
     assert not (worker_data / "processed/france/nap_cache").exists()
     monkeypatch.setenv("AEQUITAS_DATA_DIR", str(worker_data))
     density = base[["com", "density_level"]].drop_duplicates()
     monkeypatch.setattr(pipeline, "_load_demographics", lambda *_: (base, {"density": density}))
     monkeypatch.setattr(pipeline, "_load_access", lambda *_: (pd.DataFrame(), pd.DataFrame(), {}))
-    monkeypatch.setattr(pipeline, "load_france_scheme_data", lambda *_: {})
+    monkeypatch.setattr(pipeline, "load_france_scheme_data", lambda *_, **__: {})
 
     def write_warehouse(
         areas_by_mode: dict[str, pd.DataFrame], dest: Path, *,

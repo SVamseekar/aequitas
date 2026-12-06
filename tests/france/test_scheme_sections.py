@@ -7,10 +7,11 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
+from conftest import make_feed
 
 from aequitas.analytics.appraisal import AnnualInputs, Scheme
 from aequitas.core.config import PipelineConfig
-from aequitas.france import pipeline, sections
+from aequitas.france import pipeline, reach, sections
 from aequitas.france.feed_selection import select_nap_feeds
 from aequitas.france.schemes import (
     SCHEME_METADATA,
@@ -60,7 +61,6 @@ def build_pack(
     monkeypatch.setattr(pipeline, "FR_MODES", ("bus",))
     monkeypatch.setattr(pipeline, "_load_demographics", lambda *_: (areas, {"density": density}))
     monkeypatch.setattr(pipeline, "_load_aoms", lambda _raw, base, _cache: (base, None))
-    monkeypatch.setattr(pipeline, "_load_access", lambda *_: (pd.DataFrame(), pd.DataFrame(), {}))
     monkeypatch.setattr(pipeline, "_attach_environment_sources", lambda *_: None)
     monkeypatch.setattr(pipeline, "_network_tables", lambda *_: (None, False))
     monkeypatch.setattr(pipeline, "_service_fingerprint", lambda *_: "fixture")
@@ -192,6 +192,68 @@ def test_missing_scheme_screens_have_explicit_reasons(
         assert rows[section]["scheme_screen"]["reason"] == reason
     scenario = rows["ps1_freq_restoration"]["scenario"]
     assert scenario["unavailable"]["estimated_annual_cost_m"] == reason
+
+
+def test_fr6_pack_rejects_2sfca_from_another_service_snapshot(
+    tmp_path: Path, build_pack: PipelineConfig,
+) -> None:
+    processed = build_pack.processed_dir / "france"
+    service = pd.read_parquet(processed / "iris_table_bus.parquet")
+    scores = service[["iris_code"]].assign(sfca_score_norm=0.5)
+    scores.attrs.update(
+        demand_sha256=reach._sfca_demand_sha256(service),
+        service_snapshot={"weekday": "2026-08-19", "feeds": {}},
+    )
+    scores.to_parquet(processed / "iris_2sfca.parquet")
+    with pytest.raises(ValueError, match="Stale France 2SFCA snapshot"):
+        pipeline._build_pack(build_pack, tmp_path / "fixture.duckdb", cache_dir=tmp_path / "cache")
+
+
+@pytest.mark.parametrize("source", ["raw", "processed"])
+@pytest.mark.parametrize("drift", ["service_snapshot", "missing_metadata"])
+def test_legacy_build_rejects_unpinned_schemes(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, areas: pd.DataFrame, source: str, drift: str,
+) -> None:
+    cfg = PipelineConfig(
+        project_root=tmp_path, raw_dir=tmp_path / "raw", processed_dir=tmp_path / "processed",
+    )
+    raw = cfg.raw_dir / "france"
+    processed = cfg.processed_dir / "france"
+    processed.mkdir(parents=True)
+    make_feed(raw / "nap_gtfs/1.zip", trips=2)
+    selection = select_nap_feeds(raw / "nap_gtfs")
+    service = areas.assign(sqi=50.0, evening_isolated=False, fedi_score=0.5, stops_per_1k=1.0)
+    service.to_parquet(processed / "iris_table_bus.parquet")
+    areas.to_parquet(raw / "iris_centroids.parquet")
+    monkeypatch.setattr(pipeline, "_load_fedi", lambda *_: service[["iris_code", "fedi_score"]])
+    for loader in ("_load_density", "_load_iris_pop", "_load_filosofi"):
+        monkeypatch.setattr(pipeline, loader, lambda *_: pd.DataFrame())
+    monkeypatch.setattr(pipeline, "FR_MODES", ("bus",))
+    monkeypatch.setattr(pipeline, "load_nap_network", lambda *_, **__: {})
+    monkeypatch.setattr(pipeline, "merge_nap_feeds", lambda *_, **__: (None, None, None))
+    monkeypatch.setattr(pipeline, "build_fr_areas", lambda **_: service)
+    monkeypatch.setattr(pipeline, "_attach_environment_sources", lambda *_: None)
+    monkeypatch.setattr(pipeline, "build_france_warehouse", lambda _areas, dest, **_: dest)
+    build = pipeline._build_legacy_raw if source == "raw" else pipeline._rebuild_legacy_processed
+    dest = tmp_path / "fixture.duckdb"
+    path = processed / "schemes.parquet"
+    table = pa.table({"record_type": ["fixture"]})
+    metadata = {
+        "bus_service_sha256": scheme_service_sha256(service),
+        "service_snapshot": selection.service_snapshot(),
+    }
+
+    pq.write_table(
+        table.replace_schema_metadata({SCHEME_METADATA: json.dumps(metadata).encode()}), path,
+    )
+    assert build(cfg, dest) == dest
+
+    if drift == "service_snapshot":
+        metadata["service_snapshot"]["weekday"] = "2026-08-18"
+        table = table.replace_schema_metadata({SCHEME_METADATA: json.dumps(metadata).encode()})
+    pq.write_table(table, path)
+    with pytest.raises(ValueError, match="Stale France scheme service snapshot"):
+        build(cfg, dest)
 
 
 def test_a7_region_bars_only_cover_known_regions(tmp_path: Path, areas: pd.DataFrame) -> None:

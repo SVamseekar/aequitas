@@ -19,6 +19,7 @@ import pytest
 from conftest import FakeRouter, make_feed, run_small_reach, write_iris_inputs
 from pyproj import Transformer
 
+from aequitas.france import demographics
 from aequitas.france import destinations as dest
 from aequitas.france import network, process, reach
 from aequitas.france.feed_selection import select_nap_feeds
@@ -244,7 +245,7 @@ def test_run_reach_reweights_cached_minutes_and_rejects_changed_points(
     )
     pieces = pd.concat([primary, second], ignore_index=True)
     pieces.to_parquet(origin_path)
-    reach.prepare_supply(tmp_path / "raw", processed, areas)
+    reach.prepare_supply(tmp_path / "raw", processed)
 
     matrix = fake_router.matrix
 
@@ -380,7 +381,7 @@ def test_stale_supply_snapshot_requires_rebuild_and_readmits_feeds(
         with pytest.raises(ValueError, match="snapshot.*--supply-only"):
             run_small_reach(tmp_path, fake_router)
 
-    refreshed = reach.prepare_supply(raw, processed, reach.load_origins(processed))
+    refreshed = reach.prepare_supply(raw, processed)
     assert refreshed == json.loads(schedule_path.read_text())
     for name in ("1.zip", new_feed.name):
         record = refreshed["feeds"][name]
@@ -681,7 +682,7 @@ def projected(frame: pd.DataFrame, x: list[int]) -> pd.DataFrame:
     return frame
 
 
-def test_two_step_ratios_cross_region_boundary_and_missing_demand() -> None:
+def test_two_step_ratios_cross_region_boundary() -> None:
     # Stop 1 sees A+B: 80/(100+300)=0.2. Stop 2 sees B: 60/300=0.2.
     areas = projected(
         pd.DataFrame(
@@ -694,14 +695,39 @@ def test_two_step_ratios_cross_region_boundary_and_missing_demand() -> None:
     np.testing.assert_allclose(scores.sfca_score, [0.2, 0.4, 0])
     np.testing.assert_allclose(scores.sfca_score_norm, [0.5, 1, 0])
     assert scores.attrs["sfca_scale"] == pytest.approx(0.4)
-    areas.loc[1, "population"] = np.nan
-    scores = reach.sfca_scores(areas, supply)
-    assert scores.sfca_score.isna().tolist() == [True, True, False]
-    assert scores.sfca_reason.iloc[:2].eq("unknown_catchment_population").all()
     areas.loc[0, "lon"] = np.nan
     assert reach.sfca_scores(areas, supply).sfca_reason.iloc[0] == "missing_or_invalid_origin"
     with pytest.raises(ValueError, match="No dated"):
         reach.sfca_scores(areas, supply.iloc[:0])
+
+
+@pytest.mark.parametrize(
+    "population, reason, neighbor_score",
+    [
+        (0.0, "zero_population", 0.8),
+        (-1.0, "unknown_catchment_population", np.nan),
+        (np.nan, "unknown_catchment_population", np.nan),
+        (np.inf, "unknown_catchment_population", np.nan),
+    ],
+)
+def test_two_step_scores_require_positive_population(
+    population: float, reason: str, neighbor_score: float,
+) -> None:
+    areas = projected(pd.DataFrame({
+        "iris_code": list("ABCD"), "region": "r", "population": [100, population, population, 50],
+    }), [0, 600, 2000, 3000])
+    supply = projected(pd.DataFrame({"departures": [80, 20]}), [300, 3000])
+    scores = reach.sfca_scores(areas, supply).set_index("iris_code")
+
+    assert scores.loc[["B", "C"], ["sfca_score", "sfca_score_norm"]].isna().all().all()
+    assert scores.loc[["B", "C"], "sfca_reason"].eq(reason).all()
+    np.testing.assert_allclose(scores.sfca_score.loc[["A", "D"]], [neighbor_score, 0.4])
+    if population == 0:
+        assert pd.isna(scores.at["A", "sfca_reason"])
+        assert scores.at["A", "sfca_score_norm"] == 1.0
+    else:
+        assert scores.at["A", "sfca_reason"] == reason
+        assert pd.isna(scores.at["A", "sfca_score_norm"])
 
 
 def test_activity_zone_keeps_its_distinct_rank() -> None:
@@ -1080,8 +1106,8 @@ def test_regional_clip_reports_last_quarantined_regional_trip(
         trips="route_id,service_id,trip_id\nr,w,t\nr,other,t\nr,w,u\n",
     )
     areas = origins()
-    write_iris_inputs(tmp_path, areas)
-    schedule = reach.prepare_supply(tmp_path, tmp_path, areas)
+    write_iris_inputs(tmp_path, areas, monkeypatch)
+    schedule = reach.prepare_supply(tmp_path, tmp_path)
     assert "bounds" in schedule["feeds"][source.name]
 
     cache = tmp_path / "clips"
@@ -1103,7 +1129,7 @@ def test_regional_clip_reports_last_quarantined_regional_trip(
     assert json.loads(regional_report.read_text()) == {source.name: reasons}
 
 
-def test_real_calendar_and_gtfs_clip(tmp_path: Path) -> None:
+def test_real_calendar_and_gtfs_clip(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
     (tmp_path / "nap_gtfs").mkdir()
     source = tmp_path / "nap_gtfs/1.zip"
     tiny_gtfs(source)
@@ -1120,36 +1146,65 @@ def test_real_calendar_and_gtfs_clip(tmp_path: Path) -> None:
         assert times.stop_id.tolist() == ["a", "b"]
         assert times.departure_time.tolist() == ["08:00:00", "08:15:00"]
     areas = origins()
-    write_iris_inputs(tmp_path, areas)
-    snap = reach.prepare_supply(tmp_path, tmp_path, areas)
+    write_iris_inputs(tmp_path, areas, monkeypatch)
+    snap = reach.prepare_supply(tmp_path, tmp_path)
     assert snap["weekday"] == DAY
     assert snap["feeds"]["1.zip"]["bounds"] == [2.3, 45.5, 4.2, 48.8]
     scores = pd.read_parquet(tmp_path / "iris_2sfca.parquet")
     assert scores.loc[3, "sfca_reason"] == "missing_or_invalid_origin"
 
 
-def test_supply_scores_use_warehouse_population_and_reject_drift(tmp_path: Path) -> None:
+@pytest.mark.parametrize("stale_bus_table", [False, True])
+def test_supply_scores_use_pinned_origins_and_rp2023_population(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, stale_bus_table: bool,
+) -> None:
     feed = tmp_path / "nap_gtfs/1.zip"
     make_feed(feed, trips=2)
-    routing = pd.DataFrame({
-        "iris_code": ["341721403", "341721404", "341721405"],
-        "region": "corse", "lat": 42.2, "lon": [9.1, 9.101, 9.15],
-        "population": [100, 100, 100],
+    old = pd.DataFrame({
+        "iris_code": ["341721403", "341721404"],
+        "region": "corse", "lat": 42.2, "lon": [9.15, 9.1],
+        "population": [100, 100],
     })
-    write_iris_inputs(tmp_path, routing)
-    warehouse = routing.assign(population=[np.nan, 1_000, 50])
-    warehouse.to_parquet(tmp_path / reach.BUS_SERVICE_FILE)
+    iris_table = tmp_path / "iris_table.parquet"
+    old.to_parquet(iris_table)
+    if stale_bus_table:
+        old.assign(population=200).to_parquet(tmp_path / demographics.BUS_SERVICE_FILE)
+    old.to_parquet(tmp_path / "iris_centroids_vertex_mean.parquet")
+    new = old.assign(lon=[9.1, 9.2], origin_shift_m=0.0, origin_method="fixture")
+    points = new[["iris_code", "lat", "lon"]].assign(origin_rank=0, weight=1.0)
+    monkeypatch.setattr(demographics.gpd, "read_parquet", lambda *_: None)
+    monkeypatch.setattr(demographics, "read_filosofi_population_grid", lambda *_: None)
+    monkeypatch.setattr(demographics, "weighted_iris_origin_pieces", lambda *_: (new, points))
+    demographics.write_processed_origins(tmp_path, tmp_path)
+    census = tmp_path / "fr1_population_2023_melodi.zip"
+    totals = new[["iris_code"]].rename(columns={"iris_code": "GEO"}).assign(
+        GEO_OBJECT="IRIS", TIME_PERIOD=2023, OBS_VALUE=[1_000, 50],
+        **demographics.POPULATION_FILTERS,
+    )
+    counts = pd.concat([totals, totals.assign(AGE="Y_GE65"), totals.assign(IMMI="1")])
+    with ZipFile(census, "w") as archive:
+        archive.writestr("population_data.csv", counts.to_csv(index=False, sep=";"))
+    warehouse, _ = demographics.build_iris_table(
+        new.drop(columns="population"),
+        {"population": demographics.read_rp2023_census(tmp_path, "population")},
+    )
     selection = select_nap_feeds(feed.parent)
 
-    reach.prepare_supply(tmp_path, tmp_path, routing, selection=selection)
-    scores = pd.read_parquet(tmp_path / "iris_2sfca.parquet").set_index("iris_code")
+    schedule = reach.prepare_supply(tmp_path, tmp_path, selection=selection)
+    assert schedule == reach.prepare_supply(
+        tmp_path, tmp_path, selection=selection, cached_only=True,
+    )
+    assert schedule["origins_sha256"] == dest.sha256(iris_table)
+    assert schedule["origin_geometry_sha256"] == reach._origin_geometry_sha(
+        reach.load_origin_points(tmp_path, new)
+    )
+    assert pd.read_parquet(iris_table).population.tolist() == [100, 100]
+    scores = pd.read_parquet(tmp_path / "iris_2sfca.parquet")
+    assert scores.sfca_score.tolist() == pytest.approx([2 / 1_000, 0.0])
+    assert schedule["demand_sha256"] == scores.attrs["demand_sha256"]
     reach.verify_sfca_snapshot(scores, warehouse, selection)
-    assert scores.loc["341721403", ["sfca_score", "sfca_score_norm"]].isna().all()
-    assert scores.at["341721403", "sfca_reason"] == "unknown_catchment_population"
-    assert scores.at["341721404", "sfca_reason"] == "unknown_catchment_population"
-    assert scores.at["341721405", "sfca_score"] == pytest.approx(2 / 50)
     with pytest.raises(ValueError, match="Stale France 2SFCA snapshot"):
-        reach.verify_sfca_snapshot(scores, routing, selection)
+        reach.verify_sfca_snapshot(scores, new, selection)
 
 
 def test_clip_drops_exact_repeated_rows(tmp_path: Path) -> None:
@@ -1414,8 +1469,8 @@ def test_run_reach_end_to_end_nulls_and_resume(
     (raw / "nap_gtfs_catalog.json").write_text('[{"resource_id":1,"url":"fixture"}]')
     (raw / "france-latest.osm.pbf").write_bytes(b"placeholder")
     areas = origins()
-    write_iris_inputs(processed, areas)
-    reach.prepare_supply(raw, processed, areas)
+    write_iris_inputs(processed, areas, monkeypatch)
+    reach.prepare_supply(raw, processed)
     for kind, frame in points().groupby("dest_type"):
         frame.to_parquet(processed / f"destinations_{kind}.parquet")
     cuts = []
@@ -1656,7 +1711,7 @@ def test_ingestion_fills_required_agency_timezone_from_unique_peer(tmp_path: Pat
 @pytest.mark.parametrize("has_url_column", [True, False])
 @pytest.mark.parametrize("has_page", [True, False])
 def test_missing_agency_url_uses_own_catalogue_entry(
-    tmp_path: Path, has_url_column: bool, has_page: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_url_column: bool, has_page: bool,
 ) -> None:
     if has_url_column:
         agency = (
@@ -1677,9 +1732,9 @@ def test_missing_agency_url_uses_own_catalogue_entry(
         {"resource_id": 1, "url": resource, **({"page_url": page} if has_page else {})},
     ]))
     areas = origins()
-    write_iris_inputs(tmp_path, areas)
+    write_iris_inputs(tmp_path, areas, monkeypatch)
 
-    schedule = reach.prepare_supply(tmp_path, tmp_path, areas)
+    schedule = reach.prepare_supply(tmp_path, tmp_path)
     persisted = json.loads((tmp_path / "fr3_cache/schedule.json").read_text())
     expected_audit = {
         "agency.txt": 1, "source": f"nap_gtfs_catalog.json:{field}", "value": expected,
@@ -1803,7 +1858,9 @@ def test_ingestion_quarantines_unusable_nonboarding_stations(tmp_path: Path) -> 
         assert stops.parent_station.tolist() == ["", ""]
 
 
-def test_pirajoux_shape_keeps_unambiguous_trips_in_supply_and_clip(tmp_path: Path) -> None:
+def test_pirajoux_shape_keeps_unambiguous_trips_in_supply_and_clip(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
     source = _repair_fixture(
         tmp_path,
         trips="route_id,service_id,trip_id,trip_headsign\n"
@@ -1816,9 +1873,9 @@ def test_pirajoux_shape_keeps_unambiguous_trips_in_supply_and_clip(tmp_path: Pat
         frequencies="trip_id,start_time,end_time,headway_secs\n61151,08:00:00,08:30:00,600\n",
     )
     areas = origins()
-    write_iris_inputs(tmp_path, areas)
+    write_iris_inputs(tmp_path, areas, monkeypatch)
 
-    result = reach.prepare_supply(tmp_path, tmp_path, areas)
+    result = reach.prepare_supply(tmp_path, tmp_path)
     assert result["weekday"] == DAY
     record = result["feeds"][source.name]
     events = pd.read_parquet(tmp_path / record["events"])

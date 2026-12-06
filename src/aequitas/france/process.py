@@ -44,6 +44,7 @@ from aequitas.france.constants import (
     ALL_PT_ROUTE_TYPES,
     BUS_ROUTE_TYPES,
     EVENING_START_MIN,
+    IRIS_TABLE_FILE,
     LAMBERT93,
     URBAN_DENSITY_MAX,
     in_fr_bbox,
@@ -926,8 +927,9 @@ def build_fr_areas(
     if "name" not in joined.columns:
         joined["name"] = joined["iris_code"].astype(str)
     joined = assign_urban_rural(fill_arrondissement_density(joined, density))
-    # An IRIS with no (or zero) population has no per-capita rate: null, not 0.
-    pop = pd.to_numeric(joined["population"], errors="coerce").where(lambda p: p > 0)
+    # Per-capita rates require a finite, positive census population.
+    pop = pd.to_numeric(joined["population"], errors="coerce")
+    pop = pop.where(np.isfinite(pop) & pop.gt(0))
     joined["trips_per_capita"] = joined["weekday_trips"].astype(float) / pop
     joined["stops_per_1k"] = joined["stop_count"].astype(float) / pop * 1000.0
     joined["sfca_score_norm"] = np.nan
@@ -952,7 +954,7 @@ def write_processed(areas: pd.DataFrame, processed_dir: Path, *, mode: str) -> d
         provenance.write_text(dumps(records, indent=2, sort_keys=True) + "\n", encoding="utf-8")
         paths["gtfs_provenance"] = provenance
     if mode == "bus":
-        areas.to_parquet(fr / "iris_table.parquet", index=False)
+        atomic_parquet(areas, fr / IRIS_TABLE_FILE)
         cents = fr / "iris_centroids.parquet"
         areas[["iris_code", "lat", "lon", "population", "fedi_decile", "region", "name"]].rename(
             columns={"iris_code": "area", "population": "pop", "fedi_decile": "imd_decile"}

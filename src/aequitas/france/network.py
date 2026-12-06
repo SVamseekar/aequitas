@@ -1124,6 +1124,7 @@ def _auto_geography(gtfs_dir: Path, cache_dir: Path | None) -> tuple[FrGeography
 def load_nap_network(
     gtfs_dir: Path, *, mode: str = "bus", geo: FrGeography | None = None,
     cache_dir: Path | None = None, workers: int = 1, write: bool = True,
+    selection: FeedSelection | None = None,
 ) -> dict:
     """Section payload for ``sections.py`` (keys kept from the first version, England-depth added).
 
@@ -1135,7 +1136,9 @@ def load_nap_network(
     processed = None
     if geo is None:
         geo, processed = _auto_geography(gtfs_dir, cache_dir)
-    tables = build_network(gtfs_dir, mode=mode, geo=geo, cache_dir=cache_dir, workers=workers)
+    tables = build_network(
+        gtfs_dir, mode=mode, geo=geo, cache_dir=cache_dir, workers=workers, selection=selection,
+    )
     ex = tables.extras
     if not ex.get("n_routes"):
         return {
