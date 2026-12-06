@@ -369,7 +369,8 @@ def off_date_feeds(
 
 def deduplicate_trips(
     trips: pd.DataFrame, *, off_date: Mapping[str, set[str]] | None = None,
-    weekday_bus_sizes: pd.Series | None = None,
+    days: Sequence[str] = DAY_TYPES,
+    weekday_bus: pd.DataFrame | None = None,
 ) -> tuple[pd.DataFrame, dict]:
     """Flag trips that another feed already publishes. Deterministic; nothing is deleted.
 
@@ -383,9 +384,6 @@ def deduplicate_trips(
     * Feeds are ranked by how many active trips they hold, fewest first, then by
       feed id: the narrower, more local feed keeps its trips and its operator
       names; the aggregate keeps only what the local feeds lack.
-      For weekday bus fingerprints in a mixed scan, use the same ranking over
-      all scanned bus trips. Supply callers pass the bus scan's sizes because
-      the weekend reference dates can differ between modes.
     * If a fingerprint occurs ``c_f`` times in ranked feed ``f``, the feed keeps
       ``max(0, c_f - max(c_g for earlier g))`` of them, so the total is the
       largest count any single feed holds: a real double-departure inside one
@@ -396,8 +394,9 @@ def deduplicate_trips(
     * ``off_date``: feeds counted on their own fallback date for a day type (``off_date_feeds``)
       are not compared with feeds on the national date: they are different days.
 
-    Adds ``dup_weekday`` / ``dup_saturday`` / ``dup_sunday`` (True = counted
-    elsewhere). Returns (frame, report with trips before / after per day type).
+    Adds a ``dup_<day>`` flag for each requested day (True = counted elsewhere).
+    When supplied, ``weekday_bus`` replaces mixed weekday bus service with
+    the already deduplicated bus-scan rows, including their departure weights.
     """
     out = trips.copy()
     fp, valid = _fingerprints(out)
@@ -408,17 +407,16 @@ def deduplicate_trips(
     out["_rank"] = out["feed"].map(rank).to_numpy()
     is_bus = out["route_type"].isin(BUS_ROUTE_TYPES)
     weekday_rank = None
-    if is_bus.any() and (weekday_bus_sizes is not None or not is_bus.all()):
-        bus_sizes = weekday_bus_sizes
-        if bus_sizes is None:
-            bus_sizes = out.loc[is_bus].groupby("feed").size()
+    if weekday_bus is not None:
+        # Keep the mixed scan's feed ranking for non-bus trips and weekends.
+        out.loc[is_bus, "weekday"] = False
+    elif "weekday" in days and is_bus.any() and not is_bus.all():
+        bus_sizes = out.loc[is_bus].groupby("feed").size()
         bus_order = bus_sizes.rename("n").reset_index().sort_values(["n", "feed"], kind="stable")
         bus_rank = pd.Series(range(len(bus_order)), index=bus_order["feed"].to_numpy())
         bus_feeds = out.loc[is_bus, "feed"]
         weekday_rank = out["_rank"].copy()
-        weekday_rank.loc[is_bus] = bus_feeds.map(bus_rank).fillna(
-            bus_feeds.map(rank) + len(bus_rank)
-        )
+        weekday_rank.loc[is_bus] = bus_feeds.map(bus_rank)
     report: dict = {
         "method": (
             "cross-feed trip fingerprint (route_type, origin/destination cell at "
@@ -428,8 +426,7 @@ def deduplicate_trips(
         "unmatchable_trips": int((~valid).sum()),
         "feed_priority_first_5": [str(f) for f in rank.sort_values().index[:5]],
     }
-    by_feed_dups: dict[str, int] = {}
-    for day in DAY_TYPES:
+    for day in days:
         col = f"dup_{day}"
         out[col] = False
         active = out[day].to_numpy() & valid
@@ -445,7 +442,13 @@ def deduplicate_trips(
         sub = sub.sort_values(["_fp", "_rank", "trip_id"], kind="stable")
         is_dup = sub.groupby(["_fp", "_rank"]).cumcount().to_numpy() < sub["dup_n"].to_numpy()
         out.loc[sub.loc[is_dup, "_ix"].to_numpy(), col] = True
-        weight = out["weight"].to_numpy()
+    out = out.drop(columns=["_fp", "_rank"])
+    if weekday_bus is not None and not weekday_bus.empty:
+        out = pd.concat([out, weekday_bus], ignore_index=True)
+    by_feed_dups: dict[str, int] = {}
+    weight = out["weight"].to_numpy()
+    for day in days:
+        col = f"dup_{day}"
         before = int(weight[out[day].to_numpy()].sum())
         removed = int(weight[out[col].to_numpy()].sum())
         report[day] = {
@@ -455,13 +458,14 @@ def deduplicate_trips(
         }
         for feed, n in out.loc[out[col], "feed"].value_counts().items():
             by_feed_dups[str(feed)] = by_feed_dups.get(str(feed), 0) + int(n)
-    totals = out.groupby("feed")["trip_id"].size()
+    trips_by_feed = out.groupby("feed")["trip_id"]
+    totals = trips_by_feed.nunique() if weekday_bus is not None else trips_by_feed.size()
     report["feeds_with_duplicates"] = len(by_feed_dups)
     report["top_duplicated_feeds"] = [
         {"feed": f, "duplicate_trip_days": n, "active_trips": int(totals.get(f, 0))}
         for f, n in sorted(by_feed_dups.items(), key=lambda kv: -kv[1])[:10]
     ]
-    return out.drop(columns=["_fp", "_rank"]), report
+    return out, report
 
 
 def feed_duplicates(
@@ -484,32 +488,61 @@ def feed_duplicates(
         )
     else:
         national = {**national, "weekday": selection.weekday}
+    weekday_bus = None
+    if mode == "all":
+        bus_scans, bus_dates = network.scan_bus_supply(selection, cache_dir, workers)
+        flagged, _ = deduplicate_scans(bus_scans, bus_dates, days=("weekday",))
+        weekday_bus = weekday_bus_rows(flagged)
+        del bus_scans, flagged
     scans = network.scan_network(
         selection.paths, national, cache_dir,
         workers=workers, mode=mode, repaired_feeds=selection.repaired_feeds,
     )
-    ok = [s["trips"] for s in scans.values() if s.get("status") == "ok" and len(s.get("trips", ()))]
-    if not ok:
-        return {}, {}
-    trips = pd.concat(ok, ignore_index=True)
-    routes = pd.concat([s["routes"] for s in scans.values() if s.get("status") == "ok" and len(s.get("routes", ()))])
-    trips = trips.merge(routes[["feed", "route_id", "route_type"]], on=["feed", "route_id"], how="left")
+    flagged, report = deduplicate_scans(scans, national, weekday_bus=weekday_bus)
+    return _duplicate_trip_ids(flagged), report
+
+
+def deduplicate_scans(
+    scans: Mapping[str, dict], national: Mapping[str, str | None] | None,
+    *, days: Sequence[str] = DAY_TYPES, weekday_bus: pd.DataFrame | None = None,
+) -> tuple[pd.DataFrame, dict]:
+    ok = [s for s in scans.values() if s.get("status") == "ok"]
+    trip_frames = [s["trips"] for s in ok if len(s.get("trips", ()))]
+    if not trip_frames:
+        if weekday_bus is None or weekday_bus.empty:
+            return pd.DataFrame(), {}
+        trips = weekday_bus.iloc[:0]
+    else:
+        trips = pd.concat(trip_frames, ignore_index=True)
+        keys = ["feed", "route_id", "route_type"]
+        routes = pd.concat([s["routes"][keys] for s in ok if len(s.get("routes", ()))])
+        trips = trips.merge(routes, on=["feed", "route_id"], how="left")
     ref_dates: dict[str, dict] = {}
-    for s in scans.values():
-        if s.get("status") == "ok":
-            ref_dates.update((s.get("meta") or {}).get(REFERENCE_DATES, {}))
-    bus_sizes = (
-        network.weekday_bus_feed_sizes(selection, cache_dir, workers) if mode == "all" else None
+    for s in ok:
+        ref_dates.update((s.get("meta") or {}).get(REFERENCE_DATES, {}))
+    return deduplicate_trips(
+        trips, off_date=off_date_feeds(ref_dates, national), days=days, weekday_bus=weekday_bus,
     )
-    flagged, report = deduplicate_trips(
-        trips, off_date=off_date_feeds(ref_dates, national), weekday_bus_sizes=bus_sizes,
+
+
+def weekday_bus_rows(flagged: pd.DataFrame) -> pd.DataFrame:
+    """Use only weekday service from the deduplicated bus scan."""
+    if flagged.empty:
+        return flagged
+    return flagged.loc[flagged["weekday"]].assign(
+        saturday=False, sunday=False, dup_saturday=False, dup_sunday=False,
     )
+
+
+def _duplicate_trip_ids(flagged: pd.DataFrame) -> dict[str, dict[str, set[str]]]:
     dups: dict[str, dict[str, set[str]]] = {}
+    if flagged.empty:
+        return dups
     for day in DAY_TYPES:
         hit = flagged.loc[flagged[f"dup_{day}"], ["feed", "trip_id"]]
         for feed, ids in hit.groupby("feed")["trip_id"]:
             dups.setdefault(str(feed), {})[day] = set(ids)
-    return dups, report
+    return dups
 
 
 def fallback_dates(
@@ -571,11 +604,13 @@ def harvest_one_gtfs(
     national_dates: Mapping[str, str | None] | None = None,
     duplicates: Mapping[str, set[str]] | None = None,
     repair: bool = False,
+    weekday_bus_ids: set[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """Stops + per-stop service for one NAP zip. Calendar may be dates-only.
 
     ``duplicates`` maps day type -> trip ids another feed already publishes
     (``deduplicate_trips``); they are not counted again.
+    In all-mode, ``weekday_bus_ids`` supplies the kept bus trips for weekday stop visits.
     """
     allowed = BUS_ROUTE_TYPES if mode == "bus" else ALL_PT_ROUTE_TYPES
     empty_stops = pd.DataFrame(columns=["stop_id", "stop_lat", "stop_lon"])
@@ -626,6 +661,12 @@ def harvest_one_gtfs(
                     hit = flags.index.isin(trip_ids)
                     meta[f"duplicate_{day}_trips"] = int((hit & flags[day].to_numpy()).sum())
                     flags.loc[hit, day] = False
+                flex_trip_ids = flags.index[flags["weekday"]]
+                if weekday_bus_ids is not None:
+                    bus_routes = routes.loc[routes["route_type"].isin(BUS_ROUTE_TYPES), "route_id"]
+                    bus_trips = mode_trips.loc[mode_trips["route_id"].isin(bus_routes), "trip_id"]
+                    flags.loc[flags.index.isin(bus_trips), "weekday"] = False
+                    flags.loc[flags.index.isin(weekday_bus_ids), "weekday"] = True
                 # A day type with no reference date is NULL, not 0 (callers decide per day type).
                 active_flags = flags.loc[flags["weekday"] | flags["sunday"]]
                 with scheduled_stop_times(zf) as store:
@@ -633,7 +674,7 @@ def harvest_one_gtfs(
                         zf, names["stop_times.txt"], flags if undated else active_flags,
                         evening_start=EVENING_START_MIN, unavailable_as_null=True,
                     )
-                    weekday_stops = _flex_boarding_stops(zf, store, flags.index[flags["weekday"]])
+                    weekday_stops = _flex_boarding_stops(zf, store, flex_trip_ids)
                 svc = svc.loc[svc["stop_id"].ne("")].copy()
                 weekday_stops.update(svc.loc[svc["weekday"].gt(0), "stop_id"])
                 eligible_stops = weekday_stops | set(svc.loc[svc["sunday"].gt(0), "stop_id"])
@@ -678,9 +719,10 @@ def _clean_stop_name(value: object) -> str:
 
 
 def _harvest_job(args: tuple) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
-    zp, prefix, mode, national_dates, duplicates, repair = args
+    zp, prefix, mode, national_dates, duplicates, repair, weekday_bus_ids = args
     return harvest_one_gtfs(
         zp, prefix, mode=mode, national_dates=national_dates, duplicates=duplicates, repair=repair,
+        weekday_bus_ids=weekday_bus_ids,
     )
 
 
@@ -751,13 +793,50 @@ def merge_nap_feeds(
     national_dates = supply_reference_dates(
         selection, cache_dir=cache_dir, workers=workers, mode=mode,
     )
-    dups, dedup_report = (
-        feed_duplicates(
-            gtfs_dir, cache_dir=cache_dir, workers=workers, mode=mode,
-            national=national_dates, selection=selection,
+    if mode != "all":
+        bus_stops = None
+    bus_ids = None
+    weekday_bus = None
+    flagged, dedup_report = pd.DataFrame(), {}
+    if dedup:
+        if mode == "all":
+            bus_scans, bus_dates = network.scan_bus_supply(selection, cache_dir, workers)
+            bus_flagged, _ = deduplicate_scans(
+                bus_scans, bus_dates, days=DAY_TYPES if bus_stops is None else ("weekday",),
+            )
+            del bus_scans
+            weekday_bus = weekday_bus_rows(bus_flagged)
+            if bus_stops is None:
+                bus_stops, _, _ = _harvest_nap_feeds(
+                    selection, "bus", workers, bus_dates, _duplicate_trip_ids(bus_flagged), {},
+                    dedup=True,
+                )
+            bus_ids = {}
+            if not weekday_bus.empty:
+                kept = weekday_bus.loc[~weekday_bus["dup_weekday"]]
+                bus_ids = {str(feed): set(ids) for feed, ids in kept.groupby("feed")["trip_id"]}
+            del bus_flagged
+        scans = network.scan_network(
+            zips, national_dates, cache_dir,
+            workers=workers, mode=mode, repaired_feeds=selection.repaired_feeds,
         )
-        if dedup else ({}, {})
+        flagged, dedup_report = deduplicate_scans(scans, national_dates, weekday_bus=weekday_bus)
+        del scans, weekday_bus
+    dups = _duplicate_trip_ids(flagged)
+    del flagged
+    return _harvest_nap_feeds(
+        selection, mode, workers, national_dates, dups, dedup_report,
+        dedup=dedup, bus_stops=bus_stops, bus_ids=bus_ids,
     )
+
+
+def _harvest_nap_feeds(
+    selection: FeedSelection, mode: str, workers: int, national_dates: dict[str, str | None],
+    dups: dict[str, dict[str, set[str]]], dedup_report: dict,
+    *, dedup: bool, bus_stops: pd.DataFrame | None = None,
+    bus_ids: dict[str, set[str]] | None = None,
+) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
+    zips = selection.paths
     stop_frames: list[pd.DataFrame] = []
     svc_frames: list[pd.DataFrame] = []
     agencies: list[dict] = []
@@ -767,7 +846,8 @@ def merge_nap_feeds(
     n_routes = 0
     repaired_feeds = selection.repaired_feeds
     jobs = [
-        (zp, zp.stem, mode, national_dates, dups.get(zp.stem), zp.name in repaired_feeds)
+        (zp, zp.stem, mode, national_dates, dups.get(zp.stem), zp.name in repaired_feeds,
+         bus_ids.get(zp.stem, set()) if bus_ids is not None else None)
         for zp in zips
     ]
     if workers > 1 and len(jobs) > 1:  # feeds are independent: count them in parallel
@@ -812,18 +892,14 @@ def merge_nap_feeds(
             svc[col] = svc[col].astype("Int64")
     stop_report: dict = {}
     if dedup:
-        if mode == "all":
-            if bus_stops is None:
-                bus_stops, _, _ = merge_nap_feeds(
-                    gtfs_dir, mode="bus", workers=workers, cache_dir=cache_dir, selection=selection,
-                )
+        if bus_stops is not None:
             missing = bus_stops.loc[~bus_stops["stop_id"].isin(stops["stop_id"])]
             if not missing.empty:
                 if "weekday_covered" not in missing:
                     missing = missing.assign(weekday_covered=True)
                 stops = pd.concat([stops, missing], ignore_index=True)
         stops, svc, stop_report = collapse_cross_feed_stops(
-            stops, svc, bus_stop_ids=bus_stops["stop_id"] if mode == "all" else (),
+            stops, svc, bus_stop_ids=bus_stops["stop_id"] if bus_stops is not None else (),
         )
     svc.attrs.update({
         REFERENCE_DATES: reference_dates,

@@ -4,6 +4,7 @@ from __future__ import annotations
 
 import io
 import zipfile
+from collections.abc import Mapping
 from functools import partial
 from pathlib import Path
 
@@ -1031,6 +1032,151 @@ def test_gtfs_weekday_bus_replay_matches_all_mode_bus_slice(
         "aggregate:A", "aggregate:B", "aggregate:C",
     ]
     pr.verify_weekday_bus_subset({"bus": bus, "all": all_modes})
+
+
+@pytest.mark.parametrize("missing_mixed_trip", [None, "coach", "copy", "entire-scan"])
+def test_overlapping_coach_feeds_keep_both_weekday_catchments(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, missing_mixed_trip: str | None,
+) -> None:
+    from aequitas.france.feed_selection import FeedSelection
+
+    termini = {"start": (44.31, 2.93), "end": (44.35, 2.57)}
+    coach = write_feed(
+        tmp_path / "83582.zip",
+        routes=[("P129", 3, "P129", "A1"), ("rail", 2, "rail", "A1")],
+        trips=[("coach", "P129", ""), ("rail-1", "rail", ""), ("rail-2", "rail", "")],
+        stops={**termini, "NA": (44.393806, 2.776709), "NULL": (44.382444, 2.821614)},
+        stop_times=[
+            ("coach", 1, "start", "08:00:00"), ("coach", 2, "NA", "08:20:00"),
+            ("coach", 3, "NULL", "08:25:00"), ("coach", 4, "end", "09:00:00"),
+            ("rail-1", 1, "start", "07:00:00"), ("rail-1", 2, "end", "08:00:00"),
+            ("rail-2", 1, "start", "09:00:00"), ("rail-2", 2, "end", "10:00:00"),
+        ],
+        frequencies=[("coach", "08:00:00", "08:30:00", 600)], weekday_only=False,
+    )
+    regional = write_feed(
+        tmp_path / "81026.zip",
+        routes=[("214", 3, "214", "A1"), ("weekend", 3, "W", "A1"), ("train", 2, "T", "A1")],
+        trips=[
+            ("copy", "214", ""), ("extra", "214", ""),
+            ("mixed-only", "weekend", ""), ("local-train", "train", ""),
+        ],
+        stops={
+            **termini,
+            "1204156": (44.39419008, 2.77621859),
+            "1201913": (44.38323543, 2.8203179),
+            "weekend": (44.394930, 2.781280),
+        },
+        stop_times=[
+            ("copy", 1, "start", "08:00:00"), ("copy", 2, "1204156", "08:20:00"),
+            ("copy", 3, "1201913", "08:25:00"), ("copy", 4, "end", "09:00:00"),
+            ("extra", 1, "start", "10:00:00"), ("extra", 2, "end", "11:00:00"),
+            ("mixed-only", 1, "weekend", "11:00:00"), ("mixed-only", 2, "end", "12:00:00"),
+            ("local-train", 1, "start", "12:00:00"), ("local-train", 2, "end", "13:00:00"),
+        ],
+        weekend_trips={"mixed-only"},
+    )
+    selection = FeedSelection((regional, coach), weekday=NATIONAL["weekday"])
+    areas = pd.DataFrame({
+        "iris_code": ["120260000", "121200000"],
+        "lat": [44.394930, 44.379761], "lon": [2.781280, 2.823497],
+    })
+    scan_network = nw.scan_network
+    modes: list[str] = []
+
+    def scan_with_different_weekdays(
+        zips: tuple[Path, ...], dates: Mapping[str, str | None], cache_dir: Path | None,
+        *, workers: int, mode: str, repaired_feeds: frozenset[str],
+    ) -> dict:
+        modes.append(mode)
+        scans = scan_network(
+            zips, dates, cache_dir, workers=workers, mode=mode, repaired_feeds=repaired_feeds,
+        )
+        if mode == "all":
+            if missing_mixed_trip == "entire-scan":
+                return {}
+            for record in scans.values():
+                trips = record["trips"]
+                # The mixed scan alone marks the weekend trip as a weekday trip.
+                trips.loc[trips["trip_id"].eq("mixed-only"), "weekday"] = True
+                record["trips"] = trips.loc[trips["trip_id"].ne(missing_mixed_trip)]
+        return scans
+
+    monkeypatch.setattr(nw, "scan_network", scan_with_different_weekdays)
+    supply_trip_flags = pr.supply_trip_flags
+
+    def mixed_harvest_weekday(
+        feed: zipfile.ZipFile, trips: pd.DataFrame, overrides: Mapping[str, str],
+        dates: Mapping[str, str | None] | None,
+    ) -> pd.DataFrame:
+        flags = supply_trip_flags(feed, trips, overrides, dates)
+        if trips["route_id"].eq("train").any():
+            flags.loc["mixed-only", "weekday"] = True
+        return flags
+
+    monkeypatch.setattr(pr, "supply_trip_flags", mixed_harvest_weekday)
+
+    bus_stops, bus_service, _ = pr.merge_nap_feeds(tmp_path, mode="bus", selection=selection)
+    # The all-mode harvest must reuse its bus scan even without precomputed bus stops.
+    modes.clear()
+    all_stops, all_service, all_metadata = pr.merge_nap_feeds(
+        tmp_path, mode="all", selection=selection,
+    )
+    assert sorted(modes) == ["all", "bus"]
+    bus = pr.attach_service_flags(areas, bus_service, bus_stops)
+    all_modes = pr.attach_service_flags(areas, all_service, all_stops)
+    pd.testing.assert_series_equal(bus.weekday_trips, all_modes.weekday_trips)
+    assert all_modes.weekday_trips.tolist() == [3, 3]
+    assert all_modes.sunday_trips.tolist() == bus.sunday_trips.tolist() == [4, 3]
+    assert {"83582:NA", "83582:NULL"} <= set(all_stops["stop_id"])
+    assert not {"81026:1204156", "81026:1201913"} & set(all_stops["stop_id"])
+    pr.verify_weekday_bus_subset({"bus": bus, "all": all_modes})
+
+    geo = nw.FrGeography.from_tables(gpd.GeoDataFrame(
+        {"iris_code": ["120260000"], "com": ["12026"], "region": ["occitanie"]},
+        geometry=[box(2.5, 44.3, 3.0, 44.5)], crs=4326,
+    ))
+    expected = {"83582:P129": 3, "81026:214": 1}
+    bus_tables = nw.build_network(tmp_path, mode="bus", selection=selection, geo=geo)
+    bus_frequency = bus_tables.route_trip_frequency.set_index("route_id")
+    assert bus_frequency["n_trips_per_day"].to_dict() == expected
+    modes.clear()
+    all_tables = nw.build_network(tmp_path, mode="all", selection=selection, geo=geo)
+    assert sorted(modes) == ["all", "bus"]
+    bus_routes = all_tables.route_geometries.query("route_type == 3").set_index("route_id")
+    weekday_counts = bus_routes["n_trips_per_day"]
+    assert weekday_counts[weekday_counts.gt(0)].to_dict() == expected
+    all_frequency = all_tables.route_trip_frequency.set_index("route_id")
+    pd.testing.assert_frame_equal(bus_frequency, all_frequency.loc[bus_frequency.index])
+    all_routes = all_frequency["n_trips_per_day"]
+    assert bus_routes.loc["83582:P129", "n_active_trips"] == 1
+    assert "81026:weekend" not in all_routes
+    if missing_mixed_trip != "entire-scan":
+        assert all_routes["83582:rail"] == 2 and all_routes["81026:train"] == 1
+        assert bus_routes.loc["81026:weekend", "n_trips_sunday"] == 1
+        assert bus_routes.loc["81026:weekend", "n_trips_saturday"] == 1
+
+    report = all_metadata["dedup"]["weekday"]
+    assert report["trips_before"] == (5 if missing_mixed_trip == "entire-scan" else 8)
+    assert report["trips_after"] == report["trips_before"] - 1
+    assert report["duplicate_trips_removed"] == 1
+    assert all_tables.extras["dedup"]["weekday"] == report
+
+
+def test_empty_scans_return_empty_tables(tmp_path: Path, monkeypatch: pytest.MonkeyPatch) -> None:
+    from aequitas.france.feed_selection import FeedSelection
+
+    modes: list[str] = []
+
+    def scan_empty(*args: object, mode: str, **kwargs: object) -> dict:
+        modes.append(mode)
+        return {"empty": {"status": "ok", "trips": pd.DataFrame()}}
+
+    monkeypatch.setattr(nw, "scan_network", scan_empty)
+    selection = FeedSelection((tmp_path / "empty.zip",), weekday=NATIONAL["weekday"])
+    assert pr.feed_duplicates(tmp_path, mode="all", selection=selection) == ({}, {})
+    assert nw.build_network(tmp_path, mode="all", selection=selection).route_trip_frequency.empty
+    assert modes.count("all") == modes.count("bus") == 2
 
 
 def test_all_mode_stop_fold_preserves_bus_catchment(

@@ -88,14 +88,14 @@ from aequitas.france.process import (
     DAY_TYPES,
     _l93_xy,
     calendar_view,
-    deduplicate_trips,
+    deduplicate_scans,
     feed_sha256,
     mark_cache_used,
     nap_cache_version,
-    off_date_feeds,
     route_types_for,
     supply_reference_dates,
     supply_trip_flags,
+    weekday_bus_rows,
 )
 from aequitas.processing.route_geometry import _haversine_km
 
@@ -720,17 +720,16 @@ def scan_network(
     return {r["feed"]: r for r in results}
 
 
-def weekday_bus_feed_sizes(selection: FeedSelection, cache_dir: Path, workers: int) -> pd.Series:
-    """Use the bus scan's feed sizes, including trips on its reference weekends."""
-    dates = supply_reference_dates(selection, cache_dir=cache_dir, workers=workers, mode="bus")
+def scan_bus_supply(
+    selection: FeedSelection, cache_dir: Path, workers: int,
+) -> tuple[dict[str, dict], dict[str, str | None]]:
+    """Read the bus-mode scan, including its own weekend reference dates."""
+    national = supply_reference_dates(selection, cache_dir=cache_dir, workers=workers, mode="bus")
     scans = scan_network(
-        selection.paths, dates, cache_dir,
+        selection.paths, national, cache_dir,
         workers=workers, mode="bus", repaired_feeds=selection.repaired_feeds,
     )
-    return pd.Series(
-        {feed: len(scan["trips"]) for feed, scan in scans.items() if scan["status"] == "ok"},
-        dtype="int64",
-    ).rename_axis("feed")
+    return scans, national
 
 
 # --------------------------------------------------------------------------- assembly
@@ -783,30 +782,60 @@ def _probe(ok: list[dict]) -> pd.DataFrame:
     return frame
 
 
+def _primary_regions(placed: pd.DataFrame, route_keys: list[str]) -> tuple[pd.Series, pd.Series]:
+    counts = (
+        placed.groupby([*route_keys, "region"], observed=True)
+        .size().rename("stop_count").reset_index()
+    )
+    region_codes = {slug: code for code, slug in REGION_SLUG_BY_CODE.items()}
+    counts["region_code"] = counts["region"].map(region_codes)
+    primary = counts.sort_values(
+        ["stop_count", "region_code", "region"], ascending=[False, True, True],
+    ).drop_duplicates(route_keys)
+    return primary.set_index(route_keys)["region"], counts.groupby(route_keys).size()
+
+
 def build_route_tables(
     scans: Mapping[str, dict], geo: FrGeography | None, *, mode: str = "all",
     national: Mapping[str, str | None] | None = None,
-    weekday_bus_sizes: pd.Series | None = None,
+    bus_supply: tuple[Mapping[str, dict], Mapping[str, str | None]] | None = None,
 ) -> NetworkTables:
     """Assemble route tables from per-feed scans: dedup, geography, classification, HHI."""
     t0 = perf_counter()
     ok = [s for s in scans.values() if s.get("status") == "ok" and len(s.get("trips", ()))]
-    if not ok:
+    weekday_bus = None
+    if bus_supply is not None:
+        bus_scans, bus_dates = bus_supply
+        bus_flagged, _ = deduplicate_scans(bus_scans, bus_dates, days=("weekday",))
+        weekday_bus = weekday_bus_rows(bus_flagged)
+        del bus_flagged
+    has_bus_weekday = weekday_bus is not None and not weekday_bus.empty
+    if not ok and not has_bus_weekday:
         return NetworkTables(*(pd.DataFrame() for _ in range(3)), extras={"n_routes": 0, "mode": mode})
-    routes = pd.concat([s["routes"] for s in ok], ignore_index=True)
-    trips = pd.concat([s["trips"] for s in ok], ignore_index=True)
-    pairs = pd.concat([s["route_stops"] for s in ok], ignore_index=True)
-    trips = trips.merge(routes[["feed", "route_id", "route_type"]], on=["feed", "route_id"], how="left")
+    with_dups, dedup_report = deduplicate_scans(scans, national, weekday_bus=weekday_bus)
 
-    with_dups, dedup_report = deduplicate_trips(
-        trips, off_date=off_date_feeds(_probe(ok).attrs[REFERENCE_DATES], national),
-        weekday_bus_sizes=weekday_bus_sizes,
-    )
+    route_keys = ["feed", "route_id"]
+    route_frames = [s["routes"] for s in ok]
+    pair_frames = [s["route_stops"] for s in ok]
+    if has_bus_weekday:
+        bus_ok = [s for s in bus_scans.values() if s.get("status") == "ok"]
+        weekday_keys = weekday_bus.loc[~weekday_bus["dup_weekday"], route_keys].drop_duplicates()
+        bus_routes = pd.concat([s["routes"] for s in bus_ok], ignore_index=True)
+        bus_pairs = pd.concat([s["route_stops"] for s in bus_ok], ignore_index=True)
+        route_frames.append(bus_routes.merge(weekday_keys, on=route_keys))
+        pair_frames.append(bus_pairs.merge(weekday_keys, on=route_keys).assign(bus_weekday=True))
+    routes = pd.concat(route_frames, ignore_index=True)
+    pairs = pd.concat(pair_frames, ignore_index=True)
+    if has_bus_weekday:
+        routes = routes.drop_duplicates(route_keys, keep="last")
+        pairs = pairs.drop_duplicates([*route_keys, "stop_id"], keep="last")
     # Departures per day are NULL (not 0) where the date is unknown: a feed with no calendar,
     # or a day type no feed has a reference date for.
     undated = with_dups["undated"].fillna(False).astype(bool) if "undated" in with_dups else pd.Series(
         False, index=with_dups.index)
     no_date = unavailable_day_types(_probe(ok))
+    if has_bus_weekday:
+        no_date.discard("weekday")
     for d in DAY_TYPES:
         counted = np.where(with_dups[d] & ~with_dups[f"dup_{d}"], with_dups["weight"], 0).astype(float)
         counted[(undated | (d in no_date)).to_numpy()] = np.nan
@@ -814,18 +843,23 @@ def build_route_tables(
     with_dups["alive"] = (with_dups[[f"n_{d}" for d in DAY_TYPES]].sum(axis=1) > 0) | undated
 
     allowed = BUS_ROUTE_TYPES if mode == "bus" else _PT
-    tt = with_dups[with_dups["alive"] & with_dups["route_type"].isin(allowed)]
-    grp = tt.groupby(["feed", "route_id"])
+    tt = with_dups.loc[with_dups["alive"] & with_dups["route_type"].isin(allowed)]
+    if has_bus_weekday:
+        tt = tt.assign(rejected_trip=tt["trip_id"].where(tt["shape_rejected"]))
+    grp = tt.groupby(route_keys)
 
     def _total(s: pd.Series) -> float:
         return s.sum(min_count=1)
 
     agg = grp.agg(
         n_trips_per_day=("n_weekday", _total), n_trips_saturday=("n_saturday", _total),
-        n_trips_sunday=("n_sunday", _total), n_active_trips=("trip_id", "size"),
+        n_trips_sunday=("n_sunday", _total),
+        n_active_trips=("trip_id", "nunique" if has_bus_weekday else "size"),
         n_shapes=("shape_id", lambda s: int(s[s.ne("")].nunique())),
         shape_km=("shape_km", "max"), seq_km=("seq_length_km", "max"),
-        n_shape_trips_rejected=("shape_rejected", "sum"),
+        n_shape_trips_rejected=(
+            ("rejected_trip", "nunique") if has_bus_weekday else ("shape_rejected", "sum")
+        ),
     ).reset_index()
     pair_counts = pairs.merge(agg[["feed", "route_id"]], on=["feed", "route_id"])
     stop_count = pair_counts.groupby(["feed", "route_id"]).size().rename("stop_count").reset_index()
@@ -844,6 +878,7 @@ def build_route_tables(
     out["route_key"] = out["feed"] + ":" + out["route_id"]
     out["route_short_name"] = out["route_short_name"].where(out["route_short_name"].ne(""), out["route_long_name"])
 
+    outside_bus_service = 0
     if geo is not None:
         placed = pair_counts.dropna(subset=["lat", "lon"]).copy()
         placed = placed.join(geo.assign(placed["lat"].to_numpy(), placed["lon"].to_numpy()).set_axis(placed.index))
@@ -856,18 +891,7 @@ def build_route_tables(
             n_aoms=("aom_id", "nunique"), n_aom_known=("aom_id", "count"),
             n_communes=("com", "nunique"),
         )
-        route_keys = ["feed", "route_id"]
-        counts = (
-            placed.groupby([*route_keys, "region"], observed=True)
-            .size().rename("stop_count").reset_index()
-        )
-        region_codes = {slug: code for code, slug in REGION_SLUG_BY_CODE.items()}
-        counts["region_code"] = counts["region"].map(region_codes)
-        primary = counts.sort_values(
-            ["stop_count", "region_code", "region"], ascending=[False, True, True],
-        ).drop_duplicates(route_keys)
-        geo_agg["primary_region_slug"] = primary.set_index(route_keys)["region"]
-        geo_agg["n_regions"] = counts.groupby(route_keys).size()
+        geo_agg["primary_region_slug"], geo_agg["n_regions"] = _primary_regions(placed, route_keys)
         geo_agg["urban_rural_classification"] = _classify_shares(
             geo_agg["u"].to_numpy(float), geo_agg["r"].to_numpy(float), geo_agg["k"].to_numpy(float))
         geo_agg["n_aoms"] = geo_agg["n_aoms"].where(geo_agg["n_aom_known"] > 0)
@@ -875,6 +899,25 @@ def build_route_tables(
                         on=["feed", "route_id"], how="left")
         out["cross_aom"] = (out["n_aoms"] > 1).where(out["n_aoms"].notna())
         out["primary_region"] = out["primary_region_slug"].map(REGION_NAME_BY_SLUG)
+        if has_bus_weekday:
+            # Apply bus-mode geographic scope and region to weekday bus departures.
+            bus_placed = placed.loc[placed["bus_weekday"].eq(True)]
+            bus_regions, _ = _primary_regions(bus_placed, route_keys)
+            bus_in_scope = pd.MultiIndex.from_frame(
+                bus_placed.loc[bus_placed["com"].notna(), route_keys],
+            )
+            out_keys = pd.MultiIndex.from_frame(out[route_keys])
+            bus_weekday = out["route_type"].isin(BUS_ROUTE_TYPES) & out["n_trips_per_day"].gt(0)
+            bus_outside = bus_weekday & ~out_keys.isin(bus_in_scope)
+            outside_bus_service = int(out.loc[bus_outside, "n_trips_per_day"].sum())
+            out.loc[bus_outside, "n_trips_per_day"] = 0
+            in_scope = bus_weekday & ~bus_outside
+            out.loc[in_scope, "primary_region_slug"] = bus_regions.reindex(out_keys[in_scope]).array
+            out.loc[in_scope, "primary_region"] = out.loc[
+                in_scope, "primary_region_slug"
+            ].map(REGION_NAME_BY_SLUG)
+            # A route may still have mixed-mode weekend service in France.
+            has_weekend = out[["n_trips_saturday", "n_trips_sunday"]].gt(0).any(axis=1)
     else:
         for c in ("n_aoms", "cross_aom", "primary_region", "urban_rural_classification", "primary_region_slug"):
             out[c] = np.nan
@@ -884,7 +927,12 @@ def build_route_tables(
         # France only: a route with no stop in metropolitan France (an Amsterdam–Munich coach,
         # a Madrid–Barcelona AVE) is not part of the French network.
         outside = out["n_placed"].fillna(0).eq(0)
-        scope = {"routes": int(outside.sum()), "weekday_trips": int(out.loc[outside, "n_trips_per_day"].sum())}
+        if has_bus_weekday:
+            outside |= bus_outside & ~has_weekend
+        scope = {
+            "routes": int(outside.sum()),
+            "weekday_trips": int(out.loc[outside, "n_trips_per_day"].sum()) + outside_bus_service,
+        }
         out = out[~outside]
     out = out.sort_values(["feed", "route_id"]).reset_index(drop=True)
 
@@ -1136,10 +1184,10 @@ def build_network(
         selection.paths, national, cache_dir,
         workers=workers, mode=mode, repaired_feeds=selection.repaired_feeds,
     )
-    bus_sizes = weekday_bus_feed_sizes(selection, cache_dir, workers) if mode == "all" else None
+    bus_supply = scan_bus_supply(selection, cache_dir, workers) if mode == "all" else None
     t2 = perf_counter()
     tables = build_route_tables(
-        scans, geo, mode=mode, national=national, weekday_bus_sizes=bus_sizes,
+        scans, geo, mode=mode, national=national, bus_supply=bus_supply,
     )
     tables.extras[NATIONAL_REFERENCE_DATES] = national
     tables.extras["feed_selection"] = selection.catalogue_provenance
