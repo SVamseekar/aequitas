@@ -9,6 +9,7 @@ WITH date_status AS (
     FROM area_active_trips t JOIN date_status d USING (mode, feed)
     WHERE t.signature IS NOT NULL AND d.day = d.national_day
       AND ((d.kind = 'weekday' AND t.weekday) OR (d.kind = 'sunday' AND t.sunday))
+      AND NOT (t.mode = 'all' AND d.kind = 'weekday' AND t.is_bus)
 ), feed_sizes AS (
     -- Count active trips across all reference days, before clipping any stops.
     SELECT mode, feed, count(*) AS size FROM area_active_trips GROUP BY mode, feed
@@ -20,13 +21,20 @@ WITH date_status AS (
              ORDER BY size, regexp_replace(feed, '\.zip$', '')
              ROWS BETWEEN UNBOUNDED PRECEDING AND 1 PRECEDING) AS prior
     FROM multiplicities
-), duplicates AS (
+), mode_duplicates AS (
     SELECT t.mode, t.kind, t.feed, t.trip_id
     FROM trip_days t JOIN previous_feeds p USING (mode, kind, signature, feed)
     QUALIFY row_number() OVER (PARTITION BY t.mode, t.kind, t.signature, t.feed
                               ORDER BY t.trip_id) <= p.prior
-), departures AS (
+), duplicates AS (
+    SELECT mode, kind, feed, trip_id FROM mode_duplicates
+    UNION ALL
+    -- The shared weekday uses the same bus trip owners in both modes.
+    SELECT 'all', kind, feed, trip_id FROM mode_duplicates
+    WHERE mode = 'bus' AND kind = 'weekday'
+), retained AS (
     SELECT c.mode, c.feed, c.stop_id,
+           bool_or(w.trip_id IS NULL AND c.weekday_covered) AS weekday_covered,
            sum(CASE WHEN w.trip_id IS NULL THEN c.weekday ELSE 0 END) AS weekday,
            sum(CASE WHEN w.trip_id IS NULL THEN c.evening ELSE 0 END) AS evening,
            sum(CASE WHEN s.trip_id IS NULL THEN c.sunday ELSE 0 END) AS sunday
@@ -36,29 +44,39 @@ WITH date_status AS (
     LEFT JOIN duplicates s ON s.mode = c.mode AND s.feed = c.feed AND s.trip_id = c.trip_id
                          AND s.kind = 'sunday'
     GROUP BY c.mode, c.feed, c.stop_id
+), served AS (
+    -- Choose the physical stop from observations with retained service.
+    SELECT r.*, s.* EXCLUDE (feed, stop_id)
+    FROM retained r JOIN area_feed_stops s USING (feed, stop_id)
+    WHERE r.weekday_covered OR r.sunday > 0
 ), owners AS (
-    SELECT *,
-        first_value(feed) OVER copies AS owner_feed,
-        first_value(stop_id) OVER copies AS owner_stop,
-        first_value(x) OVER copies AS owner_x, first_value(y) OVER copies AS owner_y,
-        first_value(lat) OVER copies AS owner_lat, first_value(lon) OVER copies AS owner_lon
-    FROM area_feed_stops
-    WINDOW copies AS (PARTITION BY mode, round_even(lat, 5), round_even(lon, 5), name
-                      ORDER BY regexp_replace(feed, '\.zip$', ''), stop_id)
+    SELECT s.*,
+        first_value(s.feed) OVER copies AS owner_feed,
+        first_value(s.stop_id) OVER copies AS owner_stop,
+        first_value(s.x) OVER copies AS owner_x, first_value(s.y) OVER copies AS owner_y,
+        first_value(s.lat) OVER copies AS owner_lat, first_value(s.lon) OVER copies AS owner_lon
+    FROM served s
+    LEFT JOIN served b ON s.mode = 'all' AND b.mode = 'bus'
+        AND b.feed = s.feed AND b.stop_id = s.stop_id
+    -- Scale before ties-to-even rounding for the five-decimal coordinate cells.
+    -- All-mode aliases can share the existing bus stop and its coordinates.
+    WINDOW copies AS (
+        PARTITION BY s.mode, round_even(s.lat * 100000, 0), round_even(s.lon * 100000, 0), s.name
+        ORDER BY b.stop_id IS NOT NULL DESC, regexp_replace(s.feed, '\.zip$', ''), s.stop_id
+    )
 ), canonical AS (
-    SELECT o.mode, o.weekday_covered, d.weekday, d.evening, d.sunday,
+    SELECT o.mode, o.weekday_covered, o.weekday, o.evening, o.sunday,
         CASE WHEN o.name != '' AND o.feed != o.owner_feed THEN o.owner_feed ELSE o.feed END AS feed,
         CASE WHEN o.name != '' AND o.feed != o.owner_feed THEN o.owner_stop ELSE o.stop_id END AS id,
         CASE WHEN o.name != '' AND o.feed != o.owner_feed THEN o.owner_x ELSE o.x END AS x,
         CASE WHEN o.name != '' AND o.feed != o.owner_feed THEN o.owner_y ELSE o.y END AS y,
         CASE WHEN o.name != '' AND o.feed != o.owner_feed THEN o.owner_lat ELSE o.lat END AS lat,
         CASE WHEN o.name != '' AND o.feed != o.owner_feed THEN o.owner_lon ELSE o.lon END AS lon
-    FROM owners o LEFT JOIN departures d USING (mode, feed, stop_id)
+    FROM owners o
 )
 SELECT mode, feed, id, x, y, lat, lon,
        bool_or(weekday_covered) AS weekday_covered,
-       coalesce(sum(weekday), 0) AS weekday, coalesce(sum(evening), 0) AS evening,
-       coalesce(sum(sunday), 0) AS sunday
+       sum(weekday) AS weekday, sum(evening) AS evening, sum(sunday) AS sunday
 FROM canonical GROUP BY mode, feed, id, x, y, lat, lon;
 
 -- The stop totals replace these feed-level tables. Release their spill blocks

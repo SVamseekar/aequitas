@@ -226,7 +226,9 @@ PAIRS = """
 CREATE OR REPLACE TEMP TABLE corr_members AS
 SELECT s.mode, s.region AS scope_region, s.urban_rural AS scope_type, a.iris_code, a.commune,
        a.population::DOUBLE AS population, a.fedi_score::DOUBLE AS fedi_score,
-       a.stops_per_1k::DOUBLE AS stops_per_1k, a.trips_per_capita::DOUBLE AS trips_per_capita,
+       -- A-AREA supplies the density of retained weekday stops, including Flex pickups.
+       a.stops_per_1k::DOUBLE AS weekday_stops_per_1k,
+       a.trips_per_capita::DOUBLE AS trips_per_capita,
        a.sqi::DOUBLE AS sqi
 FROM corr_scopes s JOIN area_service a
   ON a.mode = s.mode AND (s.region = 'all' OR a.region = s.region)
@@ -283,14 +285,14 @@ WITH census AS (
     SELECT i.mode, i.scope_region, i.scope_type, i.iris_code AS key, v.section_id, v.xv, v.yv
     FROM iris i CROSS JOIN LATERAL (VALUES
         ('b5_frequency_deprivation', i.fedi_score, i.sqi),
-        ('d1_coverage_deprivation', i.fedi_score, i.stops_per_1k),
+        ('d1_coverage_deprivation', i.fedi_score, i.weekday_stops_per_1k),
         ('d2_coverage_unemployment', i.unemp_rate, i.trips_per_capita),
         ('d3_coverage_car', i.no_car_share, i.trips_per_capita),
         ('d4_coverage_elderly', i.elderly_share, i.trips_per_capita),
         ('d5_coverage_income', i.median_income, i.trips_per_capita),
         ('d9b_employment_access', i.employment_rate, i.trips_per_capita),
         ('d9e_social_housing', i.hlm_share, i.trips_per_capita),
-        ('f3_ethnic_access', i.immig_share, i.stops_per_1k)
+        ('f3_ethnic_access', i.immig_share, i.weekday_stops_per_1k)
     ) v(section_id, xv, yv)
 ), scope_communes AS (
     SELECT DISTINCT mode, scope_region, scope_type, commune FROM corr_members

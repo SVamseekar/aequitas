@@ -421,6 +421,40 @@ def test_frequency_ties_use_the_tail_of_the_published_route_key_order(tmp_path: 
         ]
 
 
+def test_all_mode_weekday_keeps_bus_owner_when_rail_changes_feed_priority(tmp_path: Path) -> None:
+    raw = _raw_inputs(tmp_path)
+    for feed, extra_trips in (
+        ("mixed", [("rail-1", "rail"), ("rail-2", "rail")]),
+        ("bus", [("local", "bus")]),
+    ):
+        with ZipFile(raw / f"nap_gtfs/{feed}.zip", "w") as archive:
+            archive.writestr("routes.txt", "route_id,route_type\nbus,3\nrail,100\n")
+            archive.writestr(
+                "trips.txt", "trip_id,route_id,service_id\nmirror,bus,w\n"
+                + "".join(f"{trip},{route},w\n" for trip, route in extra_trips),
+            )
+            archive.writestr(
+                "calendar_dates.txt",
+                "service_id,date,exception_type\nw,20261208,1\nw,20261213,1\n",
+            )
+            archive.writestr("stops.txt", "stop_id,stop_lat,stop_lon\na,42,9\nb,42,9.01\n")
+            archive.writestr(
+                "stop_times.txt",
+                "trip_id,stop_id,stop_sequence,departure_time\n"
+                "mirror,a,1,06:00:00\nmirror,b,2,06:10:00\n"
+                + "".join(f"{trip},a,1,07:0{i}:00\n" for i, (trip, _) in enumerate(extra_trips)),
+            )
+    with duckdb.connect() as db:
+        routes.prepare(db, tmp_path, SecondEvidence())
+        assert db.sql("""
+            SELECT mode, kind, feed FROM route_kept_days WHERE trip_id = 'mirror'
+            ORDER BY mode, kind
+        """).fetchall() == [
+            ("all", "sunday", "bus.zip"), ("all", "weekday", "mixed.zip"),
+            ("bus", "sunday", "mixed.zip"), ("bus", "weekday", "mixed.zip"),
+        ]
+
+
 def test_route_cohort_distinguishes_inactive_dated_feeds_from_undated_structure(
     tmp_path: Path,
 ) -> None:

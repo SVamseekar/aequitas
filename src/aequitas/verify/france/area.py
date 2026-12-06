@@ -830,11 +830,12 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
                               AND a IS NOT NULL AND b IS NOT NULL
                               AND c IS NOT NULL AND d IS NOT NULL THEN
                    concat_ws('|', route_type, a, b, c, d, start_minute,
-                             coalesce(end_minute, -1), n_stops) END AS signature
+                             coalesce(end_minute, -1), n_stops) END AS signature,
+               ({BUS_TYPES}) AS is_bus
         FROM area_trip_modes t JOIN endpoints USING (trip_id);
 
         INSERT INTO area_active_trips
-        SELECT getvariable('area_feed'), mode, trip_id, signature, weekday, sunday
+        SELECT getvariable('area_feed'), mode, trip_id, signature, weekday, sunday, is_bus
         FROM area_trip_meta JOIN area_trip_dates USING (mode, trip_id);
 
         -- Place untimed fixed stops only inside their trip's timed intervals.
@@ -878,44 +879,45 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
 
         CREATE OR REPLACE TEMP TABLE area_feed_stop_info AS
         SELECT DISTINCT ON (s.stop_id) s.stop_id, s.lat, s.lon,
-               trim(regexp_replace(lower(strip_accents(n.stop_name)), '\\s+', ' ', 'g')) AS name
+               trim(regexp_replace(lower(strip_accents(n.stop_name)),
+                    '[\\s\\p{{Z}}\\v\\x{{85}}\\x{{1C}}-\\x{{1F}}]+', ' ', 'g')) AS name
         FROM feed_stops s LEFT JOIN area_feed_stops_labels n USING (stop_id)
         WHERE s.lat BETWEEN 41.30 AND 51.20 AND s.lon BETWEEN -5.20 AND 9.70;
     """)
-    stops = db.execute("""
-        -- Coverage uses the reference weekday. Keep Sunday-only scheduled
-        -- stops for Sunday departure counts.
-        WITH served AS (
-            SELECT trip_id, stop_id, false AS flex FROM area_placed_calls
-            UNION ALL
-            SELECT trip_id, stop_id, true FROM area_stop_rows WHERE fixed_flex_pickup
-            UNION ALL
-            SELECT t.trip_id, m.stop_id, true FROM area_stop_rows t
-            JOIN feed_location_group_stops m ON t.boarding_group = m.location_group_id
-            SEMI JOIN feed_location_groups g USING (location_group_id)
-        )
-        SELECT d.mode, i.*, bool_or(d.weekday) AS weekday_covered
-        FROM served r JOIN area_trip_dates d USING (trip_id)
-        JOIN area_feed_stop_info i USING (stop_id)
-        WHERE d.weekday OR (d.sunday AND NOT r.flex)
-        GROUP BY ALL
-    """).df()
-    _project(stops)
-    db.execute("INSERT INTO area_feed_stops SELECT ?, * FROM stops", [path.name])
     db.execute("""
-        INSERT INTO area_calls
-        WITH counts AS (
+        -- Keep coverage at trip grain so duplicate trips can be removed before
+        -- a stop is eligible. Flex pickups add coverage without departures.
+        CREATE OR REPLACE TEMP TABLE area_current_calls AS
+        WITH scheduled AS (
             SELECT trip_id, stop_id, count(*) AS calls,
                    count(*) FILTER (WHERE minute >= 1140) AS late
             FROM area_call_minutes GROUP BY trip_id, stop_id
+        ), flex AS (
+            SELECT trip_id, stop_id FROM area_stop_rows WHERE fixed_flex_pickup
+            UNION
+            SELECT t.trip_id, m.stop_id FROM area_stop_rows t
+            JOIN feed_location_group_stops m ON t.boarding_group = m.location_group_id
+            SEMI JOIN feed_location_groups g USING (location_group_id)
+        ), service AS (
+            SELECT d.mode, d.trip_id, s.stop_id, d.weekday AS weekday_covered,
+                   CASE WHEN d.weekday THEN s.calls ELSE 0 END AS weekday,
+                   CASE WHEN d.weekday THEN s.late ELSE 0 END AS evening,
+                   CASE WHEN d.sunday THEN s.calls ELSE 0 END AS sunday
+            FROM scheduled s JOIN area_trip_dates d USING (trip_id)
+            WHERE d.weekday OR d.sunday
+            UNION ALL
+            SELECT d.mode, d.trip_id, f.stop_id, true, 0, 0, 0
+            FROM flex f JOIN area_trip_dates d USING (trip_id) WHERE d.weekday
         )
-        SELECT getvariable('area_feed'), d.mode, d.trip_id, stop_id,
-               CASE WHEN d.weekday THEN calls ELSE 0 END AS weekday,
-               CASE WHEN d.weekday THEN late ELSE 0 END AS evening,
-               CASE WHEN d.sunday THEN calls ELSE 0 END AS sunday
-        FROM counts JOIN area_trip_dates d USING (trip_id)
-        SEMI JOIN area_feed_stop_info i USING (stop_id)
+        SELECT s.* FROM service s SEMI JOIN area_feed_stop_info i USING (stop_id);
+
+        INSERT INTO area_calls SELECT getvariable('area_feed'), * FROM area_current_calls;
     """)
+    stops = db.sql("""
+        SELECT i.* FROM area_feed_stop_info i SEMI JOIN area_current_calls USING (stop_id)
+    """).df()
+    _project(stops)
+    db.execute("INSERT INTO area_feed_stops SELECT ?, * FROM stops", [path.name])
     # FR-3 uses only feeds active on the shared all-mode weekday. Compare event
     # multiplicities across feeds at the route, stop-coordinate and minute grain.
     db.execute("""
@@ -938,16 +940,15 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
 def _gtfs(db: duckdb.DuckDBPyConnection, root: Path, raw: Path, evidence: SecondEvidence) -> None:
     db.execute("""
         CREATE TEMP TABLE area_feed_stops (
-            feed VARCHAR, mode VARCHAR, stop_id VARCHAR, lat DOUBLE, lon DOUBLE, name VARCHAR,
-            weekday_covered BOOLEAN, x DOUBLE, y DOUBLE
+            feed VARCHAR, stop_id VARCHAR, lat DOUBLE, lon DOUBLE, name VARCHAR, x DOUBLE, y DOUBLE
         );
         CREATE TEMP TABLE area_calls (
             feed VARCHAR, mode VARCHAR, trip_id VARCHAR, stop_id VARCHAR,
-            weekday BIGINT, evening BIGINT, sunday BIGINT
+            weekday_covered BOOLEAN, weekday BIGINT, evening BIGINT, sunday BIGINT
         );
         CREATE TEMP TABLE area_active_trips (
             feed VARCHAR, mode VARCHAR, trip_id VARCHAR, signature VARCHAR,
-            weekday BOOLEAN, sunday BOOLEAN
+            weekday BOOLEAN, sunday BOOLEAN, is_bus BOOLEAN
         );
         CREATE TEMP TABLE area_supply_events (
             lat DOUBLE, lon DOUBLE, line VARCHAR, minute BIGINT, departures BIGINT

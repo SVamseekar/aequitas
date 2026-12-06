@@ -8,7 +8,7 @@ CREATE TEMP TABLE route_trips (
     feed VARCHAR, mode VARCHAR, route_id VARCHAR, trip_id VARCHAR,
     route_label VARCHAR, operator VARCHAR, weight BIGINT, undated BOOLEAN,
     weekday DATE, saturday DATE, sunday DATE, signature VARCHAR,
-    shape_km DOUBLE, stop_km DOUBLE
+    shape_km DOUBLE, stop_km DOUBLE, is_bus BOOLEAN
 );
 CREATE TEMP TABLE route_stops (
     feed VARCHAR, mode VARCHAR, route_id VARCHAR, stop_id VARCHAR, lat DOUBLE, lon DOUBLE
@@ -123,7 +123,7 @@ SELECT getvariable('route_feed'), mode, route_id, trip_id, route_label, operator
             THEN concat_ws('|', route_type, a, b, c, d, start_minute, coalesce(end_minute, -1), n)
        END,
        CASE WHEN stop_km IS NULL OR km BETWEEN stop_km * 0.5 AND stop_km * 3 THEN km END,
-       stop_km
+       stop_km, (/*BUS_TYPES*/)
 FROM route_feed_trips JOIN trip_geometry USING (trip_id) LEFT JOIN shape_lengths USING (shape_id);
 
 -- next phase
@@ -146,10 +146,17 @@ WITH trip_days AS (
            feed_size
     FROM trip_days t JOIN sizes USING (mode, feed)
     WHERE signature IS NOT NULL AND day IS NOT DISTINCT FROM national_day
-), duplicates AS (
+      AND NOT (t.mode = 'all' AND t.kind = 'weekday' AND t.is_bus)
+), mode_duplicates AS (
     SELECT mode, feed, trip_id, kind FROM candidates
     QUALIFY row_number() OVER (PARTITION BY mode, kind, signature, occurrence
                                ORDER BY feed_size, regexp_replace(feed, '\.zip$', '')) > 1
+), duplicates AS (
+    SELECT mode, feed, trip_id, kind FROM mode_duplicates
+    UNION ALL
+    -- Both modes use the same weekday. Adding rail must not change bus ownership.
+    SELECT 'all', feed, trip_id, kind FROM mode_duplicates
+    WHERE mode = 'bus' AND kind = 'weekday'
 )
 SELECT mode, feed, trip_id, kind, weight FROM trip_days
 ANTI JOIN duplicates USING (mode, feed, trip_id, kind);

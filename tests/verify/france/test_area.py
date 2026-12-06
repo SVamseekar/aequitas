@@ -564,40 +564,146 @@ def test_copied_stops_and_trips_keep_the_largest_publisher_multiplicity(tmp_path
         """).fetchone() == (1, 2, 2, 2)
 
 
-def test_feed_priority_includes_active_trips_with_no_in_scope_calls(tmp_path: Path) -> None:
-    from aequitas.verify.france.area import prepare
+def test_coverage_and_correlations_use_retained_weekday_pickups(tmp_path: Path) -> None:
+    from aequitas.verify.france import area, correlations
 
     with closing(duckdb.connect()) as db:
         raw = _geography(tmp_path, db)
+        with ZipFile(raw / "fr1_population_2023_melodi.zip") as archive:
+            population = archive.read(area.RP_MEMBER).decode()
+        (raw / area.RP_MEMBER).write_text(
+            population + "\n2A0010001;IRIS;2023;_T;_T;1;_T;_T;POP;10"
+            "\n2A0020001;IRIS;2023;_T;_T;1;_T;_T;POP;40\n"
+            "2A0010001;IRIS;2023;_T;Y_GE65;_T;_T;_T;POP;20\n"
+        )
         feeds = raw / "nap_gtfs"
         feeds.mkdir()
         # Endpoints and call counts match, but the middle stops differ. The larger
-        # publisher's extra trips run on Saturday, wholly outside the stop clip.
-        for name, middle in (("a-broad.zip", "broad"), ("z-local.zip", "local")):
+        # bus publisher's extra trip runs on Saturday outside the stop clip.
+        # The smaller bus publisher has more trips once rail is included.
+        for name, middle, flex in (
+            ("a-broad.zip", "broad", "broad-flex"), ("z-local.zip", "local", "local-flex"),
+        ):
             with ZipFile(feeds / name, "w") as archive:
-                archive.writestr("routes.txt", "route_id,route_type\nr,3\n")
+                archive.writestr("routes.txt", "route_id,route_type\nr,3\nrail,100\n")
                 archive.writestr(
                     "stops.txt",
                     "stop_id,stop_lat,stop_lon\nx,42.11,9.11\ny,42.21,9.21\n"
-                    "broad,42.1,9.1\nlocal,42.2,9.2\noutside,52,9\n",
+                    "broad,42.1,9.1\nlocal,42.2,9.2\nbroad-flex,48.1,-2.1\n"
+                    "local-flex,48.2,-2.2\noutside,52,9\n",
                 )
                 archive.writestr(
                     "calendar_dates.txt",
                     "service_id,date,exception_type\nw,20261208,1\ns,20261212,1\n",
                 )
-                extra_trip = "extra,r,s\n" if middle == "broad" else ""
-                extra_call = "extra,outside,1,08:00:00\n" if extra_trip else ""
-                archive.writestr("trips.txt", "trip_id,route_id,service_id\nt,r,w\n" + extra_trip)
+                extras = [("extra", "r", "s")] if middle == "broad" else [
+                    ("extra", "rail", "w"), ("extra2", "rail", "w"),
+                ]
+                archive.writestr(
+                    "trips.txt", "trip_id,route_id,service_id\nt,r,w\n"
+                    + "".join(f"{trip},{route},{service}\n" for trip, route, service in extras),
+                )
                 archive.writestr(
                     "stop_times.txt",
-                    "trip_id,stop_id,stop_sequence,departure_time\nt,x,1,19:00:00\n"
-                    f"t,{middle},2,19:10:00\nt,y,3,19:20:00\n" + extra_call,
+                    "trip_id,stop_id,stop_sequence,departure_time,pickup_type,"
+                    "start_pickup_drop_off_window,end_pickup_drop_off_window\nt,x,1,19:00:00,,,\n"
+                    f"t,{middle},2,19:10:00,,,\nt,{flex},3,,2,19:10:00,19:20:00\n"
+                    "t,y,4,19:20:00,,,\n"
+                    + "".join(f"{trip},outside,1,08:00:00,,,\n" for trip, _, _ in extras),
                 )
-        prepare(db, tmp_path, SecondEvidence())
+        evidence = SecondEvidence()
+        area.prepare(db, tmp_path, evidence)
+        correlations.prepare(db, tmp_path, evidence)
         assert db.sql("""
-            SELECT iris_code, weekday, evening FROM area_service
-            WHERE mode = 'bus' AND iris_code IN ('2A0010001', '2A0020001') ORDER BY iris_code
-        """).fetchall() == [("2A0010001", 0, 0), ("2A0020001", 1, 1)]
+            SELECT iris_code, stops, covered, weekday, evening FROM area_service
+            WHERE right(iris_code, 4) = '0001' ORDER BY mode, iris_code
+        """).fetchall() == [
+            ("2A0010001", 0, False, 0, 0), ("2A0020001", 1, True, 1, 1),
+            ("350010001", 0, False, 0, 0), ("350020001", 1, True, 0, 0),
+        ] * 2
+        assert db.sql("""
+            SELECT section_id, key, yv FROM corr_pairs
+            WHERE scope_region = 'all' AND scope_type = 'all'
+              AND section_id IN ('d1_coverage_deprivation', 'f3_ethnic_access')
+              AND key IN ('2A0010001', '2A0020001') ORDER BY mode, section_id, key
+        """).fetchall() == [
+            ("d1_coverage_deprivation", "2A0010001", 0),
+            ("d1_coverage_deprivation", "2A0020001", 5),
+            ("f3_ethnic_access", "2A0010001", 0),
+            ("f3_ethnic_access", "2A0020001", 5),
+        ] * 2
+
+
+def test_retained_tram_sets_stop_coordinates_after_trip_deduplication(tmp_path: Path) -> None:
+    from aequitas.verify.france.area import _gtfs
+
+    raw = tmp_path / "data/raw/france"
+    feeds = raw / "nap_gtfs"
+    feeds.mkdir(parents=True)
+    for name, lon in (("a-broad", 9.100001), ("z-local", 9.100004)):
+        with ZipFile(feeds / f"{name}.zip", "w") as archive:
+            archive.writestr("routes.txt", "route_id,route_type\nr,0\n")
+            archive.writestr(
+                "stops.txt", "stop_id,stop_lat,stop_lon,stop_name\n"
+                f"x,42.1,{lon},Ralliement\ny,42.2,9.2,Terminus\ns,42.3,9.3,Stade\n",
+            )
+            archive.writestr(
+                "calendar_dates.txt",
+                "service_id,date,exception_type\nw,20261208,1\ns,20261213,1\n",
+            )
+            broad = name == "a-broad"
+            archive.writestr(
+                "trips.txt",
+                "trip_id,route_id,service_id\nt,r,w\n" + ("sun,r,s\n" if broad else ""),
+            )
+            archive.writestr(
+                "stop_times.txt", "trip_id,stop_id,stop_sequence,departure_time\n"
+                "t,x,1,19:00:00\nt,y,2,19:20:00\n" + ("sun,s,1,12:00:00\n" if broad else ""),
+            )
+    with closing(duckdb.connect()) as db:
+        _gtfs(db, tmp_path, raw, SecondEvidence())
+        assert db.sql("""
+            SELECT feed, lon, weekday_covered, weekday, evening, sunday FROM area_stops
+            WHERE mode = 'all' AND id IN ('s', 'x') ORDER BY feed
+        """).fetchall() == [
+            ("a-broad.zip", 9.3, False, 0, 0, 1),
+            ("z-local.zip", 9.100004, True, 1, 1, 0),
+        ]
+
+
+def test_all_mode_keeps_bus_stop_owners_and_five_decimal_cells(tmp_path: Path) -> None:
+    from aequitas.verify.france.area import _gtfs
+
+    raw = tmp_path / "data/raw/france"
+    feeds = raw / "nap_gtfs"
+    feeds.mkdir(parents=True)
+    for feed, route_type, stops, calls in (
+        ("a-tram", 0, "tram,42.1,9.100001,Le\u00a0 Hub", "tram,1,08:00:00"),
+        ("b-bus", 3, "b,44.7511983,4.9203646,Gare", "b,1,07:00:00"),
+        ("z-bus", 3, "z,44.751198,4.920365,Gare\nhub,42.1,9.100004,Le Hub",
+         "z,1,07:10:00\nhub,2,08:00:00"),
+    ):
+        with ZipFile(feeds / f"{feed}.zip", "w") as archive:
+            archive.writestr("routes.txt", f"route_id,route_type\nr,{route_type}\n")
+            archive.writestr("trips.txt", "trip_id,route_id,service_id\nt,r,w\n")
+            archive.writestr("calendar_dates.txt", "service_id,date,exception_type\nw,20261208,1\n")
+            archive.writestr("stops.txt", f"stop_id,stop_lat,stop_lon,stop_name\n{stops}\n")
+            archive.writestr(
+                "stop_times.txt", "trip_id,stop_id,stop_sequence,departure_time\n"
+                + "\n".join(f"t,{call}" for call in calls.splitlines()),
+            )
+    with closing(duckdb.connect()) as db:
+        _gtfs(db, tmp_path, raw, SecondEvidence())
+        assert db.sql("""
+            SELECT mode, feed, id, weekday FROM area_stops ORDER BY mode, feed, id
+        """).fetchall() == [
+            ("all", "b-bus.zip", "b", 1),
+            ("all", "z-bus.zip", "hub", 2),
+            ("all", "z-bus.zip", "z", 1),
+            ("bus", "b-bus.zip", "b", 1),
+            ("bus", "z-bus.zip", "hub", 1),
+            ("bus", "z-bus.zip", "z", 1),
+        ]
 
 
 def test_flex_group_resolves_literal_boarding_point_ids(tmp_path: Path) -> None:
