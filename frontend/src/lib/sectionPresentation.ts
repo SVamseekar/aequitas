@@ -2,7 +2,7 @@ import type { SectionItem } from '@/api/types'
 import { coveragePresentation } from './coverage'
 import { HIDDEN_STAT_KEYS } from './constants'
 import { pearsonDigits, pearsonLabels, pearsonPDigits } from './pearsonPresentation'
-import { displayedDistributionSkew } from './serviceData'
+import { displayedDistributionSkew, finiteObservation } from './serviceData'
 import { evidenceReason, fieldPointer, fieldRecord, fieldText, indexFieldPaths, isFieldEnvelope, readField, reasonFor, type FieldState } from '@/components/fieldState/fieldState'
 
 interface Presentation { title?: string; interpretation?: string; chartData: Record<string, unknown> }
@@ -10,11 +10,21 @@ interface Presentation { title?: string; interpretation?: string; chartData: Rec
 /** Label stored exhibits by their actual measure; never replace observations. */
 export function sectionPresentation(section: SectionItem, country: string): Presentation {
   let chartData = sectionChartData(section)
-  if (chartData.type === 'scatter_regression' || chartData.type === 'shap_bar') {
+  if (chartData.type === 'scatter_regression') {
+    const summary = sectionField(section, 'p_value')
+    const stored = readField(chartData, 'p_value', { reason: summary.reason })
+    const probability = finiteObservation(summary.value) ? summary.value : stored.value
+    chartData = {
+      ...chartData,
+      pearson_country: country,
+      p_value: finiteObservation(probability) ? probability : null,
+      ...(!finiteObservation(probability) && stored.reason && { p_value_reason: stored.reason }),
+    }
+    if (typeof section.stats.r === 'number' && typeof section.stats.strength === 'string') {
+      chartData.r = section.stats.r
+    }
+  } else if (chartData.type === 'shap_bar') {
     chartData = { ...chartData, pearson_country: country }
-  }
-  if (chartData.type === 'scatter_regression' && typeof section.stats.r === 'number' && typeof section.stats.strength === 'string') {
-    chartData = { ...chartData, r: section.stats.r, p_value: section.stats.p_value }
   }
   const housing = fieldRecord(chartData.social_housing)
   if (housing.type === 'scatter_regression') {

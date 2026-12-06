@@ -15,6 +15,7 @@ export function formatPearsonCoefficient(value: unknown, country: string): strin
 
 export function formatPearsonProbability(value: unknown, country: string): string {
   if (!finiteObservation(value)) return String(value)
+  if (value >= 0 && value < 0.0001) return '< 0.0001'
   const digits = pearsonPDigits(country)
   const rounded = roundDisplay(value, digits) ?? value
   return rounded === 0 ? `< ${(10 ** -digits).toFixed(digits)}` : rounded.toFixed(digits)

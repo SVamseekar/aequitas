@@ -43,3 +43,12 @@ it('shows the same rounded England coefficient in the ethnicity inspector and it
   expect(screen.getByRole('heading', { name: 'Correlation (Pearson’s r)' }).nextElementSibling).toHaveTextContent(/^0\.300$/)
   expect(screen.getByRole('region', { name: 'Chart insight' })).toHaveTextContent('weak positive association (r = 0.300)')
 })
+
+it('uses the stored scatter probability in the England ethnicity inspector when the summary omits it', () => {
+  render(<MemoryRouter><EquityEvidence section={{
+    ...source, section_id: 'f3_ethnic_access',
+    stats: { r: 0.3, strength: 'weak' },
+    chart_data: { type: 'scatter_regression', p_value: 0.00006 },
+  }} /></MemoryRouter>)
+  expect(screen.getByText('Significance (p)').nextElementSibling).toHaveTextContent(/^< 0\.0001$/)
+})

@@ -3,6 +3,8 @@ import * as Plot from "@observablehq/plot"
 import { CATEGORICAL } from "@/lib/colours"
 import { useChartWidth, useViewportHeight } from "@/hooks/useChartWidth"
 import { formatPearsonCoefficient, formatPearsonProbability, pearsonChartCountry } from "@/lib/pearsonPresentation"
+import { FieldValue } from "@/components/fieldState/FieldValue"
+import { readField } from "@/components/fieldState/fieldState"
 
 interface ScatterDatum {
   x: number
@@ -84,6 +86,9 @@ export default function ScatterRegressionChart({ chartData }: Props) {
     <div ref={containerRef}>
       <div ref={ref} aria-label={(chartData.title as string | undefined) ?? "Scatter plot"} role="img" />
       {data.length === 0 ? <p className='text-sm text-muted-foreground py-3'>No paired observations available for this plot.</p> : null}
+      {chartData.show_summary !== false && chartData.p_value === null && (
+        <p className="text-sm">p-value <FieldValue state={readField(chartData, 'p_value')} /></p>
+      )}
     </div>
   )
 }
