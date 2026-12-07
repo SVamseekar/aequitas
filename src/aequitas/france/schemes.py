@@ -51,7 +51,7 @@ from aequitas.core.gtfs_calendar import (
     read_frequencies,
 )
 from aequitas.core.gtfs_tables import CLOCK_PATTERN, FeedTables, feed_tables
-from aequitas.france import policy
+from aequitas.france import network, policy
 from aequitas.france.constants import FR_MODES
 from aequitas.france.demographics import iris_snapshot_sha256
 from aequitas.france.environment_download import load_snapshot, parse_ademe
@@ -60,8 +60,6 @@ from aequitas.france.gtfs_repair import Audit, ScheduleFeed
 from aequitas.france.nap_harvest import MANIFEST_NAME
 from aequitas.france.network import (
     AOM_FILE_URL,
-    SHAPE_MAX_RATIO,
-    SHAPE_MIN_RATIO,
     _l93_xy,
     _sane_coords,
     load_commune_aom,
@@ -90,6 +88,7 @@ from aequitas.france.process import (
     route_types_for,
     verify_weekday_bus_subset,
 )
+from aequitas.processing import route_geometry
 
 NAP_URL = "https://transport.data.gouv.fr/"
 MIN_FREE_BYTES = 5 * 1024**3
@@ -165,12 +164,7 @@ OUTTURN_REASON = (
 UNSCOPED_ROUTE = "No reviewed regular urban bus route-to-AOM match."
 ScreenKey = tuple[str, str, str, str]
 # Bump for method changes outside the fingerprinted source files and profile.
-APPRAISAL_METHOD_VERSION = "1"
-_HAVERSINE = """
-    12742.0176 * asin(sqrt(least(1, greatest(0,
-        sin(radians(lat - prev_lat) / 2)^2
-        + cos(radians(lat)) * cos(radians(prev_lat)) * sin(radians(lon - prev_lon) / 2)^2))))
-"""
+APPRAISAL_METHOD_VERSION = "2"
 
 
 def price_year() -> int:
@@ -190,7 +184,7 @@ def appraisal_method_sha256() -> str:
     # Hash complete modules to include shared helpers and module-level constants.
     source_paths = (
         france_prices.__file__, france_externalities.__file__, appraisal.__file__,
-        policy.__file__, __file__,
+        policy.__file__, network.__file__, route_geometry.__file__, __file__,
     )
     source_hashes = [
         hashlib.sha256(Path(path).read_text(encoding="utf-8").encode()).hexdigest()
@@ -344,26 +338,49 @@ def sample_week(reference_date: str) -> pd.DatetimeIndex:
     return week
 
 
-def _shape_lengths(db: duckdb.DuckDBPyConnection, table: str) -> pd.DataFrame:
-    return (
-        db.execute(f"""
-        WITH points AS (
-            SELECT shape_id, try_cast(shape_pt_sequence AS DOUBLE) seq,
-                   try_cast(shape_pt_lat AS DOUBLE) lat, try_cast(shape_pt_lon AS DOUBLE) lon
-            FROM {table} SEMI JOIN bus_trips USING (shape_id)
-        ), legs AS (
-            SELECT *, lag(lat) OVER w prev_lat, lag(lon) OVER w prev_lon
-            FROM points WINDOW w AS (PARTITION BY shape_id ORDER BY seq)
+def _trip_shape_km(
+    source: ZipFile, member: str, store: FeedTables, visits: pd.DataFrame,
+) -> pd.Series:
+    db = store.db
+    with store.csv_rows(source, member) as fields:
+        if not {"shape_id", "shape_pt_sequence", "shape_pt_lat", "shape_pt_lon"} <= fields:
+            return pd.Series(dtype=float)
+        distance = "shape_dist_traveled" if "shape_dist_traveled" in fields else "NULL::VARCHAR"
+        shapes = db.execute(f"""
+            SELECT shape_id, try_cast(shape_pt_sequence AS DOUBLE) AS sequence,
+                   try_cast(shape_pt_lat AS DOUBLE) AS lat,
+                   try_cast(shape_pt_lon AS DOUBLE) AS lon, {distance} AS shape_dist_traveled
+            FROM csv_rows SEMI JOIN bus_trips USING (shape_id)
+            WHERE nullif(shape_id, '') IS NOT NULL
+        """).df()
+    if shapes.empty:
+        return pd.Series(dtype=float)
+    shapes["lat"], shapes["lon"] = _sane_coords(shapes["lat"], shapes["lon"])
+    db.register("available_shapes", shapes[["shape_id"]].drop_duplicates())
+    try:
+        trips = db.execute("""
+            SELECT trip_id, shape_id, route_type
+            FROM bus_trips SEMI JOIN available_shapes USING (shape_id)
+        """).df().set_index("trip_id").join(
+            visits.set_index("trip_id")["chord_km"].rename("seq_length_km"), how="inner",
         )
-        SELECT shape_id, sum(CASE WHEN prev_lat IS NOT NULL THEN {_HAVERSINE} END) AS shape_km
-        FROM legs GROUP BY shape_id
-        HAVING count(*) = count(DISTINCT CASE WHEN isfinite(seq) THEN seq END)
-           AND count(*) = count(CASE
-               WHEN lat BETWEEN 35 AND 72 AND lon BETWEEN -25 AND 45 THEN 1 END)
-    """)
-        .df()
-        .set_index("shape_id")
-    )
+        calls = db.execute("""
+            SELECT trip_id, seq AS sequence, lat, lon, shape_dist_traveled,
+                   arrival, seconds AS departure
+            FROM visit_rows SEMI JOIN (
+                SELECT trip_id FROM bus_trips SEMI JOIN available_shapes USING (shape_id)
+            ) USING (trip_id)
+        """).df()
+    finally:
+        db.unregister("available_shapes")
+    for frame in (shapes, calls):
+        frame["shape_dist_traveled"] = frame["shape_dist_traveled"].fillna("")
+        frame["distance"] = network._published_shape_distance(frame)
+        frame[["x", "y"]] = _l93_xy(frame["lat"].to_numpy(float), frame["lon"].to_numpy(float))
+    trips["shape_km"] = np.nan
+    trips["shape_rejection_reason"] = pd.Series(pd.NA, index=trips.index, dtype="string")
+    network._shape_lengths(trips, shapes, calls)
+    return trips["shape_km"]
 
 
 def _stop_visits(
@@ -371,6 +388,7 @@ def _stop_visits(
     member: str,
     store: FeedTables,
     stops: pd.DataFrame,
+    shapes_member: str | None = None,
 ) -> pd.DataFrame:
     db = store.db
     db.register("located_stops", stops.reset_index().astype({"stop_id": "string"}))
@@ -389,21 +407,38 @@ def _stop_visits(
             "coalesce(nullif(v.pickup_type, ''), '0') = '0'" if "pickup_type" in fields else "true"
         )
         pickup_col = "pickup_type" if "pickup_type" in fields else "NULL::VARCHAR AS pickup_type"
-        db.execute("SET preserve_insertion_order = false")
+        arrival_override = "NULL::VARCHAR"
+        distance = "NULL::VARCHAR"
+        if shapes_member is not None:
+            if len(clocks) == 2:
+                # The departure parser also covers missing or identical arrivals.
+                arrival_override = (
+                    f"CASE WHEN nullif(arrival_time, '') <> {clock} THEN arrival_time END"
+                )
+            if "shape_dist_traveled" in fields:
+                distance = "shape_dist_traveled"
         db.execute("DROP TABLE IF EXISTS visit_raw")
         db.execute("DROP TABLE IF EXISTS visit_rows")
         db.execute(f"""
             CREATE TABLE visit_raw AS
-            SELECT trip_id, stop_id, try_cast(stop_sequence AS DOUBLE) AS seq,
+            SELECT trip_id, stop_id, try_cast(stop_sequence AS DOUBLE) AS seq, visit_order,
                    {pickup.replace("v.pickup_type", "pickup_type")} AS boardable,
                    try_cast(t.h AS INTEGER) * 3600 + try_cast(t.m AS INTEGER) * 60
-                       + try_cast(t.s AS INTEGER) AS seconds
+                       + try_cast(t.s AS INTEGER) AS seconds,
+                   CASE WHEN a IS NULL THEN seconds ELSE
+                       try_cast(a.h AS DOUBLE) * 3600 + try_cast(a.m AS DOUBLE) * 60
+                           + try_cast(a.s AS DOUBLE)
+                   END AS arrival, shape_dist_traveled
             FROM (
-                SELECT trip_id, stop_id, stop_sequence, {pickup_col},
-                       regexp_extract({clock}, '{CLOCK_PATTERN}', ['h', 'm', 's']) AS t
-                FROM csv_rows SEMI JOIN bus_trips USING (trip_id)
+                SELECT trip_id, stop_id, stop_sequence, visit_order, {pickup_col},
+                       {distance} AS shape_dist_traveled,
+                       regexp_extract({clock}, '{CLOCK_PATTERN}', ['h', 'm', 's']) AS t,
+                       regexp_extract({arrival_override}, '{CLOCK_PATTERN}', ['h', 'm', 's']) AS a
+                FROM (SELECT *, row_number() OVER () AS visit_order FROM csv_rows)
+                SEMI JOIN bus_trips USING (trip_id)
             )
         """)
+    db.execute("SET preserve_insertion_order = false")
     # Ordered aggregates buffer input outside the external sort. Bound that
     # input by visit count, keeping all rows for each trip in the same batch.
     db.execute("""
@@ -414,19 +449,14 @@ def _stop_visits(
             SELECT trip_id, (sum(n) OVER (ORDER BY trip_id) - n) // ? AS batch
             FROM sizes
         )
-        SELECT v.trip_id, v.stop_id, v.seq, s.lat, s.lon, v.boardable, v.seconds, b.batch
+        SELECT v.*, s.lat, s.lon, b.batch
         FROM visit_raw v
         JOIN batches b USING (trip_id)
         LEFT JOIN located_stops s USING (stop_id)
         ORDER BY b.batch
     """, [STOP_VISIT_BATCH_ROWS])
     db.execute("DROP TABLE visit_raw")
-    query = f"""
-        WITH legs AS (
-            SELECT *, lag(lat) OVER w AS prev_lat, lag(lon) OVER w AS prev_lon
-            FROM visit_rows WHERE batch = ?
-            WINDOW w AS (PARTITION BY trip_id ORDER BY seq, stop_id, seconds, boardable)
-        )
+    query = """
         SELECT trip_id, count(*) AS n_stops,
                list(stop_id ORDER BY seq, stop_id, seconds, boardable) AS stops,
                list(seconds ORDER BY seq, stop_id, seconds, boardable) AS seconds,
@@ -438,24 +468,40 @@ def _stop_visits(
                first(seconds ORDER BY seq, stop_id, seconds, boardable)
                    FILTER (WHERE seconds IS NOT NULL) AS anchor,
                last(seconds ORDER BY seq, stop_id, seconds, boardable)
-                   FILTER (WHERE seconds IS NOT NULL) AS last_clock,
-               CASE WHEN count(*) = count(lat) AND count(*) = count(lon)
-                     AND count(*) = count(DISTINCT CASE WHEN isfinite(seq) THEN seq END)
-                    THEN sum(CASE WHEN prev_lat IS NOT NULL THEN {_HAVERSINE} END)
-               END AS chord_km
-        FROM legs GROUP BY trip_id ORDER BY trip_id
+                   FILTER (WHERE seconds IS NOT NULL) AS last_clock
+        FROM visit_rows WHERE batch = ? GROUP BY trip_id ORDER BY trip_id
     """
     batches = db.execute("SELECT DISTINCT batch FROM visit_rows ORDER BY batch").fetchall()
-    visits = [db.execute(query, batch).to_arrow_table() for batch in batches]
-    db.execute("DROP TABLE visit_rows")
-    db.execute("SET preserve_insertion_order = true")
-    if not visits:
-        return pd.DataFrame()
+    visits = []
+    stop_lengths = []
+    for batch in batches:
+        visits.append(db.execute(query, batch).to_arrow_table())
+        # Keep source order for tied sequences, as in the network scan.
+        calls = db.execute("""
+            SELECT trip_id, seq, lat, lon FROM visit_rows
+            WHERE batch = ? AND isfinite(seq) ORDER BY visit_order
+        """, batch).df()
+        if not calls.empty:
+            lengths = network._partials(
+                calls["trip_id"], calls["seq"].to_numpy(),
+                calls["lat"].to_numpy(), calls["lon"].to_numpy(),
+            ).set_index("key")["length_km"]
+            stop_lengths.append(lengths.where(lengths.gt(0)))
     # Keep list columns as compact Arrow buffers. Converting to object dtype
     # would allocate a Python object for every GTFS visit across the feed.
-    return pa.concat_tables(visits).to_pandas(
+    result = pa.concat_tables(visits).to_pandas(
         types_mapper=lambda dtype: pd.ArrowDtype(dtype) if pa.types.is_list(dtype) else None
-    )
+    ) if visits else pd.DataFrame()
+    if not result.empty:
+        result["chord_km"] = (
+            result["trip_id"].map(pd.concat(stop_lengths)) if stop_lengths else np.nan
+        )
+        if shapes_member is not None:
+            shape_km = _trip_shape_km(source, shapes_member, store, result)
+            result["shape_km"] = result["trip_id"].map(shape_km)
+    db.execute("DROP TABLE visit_rows")
+    db.execute("SET preserve_insertion_order = true")
+    return result
 
 
 def _prepare_calendar_tables(source: ScheduleFeed, audit: Audit) -> dict[str, str]:
@@ -630,7 +676,10 @@ def read_feed(
             exclusion = exclusion or f"no {service} service in representative week"
         if exclusion is None:
             db.execute("DELETE FROM bus_trips WHERE days IS NULL")
-        visits = _stop_visits(source, names["stop_times.txt"], store, stops)
+        shapes_member = None
+        if exclusion is None and trips.loc[active_trips, "shape_id"].fillna("").ne("").any():
+            shapes_member = names.get("shapes.txt")
+        visits = _stop_visits(source, names["stop_times.txt"], store, stops, shapes_member)
         if exclusion or visits.empty:
             if not visits.empty:
                 stops = stops.loc[stops.index.isin(visits["stops"].explode())]
@@ -647,23 +696,18 @@ def read_feed(
         for field in classification:
             trips[field] = trips["route_id"].map(classification[field])
         trips = trips.merge(visits, on="trip_id", how="left", validate="one_to_one")
-        lengths = pd.Series(np.nan, index=trips.index)
-        if "shapes.txt" in names and trips["shape_id"].notna().any():
-            with store.csv_rows(source, names["shapes.txt"]) as fields:
-                if {"shape_id", "shape_pt_sequence", "shape_pt_lat", "shape_pt_lon"} <= fields:
-                    lengths = trips["shape_id"].map(_shape_lengths(db, "csv_rows")["shape_km"])
-        chord = trips["chord_km"].where(trips["chord_km"].gt(0))
-        trace_ok = lengths.gt(0) & (
-            chord.isna()
-            | (lengths.ge(SHAPE_MIN_RATIO * chord) & lengths.le(SHAPE_MAX_RATIO * chord))
+        lengths = (
+            trips.pop("shape_km") if "shape_km" in trips else pd.Series(np.nan, index=trips.index)
         )
-        trips["length_km"] = lengths.where(trace_ok, chord)
+        stop_km = trips["chord_km"]
+        trace_ok = lengths.gt(0)
+        trips["length_km"] = lengths.where(trace_ok, stop_km)
         trips["length_source"] = np.select(
-            [trace_ok, chord.notna()], ["shape", "straight_line"], default=None
+            [trace_ok, stop_km.notna()], ["shape", "straight_line"], default=None
         )
         if route_lengths is not None:
             # A route-level representative distance is a fallback for a run
-            # with neither a usable trip trace nor a complete stop sequence.
+            # with neither a usable trip trace nor a measured stop path.
             fallback = trips["route_id"].map(route_lengths["length_km"])
             missing = trips["length_km"].isna() & fallback.notna()
             trips.loc[missing, "length_km"] = fallback[missing]

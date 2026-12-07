@@ -719,49 +719,63 @@ def _shape_leg_rejection(
 def _shape_lengths(
     trips: pd.DataFrame, shapes: pd.DataFrame, calls: pd.DataFrame,
 ) -> None:
-    grouped = shapes.sort_values("sequence").groupby("shape_id", sort=False)
+    shapes = shapes.sort_values("sequence")
+    shape_indices = shapes.groupby("shape_id", sort=False).indices
+    shape_latlon = shapes[["lat", "lon"]].to_numpy()
+    shape_sequences = shapes["sequence"].to_numpy()
+    shape_points = shapes[["x", "y"]].to_numpy()
+    shape_distances = shapes["distance"].to_numpy()
     calls = calls.sort_values("sequence")
     trip_indices = calls.groupby("trip_id", sort=False).indices
     call_coordinates = calls[["x", "y", "distance"]].to_numpy()
     call_latlon = calls[["lat", "lon"]].to_numpy()
     call_sequences = calls["sequence"].to_numpy()
-    arrival = calls["arrival"].to_numpy()
-    departure = calls["departure"].to_numpy()
-    for shape_id, trip_rows in trips.loc[trips["shape_id"].ne("")].groupby("shape_id", sort=False):
-        if shape_id not in grouped.groups:
-            trips.loc[trip_rows.index, "shape_rejection_reason"] = "missing_shape"
+    arrival = calls["arrival"].to_numpy(dtype=float, na_value=np.nan)
+    departure = calls["departure"].to_numpy(dtype=float, na_value=np.nan)
+    lengths = trips["shape_km"].to_numpy(copy=True)
+    reasons = trips["shape_rejection_reason"].to_numpy(copy=True)
+    stop_lengths = trips["seq_length_km"].to_numpy()
+    route_types = trips["route_type"].to_numpy()
+    trip_ids = trips.index.to_numpy()
+    valid_sequences = {}
+    for shape_id, trip_rows in trips.groupby("shape_id", sort=False).indices.items():
+        if shape_id == "":
             continue
-        shape = grouped.get_group(shape_id)
-        ll = shape[["lat", "lon"]].to_numpy()
-        sequence = shape["sequence"].to_numpy()
+        vertices = shape_indices.get(shape_id)
+        if vertices is None:
+            reasons[trip_rows] = "missing_shape"
+            continue
+        ll = shape_latlon[vertices]
+        sequence = shape_sequences[vertices]
         if (
             len(ll) < 2 or not np.isfinite(ll).all()
             or not np.isfinite(sequence).all() or np.any(sequence < 0)
             or np.any(sequence != np.floor(sequence)) or np.any(np.diff(sequence) <= 0)
         ):
-            trips.loc[trip_rows.index, "shape_rejection_reason"] = "invalid_shape_geometry"
+            reasons[trip_rows] = "invalid_shape_geometry"
             continue
         km = np.r_[0.0, np.cumsum(_haversine_km(*ll[:-1].T, *ll[1:].T))]
         if km[-1] <= 0:
-            trips.loc[trip_rows.index, "shape_rejection_reason"] = "invalid_shape_geometry"
+            reasons[trip_rows] = "invalid_shape_geometry"
             continue
-        points = shape[["x", "y"]].to_numpy()
-        published = shape["distance"].to_numpy()
+        points = shape_points[vertices]
+        published = shape_distances[vertices]
         turnbacks = _shape_turnbacks(points, km)
         has_distances = np.isfinite(published[[0, -1]]).all() and published[-1] > published[0]
         patterns = {}
-        lengths = []
-        reasons = []
-        for trip_id, stop_km, route_type in trip_rows[["seq_length_km", "route_type"]].itertuples():
-            indices = trip_indices[trip_id]
+        for trip_row in trip_rows:
+            indices = trip_indices[trip_ids[trip_row]]
             sequence = call_sequences[indices]
             coordinates = call_coordinates[indices]
             positions, reason = None, "invalid_stop_sequence"
-            if (
-                len(indices) >= 2 and np.isfinite(sequence).all()
-                and np.all(sequence >= 0) and np.all(sequence == np.floor(sequence))
-                and np.all(np.diff(sequence) > 0)
-            ):
+            sequence_key = sequence.tobytes()
+            if sequence_key not in valid_sequences:
+                valid_sequences[sequence_key] = (
+                    len(indices) >= 2 and np.isfinite(sequence).all()
+                    and np.all(sequence >= 0) and np.all(sequence == np.floor(sequence))
+                    and np.all(np.diff(sequence) > 0)
+                )
+            if valid_sequences[sequence_key]:
                 stops = call_latlon[indices]
                 key = coordinates.tobytes(), stops.tobytes()
                 if key not in patterns:
@@ -775,24 +789,30 @@ def _shape_lengths(
                             anchored = _consistent_shape_anchors(
                                 points, km, positions, coordinates, detours,
                             )
-                    patterns[key] = positions, reason, direct, anchored
-                positions, reason, direct, anchored = patterns[key]
+                    patterns[key] = positions, reason, direct, anchored, {}
+                positions, reason, direct, anchored, schedule_checks = patterns[key]
             length = np.nan
             if positions is not None:
                 length = positions[-1] - positions[0]
+                stop_km = stop_lengths[trip_row]
                 if stop_km > 0 and length < SHAPE_MIN_RATIO * stop_km:
                     reason = "shape_shorter_than_stop_path"
                 else:
                     elapsed = arrival[indices[1:]] - departure[indices[:-1]]
-                    default_speed = 150 if route_type in BUS_ROUTE_TYPES else 200
-                    speed = SHAPE_SPEED_KPH.get(route_type, default_speed)
-                    reason = _shape_leg_rejection(
-                        positions, direct, elapsed, speed, turnbacks, anchored,
-                    )
-            lengths.append(np.nan if reason else length)
-            reasons.append(reason)
-        trips.loc[trip_rows.index, "shape_km"] = lengths
-        trips.loc[trip_rows.index, "shape_rejection_reason"] = reasons
+                    route_type = route_types[trip_row]
+                    # Trips with the same geometry can have different scheduled leg times.
+                    schedule_key = route_type, elapsed.tobytes()
+                    if schedule_key not in schedule_checks:
+                        default_speed = 150 if route_type in BUS_ROUTE_TYPES else 200
+                        speed = SHAPE_SPEED_KPH.get(route_type, default_speed)
+                        schedule_checks[schedule_key] = _shape_leg_rejection(
+                            positions, direct, elapsed, speed, turnbacks, anchored,
+                        )
+                    reason = schedule_checks[schedule_key]
+            lengths[trip_row] = np.nan if reason else length
+            reasons[trip_row] = reason
+    trips["shape_km"] = lengths
+    trips["shape_rejection_reason"] = pd.array(reasons, dtype=trips["shape_rejection_reason"].dtype)
     trips["shape_rejected"] = trips["shape_rejection_reason"].notna()
 
 

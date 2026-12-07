@@ -58,13 +58,15 @@ _LONDON_LA_NAMES: frozenset[str] = frozenset({
 })
 
 
+EARTH_RADIUS_KM = 6371.0
+
+
 def _haversine_km(lat1: np.ndarray, lon1: np.ndarray, lat2: np.ndarray, lon2: np.ndarray) -> np.ndarray:
     """Vectorised Haversine distance in km."""
-    R = 6371.0
     dlat = np.radians(lat2 - lat1)
     dlon = np.radians(lon2 - lon1)
     a = np.sin(dlat / 2) ** 2 + np.cos(np.radians(lat1)) * np.cos(np.radians(lat2)) * np.sin(dlon / 2) ** 2
-    return 2 * R * np.arcsin(np.sqrt(a))
+    return 2 * EARTH_RADIUS_KM * np.arcsin(np.sqrt(a))
 
 
 def _compute_shape_lengths(zip_path: Path, chunk_size: int = 500_000) -> pd.DataFrame:

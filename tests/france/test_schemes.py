@@ -1,5 +1,6 @@
 import hashlib
 import json
+from math import radians
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -21,6 +22,89 @@ from aequitas.france.schemes import (
     sample_week,
     section_rows,
 )
+
+
+@pytest.mark.parametrize(
+    ("stop_lats", "anchors", "shape", "arrival", "km", "source"),
+    [
+        ([48.0, 48.01], "", [], "08:03:00", 6371 * radians(0.01), "straight_line"),
+        ([48.001, 48.009], "", [(48.0, 2), (48.01, 2)], "08:03:00",
+         6371 * radians(0.008), "shape"),
+        ([48.0014, 48.0086], "100,900", [(48.0, 2), (48.01, 2)], "08:03:00",
+         6371 * radians(0.008), "shape"),
+        ([48.0, 48.01], "", [(48.0, 2), (48.003, 2.002), (48.01, 2)], "08:00:27",
+         6371 * radians(0.01), "straight_line"),
+    ],
+    ids=["stop-sequence-radius", "projected-termini", "anchored-termini", "scheduled-speed"],
+)
+def test_trip_length_uses_network_rule(
+    tmp_path: Path, stop_lats: list[float], anchors: str, shape: list[tuple[float, float]],
+    arrival: str, km: float, source: str,
+) -> None:
+    archive = tmp_path / "a7.zip"
+    first_anchor, last_anchor = anchors.split(",") if anchors else ("", "")
+    with ZipFile(archive, "w") as feed:
+        feed.writestr("routes.txt", "route_id,route_type\nr,3\n")
+        feed.writestr("trips.txt", "trip_id,route_id,service_id,shape_id\nt,r,w,s\n")
+        feed.writestr("calendar_dates.txt", "service_id,date,exception_type\nw,20261208,1\n")
+        feed.writestr(
+            "stops.txt", f"stop_id,stop_lat,stop_lon\na,{stop_lats[0]},2\nb,{stop_lats[1]},2\n",
+        )
+        feed.writestr(
+            "stop_times.txt",
+            "trip_id,stop_id,stop_sequence,arrival_time,departure_time,shape_dist_traveled\n"
+            f"t,a,1,08:00:00,08:00:00,{first_anchor}\n"
+            f"t,b,2,{arrival},08:04:00,{last_anchor}\n",
+        )
+        if shape:
+            feed.writestr(
+                "shapes.txt",
+                "shape_id,shape_pt_sequence,shape_pt_lat,shape_pt_lon,shape_dist_traveled\n"
+                + "".join(
+                    f"s,{i},{lat},{lon},{i * 1000 / (len(shape) - 1)}\n"
+                    for i, (lat, lon) in enumerate(shape)
+                ),
+            )
+    trips, _ = read_feed(archive, sample_week("2026-12-08"), reference_day=1)
+    assert trips.at[0, "length_km"] == pytest.approx(km, rel=0, abs=1e-8)
+    assert trips.at[0, "length_source"] == source
+
+
+def test_trip_length_skips_unlocated_middle_stop(tmp_path: Path) -> None:
+    from aequitas.france import network
+
+    archive = tmp_path / "a7.zip"
+    with ZipFile(archive, "w") as feed:
+        feed.writestr("routes.txt", "route_id,route_type\nr,3\n")
+        feed.writestr("trips.txt", "trip_id,route_id,service_id,shape_id\nt,r,w,s\n")
+        feed.writestr("calendar_dates.txt", "service_id,date,exception_type\nw,20261208,1\n")
+        feed.writestr("stops.txt", "stop_id,stop_lat,stop_lon\na,48,2\nb,,\nc,48.01,2\n")
+        feed.writestr(
+            "stop_times.txt",
+            "trip_id,stop_id,stop_sequence,departure_time\n"
+            "t,a,1,08:00:00\nt,b,2,08:01:00\nt,c,3,08:03:00\n",
+        )
+        feed.writestr(
+            "shapes.txt",
+            "shape_id,shape_pt_sequence,shape_pt_lat,shape_pt_lon\ns,1,48,2\ns,2,48.01,2\n",
+        )
+
+    dates = {"weekday": "2026-12-08", "saturday": None, "sunday": None}
+    scan = network._scan_feed(archive, dates, use_arrow=False, repair=True)
+    assert scan["trips"]["shape_rejection_reason"].item() == "missing_stop_coordinates"
+    routes = network.build_route_tables({archive.stem: scan}, None).route_geometries
+    assert routes["length_source"].item() == "stop_sequence"
+    network_km = routes["length_km"].item()
+    assert network_km == pytest.approx(1.111949266445, rel=0, abs=1e-12)
+
+    representative = pd.DataFrame(
+        {"length_km": [4.0], "length_source": ["route_shapes"]}, index=["r"],
+    )
+    trips, _ = read_feed(
+        archive, sample_week(dates["weekday"]), reference_day=1, route_lengths=representative,
+    )
+    assert trips["length_km"].item() == network_km
+    assert trips["length_source"].item() == "straight_line"
 
 
 def test_calendar_and_geometry_preserve_missing_and_expand_frequencies(tmp_path: Path) -> None:
