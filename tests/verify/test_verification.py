@@ -510,8 +510,10 @@ def test_cli_produces_reports_on_failure_without_creating_a_warehouse(tmp_path: 
     )
     assert run.exit_code == 1
     assert "1 FAIL" in run.output
+    assert "0 UNVERIFIED" in run.output
     assert not (tmp_path / "data").exists()
     report = json.loads(extra.read_text(encoding="utf-8"))
+    assert report["summary"]["a"]["UNVERIFIED"] == 0
     default = list(tmp_path.glob("docs/verify/reports/*.json"))
     assert len(default) == 1 and json.loads(default[0].read_text()) == report
 

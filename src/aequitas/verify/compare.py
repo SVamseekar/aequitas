@@ -18,7 +18,7 @@ type JSONValue = Number | bool | str | list[JSONValue] | dict[str, JSONValue]
 class Check:
     method: str
     metric: str
-    status: Literal["PASS", "FAIL", "TODO"]
+    status: Literal["PASS", "FAIL", "TODO", "UNVERIFIED"]
     actual: Number = None
     expected: Number = None
     tolerance: float = 0.0
@@ -126,6 +126,8 @@ class SectionObservation:
     value: JSONValue
     reason: str | None = None
     present: bool = True
+    unverified: str | None = None
+    row_present: bool = True
 
 
 class ChartDataMetric(SectionMetric):
@@ -145,24 +147,34 @@ def query_section(
     metric: SectionMetric,
     parameters: list[str] | None = None,
 ) -> SectionObservation:
-    """Extract a value and its sibling `unavailable[field]` reason."""
+    """Extract a value and its sibling `unavailable[field]` / `unverified[field]` reasons."""
     field = re.search(r'(?:\."[^"]+"|\.[^.\[\]"]+)$', metric.json_path)
-    reason_path = f"{metric.json_path[: field.start()]}.unavailable{field[0]}" if field else None
+    prefix = metric.json_path[: field.start()] if field else None
+    reason_path = f"{prefix}.unavailable{field[0]}" if field else None
+    unverified_path = f"{prefix}.unverified{field[0]}" if field else None
     rows = db.execute(
-        f"""SELECT json_extract(payload, ?), json_extract(payload, ?)
+        f"""SELECT payload IS NOT NULL, json_extract(payload, ?), json_extract(payload, ?),
+                   json_extract(payload, ?)
             FROM ({sql.strip().removesuffix(";")}) AS scoped(payload)""",
-        [metric.json_path, reason_path, *(parameters or [])],
+        [metric.json_path, reason_path, unverified_path, *(parameters or [])],
     ).fetchmany(2)
     if len(rows) > 1:
         raise ValueError("section query returned more than one row for the scope")
-    if not rows or rows[0][0] is None:  # SQL NULL means missing. JSON null is the string "null".
-        return SectionObservation(None, present=False)
-    raw_value, raw_reason = rows[0]
+    if not rows or not rows[0][0]:
+        return SectionObservation(None, present=False, row_present=False)
+    if rows[0][1] is None:  # SQL NULL means missing. JSON null is the string "null".
+        return SectionObservation(None, present=False, row_present=True)
+    _, raw_value, raw_reason, raw_unverified = rows[0]
     if not isinstance(raw_value, str):
         raise ValueError("section JSON path must select a single value")
     value = json.loads(raw_value, parse_float=_finite_json_float, parse_constant=_finite_json_float)
     reason = json.loads(raw_reason) if raw_reason is not None else None
-    return SectionObservation(value, reason if isinstance(reason, str) else None)
+    unverified = json.loads(raw_unverified) if raw_unverified is not None else None
+    return SectionObservation(
+        value,
+        reason if isinstance(reason, str) else None,
+        unverified=unverified if isinstance(unverified, str) and unverified.strip() else None,
+    )
 
 
 def _matches_json(actual: JSONValue, expected: JSONValue, tolerance: float) -> bool:
@@ -241,6 +253,23 @@ def _spearman(actual: JSONValue, expected: JSONValue) -> float:
     return float(spearmanr(list(lhs.values()), [rhs[name] for name in lhs]).statistic)
 
 
+def _validate_value_shape(kind: str, value: JSONValue) -> None:
+    if kind == "number" and (type(value) not in (int, float) or not isfinite(value)):
+        raise ValueError("numeric comparison requires finite numeric values")
+    if kind == "list" and not isinstance(value, list):
+        raise ValueError("list comparison requires ordered arrays")
+    if kind == "matrix" and not _is_matrix(value):
+        raise ValueError("matrix comparison requires rectangular numeric arrays")
+    if kind == "map" and not isinstance(value, dict):
+        raise ValueError("map comparison requires JSON objects")
+    if kind == "scalar" and isinstance(value, (dict, list)):
+        raise ValueError("scalar comparison requires scalar values")
+    if kind == "set":
+        _members(value)
+    if kind == "rank":
+        _scores(value)
+
+
 def compare_section(
     method: str,
     metric: SectionMetric,
@@ -255,6 +284,22 @@ def compare_section(
     actual_number = lhs if type(lhs) in (float, int) else None
     expected_number = rhs if type(rhs) in (float, int) else None
     try:
+        if not actual.row_present or not expected.row_present:
+            missing = [
+                name
+                for name, item in (("warehouse", actual), ("reference", expected))
+                if not item.row_present
+            ]
+            raise ValueError(f"missing section row on {' and '.join(missing)}")
+        if not actual.present and not expected.present and metric.optional:
+            return Check(
+                method,
+                metric.key,
+                "PASS",
+                tolerance=metric.tolerance,
+                detail="Optional field omitted on both sides where undefined",
+                scope=scope,
+            )
         if not actual.present or not expected.present:
             missing = [
                 name
@@ -262,12 +307,33 @@ def compare_section(
                 if not item.present
             ]
             raise ValueError(f"missing section field on {' and '.join(missing)}")
-        if lhs is None or rhs is None:
-            matches = (
-                lhs is rhs
-                and bool((actual.reason or "").strip())
-                and bool((expected.reason or "").strip())
+        actual_explained = bool((actual.reason or "").strip())
+        expected_explained = bool((expected.reason or "").strip())
+        if (lhs is None and not actual_explained) or (rhs is None and not expected_explained):
+            examples.append({"actual_reason": actual.reason, "expected_reason": expected.reason})
+            raise ValueError(
+                "Null agreement requires explicit nulls with unavailable[field] on both sides"
             )
+        if (_has_null(lhs) and not actual_explained) or (
+            _has_null(rhs) and not expected_explained
+        ):
+            examples.append({"actual_reason": actual.reason, "expected_reason": expected.reason})
+            raise ValueError("Null entries require unavailable[field] on both sides")
+        if expected.unverified:
+            if lhs is not None:
+                _validate_value_shape(metric.compare, lhs)
+            return Check(
+                method,
+                metric.key,
+                "UNVERIFIED",
+                actual_number,
+                None,
+                metric.tolerance,
+                detail=expected.unverified,
+                scope=scope,
+            )
+        if lhs is None or rhs is None:
+            matches = lhs is rhs and actual_explained and expected_explained
             examples.append({"actual_reason": actual.reason, "expected_reason": expected.reason})
             detail = (
                 "Both values are explicitly unavailable"
@@ -283,19 +349,11 @@ def compare_section(
         elif metric.compare == "set":
             matches = _members(lhs) == _members(rhs)
         else:
-            if metric.compare == "list" and not all(isinstance(x, list) for x in (lhs, rhs)):
-                raise ValueError("list comparison requires ordered arrays")
-            if metric.compare == "matrix" and not (_is_matrix(lhs) and _is_matrix(rhs)):
-                raise ValueError("matrix comparison requires rectangular numeric arrays")
-            if metric.compare == "map" and not all(isinstance(x, dict) for x in (lhs, rhs)):
-                raise ValueError("map comparison requires JSON objects")
-            if metric.compare == "scalar" and any(isinstance(x, (dict, list)) for x in (lhs, rhs)):
-                raise ValueError("scalar comparison requires scalar values")
+            _validate_value_shape(metric.compare, lhs)
+            _validate_value_shape(metric.compare, rhs)
             matches = _matches_json(lhs, rhs, metric.tolerance)
             # A null list row or matrix cell is explained by the field reason (H6).
-            if matches and _has_null(lhs) and not (
-                (actual.reason or "").strip() and (expected.reason or "").strip()
-            ):
+            if matches and _has_null(lhs) and not (actual_explained and expected_explained):
                 matches = False
                 detail = "Null entries require unavailable[field] on both sides"
                 examples.append(

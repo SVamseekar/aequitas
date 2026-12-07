@@ -208,6 +208,180 @@ def test_null_requires_an_explicit_field_and_reason_on_both_sides(
     assert check.detail
 
 
+def test_unverified_reference_never_passes_on_null_or_fails_on_number() -> None:
+    metric = registry.SectionMetric("j3_carbon", "$.co2_saving_tonnes", "", 0)
+    reference_payload = {
+        "co2_saving_tonnes": None,
+        "unavailable": {"co2_saving_tonnes": "No reviewed scheme."},
+        "unverified": {"co2_saving_tonnes": "No independent calculation."},
+    }
+    with duckdb.connect() as db:
+        reference = compare.query_section(
+            db, "SELECT ?::JSON", metric, [json.dumps(reference_payload)],
+        )
+        for actual_payload in (
+            {"co2_saving_tonnes": None, "unavailable": {"co2_saving_tonnes": "No scheme."}},
+            {"co2_saving_tonnes": 12.5},
+        ):
+            actual = compare.query_section(
+                db, "SELECT ?::JSON", metric, [json.dumps(actual_payload)],
+            )
+            check = compare.compare_section("a", metric, actual, reference)
+            assert check.status == "UNVERIFIED"
+            assert check.detail == "No independent calculation."
+
+        # Missing required fields/rows and unexplained nulls must still FAIL.
+        for bad_payload in (
+            {},
+            {"co2_saving_tonnes": None},
+            {"co2_saving_tonnes": None, "unavailable": {"co2_saving_tonnes": "  "}},
+        ):
+            bad_actual = compare.query_section(
+                db, "SELECT ?::JSON", metric, [json.dumps(bad_payload)],
+            )
+            assert compare.compare_section("a", metric, bad_actual, reference).status == "FAIL"
+
+        missing_row = compare.SectionObservation(None, present=False)
+        assert compare.compare_section("a", metric, missing_row, reference).status == "FAIL"
+
+        # Non-numeric values (string, boolean) in a numeric metric FAIL even when UNVERIFIED.
+        numeric_metric = registry.SectionMetric(
+            "j3_carbon", "$.co2_saving_tonnes", "", 0, compare="number",
+        )
+        for bad_value in ("12.5", "unavailable", True, False, [], {}):
+            bad_typed = compare.query_section(
+                db,
+                "SELECT ?::JSON",
+                numeric_metric,
+                [json.dumps({"co2_saving_tonnes": bad_value})],
+            )
+            check = compare.compare_section("a", numeric_metric, bad_typed, reference)
+            assert check.status == "FAIL", f"expected FAIL for {bad_value!r}, got {check.status}"
+        good_num = compare.query_section(
+            db, "SELECT ?::JSON", numeric_metric, [json.dumps({"co2_saving_tonnes": 12.5})],
+        )
+        assert (
+            compare.compare_section("a", numeric_metric, good_num, reference).status
+            == "UNVERIFIED"
+        )
+
+
+def test_verify_summary_and_cli_include_unverified_count(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    from aequitas.verify import france
+
+    modules = tmp_path / "modules"
+    modules.mkdir()
+    (modules / "v0_unverified.py").write_text(
+        """
+from aequitas.verify.registry import Scope, SectionMetric
+
+SECTION_METRICS = (
+    SectionMetric(
+        "fixture_unverified", "$.x",
+        "SELECT json_object('x', NULL, 'unavailable', json_object('x', 'No source'), "
+        "'unverified', json_object('x', 'No independent calculation.'))",
+        scopes=(Scope("bus", "all", "all"),),
+    ),
+)
+
+def prepare(db, root, evidence):
+    pass
+""",
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(france, "__path__", [str(modules)])
+    _france_fixture(tmp_path, with_processed=False)
+    with duckdb.connect(str(warehouse.warehouse_path(tmp_path, "france"))) as db:
+        db.execute(
+            "INSERT INTO section_results VALUES "
+            "('all', 'all', 'fixture_unverified', '{\"x\": 1}', 'bus')"
+        )
+    report_path = tmp_path / "unverified-only.json"
+    monkeypatch.setattr(
+        "aequitas.verify.cli.verify",
+        lambda country, root, method: {
+            "schema_version": 1,
+            "country": country,
+            "generated_at": "2026-12-07T00:00:00+00:00",
+            "methods": ["a"],
+            "summary": {"a": {"PASS": 3, "FAIL": 0, "TODO": 1, "UNVERIFIED": 2}},
+            "checks": [
+                {
+                    "method": "a",
+                    "metric": "j3_carbon:$.co2_saving_tonnes",
+                    "status": "UNVERIFIED",
+                    "actual": 1.0,
+                    "expected": None,
+                    "detail": "No independent calculation.",
+                    "mismatched_areas": None,
+                }
+            ],
+        },
+    )
+    res_ok = CliRunner().invoke(
+        main,
+        ["verify", "france", "--root", str(tmp_path), "--method", "a", "--json", str(report_path)],
+    )
+    assert res_ok.exit_code == 0
+    assert "3 PASS / 0 FAIL / 1 TODO / 2 UNVERIFIED" in res_ok.output
+    assert json.loads(report_path.read_text(encoding="utf-8"))["summary"]["a"] == {
+        "PASS": 3, "FAIL": 0, "TODO": 1, "UNVERIFIED": 2,
+    }
+
+    # Verify real run.verify counts UNVERIFIED in JSON summary when raw inputs are missing.
+    monkeypatch.undo()
+    monkeypatch.setattr(france, "__path__", [str(modules)])
+    fail_path = tmp_path / "with-failures.json"
+    res_fail = CliRunner().invoke(
+        main,
+        ["verify", "france", "--root", str(tmp_path), "--method", "a", "--json", str(fail_path)],
+    )
+    assert res_fail.exit_code == 1
+    assert isinstance(res_fail.exception, SystemExit), res_fail.exception
+    summary = json.loads(fail_path.read_text(encoding="utf-8"))["summary"]["a"]
+    assert summary["UNVERIFIED"] == 1 and summary["FAIL"] > 0
+    assert f"{summary['UNVERIFIED']} UNVERIFIED" in res_fail.output
+
+
+def test_optional_metric_passes_only_when_omitted_on_both_sides() -> None:
+    optional_metric = registry.SectionMetric(
+        "a7_investment_gap", "$.partial_observed_weekday_departure_gap", "", 1e-5, optional=True,
+    )
+    required_metric = registry.SectionMetric(
+        "a7_investment_gap", "$.partial_observed_weekday_departure_gap", "", 1e-5, optional=False,
+    )
+    absent = compare.SectionObservation(None, present=False)
+    present = compare.SectionObservation(42.0, present=True)
+    missing_row = compare.SectionObservation(None, present=False, row_present=False)
+    assert compare.compare_section("a", optional_metric, absent, absent).status == "PASS"
+    assert compare.compare_section("a", optional_metric, absent, present).status == "FAIL"
+    assert compare.compare_section("a", optional_metric, present, absent).status == "FAIL"
+    assert compare.compare_section("a", optional_metric, present, present).status == "PASS"
+    assert compare.compare_section("a", optional_metric, missing_row, absent).status == "FAIL"
+    assert compare.compare_section("a", optional_metric, missing_row, missing_row).status == "FAIL"
+    assert compare.compare_section("a", required_metric, absent, absent).status == "FAIL"
+
+    with duckdb.connect() as db:
+        _sections(db)
+        db.execute(
+            "INSERT INTO section_results VALUES "
+            "('all', 'all', 'a7_investment_gap', '{\"target\":0.3}', 'bus')"
+        )
+        warehouse.prepare_sections(db)
+        corse = registry.Scope("bus", "corse", "all")
+        bus_all = registry.Scope("bus", "all", "all")
+        assert warehouse.section_observation(db, optional_metric, corse).row_present is False
+        assert warehouse.section_observation(db, optional_metric, bus_all).row_present is True
+        assert compare.compare_section(
+            "a",
+            optional_metric,
+            warehouse.section_observation(db, optional_metric, corse),
+            absent,
+        ).status == "FAIL"
+
+
 def _france_fixture(root: Path, *, with_processed: bool) -> None:
     path = warehouse.warehouse_path(root, "france")
     path.parent.mkdir(parents=True)

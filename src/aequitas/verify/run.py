@@ -168,7 +168,10 @@ def verify(country: str, root: Path, method: str) -> dict:
         "generated_at": datetime.now(UTC).isoformat(),
         "methods": methods,
         "summary": {
-            m: count_statuses([r for r in rows if r["method"] == m], ("PASS", "FAIL", "TODO"))
+            m: count_statuses(
+                [r for r in rows if r["method"] == m],
+                ("PASS", "FAIL", "TODO", "UNVERIFIED"),
+            )
             for m in methods
         },
         "checks": rows,

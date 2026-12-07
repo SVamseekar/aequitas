@@ -101,7 +101,8 @@ def verify_command(
         )
     for selected, counts in report["summary"].items():
         click.echo(
-            f"{selected}  {counts['PASS']} PASS / {counts['FAIL']} FAIL / {counts['TODO']} TODO"
+            f"{selected}  {counts['PASS']} PASS / {counts['FAIL']} FAIL / "
+            f"{counts['TODO']} TODO / {counts['UNVERIFIED']} UNVERIFIED"
         )
     click.echo(f"Report  {destination.relative_to(root)}")
     if any(counts["FAIL"] for counts in report["summary"].values()):

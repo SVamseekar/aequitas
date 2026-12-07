@@ -5,12 +5,28 @@ from itertools import product
 from math import isfinite
 from typing import Literal
 
-from aequitas.france.constants import FR_MODES, REGION_NAME_BY_SLUG
 from aequitas.verify.france import metric_modules
 
 Number = int | float | None
 Value = Number | dict[str, Number]
-CompareKind = Literal["scalar", "list", "set", "matrix", "map", "rank"]
+CompareKind = Literal["scalar", "number", "list", "set", "matrix", "map", "rank"]
+
+FRANCE_MODES = ("bus", "all")
+FRANCE_REGIONS = (
+    "auvergne-rhone-alpes",
+    "bourgogne-franche-comte",
+    "bretagne",
+    "centre-val-de-loire",
+    "corse",
+    "grand-est",
+    "hauts-de-france",
+    "ile-de-france",
+    "normandie",
+    "nouvelle-aquitaine",
+    "occitanie",
+    "pays-de-la-loire",
+    "provence-alpes-cote-dazur",
+)
 
 
 @dataclass(frozen=True)
@@ -22,7 +38,7 @@ class Scope:
 
 FRANCE_SCOPES = tuple(
     Scope(*parts)
-    for parts in product(FR_MODES, ("all", *REGION_NAME_BY_SLUG), ("all", "urban", "rural"))
+    for parts in product(FRANCE_MODES, ("all", *FRANCE_REGIONS), ("all", "urban", "rural"))
 )
 
 
@@ -41,6 +57,7 @@ class SectionMetric:
     tolerance: float = 0.0
     compare: CompareKind = "scalar"
     scopes: tuple[Scope, ...] = FRANCE_SCOPES
+    optional: bool = False
 
     def __post_init__(self) -> None:
         if not self.scopes or set(self.scopes) - set(FRANCE_SCOPES):
