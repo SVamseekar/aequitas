@@ -360,6 +360,15 @@ def test_j3_null_without_ademe_factors():
     "form,name,idfm,tier",
     [
         ("Métropole", None, False, 1),
+        ("METRO", None, False, 1),
+        ("CU", None, False, 1),
+        ("CA", None, False, 2),
+        ("CC", None, False, 3),
+        ("PETR", None, False, 3),
+        ("POLEM", None, False, 3),
+        ("Syndicat SRU", None, False, 3),
+        ("Établissement Public", "SYTRAL Mobilités", False, None),
+        ("Association régionale", None, False, None),
         ("Communauté urbaine", None, False, 1),
         ("Autre", "Île-de-France Mobilités", False, 1),
         ("Établissement public", None, True, 1),
@@ -388,6 +397,27 @@ def test_aom_readiness_scores():
     assert r.loc["IDFM", "franchising_readiness"] == pytest.approx(78.9474, abs=1e-3)
     assert np.isnan(r.loc["A3", "vm_percentile"])
     assert r.loc["A3", "n_components"] == 2
+
+
+def test_rodez_readiness_uses_cerema_ca_tier() -> None:
+    # Cerema's metropolitan VM cohort has 175 lower rates, 50 tied including
+    # Rodez, and 93 higher rates. The bus IRIS snapshot covers 52,988 of 56,175.
+    rodez_id = "241200187"
+    aoms = pd.DataFrame({
+        "aom_id": [rodez_id, *[f"peer{i}" for i in range(317)]],
+        "aom_name": ["Rodez Agglomération", *[None] * 317],
+        "forme_juridique": ["CA", *["CC"] * 317],
+        "vm_taux": [0.8, *[0.7] * 175, *[0.8] * 49, *[0.9] * 93],
+    })
+    areas = pd.DataFrame({
+        "aom_id": [rodez_id, rodez_id],
+        "population": [52_988, 56_175 - 52_988],
+        "within_400m": [True, False],
+    })
+    rodez = P.build_aom_readiness(aoms, areas).set_index("aom_id").loc[rodez_id]
+    assert rodez["franchising_readiness"] == pytest.approx(74.681213, abs=1e-6, rel=0)
+    assert rodez["governance_tier"] == 2
+    assert rodez["n_components"] == 3
 
 
 def test_aom_readiness_null_when_one_component():
@@ -429,7 +459,10 @@ def test_bsa3_tier_distribution():
     assert s["is_lad_level_unfiltered"] is True
     unknown = AOM.copy()
     unknown.loc[0, "forme_juridique"] = "Association ad hoc"
-    s2 = P.build_bsa3_stats(P.build_aom_readiness(unknown, AREAS), PARAMS)
+    unknown_readiness = P.build_aom_readiness(unknown, AREAS)
+    assert pd.isna(unknown_readiness.loc[0, "governance_tier"])
+    assert "Association ad hoc" in unknown_readiness.loc[0, "governance_tier_reason"]
+    s2 = P.build_bsa3_stats(unknown_readiness, PARAMS)
     assert s2["n_unclassified"] == 1 and s2["n_tier1"] == 1  # unknown form is not forced into a tier
 
 

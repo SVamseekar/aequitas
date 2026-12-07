@@ -122,8 +122,9 @@ MIXED_OUTTURN_REASON = (
 A7_PATTERN_KEYS = ["feed", "route_id", "pattern"]
 SCHEME_METADATA = b"aequitas_france_schemes"
 SCHEME_SECTIONS = ("a7", "j1", "j2", "j3", "ps1", "ps2", "ps3", "ps4", "ps5")
-CAR_DIVERSION_REASON = "Needs a reviewed car-diversion share for the added service mix."
-CAR_DIVERSION_FIELDS = ("avoided_car_", "car_trips_replaced_", "diversion_", "car_diversion_share")
+CAR_DIVERSION_REASON = (
+    "Needs scope-matched published car-diversion evidence for the added service and cohort."
+)
 A7_TARGET_METHOD = (
     "National population-weighted median of {service} trips per capita "
     "over IRIS with population > 0"
@@ -1627,39 +1628,36 @@ def procurement_screen(lots: int | None, *, mode: str = "bus") -> dict:
     }
 
 
+def _unavailable_car_diversion() -> dict:
+    fields = {
+        "car_diversion_share": None,
+        **dict.fromkeys(
+            f"{metric}_{endpoint}{unit}"
+            for endpoint in ("low", "high")
+            for metric, unit in (
+                ("car_trips_replaced", ""), ("avoided_car_km", ""),
+                ("avoided_car_tonnes", ""), ("avoided_car_value", "_eur"),
+            )
+        ),
+    }
+    return {**fields, "unavailable": dict.fromkeys(fields, CAR_DIVERSION_REASON)}
+
+
 def carbon_screen(
-    trips: float | None, mode: str, year: int, *, gross_tonnes: float | None = None,
-    gross_reason: str | None = None,
+    mode: str, year: int, *, gross_tonnes: float | None = None, gross_reason: str | None = None,
 ) -> dict:
+    """Indicative carbon context. Scoped car savings come from the reviewed appraisal."""
     profile = parameters("france")
-    shares = profile["car_diversion"]
-    travel = profile["car_travel_emp"]
-    carbon = profile["carbon"]
     price = carbon_unit_price(year, profile)
     historic = carbon_unit_price(year, profile, historic=True)
-    caveats = {
-        "bus": (
-            "Regular-bus sensitivity transferred from the TCSP 393 BHNS, whose realised "
-            "modal transfer was 2.4–3.8% (Bilan LOTI Métro 8 / TCSP 393, p. 21). The "
-            "source does not name the previous mode; the screen treats it as car."
-        ),
-        "bhns": (
-            "TCSP 393 BHNS realised modal transfer of 2.4–3.8% (Bilan LOTI Métro 8 / "
-            "TCSP 393, p. 21). The source does not name the previous mode."
-        ),
-        "metro": "Métro 8 extension realised car transfer of 4.9–7.2% (Bilan LOTI, p. 21).",
-    }
-    endpoints = shares.value.get(mode)
     out = {
-        "diversion_label": "observed in Île-de-France" if endpoints else None,
-        "diversion_caveat": caveats.get(mode, "Sensitivity based on Île-de-France projects.")
-        if endpoints else None,
-        "car_diversion_share": endpoints,
+        **_unavailable_car_diversion(),
         "carbon_price": price,
         "diversion_valuation_year": year,
         "other_diversion_contexts": [
-            profile[key].model_dump() for key in ("diversion_free_fare_context",
-                                                 "diversion_slo_coach_context")
+            profile[key].model_dump() for key in (
+                "car_diversion", "diversion_free_fare_context", "diversion_slo_coach_context",
+            )
         ],
         "quinet_2019_sensitivity": {
             "carbon_price": historic, "price_year": price_year(), "carbon_valuation_year": year,
@@ -1667,19 +1665,14 @@ def carbon_screen(
             "unavailable": {},
         },
         "car_diversion_sources": [
-            item.model_dump()
-            for item in (
-                shares,
-                travel,
-                profile["car_operating_factor"],
-                carbon,
-                profile["carbon_growth"],
-                profile["carbon_plateau"],
+            profile[key].model_dump()
+            for key in (
+                "car_travel_emp", "car_operating_factor", "carbon", "carbon_growth",
+                "carbon_plateau",
             )
         ],
         "unstored_sources": unstored_sources("carbon", "carbon_growth"),
         "gross_bus_tonnes": gross_tonnes,
-        "unavailable": {},
     }
     if price is None:
         out["unavailable"]["carbon_price"] = "The opening year precedes the Quinet 2025 trajectory."
@@ -1687,54 +1680,16 @@ def carbon_screen(
         out["unavailable"]["gross_bus_tonnes"] = (
             gross_reason or "Needs scoped added bus vehicle-km and a cited fleet emissions factor."
         )
-    for endpoint, share in zip(("low", "high"), endpoints or (None, None), strict=True):
-        displaced = None if trips is None or share is None else trips * share
-        km = (
-            None
-            if displaced is None
-            else displaced * travel.value["distance_km"] / travel.value["occupancy"]
-        )
-        tonnes = None if km is None else km * profile["car_operating_factor"].value / 1000
-        net = None if tonnes is None or gross_tonnes is None else tonnes - gross_tonnes
-        out.update(
-            {
-                f"car_trips_replaced_{endpoint}": displaced,
-                f"avoided_car_km_{endpoint}": km,
-                f"avoided_car_tonnes_{endpoint}": tonnes,
-                f"avoided_car_value_{endpoint}_eur": None
-                if tonnes is None or price is None
-                else tonnes * price,
-                f"net_tonnes_saved_{endpoint}": net,
-                f"net_carbon_value_{endpoint}_eur": None
-                if net is None or price is None
-                else net * price,
-            }
-        )
-        sensitivity = out["quinet_2019_sensitivity"]
-        key = f"net_carbon_value_{endpoint}_eur"
-        sensitivity[key] = None if net is None or historic is None else net * historic
-        if sensitivity[key] is None:
-            sensitivity["unavailable"][key] = "Needs scoped net emissions and a Quinet 2019 price."
-        diversion_reason = (
-            CAR_DIVERSION_REASON if share is None else "Needs scoped additional passenger trips."
-        )
-        if tonnes is None:
-            for prefix in ("car_trips_replaced", "avoided_car_km", "avoided_car_tonnes"):
-                out["unavailable"][f"{prefix}_{endpoint}"] = diversion_reason
-        if net is None:
-            out["unavailable"][f"net_tonnes_saved_{endpoint}"] = (
-                diversion_reason if tonnes is None else out["unavailable"]["gross_bus_tonnes"]
-            )
-        for prefix, amount in (("avoided_car", tonnes), ("net_carbon", net)):
-            field = f"{prefix}_value_{endpoint}_eur"
-            if out[field] is None:
-                out["unavailable"][field] = (
-                    out["unavailable"]["carbon_price"] if amount is not None
-                    else diversion_reason if prefix == "avoided_car"
-                    else out["unavailable"][f"net_tonnes_saved_{endpoint}"]
-                )
+    historic_sensitivity = out["quinet_2019_sensitivity"]
+    for endpoint in ("low", "high"):
+        for field in (f"net_tonnes_saved_{endpoint}", f"net_carbon_value_{endpoint}_eur"):
+            out[field] = None
+            out["unavailable"][field] = CAR_DIVERSION_REASON
+        field = f"net_carbon_value_{endpoint}_eur"
+        historic_sensitivity[field] = None
+        historic_sensitivity["unavailable"][field] = CAR_DIVERSION_REASON
     if historic is None:
-        out["quinet_2019_sensitivity"]["unavailable"]["carbon_price"] = (
+        historic_sensitivity["unavailable"]["carbon_price"] = (
             "The opening year precedes the Quinet 2019 trajectory."
         )
     return out
@@ -2033,8 +1988,10 @@ def frequency_screen(
         )
     if net is None:
         missing["net_tonnes_saved"] = missing.get(
-            "gross_bus_tonnes", "Needs scoped, cited avoided car vehicle-km."
+            "gross_bus_tonnes", CAR_DIVERSION_REASON
         )
+    if avoided_car_km is None:
+        missing["avoided_car_km"] = missing["avoided_car_evidence"] = CAR_DIVERSION_REASON
     if result["annual_carbon_benefit_eur"] is None:
         missing["annual_carbon_benefit_eur"] = missing.get(
             "net_tonnes_saved", "The opening year precedes the Quinet 2025 trajectory."
@@ -2381,7 +2338,7 @@ def section_rows(
                 modal_supply=modal_supply,
             )
             carbon = carbon_screen(
-                screen["additional_trips"], mode, year, gross_tonnes=screen["gross_bus_tonnes"],
+                mode, year, gross_tonnes=screen["gross_bus_tonnes"],
                 gross_reason=screen["unavailable"].get("gross_bus_tonnes"),
             )
             carbon["annual_carbon_benefit_eur"] = screen["annual_carbon_benefit_eur"]
@@ -2407,23 +2364,7 @@ def section_rows(
                 screen["covered_additional_trips"] is not None
                 and screen["additional_trips"] is None
             ):
-                covered_carbon = carbon_screen(
-                    screen["covered_additional_trips"], mode, year
-                )
-                if mode == "all":
-                    if covered_carbon["car_diversion_share"] is None:
-                        covered_carbon["unavailable"].update(dict.fromkeys(
-                            (field for field, value in covered_carbon.items()
-                             if value is None and field.startswith(CAR_DIVERSION_FIELDS)),
-                            CAR_DIVERSION_REASON,
-                        ))
-                    else:
-                        covered_carbon["partial"] = dict.fromkeys(
-                            (field for field in covered_carbon
-                             if field.startswith(("avoided_car_", "car_trips_replaced_"))),
-                            "Additional trips are available for only part of the selected cohort.",
-                        )
-                carbon["covered_avoided_car"] = covered_carbon
+                carbon["covered_avoided_car"] = _unavailable_car_diversion()
             gap = _a7_gap(region_areas, target, year, boarding_patterns, mode=mode)
             gap["target_trips_per_capita"] = target
             gap["target_method"] = A7_TARGET_METHOD.format(service=service)
@@ -2769,11 +2710,7 @@ def section_rows(
                     )
                     for field in missing:
                         if field.startswith(("avoided_car_", "car_trips_replaced_")):
-                            missing[field] = trips_reason
-                if section == "j3" and mode == "all" and carbon["car_diversion_share"] is None:
-                    for field in missing:
-                        if field.startswith(CAR_DIVERSION_FIELDS):
-                            missing[field] = CAR_DIVERSION_REASON
+                            missing[field] = f"{CAR_DIVERSION_REASON} {trips_reason}"
                 if section == "ps3":
                     missing.update(
                         {

@@ -562,19 +562,29 @@ scheme_cost_evidence:
     https://www.ccomptes.fr/sites/default/files/2023-10/OCR2023-06.pdf.
 
 car_diversion:
-  value: {tram: [0.02, 0.10], metro: [0.049, 0.072], bhns: [0.024, 0.038], bus: [0.024, 0.038]}
-  unit: share of new public transport trips transferred from cars (screening assumption)
+  value: {tram: [0.02, 0.10], metro: [0.049, 0.072]}
+  unit: share of new public transport trips transferred from cars in the cited projects
   price_base: not monetary
   source_title: IGEDD ex-post Bilan LOTI, observed in Île-de-France
   url: https://igedd.documentation.developpement-durable.gouv.fr/documents/Affaires-0013583/015448-01_rapport_publi%C3%A9.pdf
   table_page: >-
-    P59–P60 conflict 9. TCSP 393 remains the regular-bus screening sensitivity.
     PDF pages: loti/loti_t3sud_2016.pdf p. 8 and loti/loti_t7_2025.pdf p. 19
-    (tram). loti/loti_m8_tcsp393_2025.pdf p. 21 (rapport n° 015448-01, page
-    21/42): the Métro 8 extension's realised car transfer is 4.9–7.2%
-    (metro); §4.2.2 gives the TCSP 393 BHNS realised modal transfer as
-    2.4–3.8% (bhns), without naming the previous mode. The regular-bus
-    screen transfers the TCSP 393 BHNS range as a sensitivity convention.
+    (tram). loti/loti_m8_tcsp393_2025.pdf p. 21 (report 015448-01) records the
+    Métro 8 extension's realised car transfer of 4.9–7.2%. These are project
+    references. An avoided-car estimate requires published evidence for the
+    assessed service and cohort.
+
+tcsp393_modal_transfer_sensitivity:
+  value: [2.4, 3.8]
+  unit: percent modal transfer
+  price_base: not monetary
+  source_title: IGEDD Bilan LOTI Métro 8 and TCSP 393
+  url: https://www.igedd.developpement-durable.gouv.fr/IMG/pdf/015448-01_rapport_publie_cle51f8d7.pdf#page=21
+  table_page: >-
+    Report 015448-01, p. 21, §4.2.2. IGEDD reports 2.4–3.8% modal transfer
+    for TCSP 393 without identifying the originating mode. For the selected bus
+    service this is a hypothetical modal-transfer sensitivity only. It supplies
+    no car-diversion input to avoided-car estimates, net CO₂ or the BCR.
 
 diversion_free_fare_context:
   value: {car_driver: 0.246950641475127, car_passenger: 0.0689333773888601}

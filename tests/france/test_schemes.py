@@ -626,17 +626,12 @@ def test_money_has_one_price_year(tmp_path: Path) -> None:
 def test_loti_and_cerema_screens_preserve_units_and_availability() -> None:
     from aequitas.france.schemes import a7_cost_screen, carbon_screen, procurement_screen
 
-    assert carbon_screen(None, "bus", 2027)["avoided_car_km_low"] is None
-    car = carbon_screen(1000, "bus", 2027)
-    assert car["diversion_label"] == "observed in Île-de-France"
-    assert car["avoided_car_km_low"] == pytest.approx(
-        1000 * 0.024 * 11.696385248935172 / 1.284699716153873
-    )
-    assert car["avoided_car_km_high"] > car["avoided_car_km_low"]
-    assert car["avoided_car_value_high_eur"] > car["avoided_car_value_low_eur"] > 0
-    assert car["net_tonnes_saved_low"] is None
-    assert carbon_screen(1000, "tram", 2027)["car_diversion_share"] == [0.02, 0.10]
-    assert carbon_screen(1000, "metro", 2027)["car_diversion_share"] == [0.049, 0.072]
+    for mode in ("bus", "tram", "metro", "all"):
+        carbon = carbon_screen(mode, 2027)
+        assert carbon["car_diversion_share"] is None
+        assert carbon["other_diversion_contexts"][0]["value"] == {
+            "tram": [0.02, 0.10], "metro": [0.049, 0.072],
+        }
 
     assert a7_cost_screen(10, None, 2027)["opex_low_eur"] is None
     gap = a7_cost_screen(10, 4, 2027)
@@ -952,18 +947,25 @@ def test_j1_and_j3_reasons_name_the_rejected_aom_outturn() -> None:
     assert "242900314" in carbon["unavailable"]["avoided_car_km_low"]
 
 
-def test_car_diversion_follows_the_loti_m8_tcsp393_source() -> None:
+@pytest.mark.parametrize("mode", ["bus", "bhns"])
+def test_tcsp393_modal_transfer_stays_in_internal_evidence(mode: str) -> None:
     from aequitas.france.schemes import carbon_screen
 
-    profile = parameters("france")["car_diversion"]
-    assert profile.value["metro"] == [0.049, 0.072]
-    assert profile.value["bhns"] == [0.024, 0.038]
-    assert profile.value["bus"] == [0.024, 0.038]
-    assert "p. 21" in profile.table_page and "2.4–3.8%" in profile.table_page
-    bus = carbon_screen(1000, "bus", 2027)
-    assert bus["car_diversion_share"] == [0.024, 0.038]
-    assert "TCSP 393" in bus["diversion_caveat"] and "2.4–3.8%" in bus["diversion_caveat"]
-    assert "Métro 8" in carbon_screen(1000, "metro", 2027)["diversion_caveat"]
+    screen = carbon_screen(mode, 2027, gross_tonnes=1.5)
+    for endpoint in ("low", "high"):
+        for metric in (
+            f"car_trips_replaced_{endpoint}", f"avoided_car_km_{endpoint}",
+            f"avoided_car_tonnes_{endpoint}", f"avoided_car_value_{endpoint}_eur",
+            f"net_tonnes_saved_{endpoint}", f"net_carbon_value_{endpoint}_eur",
+        ):
+            assert screen[metric] is None, metric
+            assert "scope-matched" in screen["unavailable"][metric], metric
+    assert screen["car_diversion_share"] is None
+    assert "hypothetical_modal_transfer" not in json.dumps(screen)
+    assert "TCSP 393" not in json.dumps(screen)
+    internal = parameters("france")["tcsp393_modal_transfer_sensitivity"]
+    assert internal.value == [2.4, 3.8]
+    assert "originating mode" in internal.table_page
 
 
 def test_procurement_screen_labels_ile_de_france_rail_evidence() -> None:
@@ -987,7 +989,7 @@ def test_parameters_without_local_source_say_so_in_provenance() -> None:
         )
     assert "FS-2025-RAPPORT%20QUINET" in profile["carbon"].download_status
     assert "local_file" not in parameters("england")["vot"].model_dump()
-    car = carbon_screen(1000, "bus", 2027)
+    car = carbon_screen("bus", 2027)
     assert {item["parameter"] for item in car["unstored_sources"]} == {"carbon", "carbon_growth"}
     assert all(item["status"] == SOURCE_NOT_STORED for item in car["unstored_sources"])
     areas = _scheme_areas(elderly_share=[0.4, 0.2, 0.2])
@@ -1086,10 +1088,10 @@ def test_ademe_vehicle_and_passenger_km_have_distinct_carbon_roles(
     )
     ademe = schemes.ademe_carbon_evidence(tmp_path / "france")
     assert ademe["factors"]["43739"]["unit"] == "kgCO2e/passager.km"
-    assert schemes.carbon_screen(1000, "bus", 2027)["net_tonnes_saved_low"] is None
-    result = schemes.carbon_screen(1000, "bus", 2027, gross_tonnes=1.5)
-    assert result["net_tonnes_saved_low"] == pytest.approx(result["avoided_car_tonnes_low"] - 1.5)
-    assert result["net_carbon_value_high_eur"] > result["net_carbon_value_low_eur"]
+    result = schemes.carbon_screen("bus", 2027, gross_tonnes=1.5)
+    assert result["gross_bus_tonnes"] == 1.5
+    assert result["net_tonnes_saved_low"] is None
+    assert "scope-matched" in result["unavailable"]["net_carbon_value_high_eur"]
 
 
 def test_reviewed_costs_rank_intervals_and_bcr_requires_complete_streams() -> None:

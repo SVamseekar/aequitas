@@ -132,6 +132,8 @@ describe.each(countries)('%s generated economy evidence', (country, currency) =>
       '/net_tonnes_saved': { state: 'range', low: -2, high: 3 },
       '/annual_carbon_benefit_eur': { state: 'null', value: null, reason: 'Missing valuation source.' },
       '/avoided_car_km': { state: 'partial', value: null, low: null, high: 50, reason: 'Lower endpoint unavailable.' },
+      '/hypothetical_modal_transfer_percent': { state: 'range', low: 2.4, high: 3.8 },
+      '/hypothetical_modal_transfer_note': { state: 'value', value: 'The TCSP 393 study does not identify the originating mode.' },
       '/unit': { state: 'value', value: 'tCO2e/year' },
       '/ademe_snapshot/file': { state: 'value', value: 'ademe.csv' },
       '/incremental_bus_factor/value': { state: 'value', value: 1.2 },
@@ -148,6 +150,10 @@ describe.each(countries)('%s generated economy evidence', (country, currency) =>
     expect(screen.getByText('-2.0–3.0 tCO₂e/year')).toBeVisible()
     expect(screen.getByText('Missing valuation source.')).toBeVisible()
     expect(screen.getByText('Lower endpoint unavailable.')).toBeVisible()
+    const context = screen.getByRole('complementary')
+    expect(context).not.toHaveTextContent('Hypothetical modal transfer')
+    expect(context).not.toHaveTextContent('2.4–3.8')
+    expect(context).not.toHaveTextContent('TCSP 393')
     expect(screen.getByText('ademe.csv')).toBeVisible()
     expect(screen.getByText('1.2 kgCO₂e/vehicle-km')).toBeVisible()
     const provenance = screen.getByRole('table', { name: 'AOM outturn provenance' })

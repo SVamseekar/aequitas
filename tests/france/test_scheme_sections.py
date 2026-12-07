@@ -197,6 +197,28 @@ def test_unreviewed_j3_values_both_carbon_cases_in_screen_year(areas: pd.DataFra
     assert alternative["co2_value_k"] == pytest.approx(2 * 246 * 1.1201 / 1000)
 
 
+def test_j3_exhibit_omits_internal_screen_observation(areas: pd.DataFrame) -> None:
+    screen = {
+        "reason": "No scoped demand.",
+        "unavailable": {},
+        "hypothetical_modal_transfer_percent_low": 2.4,
+        "hypothetical_modal_transfer_percent_high": 3.8,
+        "hypothetical_modal_transfer_note": "The TCSP 393 study does not identify the prior mode.",
+        "car_diversion_sources": [
+            {"source_title": "IGEDD Bilan LOTI Métro 8 and TCSP 393"},
+            {"source_title": "ADEME Base Carbone"},
+        ],
+    }
+    extras = {"scheme_screens": {("all", "all", "bus", "j3"): screen}}
+    stats, chart, narrative = sections._carbon_exhibit(areas, "all", "all", "bus", "France", extras)
+    exhibit = json.dumps((stats, chart, narrative))
+    assert "hypothetical_modal_transfer" not in exhibit
+    assert "TCSP 393" not in exhibit
+    assert stats["scheme_screen"]["car_diversion_sources"] == [
+        {"source_title": "ADEME Base Carbone"},
+    ]
+
+
 @pytest.mark.parametrize("tonnes", [None, 0., 2.])
 def test_unreviewed_j3_computes_central_quinet_price_for_2027(
     areas: pd.DataFrame, tonnes: float | None,
@@ -470,7 +492,8 @@ def test_france_money_decisions_reach_each_scheme_section(
     assert j3["carbon_sensitivity"]["quinet_2019"]["co2_value_k"] == (
         pytest.approx(2 * 246 * cpi_2015 / 1000)
     )
-    assert j3["scheme_screen"]["car_diversion_share"] == [0.024, 0.038]
+    assert j3["scheme_screen"]["car_diversion_share"] is None
+    assert "hypothetical_modal_transfer" not in json.dumps(j3)
 
     a7 = stats["a7_investment_gap"]
     assert a7["opex_low_eur"] == pytest.approx(60 * 2 * cpi_2015)
@@ -581,52 +604,44 @@ def test_france_fuel_tax_uses_dated_rates(
         assert result["public_tax_loss"] == pytest.approx(100 * rate_2022)
 
 
-@pytest.mark.parametrize("all_share", [None, [0.11, 0.15]], ids=["uncited", "cited"])
-def test_all_mode_carbon_requires_diversion_evidence_for_covered_trips(
-    areas: pd.DataFrame, monkeypatch: pytest.MonkeyPatch, all_share: list[float] | None,
+@pytest.mark.parametrize("mode", ["bus", "all"])
+@pytest.mark.parametrize("covered_only", [False, True], ids=["full", "covered"])
+def test_scheme_carbon_requires_scoped_car_evidence(
+    areas: pd.DataFrame, mode: str, covered_only: bool,
 ) -> None:
     from aequitas.api.services.section_evidence import field_states
-    from aequitas.france import schemes
 
-    if all_share is not None:
-        profile = schemes.parameters("france").copy()
-        diversion = profile["car_diversion"]
-        profile["car_diversion"] = diversion.model_copy(
-            update={"value": {**diversion.value, "all": all_share}},
+    areas = areas.assign(gtfs_wait_intervals=2)
+    if covered_only:
+        areas = areas.assign(
+            baseline_boardings=None, covered_baseline_boardings=areas["baseline_boardings"],
         )
-        monkeypatch.setattr(schemes, "parameters", lambda _country: profile)
-
-    areas = areas.assign(
-        baseline_boardings=None,
-        covered_baseline_boardings=areas["baseline_boardings"],
-        gtfs_wait_intervals=2,
-    )
-    screens = {
-        row["section_id"]: json.loads(row["stats_json"])
-        for row in section_rows(areas, 2027, mode="all")
+    rows = {
+        row["section_id"]: row
+        for row in section_rows(areas, 2027, mode=mode)
         if row["region"] == row["urban_rural"] == "all"
     }
-    assert screens["ps1"]["additional_trips"] is None
-    trips = screens["ps1"]["covered_additional_trips"]
-    assert trips > 0
+    screens = {section: json.loads(row["stats_json"]) for section, row in rows.items()}
+    if covered_only:
+        assert screens["ps1"]["additional_trips"] is None
+        assert screens["ps1"]["covered_additional_trips"] > 0
+    elif mode == "bus":
+        assert screens["ps1"]["additional_trips"] > 0
     carbon = screens["j3"]
-    assert carbon["covered_avoided_car"]["car_diversion_share"] == all_share
+    assert rows["j2"]["value"] is None
+    assert rows["j3"]["value"] is None
+    assert carbon["annual_carbon_benefit_eur"] is None
     fields = field_states(carbon)
+    assert not any("hypothetical_modal_transfer" in path for path in fields)
     metrics = (
         "car_trips_replaced", "avoided_car_km", "avoided_car_tonnes", "avoided_car_value_eur",
     )
-    for metric in metrics:
-        field = fields[f"/covered_avoided_car/{metric}"]
-        if all_share is None:
+    paths = ("", "/covered_avoided_car") if covered_only else ("",)
+    for path in paths:
+        for metric in metrics:
+            field = fields[f"{path}/{metric}"]
             assert field.state == "null"
-            assert "car-diversion share for the added service mix" in field.reason
-        else:
-            assert field.state == "partial"
-            assert "only part of the selected cohort" in field.reason
-    if all_share is not None:
-        replaced = fields["/covered_avoided_car/car_trips_replaced"]
-        expected = [trips * share for share in all_share]
-        assert [replaced.low, replaced.high] == pytest.approx(expected)
+            assert "scope-matched published car-diversion evidence" in field.reason
 
 
 def test_flattened_a7_covered_cost_preserves_partial_field_state() -> None:
@@ -917,7 +932,7 @@ def test_fr6_pack_passes_parquet_screens_into_section_stats(
     assert j1["annual_benefit"] == 1200.0
     assert j1["scheme_screen"]["time_method"] == expected["j1"]["time_method"]
     assert seen["j2_bcr"]["reason"] and seen["j2_bcr"]["bcr"] is None
-    assert seen["j3_carbon"]["diversion_label"] == "observed in Île-de-France"
+    assert "hypothetical_modal_transfer" not in json.dumps(seen["j3_carbon"])
     assert seen["j3_carbon"]["co2_saving_tonnes"] == 18.0
     ps1 = seen["ps1_freq_restoration"]["scenario"]
     assert (ps1["opex_low_eur"], ps1["opex_high_eur"]) == (

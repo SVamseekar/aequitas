@@ -16,6 +16,7 @@ from loguru import logger
 from aequitas.analytics.appraisal import SCENARIOS, parameters
 from aequitas.analytics.france_prices import carbon_unit_price
 from aequitas.france import demographics, ml, policy
+from aequitas.france.carbon_evidence import public_carbon_evidence
 from aequitas.france.constants import REGION_NAME_BY_SLUG
 from aequitas.france.environment import PM25_SECTION, environment_result
 from aequitas.france.network import NetworkTables, topology_stats
@@ -297,10 +298,10 @@ def _carbon_exhibit(
     studies = extras.get("bus_appraisals", {})
     scheme = studies.get((region, urban_rural, mode, "ps1"))
     stats = build_j3_stats(areas if scheme else areas.iloc[:0], params, place, scheme=scheme)
-    screen = _scheme_screen(extras, (region, urban_rural, mode), "j3")
+    screen = public_carbon_evidence(_scheme_screen(extras, (region, urban_rural, mode), "j3"))
     stats["scheme_screen"] = screen
     _screen_metrics(
-        stats, screen, "diversion_label", "diversion_caveat",
+        stats, screen,
         "net_tonnes_saved_low", "net_tonnes_saved_high",
         "net_carbon_value_low_eur", "net_carbon_value_high_eur",
     )

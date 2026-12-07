@@ -1131,6 +1131,33 @@ def _appraised_modal_shift(
 # --------------------------------------------------------------------------- bsa1 / bsa3
 
 
+# Cerema RT_2026_AOM, BANATIC legal-form codes and CGCT L5731-3 / L5741-1.
+GOVERNANCE_TIERS_BY_FORM = {
+    "metro": 1,
+    "metropole": 1,
+    "cu": 1,
+    "communaute urbaine": 1,
+    "idfm": 1,
+    "ile de france mobilites": 1,
+    "ca": 2,
+    "communaute d agglomeration": 2,
+    "cc": 3,
+    "communaute de communes": 3,
+    "commune": 3,
+    "region": 3,
+    "departement": 3,
+    "syndicat": 3,
+    "syndicat mixte": 3,
+    "syndicat mixte ouvert": 3,
+    "syndicat mixte ferme": 3,
+    "syndicat sru": 3,
+    "petr": 3,
+    "pole d equilibre territorial et rural": 3,
+    "polem": 3,
+    "pole metropolitain": 3,
+}
+
+
 def governance_tier(forme_juridique: Any, name: Any = None, is_idfm: bool = False) -> int | None:
     """AOM governance tier from the legal form (Cerema). ``None`` when unrecognised.
 
@@ -1138,16 +1165,9 @@ def governance_tier(forme_juridique: Any, name: Any = None, is_idfm: bool = Fals
     2 = Communauté d'agglomération
     3 = Communauté de communes / commune / Région / département / syndicat
     """
-    form = _fold(forme_juridique)
-    if is_idfm or "ile de france mobilites" in _fold(name) or "idfm" in form:
+    if is_idfm or _is_idfm({"aom_name": name}):
         return 1
-    if "metropole" in form or "communaute urbaine" in form or "ile de france mobilites" in form:
-        return 1
-    if "agglomeration" in form:
-        return 2
-    if any(k in form for k in ("communaute de communes", "commune", "region", "syndicat", "departement")):
-        return 3
-    return None
+    return GOVERNANCE_TIERS_BY_FORM.get(_fold(forme_juridique))
 
 
 def build_aom_readiness(aom_df: pd.DataFrame, areas: pd.DataFrame) -> pd.DataFrame:
@@ -1170,6 +1190,13 @@ def build_aom_readiness(aom_df: pd.DataFrame, areas: pd.DataFrame) -> pd.DataFra
     )
     tiers = [governance_tier(r.get("forme_juridique"), r.get("aom_name"), _is_idfm(r)) for r in recs]
     out["governance_tier"] = pd.array(tiers, dtype="Int64")
+    out["governance_tier_reason"] = [
+        None if tier is not None else (
+            f"No governance tier is defined for the Cerema legal form {form!r}."
+            if _fold(form) else "Cerema does not publish a legal form for this AOM."
+        )
+        for tier, form in zip(tiers, (r.get("forme_juridique") for r in recs), strict=True)
+    ]
     out["tier_label"] = [TIER_LABELS.get(t) if t is not None else None for t in tiers]
     out["tier_points"] = [None if t is None else (4 - t) / 3 * 100.0 for t in tiers]
     out["tier_points"] = _num(out["tier_points"])

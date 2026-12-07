@@ -25,6 +25,7 @@ from aequitas.api.models.sections import (
 )
 from aequitas.api.services.reach_query import snapshot_status
 from aequitas.api.services.warehouse import query_sections_with_mode
+from aequitas.france.carbon_evidence import public_carbon_evidence, uses_tcsp393_diversion
 
 _EXHIBITS = {
     "a7": "a7_investment_gap",
@@ -45,6 +46,8 @@ _LOW_ENDPOINT = re.compile(r"^(.+)_low((?:_.*)?)$")
 _NO_REASON = "The selected pack does not supply a value for this field."
 _NO_PARTIAL_REASON = "The available evidence covers only part of the requested field."
 _PRICED_COHORT_FIELDS = {"value", "annual_operating_cost_eur", "opex_low_eur", "opex_high_eur"}
+_NET_CARBON_RANGES = ("net_tonnes_saved_", "net_carbon_value_")
+_BUS_DIVERSION_RANGES = ("car_trips_replaced_", "avoided_car_", *_NET_CARBON_RANGES)
 
 
 def _message(*values: object) -> str | None:
@@ -287,39 +290,63 @@ def _reach_status(stats: dict[str, Any]) -> ReachStatus | None:
     return ReachStatus.AVAILABLE if stats.get("reach_n_iris") else ReachStatus.MISSING_DATA
 
 
-def _guard_legacy_all_mode_carbon(stats: dict[str, Any]) -> dict[str, Any]:
+def _null_legacy_bus_carbon(
+    evidence: dict[str, Any], fields: set[str], reason: str,
+) -> dict[str, Any]:
+    return {
+        **evidence,
+        **dict.fromkeys(fields),
+        "unavailable": {
+            **evidence.get("unavailable", {}),
+            **dict.fromkeys(fields, reason),
+        },
+    }
+
+
+def _guard_legacy_france_carbon(
+    stats: dict[str, Any], mode: Literal["bus", "all"] | None,
+) -> dict[str, Any]:
     screen = stats.get("scheme_screen")
     if not isinstance(screen, dict):
         return stats
-    covered = screen.get("covered_avoided_car")
-    if not isinstance(covered, dict):
-        return stats
-    share = covered.get("car_diversion_share")
-    if share is None or share == screen.get("car_diversion_share"):
-        return stats
 
-    # Older all-mode screens substituted the bus diversion share for the service mix.
-    cleared = dict.fromkeys(key for pair in _ranges(covered, {}).values() for key in pair)
-    cleared["car_diversion_share"] = None
-    return {
-        **stats,
-        "scheme_screen": {
-            **screen,
-            "covered_avoided_car": {
-                **cleared,
-                "unavailable": dict.fromkeys(
-                    cleared, "Needs a reviewed car-diversion share for the added service mix."
-                ),
-            },
-        },
-    }
+    reason = (
+        "Needs a reviewed car-diversion share for the added service mix." if mode == "all"
+        else "Needs scope-matched published car-diversion evidence for the added bus service."
+    )
+
+    def clear_diversion(block: dict[str, Any]) -> dict[str, Any]:
+        fields = {key for key in block if key.startswith(_BUS_DIVERSION_RANGES)}
+        cleared = _null_legacy_bus_carbon(block, fields | {"car_diversion_share"}, reason)
+        if isinstance(historic := block.get("quinet_2019_sensitivity"), dict):
+            historic_fields = {key for key in historic if key.startswith("net_carbon_value_")}
+            cleared["quinet_2019_sensitivity"] = _null_legacy_bus_carbon(
+                historic, historic_fields, reason,
+            )
+        return cleared
+
+    if screen.get("car_diversion_share") is not None and uses_tcsp393_diversion(screen):
+        # The exhibit mirrors the indicative bounds. The reviewed headline is independent.
+        mirrored = {key for key in stats if key in screen and key.startswith(_NET_CARBON_RANGES)}
+        stats = _null_legacy_bus_carbon(stats, mirrored, reason)
+        screen = clear_diversion(screen)
+    covered = screen.get("covered_avoided_car")
+    if (
+        isinstance(covered, dict)
+        and covered.get("car_diversion_share") is not None
+        and uses_tcsp393_diversion(covered)
+    ):
+        screen = {**screen, "covered_avoided_car": clear_diversion(covered)}
+    return {**stats, "scheme_screen": screen}
 
 
 def _evidence(row: dict[str, Any], scope: SectionScope) -> SectionEvidence:
     stats, chart = row["stats"], row["chart_data"]
     exhibit = row["section_id"]
-    if exhibit == "j3_carbon" and scope.country == "france" and scope.mode == "all":
-        stats = _guard_legacy_all_mode_carbon(stats)
+    if scope.country == "france":
+        if exhibit == "j3_carbon":
+            stats = _guard_legacy_france_carbon(stats, scope.mode)
+        stats = public_carbon_evidence(stats)
     primary_stats = {
         key: value for key, value in stats.items() if key not in {"appraisal", "scheme_screen"}
     }

@@ -1,7 +1,11 @@
 """Sections expose the same evidence contract for every warehouse."""
 
 import json
+import re
+import shutil
+import subprocess
 from collections.abc import Iterator
+from pathlib import Path
 
 import duckdb
 import pandas as pd
@@ -431,7 +435,8 @@ def test_all_mode_carbon_discards_legacy_bus_diversion() -> None:
         "avoided_car_value_eur": ("avoided_car_value_low_eur", "avoided_car_value_high_eur"),
     }
     covered = {
-        "car_diversion_share": [0.024, 0.038],
+        "car_diversion_share": [0.031, 0.042],
+        "car_diversion_source_id": "tcsp393_modal_transfer_sensitivity",
         **{low: 2 for low, _ in endpoints.values()},
         **{high: 4 for _, high in endpoints.values()},
     }
@@ -452,6 +457,276 @@ def test_all_mode_carbon_discards_legacy_bus_diversion() -> None:
         assert "car-diversion share for the added service mix" in field.reason
         raw = evidence.stats["scheme_screen"]["covered_avoided_car"]
         assert raw[low] is raw[high] is None
+
+
+@pytest.fixture
+def legacy_france_carbon() -> Iterator[TestClient]:
+    caveat = "TCSP 393 modal transfer was 2.4–3.8%. The screen treats it as car."
+    covered = {
+        "car_diversion_share": [0.031, 0.042],
+        "diversion_label": "observed in Île-de-France",
+        "diversion_caveat": caveat,
+        "car_diversion_sources": [
+            {"source_title": "IGEDD ex-post Bilan LOTI", "table_page": caveat},
+            {"source_title": "ADEME Base Carbone"},
+        ],
+        "car_trips_replaced_low": 100,
+        "car_trips_replaced_high": 200,
+        "avoided_car_km_low": 400,
+        "avoided_car_km_high": 800,
+        "avoided_car_tonnes_low": 9,
+        "avoided_car_tonnes_high": 14,
+        "avoided_car_value_low_eur": 2419,
+        "avoided_car_value_high_eur": 3830,
+    }
+    legacy = {
+        "diversion_label": covered["diversion_label"],
+        "diversion_caveat": caveat,
+        "scheme_screen": {
+            **covered,
+            "covered_avoided_car": covered,
+            "gross_bus_tonnes": 1.5,
+            "hypothetical_modal_transfer_percent_low": 2.4,
+            "hypothetical_modal_transfer_percent_high": 3.8,
+            "hypothetical_modal_transfer_note": caveat,
+            "car_diversion_sources": [
+                *covered["car_diversion_sources"],
+                {"source_title": "IGEDD Bilan LOTI Métro 8 and TCSP 393"},
+            ],
+        },
+    }
+    appraisal = {
+        "appraisal_method": "bus_scheme_v1",
+        "appraisal_source": "https://study.example/reviewed",
+        "net_tonnes_saved": 21,
+    }
+    reviewed = {
+        "co2_saving_tonnes": 21,
+        "appraisal": appraisal,
+        "scheme_screen": {
+            "appraisal_source": appraisal["appraisal_source"],
+            "value": 21,
+            "car_diversion_share": [0.024, 0.038],
+            "avoided_car_km_low": 950,
+            "avoided_car_km_high": 1000,
+            "covered_avoided_car": covered,
+        },
+    }
+    with duckdb.connect(":memory:", config={"threads": 2}) as db:
+        db.execute("""
+            CREATE TABLE section_results (
+                region VARCHAR, urban_rural VARCHAR, mode VARCHAR, section_id VARCHAR,
+                stats JSON, chart_data JSON, narrative VARCHAR
+            )
+        """)
+        reviewed_covered = {
+            "car_diversion_share": [0.024, 0.038],
+            "avoided_car_km_low": 950,
+            "avoided_car_km_high": 1000,
+            "avoided_car_evidence": {
+                "source_title": "Covered-cohort car diversion survey",
+                "url": "https://study.example/covered",
+                "table_page": "Table 2",
+            },
+            "car_diversion_sources": covered["car_diversion_sources"],
+        }
+        with_reviewed_covered = {
+            **reviewed,
+            "scheme_screen": {**reviewed["scheme_screen"], "covered_avoided_car": reviewed_covered},
+        }
+        db.executemany(
+            "INSERT INTO section_results VALUES (?, 'all', 'bus', 'j3_carbon', ?, '{}', 'Fixture')",
+            [
+                ("all", json.dumps(legacy)),
+                ("bretagne", json.dumps(reviewed)),
+                ("occitanie", json.dumps(with_reviewed_covered)),
+            ],
+        )
+        with _section_export_client(db) as client:
+            yield client
+
+
+def _section_export_client(db: duckdb.DuckDBPyConnection) -> TestClient:
+    from aequitas.api.auth.dependencies import require_session
+    from aequitas.api.routers import export
+
+    app = FastAPI()
+    app.include_router(router)
+    app.include_router(export.router)
+    app.dependency_overrides[require_session] = lambda: {"tenant_id": "unit", "user_id": "unit"}
+    app.dependency_overrides[country_warehouse] = lambda: db
+    return TestClient(app)
+
+
+def test_legacy_france_bus_carbon_clears_raw_and_typed_evidence(
+    legacy_france_carbon: TestClient,
+) -> None:
+    response = legacy_france_carbon.get("/sections", params={
+        "country": "france", "dimension": "economic", "mode": "bus",
+    })
+    assert response.status_code == 200
+    assert "hypothetical_modal_transfer" not in response.text
+    assert "TCSP 393" not in response.text
+    assert "diversion_caveat" not in response.text
+    section = response.json()["sections"][0]
+    raw = section["stats"]["scheme_screen"]
+    fields = section["scheme_screen"]["fields"]
+    assert fields["/gross_bus_tonnes"]["value"] == 1.5
+    for block, path in ((raw, ""), (raw["covered_avoided_car"], "/covered_avoided_car")):
+        assert block["car_diversion_sources"] == [{"source_title": "ADEME Base Carbone"}]
+        for metric, suffix in (
+            ("car_trips_replaced", ""), ("avoided_car_km", ""), ("avoided_car_tonnes", ""),
+            ("avoided_car_value", "_eur"),
+        ):
+            low, high = (f"{metric}_{end}{suffix}" for end in ("low", "high"))
+            assert block[low] is block[high] is None
+            reason = block["unavailable"][low]
+            assert "scope-matched published car-diversion evidence" in reason
+            assert fields[f"{path}/{metric}{suffix}"] == {
+                "state": "null", "value": None, "reason": reason,
+            }
+        assert block["car_diversion_share"] is None
+        assert fields[f"{path}/car_diversion_share"]["state"] == "null"
+
+
+@pytest.mark.parametrize("region", ["bretagne", "occitanie"])
+def test_france_bus_carbon_keeps_scope_matched_appraisal(
+    legacy_france_carbon: TestClient, region: str,
+) -> None:
+    response = legacy_france_carbon.get("/sections", params={
+        "country": "france", "dimension": "economic", "region": region, "mode": "bus",
+    })
+    assert response.status_code == 200
+    section = response.json()["sections"][0]
+    assert section["stats"]["co2_saving_tonnes"] == 21
+    assert section["appraisal"]["kind"] == "reviewed"
+    assert section["appraisal"]["fields"]["/net_tonnes_saved"]["value"] == 21
+    fields = section["scheme_screen"]["fields"]
+    assert fields["/value"]["value"] == 21
+    assert fields["/avoided_car_km"] == {"state": "range", "low": 950, "high": 1000}
+    covered_km = fields["/covered_avoided_car/avoided_car_km"]
+    if region == "bretagne":
+        assert covered_km["state"] == "null"
+    else:
+        assert covered_km == {"state": "range", "low": 950, "high": 1000}
+        raw = section["stats"]["scheme_screen"]["covered_avoided_car"]
+        assert (raw["avoided_car_km_low"], raw["avoided_car_km_high"]) == (950, 1000)
+        assert raw["car_diversion_share"] == [0.024, 0.038]
+        assert raw["avoided_car_evidence"]["url"] == "https://study.example/covered"
+        assert "unavailable" not in raw
+
+
+def _pdf_text(client: TestClient, dimension: str, params: dict[str, str]) -> str:
+    converter = shutil.which("pdftotext")
+    if converter is None:
+        pytest.skip("pdftotext is needed to inspect PDF text")
+    response = client.get(f"/export/{dimension}", params=params)
+    assert response.status_code == 200
+    extracted = subprocess.check_output([converter, "-", "-"], input=response.content)
+    return " ".join(extracted.decode().split())
+
+
+def test_france_carbon_pdf_omits_tcsp_evidence(legacy_france_carbon: TestClient) -> None:
+    report = _pdf_text(legacy_france_carbon, "economic", {"country": "france", "mode": "bus"})
+    for text in ("TCSP 393", "Hypothetical Modal Transfer", "2.4–3.8", "2419", "3830"):
+        assert text not in report
+    assert "ADEME Base Carbone" in report
+    assert "scope-matched published car-diversion evidence" in report
+
+
+_TCSP393_PUBLIC_TEXT = re.compile(
+    r"\b(?:tcsp[\s_-]*393|hypothetical[\s_-]+modal[\s_-]+transfer)"
+    r"|015448-01_rapport_publie_cle51f8d7"
+    r"|\b(?:2\.4\s*%?\s*[–—-]\s*3\.8|0\.024\s*[–—-]\s*0\.038)\b"
+    r"|(?:without identifying the originating mode|the screen treats it as car)",
+    re.IGNORECASE,
+)
+_TCSP393_RANGES = [(2.4, 3.8), (0.024, 0.038)]
+
+
+def _assert_no_tcsp393(value: object) -> None:
+    if isinstance(value, dict):
+        assert (value.get("low"), value.get("high")) not in _TCSP393_RANGES
+        for key, item in value.items():
+            _assert_no_tcsp393(key)
+            _assert_no_tcsp393(item)
+    elif isinstance(value, list):
+        assert tuple(value) not in _TCSP393_RANGES
+        for item in value:
+            _assert_no_tcsp393(item)
+    elif isinstance(value, str):
+        assert not _TCSP393_PUBLIC_TEXT.search(value), value
+
+
+@pytest.fixture(params=[
+    "legacy", "fresh", pytest.param("installed", marks=pytest.mark.requires_data),
+])
+def france_appraisal_export(request: pytest.FixtureRequest) -> Iterator[TestClient]:
+    from aequitas.analytics.appraisal import appraise, parameters
+    from aequitas.france.schemes import carbon_screen
+
+    if request.param == "installed":
+        warehouse = Path("data/aequitas_france.duckdb")
+        if not warehouse.is_file():
+            pytest.skip("France warehouse is not installed")
+        with (
+            duckdb.connect(str(warehouse), read_only=True, config={"threads": 2}) as db,
+            _section_export_client(db) as client,
+        ):
+            yield client
+        return
+
+    appraisal = appraise("france", "ps1")
+    _assert_no_tcsp393(appraisal)
+    if request.param == "legacy":
+        # The older warehouse stored the bus and BHNS assumption in this mixed receipt.
+        source = parameters("france")["car_diversion"].model_dump()
+        appraisal["parameter_sources"]["car_diversion"] = {
+            **source,
+            "value": {**source["value"], "bhns": [0.024, 0.038], "bus": [0.024, 0.038]},
+            "table_page": "TCSP 393 remains the regular-bus screening sensitivity (2.4–3.8%).",
+        }
+    scenario = {"appraisal": appraisal}
+    sections = {
+        "j1_economic_value": appraisal,
+        "j2_bcr": {**appraisal, "appraisal_source": "https://study.example/reviewed"},
+        "j3_carbon": {"scheme_screen": carbon_screen("bus", 2027, gross_tonnes=1.5)},
+        "ps1_freq_restoration": {"scenario": scenario},
+        "ps5_scenario_comparison": {"appraisal_method": "bus_scheme_v1", "rows": [scenario]},
+        "g5_scenario_model": {"scenario": scenario, "appraisal": appraisal},
+    }
+    with duckdb.connect(":memory:", config={"threads": 2}) as db:
+        db.execute("""
+            CREATE TABLE section_results (
+                region VARCHAR, urban_rural VARCHAR, mode VARCHAR, section_id VARCHAR,
+                stats JSON, chart_data JSON, narrative VARCHAR
+            )
+        """)
+        db.executemany(
+            "INSERT INTO section_results VALUES ('all', 'all', ?, ?, ?, '{}', 'Fixture')",
+            [(mode, key, json.dumps(stats))
+             for mode in ("bus", "all") for key, stats in sections.items()],
+        )
+        with _section_export_client(db) as client:
+            yield client
+
+
+@pytest.mark.parametrize("mode", ["bus", "all"])
+@pytest.mark.parametrize("dimension", ["economic", "scenarios", "correlations"])
+def test_france_appraisal_exports_omit_tcsp393(
+    france_appraisal_export: TestClient, dimension: str, mode: str,
+) -> None:
+    params = {"country": "france", "mode": mode}
+    response = france_appraisal_export.get("/sections", params={**params, "dimension": dimension})
+    assert response.status_code == 200
+    payload = response.json()
+    assert payload["sections"] and payload["scope"]["mode"] == mode
+    assert "parameter_sources" in response.text
+    _assert_no_tcsp393(payload)
+    report = _pdf_text(france_appraisal_export, dimension, params)
+    assert re.search(r"National|Parameter Sources", report)
+    assert "Value Of Time" in report or "Vot /" in report
+    _assert_no_tcsp393(report)
 
 
 def test_flat_reviewed_case_does_not_take_its_value_from_screen(scoped_sections: tuple) -> None:

@@ -33,6 +33,7 @@ from aequitas.analytics.france_externalities import (
     public_tax_loss,
 )
 from aequitas.analytics.france_prices import carbon_unit_price, common_price_scheme
+from aequitas.france.carbon_evidence import TCSP393_SOURCE_ID
 
 Country = Literal["england", "ireland", "netherlands", "france"]
 Scenario = Literal["ps1", "ps2", "ps3", "ps4"]
@@ -1153,7 +1154,9 @@ def appraise(country: Country, scenario: Scenario, scheme: Scheme | None = None)
         "appraisal_method": "bus_scheme_v1",
         "appraisal_source": scheme.url if scheme else None,
         "scheme_evidence": scheme.model_dump(include={"source_title", "url", "table_page"}) if scheme else None,
-        "parameter_sources": {k: v.model_dump() for k, v in profile.items()},
+        "parameter_sources": {
+            key: row.model_dump() for key, row in profile.items() if key != TCSP393_SOURCE_ID
+        },
         "reason": cases["central"]["unavailable"].get("bcr"),
     }
     if country == "france":
