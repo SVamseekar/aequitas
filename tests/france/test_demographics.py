@@ -12,11 +12,14 @@ from shapely.geometry import Point, box
 
 from aequitas.france import download
 from aequitas.france.demographics import (
+    CRIME_CATEGORIES,
+    attach_commune_observations,
     build_commune_crosswalk,
     build_iris_geography,
     build_iris_table,
     build_section_results,
     count_bpe_services,
+    load_commune_observations,
     read_apl,
     read_bpe_counts,
     read_filosofi,
@@ -455,6 +458,75 @@ def test_stable_communes_exclude_both_ends_of_changes():
     assert stable_communes(moves, ["01001", "01002", "01003", "01004", "01005"], 2024, 2026) == {
         "01003"
     }
+
+
+def test_apl_and_crime_match_published_arrondissement_or_parent(tmp_path: Path) -> None:
+    areas = pd.DataFrame({
+        "iris_code": ["751090101", "751090102", "751100101", "693810101", "132010101", "010020000"],
+        "com": ["75056", "75056", "75056", "69123", "13055", "01002"],
+        "region": ["test"] * 6,
+        "population": [100, 300, 100, 100, 100, 100],
+        "weekday_trips": [40, 80, 80, 20, 10, 10],
+        "sqi": [10, 30, 50, 60, 70, 80],
+        "stops_per_1k": [1.0] * 6,
+    })
+    apl = pd.DataFrame([
+        *([[None, None]] * 8),
+        ["Code commune INSEE", "APL aux médecins généralistes"],
+        [None, "En nombre de consultations"],
+        ["75109", 6.833],
+        ["75056", 3.0],
+        ["01002", 2.0],
+        ["69123", 4.0],
+    ])
+    apl.to_excel(tmp_path / "fr1_apl.xlsx", sheet_name="APL 2024", header=False, index=False)
+    pd.DataFrame([
+        {
+            "CODGEO_2026": code, "annee": 2025, "indicateur": category,
+            "unite_de_compte": "Infraction", "nombre": count, "est_diffuse": status,
+            "insee_pop": 1000,
+        }
+        for code, count, status in (
+            ("75109", 6, "diff"), ("75056", 10, "diff"), ("01002", 2, "diff"),
+            ("69381", 4, "ndiff"), ("69123", 5, "diff"),
+        )
+        for category in CRIME_CATEGORIES
+    ]).to_parquet(tmp_path / "fr1_crime_2025.parquet", index=False)
+    (tmp_path / "fr1_cog_movements_2026.csv").write_text(
+        "DATE_EFF,TYPECOM_AV,TYPECOM_AP,COM_AV,COM_AP\n2026-01-01,COM,COM,69124,69123\n",
+        encoding="utf-8",
+    )
+
+    apl, crime = load_commune_observations(tmp_path, areas)
+    result = attach_commune_observations(areas, health=apl, crime=crime)
+    assert result["gp_apl"].tolist()[:3] == [6.833, 6.833, 3.0]
+    assert result["crime_per_1k"].tolist()[:3] == [18.0, 18.0, 30.0]
+    for field in ("gp_apl", "crime_per_1k"):
+        assert result[f"{field}_commune_code"].tolist()[:3] == ["75109", "75109", "75056"]
+        assert result[f"{field}_reason"].iloc[:3].isna().all()
+        assert result[field].iloc[3:5].isna().all()
+        assert result[f"{field}_reason"].iloc[3:5].str.startswith("No comparable").all()
+
+    sections = build_section_results(result, health=apl, crime=crime)
+    health = sections["d9a_health_access"]
+    safety = sections["d9c_crime_access"]
+    for section in (health, safety):
+        assert section["stats"]["geography_level"] == "commune / municipal arrondissement"
+        assert section["stats"]["n"] == 3
+    assert health["chart_data"]["data"][1:] == [
+        {"id": "75056", "x": 3.0, "y": 0.4},
+        {"id": "75109", "x": 6.833, "y": 0.3},
+    ]
+    assert safety["chart_data"]["data"][1:] == [
+        {"id": "75056", "x": 30.0, "y": 30.0},
+        {"id": "75109", "x": 18.0, "y": 25.0},
+    ]
+
+    suppressed = pd.DataFrame({"com": ["75109", "75056"], "crime_per_1k": [np.nan, 30.0]})
+    result = attach_commune_observations(areas, health=apl, crime=suppressed)
+    assert result["crime_per_1k"].iloc[:2].isna().all()
+    assert result["crime_per_1k_commune_code"].iloc[:2].tolist() == ["75109", "75109"]
+    assert result["crime_per_1k_reason"].iloc[:2].str.startswith("SSMSI did not publish").all()
 
 
 def test_bpe_d9e_includes_unlocated_arrondissement_equipment_at_commune_grain(

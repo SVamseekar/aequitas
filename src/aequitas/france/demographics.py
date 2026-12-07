@@ -787,6 +787,57 @@ def build_crime_rates(source: pd.DataFrame) -> pd.DataFrame:
     ).reset_index()
 
 
+def load_commune_observations(
+    folder: Path, geography: pd.DataFrame, apl_sheet: str = "APL 2024",
+) -> tuple[pd.DataFrame, pd.DataFrame]:
+    """Load DREES APL and SSMSI crime at their published, comparable COG geographies."""
+    moves = pd.concat(
+        [pd.read_csv(path, dtype=str) for path in sorted(folder.glob("fr1_cog_movements_*.csv"))],
+        ignore_index=True,
+    ).drop_duplicates()
+    parents = geography["com"]
+    local = geography["iris_code"].str[:5]
+    health = read_apl(folder / "fr1_apl.xlsx", apl_sheet)
+    crime = build_crime_rates(pd.read_parquet(folder / "fr1_crime_2025.parquet"))
+    frames = []
+    for source, year in ((health, 2023), (crime, 2025)):
+        stable = stable_communes(moves, parents, year, 2026)
+        eligible = stable | set(local[parents.isin(stable)])
+        frames.append(source.loc[source["com"].isin(eligible)])
+    return frames[0], frames[1]
+
+
+def _commune_observation_codes(areas: pd.DataFrame, published: pd.Series) -> pd.Series:
+    """Prefer the arrondissement row when published, including unavailable values."""
+    local = areas["iris_code"].str[:5]
+    return local.where(local.isin(published), areas["com"]).where(
+        lambda codes: codes.isin(published)
+    )
+
+
+def attach_commune_observations(
+    areas: pd.DataFrame, *, health: pd.DataFrame | None, crime: pd.DataFrame | None,
+) -> pd.DataFrame:
+    """Attach the published geography, metric value and field-level reason to each IRIS."""
+    out = areas.copy()
+    for source, field, label, missing_value in (
+        (health, "gp_apl", "DREES GP APL", "DREES did not publish a GP APL value for this area."),
+        (crime, "crime_per_1k", "SSMSI crime",
+         "SSMSI did not publish all inputs for the selected-offence rate for this area."),
+    ):
+        if source is None:
+            continue
+        codes = _commune_observation_codes(out, source["com"]).astype("string")
+        values = codes.map(source.set_index("com", verify_integrity=True)[field]).astype(float)
+        missing_row = f"No comparable {label} observation for this area or its parent commune."
+        out[f"{field}_commune_code"] = codes
+        out[field] = values
+        out[f"{field}_reason"] = pd.Series(missing_value, index=out.index, dtype="string").where(
+            codes.notna(), missing_row
+        ).where(values.isna())
+    return out
+
+
 def zonal_pm25(
     geography: gpd.GeoDataFrame,
     values: np.ndarray,
@@ -972,6 +1023,17 @@ def build_section_results(
     results = {ranking_id: {"stats": ranking, "chart_data": chart}}
 
     commune = _commune_service(iris)
+    sources = {"d9a_health_access": health, "d9c_crime_access": crime}
+    commune_and_arrondissement = commune
+    if health is not None or crime is not None:
+        local = iris["iris_code"].str[:5]
+        arrondissement = local.isin(ARRONDISSEMENT_PARENT) & local.ne(iris["com"])
+        arrondissement_service = _commune_service(
+            iris.loc[arrondissement].assign(com=local[arrondissement])
+        )
+        commune_and_arrondissement = pd.concat(
+            [commune, arrondissement_service], ignore_index=True,
+        )
     if "bpe_commune_service_count" in iris:
         bpe_counts = iris.groupby("com")["bpe_commune_service_count"].first()
         commune["bpe_service_count"] = commune["com"].map(bpe_counts)
@@ -981,14 +1043,18 @@ def build_section_results(
         commune = commune.loc[commune["com"].isin(scoped["com"])]
     for section, (x, y, x_label, title_y) in CORRELATIONS.items():
         y_label = STOP_LABEL if y == "stops_per_1k" else title_y
-        key, frame, fallback = "iris_code", scoped, None
+        key, frame, level = "iris_code", scoped, "IRIS / undivided commune"
         if section in ("d9a_health_access", "d9c_crime_access", "d9e_barriers_access"):
-            key, frame = "com", commune
-            fallback = {"d9a_health_access": health, "d9c_crime_access": crime}.get(section)
-            if fallback is not None:
-                frame = frame.merge(fallback[[key, x]], on=key, how="left", validate="one_to_one")
+            key, frame, level = "com", commune, "commune"
+            source = sources.get(section)
+            if source is not None:
+                codes = _commune_observation_codes(scoped, source[key]).dropna()
+                frame = commune_and_arrondissement.loc[
+                    commune_and_arrondissement[key].isin(codes)
+                ].merge(source[[key, x]], on=key, how="left", validate="one_to_one")
+                if codes.isin(ARRONDISSEMENT_PARENT).any():
+                    level = "commune / municipal arrondissement"
         payload = _correlation(frame, key, x, y, x_label, y_label, f"{y_label} vs {x_label}")
-        level = "commune" if key == "com" else "IRIS / undivided commune"
         payload["stats"]["geography_level"] = level
         if payload["chart_data"]:
             payload["chart_data"]["geography_level"] = level
@@ -1046,19 +1112,16 @@ def run_france_demographics(
         density=read_density(folder / "fr1_density_2025.xlsx"),
     )
 
-    names = ("fr1_cog_movements_2025.csv", "fr1_cog_movements_2026.csv")
-    moves = pd.concat(
-        [pd.read_csv(folder / name, dtype=str) for name in names if (folder / name).exists()],
-        ignore_index=True,
-    ).drop_duplicates()
-    communes = table["com"].drop_duplicates()
-    apl = read_apl(folder / "fr1_apl.xlsx", apl_sheet)
-    apl = apl.loc[apl["com"].isin(stable_communes(moves, communes, 2023, 2026))]
-    crime = build_crime_rates(pd.read_parquet(folder / "fr1_crime_2025.parquet"))
-    crime = crime.loc[crime["com"].isin(stable_communes(moves, communes, 2025, 2026))]
-    for name, frame in (("apl", apl), ("crime", crime)):
-        matched = int(communes.isin(frame["com"]).sum())
-        joins[name] = {"matched": matched, "total": len(communes), "rate": matched / len(communes)}
+    apl, crime = load_commune_observations(folder, table, apl_sheet)
+    table = attach_commune_observations(table, health=apl, crime=crime)
+    geography_codes = table["iris_code"].str[:5]
+    geographies = table.loc[~geography_codes.duplicated()]
+    total = len(geographies)
+    for name, field in (("apl", "gp_apl"), ("crime", "crime_per_1k")):
+        matched = int(geographies[f"{field}_commune_code"].count())
+        joins[name] = {
+            "matched": matched, "total": total, "rate": matched / total if total else 0.0,
+        }
     results = build_section_results(table, health=apl, crime=crime)
     totals = {
         "iris_rows": len(table),

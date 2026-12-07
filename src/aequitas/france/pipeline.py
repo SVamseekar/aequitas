@@ -172,14 +172,7 @@ def _load_demographics(
     origins = pd.read_parquet(raw / "iris_centroids.parquet").reindex(columns=origin_columns)
     areas = areas.merge(origins, on="iris_code", how="left", validate="one_to_one")
     areas = demo.apply_processed_origins(areas, processed)
-    moves = pd.concat(
-        [pd.read_csv(path, dtype=str) for path in sorted(raw.glob("fr1_cog_movements_*.csv"))],
-        ignore_index=True,
-    ).drop_duplicates()
-    health = demo.read_apl(raw / "fr1_apl.xlsx")
-    crime = demo.build_crime_rates(pd.read_parquet(raw / "fr1_crime_2025.parquet"))
-    health = health[health["com"].isin(demo.stable_communes(moves, areas["com"], 2023, 2026))]
-    crime = crime[crime["com"].isin(demo.stable_communes(moves, areas["com"], 2025, 2026))]
+    health, crime = demo.load_commune_observations(raw, areas)
     return areas, {"health": health, "crime": crime, "demographic_joins": joins, "density": density}
 
 
@@ -604,6 +597,9 @@ def _build_pack(
                     _save_service(service_path, built, stops)
                 stops_by_mode[mode] = stops
             built = _join_access(built, sfca)
+            built = demo.attach_commune_observations(
+                built, health=inputs.get("health"), crime=inputs.get("crime"),
+            )
             with StageTimer(_C, f"fr2_routes[{mode}]"):
                 network, rebuilt = _network_tables(
                     cfg, mode, geo, cache_dir, refresh, route_fingerprint,
