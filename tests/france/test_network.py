@@ -2,9 +2,11 @@
 
 from __future__ import annotations
 
+import csv
 import io
+import json
 import zipfile
-from collections.abc import Mapping
+from collections.abc import Callable, Mapping
 from functools import partial
 from pathlib import Path
 
@@ -144,10 +146,271 @@ def test_corrupt_shape_is_rejected_for_stop_sequence_length(tmp_path: Path):
         stop_times=[("t", 1, "S1", "08:00:00"), ("t", 2, "S2", "08:10:00")],
         shapes=[("BAD", 1, 48.8, 2.3), ("BAD", 2, 40.0, 20.0), ("BAD", 3, 48.81, 2.31)],  # detours to Greece
     )
-    rg = nw.build_route_tables({"150": scan(path)}, geography(), mode="bus").route_geometries
+    scanned = scan(path)
+    assert scanned["trips"]["shape_rejection_reason"].item() == "shape_too_fast_for_schedule"
+    rg = nw.build_route_tables({"150": scanned}, geography(), mode="bus").route_geometries
     assert rg["length_source"].iloc[0] == "stop_sequence"
     assert rg["length_km"].iloc[0] == pytest.approx(km("S1", "S2"), rel=1e-6)
     assert rg["n_shape_trips_rejected"].iloc[0] == 1
+
+
+def test_shape_speed_check_applies_below_detour_ratio(tmp_path: Path) -> None:
+    start, end = (48.8, 2.3000), (48.8, 2.3136)
+    midpoint, spur = (48.8, 2.3068), (48.8081, 2.3068)
+    points = [start, midpoint, spur, midpoint, end]
+    path = write_feed(
+        tmp_path / "150.zip", stops={"A": start, "B": end},
+        routes=[("R", 3, "1", "A1")], trips=[("t", "R", "SPUR")],
+        stop_times=[("t", 1, "A", "08:00:00"), ("t", 2, "B", "08:00:30")],
+        shapes=[("SPUR", i, *point) for i, point in enumerate(points)],
+    )
+    scanned = scan(path)
+    trip = scanned["trips"].iloc[0]
+    # The 2.797 km shape is 2.81× the stop gap, yet requires 336 km/h.
+    assert trip["shape_rejection_reason"] == "shape_too_fast_for_schedule"
+    route = nw.build_route_tables({"150": scanned}, None).route_geometries.iloc[0]
+    assert route["length_source"] == "stop_sequence"
+    assert route["length_km"] == pytest.approx(0.996104, abs=1e-6)
+
+
+@pytest.mark.parametrize("detour", [False, True])
+def test_shape_detour_check_applies_to_each_leg_of_a_closed_trip(
+    tmp_path: Path, detour: bool,
+) -> None:
+    start, first, second = (48.8, 2.3), (48.8, 2.302), (48.8, 2.32)
+    spur = (48.803, 2.301)
+    points = [start, spur, first, second, start] if detour else [start, first, second, start]
+    path = write_feed(
+        tmp_path / "150.zip", stops={"A": start, "B": first, "C": second},
+        routes=[("R", 3, "1", "A1")], trips=[("t", "R", "LOOP")],
+        stop_times=[
+            ("t", 1, "A", "08:00:00"), ("t", 2, "B", "08:01:00"),
+            ("t", 3, "C", "08:02:00"), ("t", 4, "A", "08:03:00"),
+        ],
+        shapes=[("LOOP", i, *point) for i, point in enumerate(points)],
+    )
+    trip = scan(path)["trips"].iloc[0]
+    if detour:
+        assert trip["shape_rejection_reason"] == "shape_excessive_stop_detour"
+    else:
+        assert pd.isna(trip["shape_rejection_reason"])
+        assert trip["shape_km"] == pytest.approx(trip["seq_length_km"])
+
+
+@pytest.mark.parametrize("offset", [0.00001, 0.001])
+def test_short_turnaround_shape_requires_both_endpoints_near_stops(
+    tmp_path: Path, offset: float,
+) -> None:
+    stops = {"A": (48.8, 2.3), "B": (48.8, 2.30008)}
+    points = np.array([
+        (48.8 + offset, 2.3), (48.80075, 2.3), (48.80075, 2.30008), (48.8, 2.30008),
+    ])
+    path = write_feed(
+        tmp_path / "150.zip", stops=stops, routes=[("R", 3, "1", "A1")],
+        trips=[("t", "R", "LOOP")],
+        stop_times=[("t", 1, "A", "08:00:00"), ("t", 2, "B", "08:02:00")],
+        shapes=[("LOOP", i, lat, lon) for i, (lat, lon) in enumerate(points, start=1)],
+    )
+    scanned = nw.scan_feed(path, NATIONAL, tmp_path / "cache", "bus")
+    assert scanned["status"] == "ok"
+    tables = nw.build_route_tables({"150": scanned}, geography(), mode="bus")
+    route = tables.route_geometries.iloc[0]
+    stop_gap = _haversine_km(*np.array([stops["A"]]).T, *np.array([stops["B"]]).T)[0]
+    loop_length = _haversine_km(*points[:-1].T, *points[1:].T).sum()
+    assert loop_length > nw.SHAPE_MAX_RATIO * stop_gap
+    if offset == 0.00001:
+        assert route["length_source"] == "shapes"
+        assert route["length_km"] == route["weekday_length_km"] == pytest.approx(loop_length)
+        assert route["n_shape_trips_rejected"] == 0
+    else:
+        assert route["length_source"] == "stop_sequence"
+        assert route["length_km"] == pytest.approx(stop_gap)
+        assert route["n_shape_trips_rejected"] == 1
+
+
+@pytest.fixture
+def raw_shape_feed(tmp_path: Path) -> Callable[..., Path]:
+    extracts = json.loads((Path(__file__).parent / "fixtures/shape_alignment.json").read_text())
+
+    def write(
+        feed: str, *, reverse: bool = False, spur: str | None = None,
+    ) -> Path:
+        tables = extracts[feed].copy()
+        if spur:
+            header, *records = tables["shapes"]
+            vertex = records[9]
+            excursion = [*vertex[:2], float(vertex[2]) + 0.01, *vertex[3:]]
+            tip = [excursion]
+            if spur == "triangular":
+                tip.append([*excursion[:3], float(excursion[3]) + 0.00001, *excursion[4:]])
+            records = [*records[:10], *tip, vertex, *records[10:]]
+            points = np.array([row[2:4] for row in records], dtype=float)
+            distances = np.r_[0.0, np.cumsum(_haversine_km(*points[:-1].T, *points[1:].T))]
+            tables["shapes"] = [
+                header,
+                *[
+                    [row[0], seq, *row[2:4], distance if spur == "anchored" else ""]
+                    for seq, (row, distance) in enumerate(zip(records, distances, strict=True))
+                ],
+            ]
+            if spur == "anchored":
+                header, first, last = tables["stop_times"]
+                tables["stop_times"] = [
+                    header, [*first[:3], "", "", 0], [*last[:3], "", "", distances[-1]],
+                ]
+        path = write_feed(tmp_path / f"{feed}.zip", routes=[], trips=[], stop_times=[])
+        with zipfile.ZipFile(path) as source:
+            calendar = source.read("calendar.txt")
+        with zipfile.ZipFile(path, "w") as archive:
+            archive.writestr("calendar.txt", calendar)
+            for table, rows in tables.items():
+                header, *records = rows
+                if table == "trips":
+                    header = [*header, "service_id"]
+                    records = [[*row, "SV"] for row in records]
+                if table == "shapes" and reverse:
+                    records = [[row[0], seq, *row[2:]] for seq, row in enumerate(reversed(records))]
+                stream = io.StringIO()
+                csv.writer(stream).writerows([header, *records])
+                archive.writestr(f"{table}.txt", stream.getvalue())
+        return path
+
+    return write
+
+
+@pytest.mark.parametrize("spur", ["scheduled", "anchored", "triangular"])
+def test_parking_loop_with_inserted_spur_uses_stop_sequence(
+    raw_shape_feed: Callable[..., Path], spur: str,
+) -> None:
+    # An out-and-back at raw vertex ten inflated the 171 m loop to 2.395 km.
+    scanned = scan(raw_shape_feed("39597", spur=spur))
+    trip = scanned["trips"].iloc[0]
+    assert trip["shape_rejection_reason"] == "shape_excessive_stop_detour"
+    route = nw.build_route_tables({"39597": scanned}, None).route_geometries.iloc[0]
+    assert route["length_source"] == "stop_sequence"
+    assert route["length_km"] == pytest.approx(0.00577485, abs=1e-8)
+
+
+@pytest.mark.parametrize(("feed", "lengths", "published_end"), [
+    ("39597", [0.17081065585542823], [np.nan]),
+    ("84240", [10.160985], [10.215]),
+    # The published stop distances end before the complete polylines do.
+    ("84247", [10.091122, 10.755729], [10111, 10776]),
+])
+def test_raw_shape_alignments(
+    raw_shape_feed: Callable[..., Path], feed: str, lengths: list[float],
+    published_end: list[float],
+) -> None:
+    # NAP stop_times.txt: CTA-132 rows 4256–4258; Modane–Valfréjus rows 3765–3766 and 8915–8916.
+    path = raw_shape_feed(feed)
+    with zipfile.ZipFile(path) as archive, archive.open("stop_times.txt") as stream:
+        calls = pd.read_csv(stream)
+    distances = calls.groupby("trip_id", sort=False).tail(1)["shape_dist_traveled"]
+    np.testing.assert_array_equal(distances.to_numpy(), published_end)
+    scanned = scan(path)
+    trips = scanned["trips"]
+    np.testing.assert_allclose(trips["shape_km"], lengths, atol=1e-6, rtol=0)
+    assert trips["shape_rejection_reason"].isna().all()
+    route = nw.build_route_tables({feed: scanned}, None).route_geometries.iloc[0]
+    assert route["length_source"] == "shapes"
+    assert route["length_km"] == pytest.approx(max(lengths), abs=1e-6)
+
+
+def test_raw_winding_leg_requires_both_published_anchors(
+    raw_shape_feed: Callable[..., Path],
+) -> None:
+    # 83762.zip trip row 539 and stop_times rows 10617–10618. Its later
+    # visit to stop 1452 projects 26.37 m before the published 654 m anchor.
+    scanned = scan(raw_shape_feed("83762"))
+    trip = scanned["trips"].set_index("trip_id").loc["310-4731437057"]
+    assert trip["shape_rejection_reason"] == "shape_excessive_stop_detour"
+    assert pd.isna(trip["shape_km"])
+    route = nw.build_route_tables({"83762": scanned}, None).route_geometries.iloc[0]
+    assert route["route_id"] == "83762:282"
+    assert route["length_source"] == "stop_sequence"
+    assert route["length_km"] == pytest.approx(trip["seq_length_km"])
+
+
+def test_unanchored_shape_can_be_traversed_in_reverse(raw_shape_feed: Callable[..., Path]) -> None:
+    scanned = scan(raw_shape_feed("39597", reverse=True))
+    assert scanned["trips"]["shape_km"].item() == pytest.approx(0.17081065585542823)
+
+
+def test_decreasing_published_shape_distances_fail(raw_shape_feed: Callable[..., Path]) -> None:
+    scanned = scan(raw_shape_feed("84240", reverse=True))
+    trip = scanned["trips"].iloc[0]
+    assert trip["shape_rejection_reason"] == "invalid_shape_distance"
+    assert pd.isna(trip["shape_km"])
+
+
+@pytest.mark.parametrize(("feed", "length", "reason"), [
+    ("79847", 0.023214, None),
+    ("80921", 0.015256, "invalid_shape_geometry"),
+])
+def test_raw_short_route_fallback(
+    raw_shape_feed: Callable[..., Path], feed: str, length: float, reason: str | None,
+) -> None:
+    # 79847 PEGAZ has no linked shape (an orphan HLP shape is present).
+    # 80921 Soir Saint-Rémy links to two identical shape vertices.
+    scanned = scan(raw_shape_feed(feed))
+    trip = scanned["trips"].iloc[0]
+    assert pd.isna(trip["shape_km"])
+    if reason is None:
+        assert not trip["shape_rejected"]
+        assert pd.isna(trip["shape_rejection_reason"])
+    else:
+        assert trip["shape_rejected"]
+        assert trip["shape_rejection_reason"] == reason
+    route = nw.build_route_tables({feed: scanned}, None).route_geometries.iloc[0]
+    assert route["length_source"] == "stop_sequence"
+    assert route["length_km"] == pytest.approx(length, abs=0.000001)
+
+
+def test_shape_rejects_calls_that_are_out_of_order_in_both_directions(tmp_path: Path) -> None:
+    path = write_feed(
+        tmp_path / "150.zip", stops={"A": (48.8, 2.30), "B": (48.8, 2.31), "C": (48.8, 2.32)},
+        routes=[("R", 3, "1", "A1")], trips=[("t", "R", "S")],
+        stop_times=[
+            ("t", 1, "A", "08:00:00"), ("t", 2, "C", "08:10:00"), ("t", 3, "B", "08:20:00"),
+        ],
+        shapes=[("S", i, 48.8, lon) for i, lon in enumerate((2.30, 2.31, 2.32))],
+    )
+    assert scan(path)["trips"]["shape_rejection_reason"].item() == "stops_match_shape_out_of_order"
+
+
+def test_shape_length_uses_projected_termini_and_excludes_unused_tails(tmp_path: Path) -> None:
+    path = write_feed(
+        tmp_path / "150.zip", routes=[("R", 3, "1", "A1")], trips=[("t", "R", "S")],
+        stop_times=[("t", 1, "S1", "08:00:00"), ("t", 2, "S2", "08:10:00")],
+        shapes=[("S", i, lat, lon) for i, (lat, lon) in enumerate([
+            (48.7, 2.2), STOPS["S1"], STOPS["S2"], (48.9, 2.4),
+        ])],
+    )
+    assert scan(path)["trips"]["shape_km"].item() == pytest.approx(km("S1", "S2"))
+
+
+def test_bus_weekday_route_metrics_exclude_weekend_geometry(tmp_path: Path) -> None:
+    path = write_feed(
+        tmp_path / "100.zip", routes=[("R", 3, "1", "A1")],
+        trips=[("weekday", "R", ""), ("weekend", "R", "")],
+        stop_times=[
+            ("weekday", 1, "S1", "08:00:00"), ("weekday", 2, "S2", "08:02:00"),
+            ("weekend", 1, "S1", "08:00:00"), ("weekend", 2, "S4", "09:00:00"),
+            ("weekend", 3, "S5", "10:00:00"),
+        ],
+        weekend_trips={"weekend"},
+    )
+    cache = tmp_path / "cache"
+    nw.scan_feed(path, NATIONAL, cache, "bus")
+    scanned = nw.scan_feed(path, NATIONAL, cache, "bus")
+    assert scanned["cached"]
+    tables = nw.build_route_tables({"100": scanned}, geography(), mode="bus")
+    route = tables.route_geometries.iloc[0]
+    assert route["length_km"] > route["weekday_length_km"] == pytest.approx(km("S1", "S2"))
+    assert route["stop_count"] == 4
+    assert route["weekday_stop_count"] == 2
+    assert bool(route["cross_aom"])
+    assert not bool(route["weekday_cross_aom"])
 
 
 def test_placeholder_coordinates_do_not_create_huge_routes(tmp_path: Path):

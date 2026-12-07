@@ -8,10 +8,10 @@ zips, so the same templates and charts render for France.
 Method (each step mirrors the England function named in brackets)
 
 * **length_km** [``route_geometry.compute_route_geometries``]: haversine length
-  of the longest ``shapes.txt`` polyline used by an active trip of the route.
+  of the longest stop-aligned ``shapes.txt`` extent used by an active trip.
   Routes with no usable shape fall back to the haversine length of the ordered
   ``stop_times`` stops of their longest active trip. ``length_source`` records
-  which. ``shape_dist_traveled`` is never trusted (units vary by publisher).
+  which. GTFS distances locate calls on the shape in the publisher’s units.
 * **stop_count**: unique stops over the route's active trips.
 * **n_trips_per_day** [``route_trip_frequency``]: departures on the national
   weekday reference date (``core.gtfs_calendar``); ``frequencies.txt`` templates
@@ -58,11 +58,13 @@ import numpy as np
 import pandas as pd
 import shapely
 from loguru import logger
+from scipy.spatial import cKDTree
 
 from aequitas.core.gtfs_calendar import (
     NATIONAL_REFERENCE_DATES,
     REFERENCE_DATE_REASONS,
     REFERENCE_DATES,
+    _gtfs_seconds,
     departure_minutes,
     read_frequencies,
     reference_date_overrides,
@@ -99,12 +101,21 @@ from aequitas.france.process import (
 )
 from aequitas.processing.route_geometry import _haversine_km
 
-SCAN_VERSION = 6  # 6: trips carry last_dep_min (dedup fingerprint)
+SCAN_VERSION = 11  # Winding legs require geometrically consistent published anchors.
 # Stop / shape points outside this box (0,0 placeholders, swapped or truncated values) are
 # treated as missing; it still spans every country a French route reaches (GB to Poland).
 COORD_BOX = (35.0, 72.0, -25.0, 45.0)  # lat min, lat max, lon min, lon max
 SHAPE_MAX_RATIO = 3.0
 SHAPE_MIN_RATIO = 0.5
+# MobilityData stop_too_far_from_shape, stops_match_shape_out_of_order and distance rules:
+# https://gtfs-validator.mobilitydata.org/rules.html
+# https://gtfs.org/documentation/schedule/reference/#shapestxt
+SHAPE_STOP_OFFSET_M = 100.0
+SHAPE_EQUAL_DISTANCE_M = 1.11
+SHAPE_DISTANCE_OVERRUN_M = 11.1
+_SHAPE_PROJECTION_CANDIDATES = 128
+# MobilityData fast_travel_between_consecutive_stops, applied to measured shape legs.
+SHAPE_SPEED_KPH = {0: 100, 1: 150, 2: 500, 3: 150, 4: 80, 5: 30, 6: 50, 7: 50, 11: 150, 12: 150}
 URBAN_SHARE_THRESHOLD = 0.8  # route_urban_rural._URBAN_RURAL_THRESHOLD
 TOP_N = 5  # route_frequency._TOP_N
 _PT = frozenset(ALL_PT_ROUTE_TYPES)
@@ -418,6 +429,373 @@ def _clean_name(value: object) -> str:
     return re.sub(r"\s+", " ", str(value or "")).strip()
 
 
+def _published_shape_distance(rows: pd.DataFrame) -> pd.Series:
+    source = rows.get("shape_dist_traveled", pd.Series("", index=rows.index))
+    values = pd.to_numeric(source, errors="coerce")
+    return values.mask(values.isna() & source.str.strip().ne(""), np.inf)
+
+
+def _nearby_shape_segments(
+    points: np.ndarray, stops: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray]:
+    """Shortlist nearby segments and bound the offset of every omitted segment."""
+    midpoints = (points[:-1] + points[1:]) / 2
+    half_lengths = np.linalg.norm(np.diff(points, axis=0), axis=1) / 2
+    # Compare midpoints of similarly sized segments so long edges cannot obscure short ones.
+    length_groups = np.frexp(np.maximum(half_lengths, SHAPE_STOP_OFFSET_M / 2))[1]
+    candidates = []
+    omitted = np.full(len(stops), np.inf)
+    # Account for rounding of distances between projected coordinates at the window edge.
+    rounding = 8 * np.spacing(max(np.abs(points).max(), np.abs(stops).max()))
+    for group in np.unique(length_groups):
+        segments = np.flatnonzero(length_groups == group)
+        max_half_length = half_lengths[segments].max()
+        radius = SHAPE_STOP_OFFSET_M + max_half_length + rounding
+        count = min(len(segments), _SHAPE_PROJECTION_CANDIDATES + 1)
+        distances, indices = cKDTree(midpoints[segments]).query(
+            stops, k=np.arange(1, count + 1), distance_upper_bound=radius,
+        )
+        if count > _SHAPE_PROJECTION_CANDIDATES:
+            np.minimum(omitted, distances[:, -1] - max_half_length, out=omitted)
+        candidates.append(np.r_[segments, -1][indices[:, :_SHAPE_PROJECTION_CANDIDATES]])
+    return np.concatenate(candidates, axis=1), np.maximum(omitted - rounding, 0)
+
+
+def _shape_projections(
+    points: np.ndarray, km: np.ndarray, stops: np.ndarray,
+    candidates: np.ndarray | None = None,
+) -> Iterator[tuple[np.ndarray, np.ndarray]]:
+    """Find each nearby local visit, including repeated visits to the same stop."""
+    if not len(stops):
+        return
+    vectors = np.diff(points, axis=0)
+    squared_lengths = np.sum(vectors**2, axis=1)
+    leg_km = np.diff(km)
+    if candidates is None:
+        tree = shapely.STRtree(shapely.linestrings(np.stack((points[:-1], points[1:]), axis=1)))
+        windows = shapely.box(
+            *np.nextafter(stops - SHAPE_STOP_OFFSET_M, -np.inf).T,
+            *np.nextafter(stops + SHAPE_STOP_OFFSET_M, np.inf).T,
+        )
+        nearby = (np.sort(tree.query(window)) for window in windows)
+    else:
+        # Keep both incident segments when testing whether a vertex is a local visit.
+        nearby = (
+            np.unique(np.clip(segments[segments >= 0, None] + [-1, 0, 1], 0, len(vectors) - 1))
+            for segments in candidates
+        )
+    for stop, segments in zip(stops, nearby, strict=True):
+        if not len(segments):
+            yield np.empty(0), np.empty(0)
+            continue
+        relative = stop - points[segments]
+        local_vectors = vectors[segments]
+        fraction = np.sum(relative * local_vectors, axis=1) / squared_lengths[segments]
+        interior = (fraction > 0) & (fraction < 1)
+        # A vertex inside the offset threshold has both incident segments in the query.
+        arrives_at_vertex = np.r_[False, (np.diff(segments) == 1) & (fraction[:-1] >= 1)]
+        vertices = segments[(arrives_at_vertex | (segments == 0)) & (fraction <= 0)]
+        if segments[-1] == len(vectors) - 1 and fraction[-1] >= 1:
+            vertices = np.r_[vertices, len(vectors)]
+        positions = np.r_[km[vertices], (km[segments] + fraction * leg_km[segments])[interior]]
+        squared = np.r_[
+            np.sum((points[vertices] - stop)**2, axis=1),
+            np.sum((relative - fraction[:, None] * local_vectors)[interior]**2, axis=1),
+        ]
+        near = squared <= SHAPE_STOP_OFFSET_M**2
+        order = np.argsort(positions[near])
+        yield positions[near][order], squared[near][order]
+
+
+def _ordered_projections(
+    matches: list[tuple[np.ndarray, np.ndarray]], direction: int,
+) -> tuple[float, np.ndarray] | None:
+    """Minimize squared offset with strictly ordered visits in one direction."""
+    if direction == -1:
+        matches = [(-positions[::-1], offsets[::-1]) for positions, offsets in matches]
+    previous, costs = matches[0]
+    predecessors = []
+    for positions, offsets in matches[1:]:
+        # Each candidate can follow any earlier position. Reuse the cheapest prefix.
+        best = np.minimum.accumulate(costs)
+        prefix = np.maximum.accumulate(np.where(costs == best, np.arange(len(costs)), 0))
+        limit = np.searchsorted(previous, positions, side="left") - 1
+        predecessors.append(prefix[np.maximum(limit, 0)])
+        costs = offsets + np.where(limit >= 0, best[np.maximum(limit, 0)], np.inf)
+        previous = positions
+    selected = int(np.argmin(costs))
+    cost = float(costs[selected])
+    if not np.isfinite(cost):
+        return None
+    positions = [previous[selected]]
+    for (previous, _), links in zip(reversed(matches[:-1]), reversed(predecessors), strict=True):
+        selected = links[selected]
+        positions.append(previous[selected])
+    return cost, np.array(positions[::-1])
+
+
+def _match_shape(
+    points: np.ndarray, km: np.ndarray, published: np.ndarray, calls: np.ndarray,
+) -> tuple[np.ndarray | None, str | None]:
+    """Locate ordered stop calls along the traversed part of one shape."""
+    known = np.isfinite(published)
+    shape_distance = published[known]
+    known_km = km[known]
+    delta = np.diff(shape_distance)
+    if (
+        np.isinf(published).any() or np.any(shape_distance < 0) or np.any(delta < 0)
+        or np.any((delta == 0) & (np.diff(known_km) * 1000 > SHAPE_EQUAL_DISTANCE_M))
+    ):
+        return None, "invalid_shape_distance"
+    distance = calls[:, 2]
+    stop_distance = distance[np.isfinite(distance)]
+    if np.isinf(distance).any() or np.any(stop_distance < 0) or np.any(np.diff(stop_distance) <= 0):
+        return None, "invalid_stop_distance"
+    if not np.isfinite(calls[:, :2]).all():
+        return None, "missing_stop_coordinates"
+
+    distinct = np.r_[True, np.diff(km) > 0]
+    distinct_km, distinct_points = km[distinct], points[distinct]
+    dimensions = np.ascontiguousarray(distinct_points.T)
+    use_distances = known[0] and known[-1] and shape_distance[-1] > shape_distance[0]
+    anchored = use_distances & np.isfinite(distance)
+    stops = calls[~anchored, :2]
+    candidates, omitted = None, np.full(len(stops), np.inf)
+    if len(stops) and len(distinct_points) - 1 > _SHAPE_PROJECTION_CANDIDATES:
+        candidates, omitted = _nearby_shape_segments(distinct_points, stops)
+    geometry = _shape_projections(distinct_points, distinct_km, stops, candidates)
+    matches = []
+    for index, (x, y, value) in enumerate(calls):
+        stop = np.array([x, y])
+        if anchored[index]:
+            if value < shape_distance[0]:
+                return None, "stop_distance_outside_shape"
+            if value > shape_distance[-1]:
+                if (
+                    index != len(calls) - 1
+                    or np.linalg.norm(points[-1] - stop) >= SHAPE_DISTANCE_OVERRUN_M
+                ):
+                    return None, "stop_distance_outside_shape"
+                position = km[-1]
+            else:
+                position = np.interp(value, shape_distance, known_km)
+            xy = np.array([np.interp(position, distinct_km, dim) for dim in dimensions])
+            squared = float(np.sum((xy - stop)**2))
+            if squared > SHAPE_STOP_OFFSET_M**2:
+                return None, "stop_too_far_from_shape_using_distance"
+            match = (np.array([position]), np.array([squared]))
+        else:
+            match = next(geometry)
+            if not len(match[0]) and candidates is not None:
+                # A long segment can be close even when its midpoint misses the shortlist.
+                match = next(_shape_projections(distinct_points, distinct_km, stop[None, :]))
+            if not len(match[0]):
+                return None, "stop_too_far_from_shape"
+        matches.append(match)
+
+    ordered = _ordered_shape_match(matches, anchored.any())
+    if np.any(omitted <= SHAPE_STOP_OFFSET_M):
+        # Any better (or tied) assignment must contain at least one omitted projection.
+        # Compare against a lower bound on that assignment before returning the shortcut.
+        best_offsets = np.array([offsets.min() for _, offsets in matches])
+        omitted_offsets = np.full(len(matches), np.inf)
+        omitted_offsets[~anchored] = omitted**2
+        lower = np.minimum(best_offsets, omitted_offsets)
+        alternative = lower.sum() + (omitted_offsets - lower).min()
+        if (
+            ordered is None or ordered[0] >= alternative
+            or np.isclose(ordered[0], alternative, rtol=1e-12)
+        ):
+            geometry = _shape_projections(distinct_points, distinct_km, stops)
+            matches = [
+                match if anchor else next(geometry)
+                for match, anchor in zip(matches, anchored, strict=True)
+            ]
+            ordered = _ordered_shape_match(matches, anchored.any())
+    if ordered is None:
+        return None, "stops_match_shape_out_of_order"
+    return ordered[1], None
+
+
+def _ordered_shape_match(
+    matches: list[tuple[np.ndarray, np.ndarray]], anchored: bool,
+) -> tuple[float, np.ndarray] | None:
+    forward = _ordered_projections(matches, 1)
+    reverse = None if anchored else _ordered_projections(matches, -1)
+    choices = (match for match in (forward, reverse) if match is not None)
+    return min(choices, default=None, key=lambda match: match[0])
+
+
+def _shape_turnbacks(points: np.ndarray, km: np.ndarray) -> np.ndarray:
+    """Locate retraced edges, allowing a connector within the distance tolerance at the tip."""
+    distinct = np.r_[True, np.diff(km) > 0]
+    points = points[distinct]
+    vectors = np.diff(points, axis=0)
+    squared = np.sum(vectors**2, axis=1)
+    tolerance = SHAPE_EQUAL_DISTANCE_M**2
+    turnbacks = np.zeros(len(points), dtype=bool)
+    for gap in (1, 2):
+        before = np.arange(len(vectors) - gap)
+        after = before + gap
+        reverses = np.sum(vectors[before] * vectors[after], axis=1) < 0
+        if gap == 2:
+            reverses &= squared[before + 1] <= tolerance
+        before, after = before[reverses], after[reverses]
+        inbound_shorter = squared[before] <= squared[after]
+        shorter = np.where(inbound_shorter, before, after)
+        longer = np.where(inbound_shorter, after, before)
+        # Both ends of the shorter edge must lie within tolerance of the longer edge.
+        relative = points[shorter[:, None] + [0, 1]] - points[longer, None]
+        direction = vectors[longer, None]
+        fraction = np.clip(np.sum(relative * direction, axis=2) / squared[longer, None], 0, 1)
+        offsets = relative - fraction[..., None] * direction
+        retraces = np.all(np.sum(offsets**2, axis=2) <= tolerance, axis=1)
+        turnbacks[before[retraces] + 1] = True
+    return km[distinct][turnbacks]
+
+
+def _consistent_shape_anchors(
+    points: np.ndarray, km: np.ndarray, positions: np.ndarray, coordinates: np.ndarray,
+    detours: np.ndarray,
+) -> np.ndarray:
+    """Check along-shape agreement after matching has checked the stop offsets."""
+    published = np.isfinite(coordinates[:, 2])
+    detours = detours & published[:-1] & published[1:]
+    checked = np.flatnonzero(np.r_[detours, False] | np.r_[False, detours])
+    consistent = np.zeros(len(positions), dtype=bool)
+    if not len(checked):
+        return consistent
+
+    distinct = np.r_[True, np.diff(km) > 0]
+    points, km = points[distinct], km[distinct]
+    stops = coordinates[checked, :2]
+    projections = _shape_projections(points, km, stops)
+    tolerance = SHAPE_DISTANCE_OVERRUN_M / 1000
+    for i, stop, (visits, _) in zip(checked, stops, projections, strict=True):
+        position = positions[i]
+        # Use the visit near the published position in the order the calls were matched.
+        after_previous = i == 0 or visits > positions[i - 1]
+        before_next = i == len(positions) - 1 or visits < positions[i + 1]
+        consistent[i] = np.any(
+            after_previous & before_next & (np.abs(visits - position) <= tolerance)
+        )
+        if not consistent[i] and i in (0, len(positions) - 1):
+            # A trimmed terminus can project beyond the used path. Check the
+            # along-track overrun on its incident segment before clipping to the end.
+            is_start = i == 0
+            side = "right" if is_start else "left"
+            segment = np.clip(km.searchsorted(position, side=side) - 1, 0, len(km) - 2)
+            vector = points[segment + 1] - points[segment]
+            fraction = np.dot(stop - points[segment], vector) / np.dot(vector, vector)
+            projected = km[segment] + fraction * (km[segment + 1] - km[segment])
+            overrun = position - projected if is_start else projected - position
+            consistent[i] = 0 <= overrun <= tolerance
+    return consistent
+
+
+def _shape_leg_rejection(
+    positions: np.ndarray, direct: np.ndarray, elapsed: np.ndarray,
+    speed: float, turnbacks: np.ndarray, anchored: np.ndarray,
+) -> str | None:
+    legs = np.diff(positions)
+    if np.any(legs * 3600 > speed * elapsed):
+        return "shape_too_fast_for_schedule"
+    confirmed = anchored[:-1] & anchored[1:] & np.isfinite(elapsed)
+    if not np.any((legs > SHAPE_MAX_RATIO * direct) & ~confirmed):
+        return None
+    # Only a two-call trip can have one leg that represents its entire loop.
+    if len(legs) != 1 or direct[0] * 1000 > SHAPE_STOP_OFFSET_M:
+        return "shape_excessive_stop_detour"
+    # A loop can share an entrance and exit stem. An immediate retrace within it
+    # is a spur, even if the trip returns to its starting stop.
+    start, end = sorted(abs(positions))
+    if turnbacks.searchsorted(start, side="right") < turnbacks.searchsorted(end):
+        return "shape_excessive_stop_detour"
+    if not np.isfinite(elapsed[0]) and not anchored.all():
+        return "unconfirmed_shape_detour"
+    return None
+
+
+def _shape_lengths(
+    trips: pd.DataFrame, shapes: pd.DataFrame, calls: pd.DataFrame,
+) -> None:
+    grouped = shapes.sort_values("sequence").groupby("shape_id", sort=False)
+    calls = calls.sort_values("sequence")
+    trip_indices = calls.groupby("trip_id", sort=False).indices
+    call_coordinates = calls[["x", "y", "distance"]].to_numpy()
+    call_latlon = calls[["lat", "lon"]].to_numpy()
+    call_sequences = calls["sequence"].to_numpy()
+    arrival = calls["arrival"].to_numpy()
+    departure = calls["departure"].to_numpy()
+    for shape_id, trip_rows in trips.loc[trips["shape_id"].ne("")].groupby("shape_id", sort=False):
+        if shape_id not in grouped.groups:
+            trips.loc[trip_rows.index, "shape_rejection_reason"] = "missing_shape"
+            continue
+        shape = grouped.get_group(shape_id)
+        ll = shape[["lat", "lon"]].to_numpy()
+        sequence = shape["sequence"].to_numpy()
+        if (
+            len(ll) < 2 or not np.isfinite(ll).all()
+            or not np.isfinite(sequence).all() or np.any(sequence < 0)
+            or np.any(sequence != np.floor(sequence)) or np.any(np.diff(sequence) <= 0)
+        ):
+            trips.loc[trip_rows.index, "shape_rejection_reason"] = "invalid_shape_geometry"
+            continue
+        km = np.r_[0.0, np.cumsum(_haversine_km(*ll[:-1].T, *ll[1:].T))]
+        if km[-1] <= 0:
+            trips.loc[trip_rows.index, "shape_rejection_reason"] = "invalid_shape_geometry"
+            continue
+        points = shape[["x", "y"]].to_numpy()
+        published = shape["distance"].to_numpy()
+        turnbacks = _shape_turnbacks(points, km)
+        has_distances = np.isfinite(published[[0, -1]]).all() and published[-1] > published[0]
+        patterns = {}
+        lengths = []
+        reasons = []
+        for trip_id, stop_km, route_type in trip_rows[["seq_length_km", "route_type"]].itertuples():
+            indices = trip_indices[trip_id]
+            sequence = call_sequences[indices]
+            coordinates = call_coordinates[indices]
+            positions, reason = None, "invalid_stop_sequence"
+            if (
+                len(indices) >= 2 and np.isfinite(sequence).all()
+                and np.all(sequence >= 0) and np.all(sequence == np.floor(sequence))
+                and np.all(np.diff(sequence) > 0)
+            ):
+                stops = call_latlon[indices]
+                key = coordinates.tobytes(), stops.tobytes()
+                if key not in patterns:
+                    positions, reason = _match_shape(points, km, published, coordinates)
+                    direct, anchored = None, None
+                    if positions is not None:
+                        direct = _haversine_km(*stops[:-1].T, *stops[1:].T)
+                        anchored = np.zeros(len(positions), dtype=bool)
+                        if has_distances:
+                            detours = np.diff(positions) > SHAPE_MAX_RATIO * direct
+                            anchored = _consistent_shape_anchors(
+                                points, km, positions, coordinates, detours,
+                            )
+                    patterns[key] = positions, reason, direct, anchored
+                positions, reason, direct, anchored = patterns[key]
+            length = np.nan
+            if positions is not None:
+                length = positions[-1] - positions[0]
+                if stop_km > 0 and length < SHAPE_MIN_RATIO * stop_km:
+                    reason = "shape_shorter_than_stop_path"
+                else:
+                    elapsed = arrival[indices[1:]] - departure[indices[:-1]]
+                    default_speed = 150 if route_type in BUS_ROUTE_TYPES else 200
+                    speed = SHAPE_SPEED_KPH.get(route_type, default_speed)
+                    reason = _shape_leg_rejection(
+                        positions, direct, elapsed, speed, turnbacks, anchored,
+                    )
+            lengths.append(np.nan if reason else length)
+            reasons.append(reason)
+        trips.loc[trip_rows.index, "shape_km"] = lengths
+        trips.loc[trip_rows.index, "shape_rejection_reason"] = reasons
+    trips["shape_rejected"] = trips["shape_rejection_reason"].notna()
+
+
 def operator_key(name: str) -> str:
     """Operator identity across feeds: accent/case/punctuation-insensitive agency name."""
     return _norm(name)
@@ -517,13 +895,18 @@ def _scan_feed(
         slat, slon = pd.Series(slat, index=stops.index), pd.Series(slon, index=stops.index)
         trip_route = trips["route_id"]
 
+        shape_trips = trips.index[trips["shape_id"].ne("")]
+        shape_calls: list[pd.DataFrame] = []
         parts: list[pd.DataFrame] = []
         pairs: list[pd.DataFrame] = []
+        weekday_pairs: list[pd.DataFrame] = []
+        weekday_trips = trips.index[trips["weekday"]] if mode == "bus" else pd.Index([])
         active = set(trips.index)
         row_offset = 0
         for df in _iter_frames(
             zf, names["stop_times.txt"],
-            ["trip_id", "stop_id", "stop_sequence", "departure_time", "arrival_time"],
+            ["trip_id", "stop_id", "stop_sequence", "departure_time", "arrival_time",
+             "shape_dist_traveled"],
             keep_trips=active, use_arrow=use_arrow,
         ):
             if "stop_id" not in df:
@@ -536,19 +919,41 @@ def _scan_feed(
                 # stop_sequence is required by GTFS but some publishers omit it: file order is the order.
                 seq = np.arange(row_offset, row_offset + len(df), dtype=float)
             row_offset += len(df)
-            df = df[np.isfinite(seq)]
-            seq = seq[np.isfinite(seq)]
-            if df.empty:
-                continue
             lat = df["stop_id"].map(slat).to_numpy(dtype=float)
             lon = df["stop_id"].map(slon).to_numpy(dtype=float)
-            dep = df["departure_time"] if "departure_time" in df else df.get("arrival_time", pd.Series("", index=df.index))
+            if len(shape_trips):
+                shaped = df["trip_id"].isin(shape_trips).to_numpy()
+                if shaped.any():
+                    selected = df.loc[shaped]
+                    missing = pd.Series("", index=selected.index)
+                    departure = selected.get("departure_time", missing)
+                    arrival = selected.get("arrival_time", missing)
+                    shape_calls.append(pd.DataFrame({
+                        "trip_id": selected["trip_id"], "sequence": seq[shaped],
+                        "lat": lat[shaped], "lon": lon[shaped],
+                        "distance": _published_shape_distance(selected),
+                        "arrival": _gtfs_seconds(arrival.where(arrival.ne(""), departure)),
+                        "departure": _gtfs_seconds(departure.where(departure.ne(""), arrival)),
+                    }))
+            valid_sequence = np.isfinite(seq)
+            df = df[valid_sequence]
+            if df.empty:
+                continue
+            lat, lon = lat[valid_sequence], lon[valid_sequence]
+            dep = df["departure_time"] if "departure_time" in df else df.get(
+                "arrival_time", pd.Series("", index=df.index),
+            )
             parts.append(_partials(
-                df["trip_id"], seq, lat, lon,
+                df["trip_id"], seq[valid_sequence], lat, lon,
                 {"stop_id": df["stop_id"], "dep": dep.where(dep.ne(""), df.get("arrival_time", dep))},
             ))
             pr = pd.DataFrame({"route_id": df["trip_id"].map(trip_route).to_numpy(), "stop_id": df["stop_id"].to_numpy()})
             pairs.append(pr.drop_duplicates())
+            if len(weekday_trips):
+                weekday_pairs.append(
+                    df.loc[df["trip_id"].isin(weekday_trips), ["trip_id", "stop_id"]]
+                    .drop_duplicates().astype("category")
+                )
         tt = _combine_partials(parts)
         if tt.empty:
             return {"feed": feed, "status": "no-stop-times", "meta": meta,
@@ -563,41 +968,53 @@ def _scan_feed(
              "last_dep_min"]
         ]).dropna(subset=["n_stops"])
         trips["shape_km"] = np.nan
+        trips["shape_rejected"] = False
+        trips["shape_rejection_reason"] = pd.Series(pd.NA, index=trips.index, dtype="string")
 
         rs = pd.concat(pairs, ignore_index=True).drop_duplicates()
         rs["lat"] = rs["stop_id"].map(slat).to_numpy(dtype=float)
         rs["lon"] = rs["stop_id"].map(slon).to_numpy(dtype=float)
 
-        shape_ids = set(trips["shape_id"].loc[trips["shape_id"].ne("")])
-        if "shapes.txt" in names and shape_ids:
+        if shape_calls:
+            shape_ids = set(trips.loc[trips["shape_id"].ne(""), "shape_id"])
             sparts = []
-            for df in _iter_frames(
-                zf, names["shapes.txt"],
-                ["shape_id", "shape_pt_lat", "shape_pt_lon", "shape_pt_sequence"], use_arrow=use_arrow,
-            ):
-                df = df[df["shape_id"].isin(shape_ids)]
-                if df.empty:
-                    continue
-                sq = pd.to_numeric(df["shape_pt_sequence"], errors="coerce").to_numpy(dtype=float)
-                keep = np.isfinite(sq)
-                df, sq = df[keep], sq[keep]
-                plat, plon = _sane_coords(
-                    pd.to_numeric(df["shape_pt_lat"], errors="coerce").to_numpy(dtype=float),
-                    pd.to_numeric(df["shape_pt_lon"], errors="coerce").to_numpy(dtype=float),
+            if "shapes.txt" in names:
+                for df in _iter_frames(
+                    zf, names["shapes.txt"],
+                    ["shape_id", "shape_pt_lat", "shape_pt_lon", "shape_pt_sequence",
+                     "shape_dist_traveled"],
+                    use_arrow=use_arrow,
+                ):
+                    df = df[df["shape_id"].isin(shape_ids)]
+                    if df.empty:
+                        continue
+                    plat, plon = _sane_coords(
+                        pd.to_numeric(df.get("shape_pt_lat", ""), errors="coerce"),
+                        pd.to_numeric(df.get("shape_pt_lon", ""), errors="coerce"),
+                    )
+                    sparts.append(pd.DataFrame({
+                        "shape_id": df["shape_id"], "lat": plat, "lon": plon,
+                        "sequence": pd.to_numeric(df.get("shape_pt_sequence", ""), errors="coerce"),
+                        "distance": _published_shape_distance(df),
+                    }))
+            shapes = pd.concat(sparts, ignore_index=True) if sparts else pd.DataFrame(
+                columns=["shape_id", "lat", "lon", "sequence", "distance"],
+            )
+            calls = pd.concat(shape_calls, ignore_index=True)
+            for frame in (shapes, calls):
+                frame[["x", "y"]] = _l93_xy(
+                    frame["lat"].to_numpy(float), frame["lon"].to_numpy(float),
                 )
-                sparts.append(_partials(df["shape_id"], sq, plat, plon))
-            sh = _combine_partials(sparts)
-            if not sh.empty:
-                trips["shape_km"] = trips["shape_id"].map(sh.set_index("key")["length_km"])
-        # A shape is trusted only if it is physically consistent with the trip's own stops:
-        # the polyline passes through them, so it cannot be much shorter than their chord
-        # sum nor several times longer (corrupt or concatenated shapes).
-        seq_km = trips["seq_length_km"]
-        implausible = trips["shape_km"].notna() & seq_km.gt(0) & (
-            trips["shape_km"].gt(SHAPE_MAX_RATIO * seq_km) | trips["shape_km"].lt(SHAPE_MIN_RATIO * seq_km)
+            trips["route_type"] = trips["route_id"].map(routes.set_index("route_id")["route_type"])
+            _shape_lengths(trips, shapes, calls)
+            trips = trips.drop(columns="route_type")
+
+    weekday_stops = pd.DataFrame()
+    if mode == "bus":
+        weekday_stops = (
+            pd.concat(weekday_pairs, ignore_index=True).drop_duplicates().astype("category")
+            if weekday_pairs else pd.DataFrame(columns=["trip_id", "stop_id"])
         )
-        trips["shape_rejected"] = implausible
-        trips.loc[implausible, "shape_km"] = np.nan
 
     trips = trips.reset_index().rename(columns={"index": "trip_id"})
     trips.insert(0, "feed", feed)
@@ -605,7 +1022,7 @@ def _scan_feed(
     rs.insert(0, "feed", feed)
     return {
         "feed": feed, "status": "ok", "meta": meta, "routes": routes, "trips": trips,
-        "route_stops": rs, "seconds": round(perf_counter() - t0, 1),
+        "route_stops": rs, "weekday_stops": weekday_stops, "seconds": round(perf_counter() - t0, 1),
     }
 
 
@@ -630,7 +1047,7 @@ def _cache_path(
 
 
 NAP_CACHE_TOMBSTONE_PREFIX = ".evicted-"
-_SCAN_FRAMES = ("routes", "trips", "route_stops")
+_SCAN_FRAMES = ("routes", "trips", "route_stops", "weekday_stops")
 
 
 def remove_nap_cache_entry(path: Path) -> None:
@@ -693,7 +1110,7 @@ def scan_feed(
         with TemporaryDirectory(dir=folder.parent) as temporary:
             staged = Path(temporary)
             for name in _SCAN_FRAMES:
-                out[name].to_parquet(staged / f"{name}.parquet", index=False)
+                out.get(name, pd.DataFrame()).to_parquet(staged / f"{name}.parquet", index=False)
             (staged / "meta.json").write_text(
                 json.dumps({"status": out["status"], "meta": out.get("meta", {})}),
                 encoding="utf-8",
@@ -795,6 +1212,44 @@ def _primary_regions(placed: pd.DataFrame, route_keys: list[str]) -> tuple[pd.Se
     return primary.set_index(route_keys)["region"], counts.groupby(route_keys).size()
 
 
+def _weekday_route_metrics(
+    trips: pd.DataFrame, scans: list[dict], placed: pd.DataFrame,
+) -> pd.DataFrame:
+    """Measure bus geometry on surviving weekday trips for comparison with raw worksheets."""
+    route_keys = ["feed", "route_id"]
+    lengths = trips.groupby(route_keys).agg(
+        shape=("shape_km", "max"), stops=("seq_length_km", "max"),
+    )
+    length = lengths["shape"].where(lengths["shape"].gt(0), lengths["stops"])
+    metrics = length.where(length.gt(0)).rename("weekday_length_km").to_frame()
+    owners = {
+        feed: group.set_index("trip_id")["route_id"] for feed, group in trips.groupby("feed")
+    }
+    pairs = []
+    for scan in scans:
+        feed = scan["feed"]
+        stops = scan.get("weekday_stops")
+        if feed not in owners or stops is None or stops.empty:
+            continue
+        routes = stops["trip_id"].map(owners[feed])
+        fixed = routes.notna() & stops["stop_id"].str.strip().ne("")
+        pairs.append(
+            stops.loc[fixed, ["stop_id"]].assign(feed=feed, route_id=routes[fixed])
+            .drop_duplicates()
+        )
+    if pairs:
+        weekday_pairs = pd.concat(pairs, ignore_index=True)
+        counts = weekday_pairs.groupby(route_keys, observed=True).size()
+        weekday_placed = placed.merge(weekday_pairs, on=[*route_keys, "stop_id"])
+        aoms = weekday_placed.groupby(route_keys, observed=True)["aom_id"].nunique()
+        metrics["weekday_cross_aom"] = aoms.gt(1).where(aoms.gt(0)).reindex(metrics.index)
+        metrics["weekday_stop_count"] = counts.reindex(metrics.index, fill_value=0)
+    else:
+        metrics["weekday_cross_aom"] = None
+        metrics["weekday_stop_count"] = 0
+    return metrics.reset_index()
+
+
 def build_route_tables(
     scans: Mapping[str, dict], geo: FrGeography | None, *, mode: str = "all",
     national: Mapping[str, str | None] | None = None,
@@ -887,6 +1342,11 @@ def build_route_tables(
     if geo is not None:
         placed = pair_counts.dropna(subset=["lat", "lon"]).copy()
         placed = placed.join(geo.assign(placed["lat"].to_numpy(), placed["lon"].to_numpy()).set_axis(placed.index))
+        if mode == "bus" and all(
+            "weekday_stops" in scan and "trip_id" in scan["weekday_stops"] for scan in ok
+        ):
+            weekday_metrics = _weekday_route_metrics(tt.loc[tt["n_weekday"].gt(0)], ok, placed)
+            out = out.merge(weekday_metrics, on=route_keys, how="left")
         urban = placed["density_level"].le(URBAN_DENSITY_MAX)
         known = placed["density_level"].notna()
         placed["u"], placed["r"], placed["k"] = (urban & known).astype(int), (~urban & known).astype(int), known.astype(int)
@@ -941,13 +1401,17 @@ def build_route_tables(
         out = out[~outside]
     out = out.sort_values(["feed", "route_id"]).reset_index(drop=True)
 
+    weekday_columns = [
+        column for column in ("weekday_length_km", "weekday_stop_count", "weekday_cross_aom")
+        if column in out
+    ]
     route_geometries = out.assign(route_id=out["route_key"])[[
         "route_id", "feed", "route_short_name", "route_long_name", "route_type", "agency_id",
         "agency_name", "operator_key", "primary_region", "primary_region_slug", "length_km",
         "length_source", "stop_count", "n_shapes", "n_shape_trips_rejected", "n_aoms", "cross_aom",
         "cross_la", "n_communes",
         "n_regions", "n_placed", "has_geometry", "n_active_trips", "n_trips_per_day", "n_trips_saturday",
-        "n_trips_sunday", "urban_rural_classification",
+        "n_trips_sunday", "urban_rural_classification", *weekday_columns,
     ]] if geo is not None else out.assign(route_id=out["route_key"])
     weekday = out[out["n_trips_per_day"] > 0]
     route_trip_frequency = weekday.assign(route_id=weekday["route_key"])[
