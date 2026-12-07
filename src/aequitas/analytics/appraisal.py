@@ -766,7 +766,7 @@ def _external_table_value(
 REASONS = {
     "hours_saved_per_trip": "Needs a change in generalised journey time or supported waiting-time model.",
     "vot": "Needs a compatible price base, purpose mix and real growth series.",
-    "net_tonnes_saved": "Needs a cited net emissions change or displaced car and incremental bus activity.",
+    "net_tonnes_saved": "Needs a cited net emissions change or displaced car and incremental service activity.",
     "npv": "Needs complete discounted benefit and cost streams.",
     "wider_impact_pv": "Requires a separately justified wider-impact study permitted by national guidance.",
     "vfm_band": "Requires an applicable national category and a calculated ratio.",

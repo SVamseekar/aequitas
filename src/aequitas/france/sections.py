@@ -22,6 +22,7 @@ from aequitas.france.environment import PM25_SECTION, environment_result
 from aequitas.france.network import NetworkTables, topology_stats
 from aequitas.france.network import section_stats as network_stats
 from aequitas.france.policy import PolicyParameters, build_j3_stats, policy_chart
+from aequitas.france.schemes import CAR_DIVERSION_REASON
 from aequitas.intelligence import chart_data_builder as chart
 from aequitas.intelligence.chart_data_builder import build_kpi_tiles
 from aequitas.intelligence.section_registry import SECTION_REGISTRY
@@ -308,7 +309,11 @@ def _carbon_exhibit(
     if scheme is None:
         _screen_metric(stats, "co2_saving_tonnes", screen)
         _screen_metric(stats, "co2_value_k", screen, "annual_carbon_benefit_eur", divisor=1000)
-        _screen_metric(stats, "modal_shift_trips", screen, "car_trips_replaced")
+        if stats.get("modal_shift_trips") is None:
+            # Displaced car trips need published car-diversion evidence; the
+            # screen's emissions reason does not explain a trips field.
+            stats["modal_shift_trips"] = None
+            stats["unavailable"]["modal_shift_trips"] = CAR_DIVERSION_REASON
         _screen_metric(stats, "incremental_bus_vehicle_km", screen, "incremental_bus_vehicle_km")
         _screen_metric(stats, "incremental_bus_co2_tonnes", screen, "gross_bus_tonnes")
     stats["insufficient_data"] = stats["co2_saving_tonnes"] is None

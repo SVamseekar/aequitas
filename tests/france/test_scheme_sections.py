@@ -1287,3 +1287,24 @@ def test_reviewed_yaml_supersedes_screens_without_an_embedded_appraisal(
     scenario = _stats(areas, load_france_scheme_data(tmp_path))["ps1_freq_restoration"]["scenario"]
     assert scenario["price_year"] is None
     assert scenario["unavailable"]["price_year"]
+
+
+@pytest.mark.parametrize("trips_reason", [None, "Needs scoped passenger demand."])
+def test_j3_modal_shift_trips_cites_car_diversion_not_emissions(
+    areas: pd.DataFrame, trips_reason: str | None,
+) -> None:
+    from aequitas.france.schemes import CAR_DIVERSION_REASON
+
+    unavailable = {}
+    if trips_reason:
+        unavailable["car_trips_replaced_low"] = f"{CAR_DIVERSION_REASON} {trips_reason}"
+    screen = {
+        "reason": "Needs reviewed emissions covering the added service mix.",
+        "unavailable": unavailable,
+    }
+    extras = {"scheme_screens": {("all", "all", "bus", "j3"): screen}}
+    stats, _, _ = sections._carbon_exhibit(areas, "all", "all", "bus", "France", extras)
+    assert stats["modal_shift_trips"] is None
+    # The car-diversion prerequisite alone: the screen's demand detail is
+    # cohort-specific and belongs to the endpoint fields.
+    assert stats["unavailable"]["modal_shift_trips"] == CAR_DIVERSION_REASON
