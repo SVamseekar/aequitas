@@ -16,7 +16,7 @@ from types import ModuleType
 
 logger = logging.getLogger(__name__)
 
-HELPER_MODULES: frozenset[str] = frozenset()
+HELPER_MODULES = frozenset({"a7", "a7_geometry"})
 
 
 def metric_modules() -> Iterator[ModuleType]:

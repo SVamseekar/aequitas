@@ -1,0 +1,192 @@
+"""France A7 raw GTFS retention and independent pricing."""
+
+from math import radians
+from pathlib import Path
+from zipfile import ZipFile
+
+import duckdb
+import numpy as np
+import pandas as pd
+import pytest
+
+from aequitas.verify.compare import SectionObservation, compare_section
+from aequitas.verify.france import a7, policy
+from aequitas.verify.france.a7_geometry import PROJECT, Shape, _legs, trace_km
+from aequitas.verify.france.area import _gtfs
+from aequitas.verify.second import SecondEvidence
+
+
+def _feeds(folder: Path) -> None:
+    folder.mkdir(parents=True)
+    routes = "route_id,route_type,agency_id,route_short_name,route_desc\n"
+    stops = "stop_id,stop_lat,stop_lon\na,48.000,2\nb,48.001,2\nc,48.006,2\nd,48.014,2\n"
+    calls = (
+        "trip_id,stop_id,stop_sequence,arrival_time,departure_time,pickup_type,shape_dist_traveled\n"
+        "way,a,1,08:00:00,08:00:00,0,0\nway,b,2,08:01:00,08:01:00,1,1\n"
+        "way,c,3,08:02:00,08:02:00,0,6\nway,d,4,08:04:00,08:04:00,0,14\n"
+    )
+    calendar = "service_id,date,exception_type\nw,20261208,1\n"
+    with ZipFile(folder / "84101.zip", "w") as feed:
+        feed.writestr(
+            "routes.txt",
+            routes + "FR_NAOLIB:Line:4,3,FR_NAOLIB:Operator:1,4,\n"
+            "ordinary,3,FR_NAOLIB:Operator:1,10,\n",
+        )
+        feed.writestr("stops.txt", stops + "missing,,\n")
+        feed.writestr(
+            "trips.txt",
+            "trip_id,route_id,service_id,shape_id\nway,FR_NAOLIB:Line:4,w,s\nmissing,ordinary,w,\n",
+        )
+        feed.writestr(
+            "stop_times.txt",
+            calls + "missing,a,1,09:00:00,09:00:00,0,\nmissing,missing,2,09:02:00,09:02:00,0,\n",
+        )
+        feed.writestr(
+            "frequencies.txt",
+            "trip_id,start_time,end_time,headway_secs\nway,08:00:00,08:20:00,600\n",
+        )
+        feed.writestr(
+            "shapes.txt",
+            "shape_id,shape_pt_sequence,shape_pt_lat,shape_pt_lon,"
+            "shape_dist_traveled\ns,1,48.000,2,0\ns,2,48.014,2,14\n",
+        )
+        feed.writestr("calendar_dates.txt", calendar)
+    with ZipFile(folder / "copy.zip", "w") as feed:
+        # Three trips make this publisher follow the two-trip feed in the ownership order.
+        feed.writestr("routes.txt", routes + "other,3,,,BHNS\n")
+        feed.writestr(
+            "trips.txt", "trip_id,route_id,service_id\nway,other,w\nx,other,w\ny,other,w\n"
+        )
+        feed.writestr("stops.txt", stops)
+        feed.writestr(
+            "stop_times.txt", calls + "x,a,1,10:00:00,10:00:00,0,\ny,a,1,11:00:00,11:00:00,0,\n"
+        )
+        feed.writestr("calendar_dates.txt", calendar)
+
+
+def test_a7_allocates_and_prices_raw_tcsp_and_retains_missing_distance(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    monkeypatch.setattr(a7, "TRIP_BATCH_CALLS", 2)
+    raw = tmp_path / "data/raw/france"
+    _feeds(raw / "nap_gtfs")
+    p = policy._parameters(policy.PARAMETERS)
+    path = tmp_path / "warehouse.duckdb"
+    duckdb.connect(str(path)).close()
+    with duckdb.connect(str(path), read_only=True, config={"threads": 2}) as db:
+        evidence = SecondEvidence()
+        _gtfs(db, tmp_path, raw, evidence)
+        assert not any("(stop times)" in note for note in evidence.notes), evidence.notes
+        assert db.sql("""
+            SELECT mode, feed, route_id, weekday_runs FROM a7_patterns ORDER BY mode, route_id
+        """).fetchall() == [
+            ("all", "84101.zip", "FR_NAOLIB:Line:4", 2),
+            ("all", "84101.zip", "ordinary", 1),
+            ("bus", "84101.zip", "FR_NAOLIB:Line:4", 2),
+            ("bus", "84101.zip", "ordinary", 1),
+        ]
+        db.execute("CREATE TEMP TABLE origin (iris_code VARCHAR, x DOUBLE, y DOUBLE)")
+        for iris, lat in (("a", 48.000), ("c", 48.006), ("d", 48.014)):
+            db.execute("INSERT INTO origin VALUES (?, ?, ?)", [iris, *PROJECT.transform(2, lat)])
+        db.execute("""
+            CREATE TEMP TABLE area_origin_cells AS
+            SELECT *, floor(x / 400)::INTEGER + dx AS col, floor(y / 400)::INTEGER + dy AS row
+            FROM origin, range(-1, 2) u(dx), range(-1, 2) v(dy)
+        """)
+        scoped = pd.DataFrame(
+            {
+                "iris_code": ["a", "c", "d"],
+                "mode": "bus",
+                "region": "bretagne",
+                "population": [7, 6, 2],
+                "trips_per_capita": 0.0,
+            }
+        )
+        with a7.pattern_source(db):
+            result = policy._a7(scoped, 1.0, p)
+            full = policy._a7(scoped.iloc[[1]], 1.0, p)
+            unclassified = policy._a7(
+                scoped.iloc[[1]], 1.0, {**p, "opex_network_classification": {}}
+            )
+            satisfied = policy._a7(scoped.assign(trips_per_capita=1.0), 1.0, p)
+        assert db.sql("""
+            SELECT iris_code, boardable_stops
+            FROM a7_pattern_calls JOIN a7_pattern_km USING (mode, pattern)
+            WHERE mode = 'bus' AND route_id = 'FR_NAOLIB:Line:4'
+            ORDER BY iris_code
+        """).fetchall() == [("a", 1), ("c", 1)]
+        km = 6 * 6371 * radians(0.014)
+        cpi = p["indices"][2022] / p["indices"][2015]
+        assert result["covered_additional_vehicle_km"] == pytest.approx(km)
+        assert result["costs_by_mode"]["bhns"]["covered_vehicle_km"] == pytest.approx(km)
+        assert result["costs_by_mode"]["bhns"]["covered_opex_low_eur"] == pytest.approx(
+            km * 4.5 * cpi
+        )
+        missing = result["costs_by_mode"]["bus"]
+        assert missing["traced_vehicle_km"] is None and missing["covered_opex_low_eur"] is None
+        assert "GTFS route length" in missing["unavailable"]["traced_vehicle_km"]
+        unpriced = unclassified["costs_by_mode"]["unclassified bus"]
+        assert unpriced["covered_vehicle_km"] is None
+        assert "france.yaml:177,227" in unpriced["unavailable"]["covered_vehicle_km"]
+        assert result["covered_opex_low_eur"] == pytest.approx(km * 4.5 * cpi)
+        assert result["covered_opex_high_eur"] == pytest.approx(km * 6 * cpi)
+        assert result["additional_vehicle_km"] is None and result["opex_low_eur"] is None
+        reason = result["unavailable"]["opex_low_eur"]
+        assert "1 required patterns lack complete shape or stop-sequence km" in reason
+        assert "1 IRIS with positive gaps have no boardable onward" in reason
+        assert full["opex_low_eur"] == pytest.approx(km * 4.5 * cpi)
+        assert satisfied["additional_vehicle_km"] == satisfied["covered_additional_vehicle_km"] == 0
+        assert db.sql("""
+            SELECT untraced_runs FROM a7_pattern_km WHERE mode = 'bus' AND route_id = 'ordinary'
+        """).fetchone() == (1,)
+        assert not result["unverified"]
+        metric = next(
+            m
+            for m in policy.SECTION_METRICS
+            if m.section_id == policy.A7 and m.json_path == "$.covered_opex_low_eur"
+        )
+        expected = SectionObservation(result["covered_opex_low_eur"])
+        assert compare_section("a", metric, expected, expected).status == "PASS"
+        close = SectionObservation(expected.value + metric.tolerance / 2)
+        different = SectionObservation(expected.value + metric.tolerance * 2)
+        assert compare_section("a", metric, close, expected).status == "PASS"
+        assert compare_section("a", metric, different, expected).status == "FAIL"
+        warehouse_null = SectionObservation(None, reason="No covered cost in stored screen.")
+        assert compare_section("a", metric, warehouse_null, expected).status == "FAIL"
+
+
+def test_shape_trims_projects_reverse_and_checks_scheduled_speed() -> None:
+    shape = Shape.from_rows([48.0, 48.01, 48.02], [2.0] * 3, [1, 2, 3], [0, 1, 2])
+    assert shape is not None
+    calls = np.array([[48.017, 2.0], [48.003, 2.0]])
+    direct = _legs(calls)
+    trace = shape.trace(calls, np.array([np.nan, np.nan]), direct)
+    assert trace is not None
+    assert trace_km(trace, np.array([180]), direct, 3) == pytest.approx(direct.sum(), abs=0.0001)
+    assert trace_km(trace, np.array([10]), direct, 3) is None
+    assert shape.trace(calls, np.array([1.7, 1.7]), direct) is None
+
+
+def test_shape_detour_needs_consistent_anchors_and_a_scheduled_interval() -> None:
+    points = np.array(
+        [
+            [48.0000, 2.000],
+            [48.0000, 2.004],
+            [48.0040, 2.004],
+            [48.0040, 2.000],
+            [48.0016, 2.000],
+        ]
+    )
+    shape = Shape.from_rows(points[:, 0], points[:, 1], list(range(5)), list(range(5)))
+    assert shape is not None
+    calls = points[[0, -1]]
+    direct = _legs(calls)
+    trace = shape.trace(calls, np.array([0.0, 4.0]), direct)
+    assert trace is not None
+    assert trace_km(trace, np.array([300]), direct, 3) == pytest.approx(_legs(points).sum())
+    assert trace_km(trace, np.array([np.nan]), direct, 3) is None
+    calls[-1, 0] = 48.0011
+    direct = _legs(calls)
+    trace = shape.trace(calls, np.array([0.0, 4.0]), direct)
+    assert trace is not None
+    assert trace_km(trace, np.array([300]), direct, 3) is None

@@ -266,7 +266,7 @@ def test_unverified_reference_never_passes_on_null_or_fails_on_number() -> None:
         )
 
 
-def test_verify_summary_and_cli_include_unverified_count(
+def test_verify_summary_and_cli_count_verified_nulls_separately(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     from aequitas.verify import france
@@ -284,6 +284,12 @@ SECTION_METRICS = (
         "'unverified', json_object('x', 'No independent calculation.'))",
         scopes=(Scope("bus", "all", "all"),),
     ),
+    SectionMetric(
+        "fixture_verified_null", "$.x",
+        "SELECT json_object('x', NULL, 'unavailable', json_object('x', 'No scoped input'), "
+        "'verified_null', json_object('x', ['No scoped input']))",
+        scopes=(Scope("bus", "all", "all"),),
+    ),
 )
 
 def prepare(db, root, evidence):
@@ -296,7 +302,9 @@ def prepare(db, root, evidence):
     with duckdb.connect(str(warehouse.warehouse_path(tmp_path, "france"))) as db:
         db.execute(
             "INSERT INTO section_results VALUES "
-            "('all', 'all', 'fixture_unverified', '{\"x\": 1}', 'bus')"
+            "('all', 'all', 'fixture_unverified', '{\"x\": 1}', 'bus'), "
+            "('all', 'all', 'fixture_verified_null', "
+            " '{\"x\": null, \"unavailable\": {\"x\": \"No scoped input\"}}', 'bus')"
         )
     report_path = tmp_path / "unverified-only.json"
     monkeypatch.setattr(
@@ -306,7 +314,9 @@ def prepare(db, root, evidence):
             "country": country,
             "generated_at": "2026-12-07T00:00:00+00:00",
             "methods": ["a"],
-            "summary": {"a": {"PASS": 3, "FAIL": 0, "TODO": 1, "UNVERIFIED": 2}},
+            "summary": {"a": {
+                "PASS": 3, "PASS (verified null)": 4, "FAIL": 0, "TODO": 1, "UNVERIFIED": 2,
+            }},
             "checks": [
                 {
                     "method": "a",
@@ -325,9 +335,9 @@ def prepare(db, root, evidence):
         ["verify", "france", "--root", str(tmp_path), "--method", "a", "--json", str(report_path)],
     )
     assert res_ok.exit_code == 0
-    assert "3 PASS / 0 FAIL / 1 TODO / 2 UNVERIFIED" in res_ok.output
+    assert "3 PASS / 4 PASS (verified null) / 0 FAIL / 1 TODO / 2 UNVERIFIED" in res_ok.output
     assert json.loads(report_path.read_text(encoding="utf-8"))["summary"]["a"] == {
-        "PASS": 3, "FAIL": 0, "TODO": 1, "UNVERIFIED": 2,
+        "PASS": 3, "PASS (verified null)": 4, "FAIL": 0, "TODO": 1, "UNVERIFIED": 2,
     }
 
     # Verify real run.verify counts UNVERIFIED in JSON summary when raw inputs are missing.
@@ -342,6 +352,7 @@ def prepare(db, root, evidence):
     assert isinstance(res_fail.exception, SystemExit), res_fail.exception
     summary = json.loads(fail_path.read_text(encoding="utf-8"))["summary"]["a"]
     assert summary["UNVERIFIED"] == 1 and summary["FAIL"] > 0
+    assert summary["PASS (verified null)"] == 1
     assert f"{summary['UNVERIFIED']} UNVERIFIED" in res_fail.output
 
 

@@ -750,9 +750,9 @@ def test_carbon_uses_vehicle_km_factors_and_quinet_value(
     for field in ("co2_saving_tonnes", "co2_value_k", "modal_shift_trips", "carbon_price"):
         assert missing[field] is None
         assert missing["unavailable"][field]
-        assert missing["unverified"][field]
+        assert field in missing.get("verified_null", {}) or field == "carbon_price"
     assert missing["carbon_sensitivity"]["quinet_2019"]["unverified"]["carbon_price"]
-    assert missing["carbon_sensitivity"]["quinet_2019"]["unverified"]["co2_value_k"]
+    assert missing["carbon_sensitivity"]["quinet_2019"]["verified_null"]["co2_value_k"]
 
 
 # --------------------------------------------------------------------------- scopes
@@ -826,6 +826,11 @@ def test_ps5_rows_equal_the_scenario_sections(
 
 
 def test_governance_tier_rule_table() -> None:
+    for form, expected in {
+        "METRO": 1, "CU": 1, "CA": 2, "CC": 3, "Commune": 3, "PETR": 3,
+        "POLEM": 3, "Syndicat SRU": 3, "Établissement Public": None,
+    }.items():
+        assert governance_tier(form) == expected
     assert governance_tier("Métropole") == 1
     assert governance_tier("Communauté urbaine") == 1
     assert governance_tier("Etablissement public", "Île-de-France Mobilités") == 1
@@ -873,42 +878,62 @@ def test_readiness_ranking_and_tier_counts(
 # --------------------------------------------------------------------------- harness
 
 
-def test_null_money_passes_only_with_reasons_on_both_sides(
+@pytest.mark.parametrize(
+    ("actual", "status"),
+    [
+        (SectionObservation(None, "Needs a reviewed scheme appraisal for this filter."),
+         "PASS (verified null)"),
+        (SectionObservation(None, "Needs incremental service quantity and a matching operating "
+                                  "rate or documented contract cost."), "PASS (verified null)"),
+        (SectionObservation(1.2), "FAIL"),
+        (SectionObservation(None, "Needs scoped passenger demand."), "FAIL"),
+        (SectionObservation(None), "FAIL"),
+    ],
+)
+def test_absent_exact_scope_appraisal_requires_matching_field_reason(
+    prepared: tuple[duckdb.DuckDBPyConnection, SecondEvidence],
+    actual: SectionObservation, status: str,
+) -> None:
+    db, _ = prepared
+    metric = next(m for m in policy.SECTION_METRICS
+                  if m.key == "ps3_drt_rural:$.scenario.estimated_annual_cost_m")
+    _scope(db, "corse")
+    expected = query_section(db, metric.second, metric)
+    check = compare_section("a", metric, actual, expected)
+    assert check.status == status
+    assert check.expected is None
+    assert check.examples
+
+
+def test_reviewed_appraisal_uses_arithmetic_and_explains_uncomputed_fields(
     prepared: tuple[duckdb.DuckDBPyConnection, SecondEvidence],
 ) -> None:
     db, _ = prepared
-    metrics = {metric.key: metric for metric in policy.SECTION_METRICS}
-    reviewed_null = metrics["j2_bcr:$.bcr"]
+    metrics = {m.key: m for m in policy.SECTION_METRICS}
     _scope(db, "all")
-    expected_reviewed = query_section(db, reviewed_null.second, reviewed_null)
-    assert (
-        expected_reviewed.present and expected_reviewed.value is None and expected_reviewed.reason
-    )
-    explained = SectionObservation(None, "Cerema bounds have no central estimate.")
-    assert compare_section("a", reviewed_null, explained, expected_reviewed).status == "PASS"
-    assert compare_section(
-        "a", reviewed_null, SectionObservation(None), expected_reviewed,
-    ).status == "FAIL"
-    assert compare_section(
-        "a", reviewed_null, SectionObservation(1.0, None), expected_reviewed,
-    ).status == "FAIL"
-
-    # Unreviewed scope without a scheme reports UNVERIFIED instead of PASS on a null.
-    unreviewed_metric = metrics["ps3_drt_rural:$.scenario.estimated_annual_cost_m"]
-    _scope(db, "corse")
-    expected_unreviewed = query_section(db, unreviewed_metric.second, unreviewed_metric)
-    assert expected_unreviewed.unverified
-    assert compare_section(
-        "a", unreviewed_metric, explained, expected_unreviewed,
-    ).status == "UNVERIFIED"
-    assert compare_section(
-        "a", unreviewed_metric, SectionObservation(1.2), expected_unreviewed,
-    ).status == "UNVERIFIED"
-
     pair = metrics["j2_bcr:$.sensitivity.low.bcr"]
-    _scope(db, "all")
-    observed = query_section(db, pair.second, pair)
-    assert observed.value == pytest.approx(_ps1_case("low")["bcr"], rel=1e-12)
+    expected = query_section(db, pair.second, pair)
+    value = _ps1_case("low")["bcr"]
+    assert compare_section("a", pair, SectionObservation(value), expected).status == "PASS"
+    assert compare_section("a", pair, SectionObservation(value + 1), expected).status == "FAIL"
+
+    central = metrics["j2_bcr:$.bcr"]
+    expected = query_section(db, central.second, central)
+    check = compare_section(
+        "a", central, SectionObservation(None, "Cerema bounds have no central estimate."), expected,
+    )
+    assert check.status == "UNVERIFIED"
+    assert check.detail == "Needs complete benefits, costs and positive net public expenditure."
+
+
+def test_missing_appraisal_inventory_cannot_prove_absence(tmp_path: Path) -> None:
+    _raw(tmp_path)
+    (tmp_path / policy.SCHEMES).unlink()
+    with duckdb.connect() as db:
+        _service(db)
+        evidence = SecondEvidence()
+        prepare(db, tmp_path, evidence)
+    assert "schemes.parquet" in evidence.blocked["j2_bcr:$.bcr"]
 
 
 def test_metric_declarations() -> None:
@@ -1030,9 +1055,14 @@ def test_verifier_carbon_plateau_and_valuation_year() -> None:
         2.0 * q19_2024_price / 1000, abs=1e-5,
     )
     assert round(stats_2024["carbon_sensitivity"]["quinet_2019"]["co2_value_k"] * 1000, 2) == 334.91
+    # Reviewed 2024: the verifier's own tariff table proves the missing central
+    # price, and the exhibit's monetary wording for a value missing only its price.
+    assert policy.QUINET_2025_BEFORE in stats_2024["verified_null"]["carbon_price"]
+    assert policy.NO_CARBON_VALUE in stats_2024["verified_null"]["co2_value_k"]
+    assert "co2_value_k" not in stats_2024["unverified"]
 
     # Unreviewed j3 (scheme is None) uses the screen's opening/valuation year and marks
-    # uncomputed emissions/values unverified.
+    # uncomputed emissions/values unverified until the raw inventory has been checked.
     unreviewed_none = policy._carbon_stats(None, {}, p, None)
     assert unreviewed_none["co2_saving_tonnes"] is None
     assert unreviewed_none["unverified"]["co2_saving_tonnes"]
@@ -1042,7 +1072,9 @@ def test_verifier_carbon_plateau_and_valuation_year() -> None:
     assert unreviewed_none["carbon_price"] is None and unreviewed_none["unverified"]["carbon_price"]
     assert unreviewed_none["carbon_sensitivity"]["quinet_2019"]["unverified"]["carbon_price"]
 
-    unreviewed_2027 = policy._carbon_stats(None, {}, p, screen={"opening_year": 2027})
+    unreviewed_2027 = policy._carbon_stats(
+        None, {}, p, screen={"opening_year": 2027, "price_year": 2022},
+    )
     assert round(unreviewed_2027["carbon_price"], 2) == 259.97
     assert "carbon_price" not in unreviewed_2027["unverified"]
     assert unreviewed_2027["carbon_sensitivity"]["quinet_2019"]["carbon_price"] == pytest.approx(
@@ -1051,16 +1083,27 @@ def test_verifier_carbon_plateau_and_valuation_year() -> None:
     assert unreviewed_2027["unverified"]["co2_saving_tonnes"]
     assert unreviewed_2027["carbon_sensitivity"]["quinet_2019"]["unverified"]["co2_value_k"]
 
-    unreviewed_2024 = policy._carbon_stats(None, {}, p, screen={"opening_year": 2024})
+    unreviewed_2024 = policy._carbon_stats(
+        None, {}, p, screen={"opening_year": 2024, "price_year": 2022},
+    )
     assert unreviewed_2024["carbon_price"] is None
     assert unreviewed_2024["unavailable"]["carbon_price"]
     assert "carbon_price" not in unreviewed_2024["unverified"]
     assert round(unreviewed_2024["carbon_sensitivity"]["quinet_2019"]["carbon_price"], 2) == 167.45
+    # The verifier's own tables prove the missing tariff, so the reason is checked.
+    assert unreviewed_2024["verified_null"]["carbon_price"] == (
+        unreviewed_2024["unavailable"]["carbon_price"],
+        policy.SCREEN_PRICE_FALLBACK,
+        policy.QUINET_2025_BEFORE,
+    )
 
 
 def test_unreviewed_j3_screen_2027_and_2024_via_prepare(tmp_path: Path) -> None:
     _raw(tmp_path)
-    _add_screens(tmp_path, ("all", "j3", {"carbon_valuation_year": 2027}, None))
+    _add_screens(tmp_path, ("all", "j3", {
+        "carbon_valuation_year": 2027, "hypothetical_modal_transfer_percent": 10.0,
+        "car_trips_replaced": 25.0,
+    }, None))
     # Add a 2024 j3 screen for corse and a float 2022.0 price_year column (stored Parquet schema).
     path = tmp_path / policy.SCHEMES
     corse_row = pd.DataFrame(
@@ -1087,7 +1130,8 @@ def test_unreviewed_j3_screen_2027_and_2024_via_prepare(tmp_path: Path) -> None:
         prepare(db, tmp_path, SecondEvidence())
         all_j3 = _payload(db, J3, "all")
         assert round(all_j3["carbon_price"], 2) == 259.97
-        assert all_j3["unverified"]["co2_saving_tonnes"]
+        assert all_j3["verified_null"]["co2_saving_tonnes"]
+        assert all_j3["modal_shift_trips"] is None and all_j3["verified_null"]["modal_shift_trips"]
 
         corse_j3 = _payload(db, J3, "corse")
         assert corse_j3["carbon_price"] is None and corse_j3["unavailable"]["carbon_price"]
@@ -1101,13 +1145,29 @@ def test_unreviewed_j3_screen_2027_and_2024_via_prepare(tmp_path: Path) -> None:
         expected_tonnes = query_section(db, tonnes_metric.second, tonnes_metric)
         assert compare_section(
             "a", cp_metric, SectionObservation(None, "No 2024 price."), expected_cp,
-        ).status == "PASS"
+        ).status == "FAIL"
+        assert compare_section(
+            "a", cp_metric,
+            SectionObservation(None, "The opening year precedes the Quinet 2025 trajectory."),
+            expected_cp,
+        ).status == "PASS (verified null)"
         assert compare_section(
             "a", cp_metric, SectionObservation(244.10), expected_cp,
         ).status == "FAIL"
         assert compare_section(
             "a", tonnes_metric, SectionObservation(None, "No study."), expected_tonnes,
-        ).status == "UNVERIFIED"
+        ).status == "FAIL"
+        assert compare_section(
+            "a", tonnes_metric,
+            SectionObservation(
+                None, "Needs scope-matched published car-diversion evidence for the added service "
+                      "and cohort.",
+            ),
+            expected_tonnes,
+        ).status == "PASS (verified null)"
+        assert compare_section(
+            "a", tonnes_metric, SectionObservation(0.0), expected_tonnes,
+        ).status == "FAIL"
 
 
 def test_j3_emissions_balance_uses_vehicle_km_basis_per_dgitm_iv6() -> None:
@@ -1575,13 +1635,11 @@ def test_scenario_checks_cover_additional_trips_and_carbon_aliases(
         _scope(db, "corse")
         expected = query_section(db, metric.second, metric)
         assert (
-            expected.present and expected.value is None and expected.reason and expected.unverified
+            expected.present and expected.value is None and expected.reason
         )
-        explained = SectionObservation(None, "No appraisal.")
-        assert compare_section("a", metric, explained, expected).status == "UNVERIFIED"
-        assert compare_section(
-            "a", metric, SectionObservation(1.0), expected,
-        ).status == "UNVERIFIED"
+        explained = SectionObservation(None, "Needs a reviewed scheme appraisal for this filter.")
+        assert compare_section("a", metric, explained, expected).status == "PASS (verified null)"
+        assert compare_section("a", metric, SectionObservation(1.0), expected).status == "FAIL"
     _scope(db, "all")
     metric = metrics[f"{G5}:$.scenario.{alias}"]
     expected = query_section(db, metric.second, metric)

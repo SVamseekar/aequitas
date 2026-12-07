@@ -1,5 +1,6 @@
 """Read a declared query and compare values using explicit absolute tolerances."""
 
+import hashlib
 import json
 import re
 from dataclasses import asdict, dataclass, field
@@ -13,12 +14,14 @@ from aequitas.verify.registry import Metric, Number, Scope, SectionMetric, Value
 
 type JSONValue = Number | bool | str | list[JSONValue] | dict[str, JSONValue]
 
+VERIFIED_NULL = "PASS (verified null)"
+
 
 @dataclass(frozen=True)
 class Check:
     method: str
     metric: str
-    status: Literal["PASS", "FAIL", "TODO", "UNVERIFIED"]
+    status: Literal["PASS", "PASS (verified null)", "FAIL", "TODO", "UNVERIFIED"]
     actual: Number = None
     expected: Number = None
     tolerance: float = 0.0
@@ -128,6 +131,91 @@ class SectionObservation:
     present: bool = True
     unverified: str | None = None
     row_present: bool = True
+    verified_null: tuple[str, ...] = ()
+    pending_null: tuple[str, ...] = ()
+
+
+_SENTENCE_END = re.compile(r"(?<=\.)\s+(?=[A-Z])")
+
+
+def _reason_sentences(reason: str) -> list[str]:
+    return [part.strip() for part in _SENTENCE_END.split(reason.strip()) if part.strip()]
+
+
+# Named sentence sets a verifier proved from its own inputs; payloads cite them
+# as ``set:<key>`` instead of repeating hundreds of sentences per field. The key
+# embeds a content hash, so a set registered for one prepared input can never
+# change the meaning of payloads prepared from another.
+_PROOF_SETS: dict[str, frozenset[str]] = {}
+_CONTROL = ("re:", "set:")
+
+
+def register_proof_set(name: str, sentences: tuple[str, ...]) -> str:
+    """Register an immutable sentence set; return its ``set:`` proof entry."""
+    content = frozenset(sentences)
+    encoded = json.dumps(sorted(content), ensure_ascii=False, separators=(",", ":"))
+    digest = hashlib.sha256(encoded.encode()).hexdigest()[:16]
+    key = f"{name}@{digest}"
+    _PROOF_SETS.setdefault(key, content)
+    return f"set:{key}"
+
+
+class _Matcher:
+    """Whole literal reasons, single-sentence literals, ``re:`` and ``set:`` entries.
+
+    A multi-sentence literal matches only as a whole published reason: its
+    fragments never prove anything alone.
+    """
+
+    def __init__(self, entries: tuple[str, ...]) -> None:
+        self.whole: set[str] = set()
+        self.sentences: set[str] = set()
+        self.patterns: list[re.Pattern[str]] = []
+        for entry in entries:
+            if entry.startswith("re:"):
+                self.patterns.append(re.compile(entry[3:]))
+            elif entry.startswith("set:"):
+                if entry[4:] not in _PROOF_SETS:
+                    raise ValueError(f"unregistered null proof set {entry[4:]!r}")
+                self.sentences |= _PROOF_SETS[entry[4:]]
+            else:
+                text = entry.strip()
+                self.whole.add(text)
+                if len(_reason_sentences(text)) == 1:
+                    self.sentences.add(text)
+
+    def sentence(self, text: str) -> bool:
+        if text.startswith(_CONTROL):
+            return False
+        return text in self.sentences or any(p.fullmatch(text) for p in self.patterns)
+
+
+def null_reason_status(
+    reason: str | None, proven: tuple[str, ...], pending: tuple[str, ...] = (),
+) -> tuple[str, list[str]]:
+    """Classify a published null reason against independently proven absences.
+
+    ``proven`` when the whole reason equals a proven literal, or every sentence
+    of it names an absence the verifier proved; ``pending`` when the rest name
+    inputs it has not yet recomputed; otherwise ``unmatched`` with the
+    offending sentences. Proof control entries are never published reasons.
+    """
+    text = (reason or "").strip()
+    if not text or text.startswith(_CONTROL):
+        return "unmatched", [text] if text else []
+    is_proven, is_pending = _Matcher(proven), _Matcher(pending)
+    if text in is_proven.whole:
+        return "proven", []
+    if text in is_pending.whole:
+        return "pending", [text]
+    parts = _reason_sentences(text)
+    unmatched = [
+        part for part in parts if not is_proven.sentence(part) and not is_pending.sentence(part)
+    ]
+    if unmatched:
+        return "unmatched", unmatched
+    waiting = [part for part in parts if not is_proven.sentence(part)]
+    return ("pending", waiting) if waiting else ("proven", [])
 
 
 class ChartDataMetric(SectionMetric):
@@ -147,16 +235,21 @@ def query_section(
     metric: SectionMetric,
     parameters: list[str] | None = None,
 ) -> SectionObservation:
-    """Extract a value and its sibling `unavailable[field]` / `unverified[field]` reasons."""
+    """Extract a field, its unavailability reason and any independent null proof."""
     field = re.search(r'(?:\."[^"]+"|\.[^.\[\]"]+)$', metric.json_path)
     prefix = metric.json_path[: field.start()] if field else None
     reason_path = f"{prefix}.unavailable{field[0]}" if field else None
     unverified_path = f"{prefix}.unverified{field[0]}" if field else None
+    proof_path = f"{prefix}.verified_null{field[0]}" if field else None
+    pending_path = f"{prefix}.pending_null{field[0]}" if field else None
     rows = db.execute(
         f"""SELECT payload IS NOT NULL, json_extract(payload, ?), json_extract(payload, ?),
-                   json_extract(payload, ?)
+                   json_extract(payload, ?), json_extract(payload, ?), json_extract(payload, ?)
             FROM ({sql.strip().removesuffix(";")}) AS scoped(payload)""",
-        [metric.json_path, reason_path, unverified_path, *(parameters or [])],
+        [
+            metric.json_path, reason_path, unverified_path, proof_path, pending_path,
+            *(parameters or []),
+        ],
     ).fetchmany(2)
     if len(rows) > 1:
         raise ValueError("section query returned more than one row for the scope")
@@ -164,16 +257,27 @@ def query_section(
         return SectionObservation(None, present=False, row_present=False)
     if rows[0][1] is None:  # SQL NULL means missing. JSON null is the string "null".
         return SectionObservation(None, present=False, row_present=True)
-    _, raw_value, raw_reason, raw_unverified = rows[0]
+    _, raw_value, raw_reason, raw_unverified, raw_proof, raw_pending = rows[0]
     if not isinstance(raw_value, str):
         raise ValueError("section JSON path must select a single value")
     value = json.loads(raw_value, parse_float=_finite_json_float, parse_constant=_finite_json_float)
     reason = json.loads(raw_reason) if raw_reason is not None else None
     unverified = json.loads(raw_unverified) if raw_unverified is not None else None
+    proof = json.loads(raw_proof) if raw_proof is not None else []
+    pending = json.loads(raw_pending) if raw_pending is not None else []
+    for name, entries in (("verified_null", proof), ("pending_null", pending)):
+        if not isinstance(entries, list) or any(
+            not isinstance(r, str) or not r.strip() for r in entries
+        ):
+            raise ValueError(f"{name}[field] must list the applicable dependency reasons")
+    if pending and not proof:
+        raise ValueError("pending_null[field] requires a verified_null proof")
     return SectionObservation(
         value,
         reason if isinstance(reason, str) else None,
         unverified=unverified if isinstance(unverified, str) and unverified.strip() else None,
+        verified_null=tuple(proof),
+        pending_null=tuple(pending),
     )
 
 
@@ -307,6 +411,36 @@ def compare_section(
                 if not item.present
             ]
             raise ValueError(f"missing section field on {' and '.join(missing)}")
+        if expected.verified_null:
+            examples.append({
+                "actual": lhs, "expected": rhs,
+                "actual_reason": actual.reason, "expected_reason": expected.reason,
+            })
+            if rhs is not None or expected.unverified or not (expected.reason or "").strip():
+                raise ValueError("invalid independent null proof")
+            if lhs is not None:
+                raise ValueError(
+                    f"Warehouse publishes a value despite missing input: {expected.reason}"
+                )
+            status, sentences = null_reason_status(
+                actual.reason, expected.verified_null, expected.pending_null,
+            )
+            if status == "unmatched":
+                raise ValueError(
+                    f"Warehouse reason does not match missing input: {expected.reason}"
+                    + (f" Unproven: {' | '.join(sentences)}" if sentences else "")
+                )
+            if status == "pending":
+                return Check(
+                    method, metric.key, "UNVERIFIED", tolerance=metric.tolerance,
+                    detail="Reason names inputs not yet recomputed independently: "
+                    + " | ".join(sentences),
+                    examples=examples, scope=scope,
+                )
+            return Check(
+                method, metric.key, VERIFIED_NULL, tolerance=metric.tolerance,
+                detail=expected.reason, examples=examples, scope=scope,
+            )
         actual_explained = bool((actual.reason or "").strip())
         expected_explained = bool((expected.reason or "").strip())
         if (lhs is None and not actual_explained) or (rhs is None and not expected_explained):

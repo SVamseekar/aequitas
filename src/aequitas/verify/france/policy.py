@@ -49,8 +49,11 @@ from zipfile import BadZipFile, ZipFile
 import duckdb
 import numpy as np
 import pandas as pd
+import pyarrow.parquet as pq
 import yaml
 
+from aequitas.verify.compare import register_proof_set
+from aequitas.verify.france import null_reasons
 from aequitas.verify.france.area import REGIONS, SUMMATION_DRIFT, _half, _input
 from aequitas.verify.registry import FRANCE_SCOPES, CompareKind, Scope, SectionMetric
 
@@ -102,12 +105,16 @@ OFFICE_NS = "{urn:oasis:names:tc:opendocument:xmlns:office:1.0}"
 MAX_COLUMNS = 1024
 TOP_AOMS = 5
 
-# Governance tier rule table (Cerema legal form). Rules are tried in order.
+# Cerema RT_2026_AOM, BANATIC legal-form codes and CGCT L5731-3 / L5741-1.
 IDFM_MARKERS = ("ile de france mobilites", "idfm")
 TIER_RULES = (
-    (1, ("idfm", "metropole", "communaute urbaine", "ile de france mobilites")),
-    (2, ("agglomeration",)),
-    (3, ("communaute de communes", "commune", "region", "syndicat", "departement")),
+    (1, (*IDFM_MARKERS, "metro", "metropole", "cu", "communaute urbaine")),
+    (2, ("ca", "communaute d agglomeration")),
+    (3, (
+        "cc", "communaute de communes", "commune", "region", "syndicat", "departement",
+        "syndicat sru", "syndicat mixte", "syndicat mixte ouvert", "syndicat mixte ferme",
+        "petr", "pole d equilibre territorial et rural", "polem", "pole metropolitain",
+    )),
 )
 
 # Tolerances. They are absolute and never loosened to make a run pass.
@@ -185,6 +192,100 @@ REASONS = {
     "pv_net_public_expenditure": "Needs a complete discounted public funding account.",
 }
 NO_SCHEME = "No exact-scope France appraisal input for this scenario."
+NO_J3_ACTIVITY = (
+    "No reviewed France appraisal supplies independent j3 vehicle activity "
+    "or modal-shift emissions."
+)
+# Published wordings are matched to the missing input for each field. A generic
+# screen error or a reason for a different dependency is insufficient.
+APPRAISAL_REQUIRED = "Needs a reviewed scheme appraisal for this filter."
+# Generic dependency wording per field: true whenever no reviewed appraisal
+# exists, so the empty inventory proves it. Production-specific prerequisites
+# (outturn, accounts, fleet emissions, cohort coverage) live in
+# null_reasons.pending_claims and stay UNVERIFIED.
+APPRAISAL_DEPENDENCY_REASONS = {
+    "additional_trips": (
+        "Needs scoped passenger demand and observed intervention demand or a supported "
+        "service change.",
+    ),
+    "time_benefit": (
+        "Needs passenger demand, travel-time changes and a purpose-appropriate value of time "
+        "in common prices.",
+    ),
+    "vot": ("Needs a compatible price base, purpose mix and real growth series.",),
+    "hours_saved_per_trip": (
+        "Needs a change in generalised journey time or supported waiting-time model.",
+    ),
+    "operating_cost": (
+        "Needs incremental service quantity and a matching operating rate or documented "
+        "contract cost.",
+    ),
+    "net_tonnes_saved": (
+        "Needs a cited net emissions change or displaced car and incremental service activity.",
+    ),
+    "carbon_benefit": (
+        "Needs net emissions, year-specific carbon valuation and applicable tax adjustments.",
+    ),
+    "noise_benefit": ("Needs a documented inventory of road noise exposure.",),
+    "public_tax_loss": ("Needs scheme-specific fuel quantities, VAT and tax receipts.",),
+    "pv_benefits": ("A required annual benefit or forecast year is missing.",),
+    "pv_costs": (
+        "Needs capital, residual value and complete operating and funding accounts for the "
+        "horizon.",
+    ),
+    "bcr": (
+        "Benefit-cost ratio unavailable. Requires complete scheme benefits, costs and a "
+        "positive denominator.",
+    ),
+}
+CAR_DIVERSION_REQUIRED = (
+    "Needs scope-matched published car-diversion evidence for the added service and cohort."
+)
+# Emissions wording that names bus activity holds only where the added service
+# is bus; an all-mode balance needs reviewed emissions across the added mix.
+BUS_EMISSIONS_REASONS = (
+    REASONS["net_tonnes_saved"],
+    "Needs a cited net emissions change or displaced car and incremental bus activity.",
+    "Needs scoped added bus vehicle-km, a cited bus fleet emissions factor, "
+    "and avoided car vehicle-km.",
+)
+J3_TRIPS_REASONS = (
+    NO_J3_ACTIVITY, CAR_DIVERSION_REQUIRED, "Needs evidence of displaced car passenger trips.",
+)
+# Verifier REASONS whose wording is generic for every case and mode. VOT names
+# IGEDD, operating cost names the Cerema central-estimate fallback and net
+# tonnes names bus activity, so those are not inventory facts.
+GENERIC_REASON_FIELDS = frozenset({
+    "additional_trips", "time_benefit", "hours_saved_per_trip", "fare_revenue",
+    "carbon_benefit", "external_benefit", "noise_benefit", "public_tax_loss",
+    "pv_benefits", "pv_costs", "npv", "bcr", "pv_net_public_expenditure",
+})
+QUINET_2019_PRODUCTION = (
+    "Needs a valuation year covered by Quinet 2019 and a cited CPI conversion."
+)
+QUINET_2025_BEFORE = "The opening year precedes the Quinet 2025 trajectory."
+SCREEN_PRICE_FALLBACK = "No cited central carbon price for the screen's valuation year."
+NO_CARBON_VALUE = "No cited value of carbon."
+MISSING_BASIS = "Needs a usable price basis for the carbon valuation."
+
+
+def j3_emissions_reasons(mode: str | None) -> tuple[str, ...]:
+    bus = BUS_EMISSIONS_REASONS if mode == "bus" else ()
+    return (
+        NO_J3_ACTIVITY, CAR_DIVERSION_REQUIRED,
+        *APPRAISAL_DEPENDENCY_REASONS["net_tonnes_saved"], *bus,
+    )
+
+
+def generic_proof(field: str, mode: str | None) -> tuple[str, ...]:
+    """Reasons the empty exact-scope inventory proves for one case field."""
+    reasons = [NO_SCHEME, APPRAISAL_REQUIRED]
+    if field in GENERIC_REASON_FIELDS:
+        reasons.append(REASONS[field])
+    reasons.extend(APPRAISAL_DEPENDENCY_REASONS.get(field, ()))
+    if field == "net_tonnes_saved" and mode == "bus":
+        reasons.extend(BUS_EMISSIONS_REASONS)
+    return tuple(reasons)
 NO_IRIS = "No IRIS input for this filter."
 NO_RANKS = "No observed F-EDI ranks in this filter."
 NO_EVENING = "No evening departure observation in this filter."
@@ -1393,23 +1494,17 @@ def appraise_case(s: dict[str, Any], p: dict[str, Any], case: str) -> dict[str, 
     return result
 
 
-def _unavailable_case(reason: str, *, unverified: bool = False) -> dict[str, Any]:
+def _unavailable_case(reason: str) -> dict[str, Any]:
     fields = (*FLOW_FIELDS, *LIFETIME_FIELDS)
     result: dict[str, Any] = dict.fromkeys(fields)
     _explain(result, fields, dict.fromkeys(fields, reason))
-    if unverified:
-        result["unverified"] = dict.fromkeys(fields, reason)
     return result
 
 
-def _named_result(
-    field: str, value: float | None, reason: str, *, unverified: str | None = None,
-) -> dict[str, Any]:
+def _named_result(field: str, value: float | None, reason: str) -> dict[str, Any]:
     entry: dict[str, Any] = {field: value, "unavailable": {}}
     if value is None:
         entry["unavailable"][field] = reason
-        if unverified:
-            entry["unverified"] = {field: unverified}
     return entry
 
 
@@ -1559,13 +1654,10 @@ def _tcu_opex_sensitivities(s: dict[str, Any], p: dict[str, Any]) -> dict[str, A
     }
 
 
-def _named_cases(
-    s: dict[str, Any] | None, p: dict[str, Any], *, unverified: bool = False,
-) -> dict[str, Any]:
+def _named_cases(s: dict[str, Any] | None, p: dict[str, Any]) -> dict[str, Any]:
     """Evaluate each named official sensitivity directly from its source rules."""
-    reason = "Needs a reviewed scheme and an applicable source category."
     results = {
-        name: _named_result(field, None, reason, unverified=NO_SCHEME if unverified else None)
+        name: _named_result(field, None, NO_SCHEME)
         for name, field in NAMED_CHECKS.items()
     }
     if s is None:
@@ -1598,16 +1690,63 @@ def _named_cases(
     return results
 
 
-def appraise(scheme: dict[str, Any] | None, p: dict[str, Any]) -> dict[str, Any]:
-    """Central result with a ``sensitivity`` object holding all three cases."""
-    common = None
+def _pending_claims(
+    field: str, p: dict[str, Any], scenario: str | None, mode: str | None,
+) -> tuple[str, ...]:
+    """Production-specific claims admitted as UNVERIFIED for one calculation."""
+    if scenario is None or mode is None:
+        return ()
+    return null_reasons.pending_claims(
+        field, scenario, mode, aom_proof=p.get("aom_scope_proof", ()), p=p,
+    )
+
+
+def appraise(
+    scheme: dict[str, Any] | None,
+    p: dict[str, Any],
+    *,
+    inventory_checked: bool = False,
+    scenario: str | None = None,
+    mode: str | None = None,
+) -> dict[str, Any]:
+    """Central result with a ``sensitivity`` object holding all three cases.
+
+    With no scheme and a checked inventory, each null carries the verifier's
+    own generic reasons as proof. Production-specific claims are admitted as
+    pending for the central and endpoint cases of this scenario and mode only;
+    named parameter sensitivities get the generic proof alone.
+    """
     if scheme is None:
-        cases = {case: _unavailable_case(NO_SCHEME, unverified=True) for case in CASES}
-        named = _named_cases(None, p, unverified=True)
+        cases = {case: _unavailable_case(NO_SCHEME) for case in CASES}
+        named = _named_cases(None, p)
     else:
         common = _common_prices(scheme, p)
         cases = {case: appraise_case(common, p, case) for case in CASES}
         named = _named_cases(common, p)
+    results = [(result, True) for result in cases.values()]
+    results += [(result, False) for result in named.values()]
+    for result, is_case in results:
+        missing = {
+            field: reason for field, reason in result["unavailable"].items()
+            if result.get(field) is None
+        }
+        if scheme is None and inventory_checked:
+            # Named sensitivities each use their own source rules: only the
+            # inventory fact itself is proven there.
+            result["verified_null"] = {
+                field: (
+                    generic_proof(field, mode) if is_case else (NO_SCHEME, APPRAISAL_REQUIRED)
+                )
+                for field in missing
+            }
+            pending = {
+                field: claims for field in missing
+                if is_case and (claims := _pending_claims(field, p, scenario, mode))
+            }
+            if pending:
+                result["pending_null"] = pending
+        elif missing:
+            result["unverified"] = missing
     return {
         **cases["central"], "sensitivity": cases, "parameter_sensitivity": named,
     }
@@ -1653,6 +1792,8 @@ def _carbon_stats(
     _factors: dict[str, float] | None = None,
     *,
     screen: Mapping[str, Any] | None = None,
+    inventory_checked: bool = False,
+    mode: str | None = None,
 ) -> dict[str, Any]:
     """Opening-year displaced car trips, net tonnes (DGITM IV.6 §2) and Quinet value."""
     if scheme is not None:
@@ -1660,12 +1801,15 @@ def _carbon_stats(
         year: int | None = _year_key(scheme["opening_year"])
         target: int | None = _year_key(p["price_year"])
     elif screen is not None:
+        # Only the valuation basis comes from the screen. Its activity and
+        # TCSP 393 hypothetical transfer are outside the reviewed inventory.
         raw_year = screen.get("carbon_valuation_year")
         if raw_year is None:
             raw_year = screen.get("opening_year")
         year = _year_key(raw_year)
-        raw_target = screen.get("price_year")
-        target = _year_key(p["price_year"]) if raw_target is None else _year_key(raw_target)
+        # The exhibit needs the screen's own documented price basis; an absent
+        # or malformed one is not replaced by the national price year.
+        target = _year_key(screen.get("price_year"))
     else:
         year = None
         target = _year_key(p["price_year"])
@@ -1681,6 +1825,16 @@ def _carbon_stats(
         alternative["unavailable"]["carbon_price"] = (
             "Needs a Quinet 2019 value and CPI for the valuation year."
         )
+        if year is not None and target is not None:
+            # The verifier's own Quinet 2019 table and CPI give no value.
+            proof = [alternative["unavailable"]["carbon_price"], QUINET_2019_PRODUCTION]
+            if year < min(int(y) for y in p["carbon_quinet_2019_sensitivity"]["anchors"]):
+                proof.append("The opening year precedes the Quinet 2019 trajectory.")
+            alternative.setdefault("verified_null", {})["carbon_price"] = tuple(proof)
+        elif year is not None:
+            # A known year with no usable price basis: nothing is proven.
+            alternative["unavailable"]["carbon_price"] = MISSING_BASIS
+            alternative["unverified"]["carbon_price"] = MISSING_BASIS
     stats: dict[str, Any] = {
         "co2_saving_tonnes": None,
         "co2_value_k": None,
@@ -1691,25 +1845,60 @@ def _carbon_stats(
         "carbon_sensitivity": {"quinet_2019": alternative},
     }
     why = stats["unavailable"]
-    unverified = stats["unverified"]
     if scheme is None:
-        reason = (
-            "No reviewed France appraisal supplies independent j3 vehicle activity "
-            "or modal-shift emissions."
-        )
-        for field in ("co2_saving_tonnes", "co2_value_k", "modal_shift_trips"):
-            why[field] = reason
-            unverified[field] = reason
-        alternative["unavailable"]["co2_value_k"] = reason
-        alternative["unverified"]["co2_value_k"] = reason
-        if year is None:
-            year_reason = "Needs a valuation year from a reviewed appraisal or j3 screen."
-            why["carbon_price"] = year_reason
-            unverified["carbon_price"] = year_reason
-            alternative["unavailable"]["carbon_price"] = year_reason
-            alternative["unverified"]["carbon_price"] = year_reason
+        for payload, fields in (
+            (stats, ("co2_saving_tonnes", "co2_value_k", "modal_shift_trips")),
+            (alternative, ("co2_value_k",)),
+        ):
+            for field in fields:
+                payload["unavailable"][field] = NO_J3_ACTIVITY
+                if inventory_checked:
+                    trips = field == "modal_shift_trips"
+                    reasons = J3_TRIPS_REASONS if trips else j3_emissions_reasons(mode)
+                    payload.setdefault("verified_null", {})[field] = reasons
+                    claims = _pending_claims("j3_emissions", p, "ps1", mode)
+                    if claims and not trips:
+                        payload.setdefault("pending_null", {})[field] = claims
+                else:
+                    payload["unverified"][field] = NO_J3_ACTIVITY
+        if year is None or target is None:
+            # No valuation year or no usable price basis: the tariffs are not
+            # proven. The monetary values stay proven by the missing tonnes;
+            # a published price-based reason for them is reported UNVERIFIED.
+            missing = (
+                "Needs a valuation year from a reviewed appraisal or j3 screen."
+                if year is None else MISSING_BASIS
+            )
+            price_wording = {
+                id(stats): (
+                    "No cited value of carbon in the exhibit's price year.",
+                    SCREEN_PRICE_FALLBACK, QUINET_2025_BEFORE, NO_CARBON_VALUE,
+                ),
+                id(alternative): (
+                    QUINET_2019_PRODUCTION,
+                    "The opening year precedes the Quinet 2019 trajectory.",
+                ),
+            }
+            for payload in (stats, alternative):
+                payload.get("verified_null", {}).pop("carbon_price", None)
+                payload["unavailable"]["carbon_price"] = missing
+                payload["unverified"]["carbon_price"] = missing
+                if "co2_value_k" in payload.get("verified_null", {}):
+                    pending = payload.setdefault("pending_null", {})
+                    pending["co2_value_k"] = (
+                        *pending.get("co2_value_k", ()), *price_wording[id(payload)],
+                    )
+                elif payload.get("co2_value_k") is None:
+                    payload["unverified"]["co2_value_k"] = missing
         elif price is None:
-            why["carbon_price"] = "No cited value of carbon in the exhibit's price year."
+            price_reason = "No cited value of carbon in the exhibit's price year."
+            why["carbon_price"] = price_reason
+            # The verifier's own Quinet tables have no value: the reason is checked.
+            proof = [price_reason, SCREEN_PRICE_FALLBACK]
+            if year < int(p["carbon_year"]):
+                proof.append(QUINET_2025_BEFORE)
+            stats.setdefault("verified_null", {})["carbon_price"] = tuple(proof)
+        _propagate_price_proof(stats, alternative)
         return stats
     # Trips and distances are physical quantities; no price conversion applies.
     forecasts = scheme["forecasts"]
@@ -1742,7 +1931,37 @@ def _carbon_stats(
         )
     else:
         alternative["co2_value_k"] = tonnes * historic / 1000
+    if price is None and year is not None and target is not None and (
+        "carbon_price" not in a_unavail
+        and _quinet_2025_price(year, target, p) is None
+    ):
+        # The verifier's own tariff table gives no value for this year.
+        proof = ["No cited value of carbon in the exhibit's price year."]
+        if year < int(p["carbon_year"]):
+            proof.append(QUINET_2025_BEFORE)
+        stats.setdefault("verified_null", {})["carbon_price"] = tuple(proof)
+    if tonnes is not None:  # Only then does a missing price alone explain the value.
+        for payload in (stats, alternative):
+            proofs = payload.get("verified_null", {})
+            if "carbon_price" in proofs and payload.get("co2_value_k") is None:
+                # The exhibit's own wording for a value missing only its price.
+                extra = (NO_CARBON_VALUE,) if payload is stats else ()
+                proofs["co2_value_k"] = (*proofs["carbon_price"], *extra)
+    for payload in (stats, alternative):
+        proven = payload.get("verified_null", {})
+        payload["unverified"].update(
+            (field, reason) for field, reason in payload["unavailable"].items()
+            if payload.get(field) is None and field not in proven
+        )
     return stats
+
+
+def _propagate_price_proof(stats: dict[str, Any], alternative: dict[str, Any]) -> None:
+    """A proven missing price also explains its null monetary value."""
+    for payload in (stats, alternative):
+        proofs = payload.get("verified_null", {})
+        if "carbon_price" in proofs and "co2_value_k" in proofs:
+            proofs["co2_value_k"] = (*proofs["co2_value_k"], *proofs["carbon_price"])
 
 
 def ademe_factors(path: Path) -> dict[str, float]:
@@ -1857,7 +2076,7 @@ def governance_tier(form: object, name: object = None) -> int | None:
     if any(marker in folded_name for marker in IDFM_MARKERS):
         return 1
     for tier, markers in TIER_RULES:
-        if any(marker in folded_form for marker in markers):
+        if folded_form in markers:
             return tier
     return None
 
@@ -1898,6 +2117,13 @@ def _aom_table(path: Path, iris_aom: pd.DataFrame) -> pd.DataFrame:
     table["governance_tier"] = [
         governance_tier(form, name)
         for form, name in zip(table["forme_juridique"], table["aom_name"], strict=True)
+    ]
+    table["governance_tier_reason"] = [
+        None if pd.notna(tier) else (
+            f"No governance tier is defined for the Cerema legal form {form!r}."
+            if _fold(form) else "Cerema does not publish a legal form for this AOM."
+        )
+        for form, tier in zip(table["forme_juridique"], table["governance_tier"], strict=True)
     ]
     return table
 
@@ -2068,8 +2294,6 @@ def _scenario(
     if reason:
         scenario["unavailable"]["population_affected"] = reason
     source = result["unavailable"]
-    source_unverified = result.get("unverified") or {}
-    unverified: dict[str, str] = {}
     for alias, field in (
         ("annual_additional_trips", "additional_trips"),
         ("estimated_annual_cost_m", "operating_cost"),
@@ -2081,10 +2305,9 @@ def _scenario(
     ):
         if scenario[alias] is None:
             scenario["unavailable"][alias] = source.get(field) or REASONS.get(field, NO_SCHEME)
-            if field in source_unverified:
-                unverified[alias] = source_unverified[field]
-    if unverified:
-        scenario["unverified"] = unverified
+            for annotation in ("unverified", "verified_null", "pending_null"):
+                if field in result.get(annotation, {}):
+                    scenario.setdefault(annotation, {})[alias] = result[annotation][field]
     return scenario
 
 
@@ -2094,14 +2317,21 @@ def _scenario(
 type SchemeKey = tuple[str, str, str, str]
 
 
-def _study_records(records: Iterable[dict[str, Any]]) -> dict[SchemeKey, dict]:
+def _study_records(
+    records: Iterable[dict[str, Any]], *, keys: Iterable[SchemeKey] | None = None,
+) -> dict[SchemeKey, dict]:
     studies = {}
+    embedded_keys = iter(keys) if keys is not None else None
     for record in records:
+        if not isinstance(record, dict):
+            raise ValueError("France appraisal input must be an object")
         if record.get("country") != "france":
             raise ValueError(f"non-France appraisal input: {record.get('country')!r}")
         key = (
             record["region"], record["urban_rural"], record.get("mode", "bus"), record["scenario"],
         )  # fmt: skip
+        if embedded_keys is not None and key != next(embedded_keys):
+            raise ValueError(f"France appraisal scope differs from its Parquet row: {key}")
         if key in studies:
             raise ValueError(f"duplicate France appraisal input {key}")
         studies[key] = {
@@ -2115,22 +2345,31 @@ def _study_records(records: Iterable[dict[str, Any]]) -> dict[SchemeKey, dict]:
 
 def _schemes(root: Path, evidence: SecondEvidence) -> dict[SchemeKey, dict]:
     """Read each source separately so reviewed records can replace exact embedded keys."""
-    embedded = {}
-    path = root / SCHEMES
-    if path.is_file():
-        with duckdb.connect() as reader:
-            rows = reader.execute(
-                "SELECT stats_json FROM read_parquet(?) WHERE record_type = 'appraisal_input'",
-                [str(_input(root, path, evidence))],
-            ).fetchall()
-        embedded = _study_records(json.loads(text) for (text,) in rows)
+    source = _input(root, root / SCHEMES, evidence)
+    rows = pq.read_table(
+        source,
+        columns=["region", "urban_rural", "mode", "section_id", "stats_json"],
+        filters=[("record_type", "=", "appraisal_input")],
+        use_threads=False,
+    ).to_pylist()
+    embedded = _study_records(
+        (json.loads(row["stats_json"]) for row in rows),
+        keys=((row["region"], row["urban_rural"], row["mode"], row["section_id"]) for row in rows),
+    )
     reviewed = {}
     path = root / REVIEWED
-    if path.is_file():
+    yaml_present = path.exists()
+    if yaml_present:
         listed = yaml.safe_load(_input(root, path, evidence).read_text(encoding="utf-8"))
-        reviewed = _study_records(listed or [])
+        if not isinstance(listed, list):
+            raise ValueError("France reviewed appraisal inventory must be a list")
+        reviewed = _study_records(listed)
     studies = embedded | reviewed
-    evidence.notes.append(f"A-POLICY: {len(studies)} exact-scope appraisal inputs")
+    evidence.notes.append(
+        f"A-POLICY: {len(studies)} exact-scope appraisal inputs "
+        f"({len(embedded)} Parquet, {len(reviewed)} reviewed YAML"
+        f"{' absent' if not yaml_present else ''})"
+    )
     return studies
 
 
@@ -2138,7 +2377,7 @@ def _screens(root: Path, evidence: SecondEvidence) -> dict[SchemeKey, dict]:
     path = root / SCHEMES
     if not path.is_file():
         return {}
-    with duckdb.connect() as reader:
+    with duckdb.connect(config={"threads": 2}) as reader:
         source = str(_input(root, path, evidence))
         schema = reader.execute("DESCRIBE SELECT * FROM read_parquet(?)", [source]).fetchall()
         price_column = "price_year" if any(row[0] == "price_year" for row in schema) else "NULL"
@@ -2254,12 +2493,12 @@ def _alias(result: dict[str, Any], field: str, source: str, value: float | None)
         **result,
         field: value,
         "unavailable": dict(result["unavailable"]),
-        "unverified": dict(result.get("unverified") or {}),
     }
     if value is None:
         out["unavailable"][field] = result["unavailable"].get(source) or REASONS[source]
-        if source in (result.get("unverified") or {}):
-            out["unverified"][field] = result["unverified"][source]
+        for annotation in ("unverified", "verified_null", "pending_null"):
+            if source in result.get(annotation, {}):
+                out[annotation] = {**result[annotation], field: result[annotation][source]}
     return out
 
 
@@ -2268,10 +2507,15 @@ def _a7(
     target: float | None,
     p: dict[str, Any],
 ) -> dict[str, Any]:
-    """Independently score the weekday service gap and classify A7 cost verifiability."""
+    """Independently score and price the weekday service gap."""
+    from aequitas.verify.france.a7 import price_gap
+
     stats: dict[str, Any] = {
         **dict.fromkeys(field for field, _ in A7_FIELDS),
         **dict.fromkeys(("target", "gap_trips", "mean_gap", "n_below", "people_gap")),
+        "additional_vehicle_km": None,
+        "covered_additional_vehicle_km": None,
+        "costs_by_mode": {},
         "n_iris": len(scoped),
         "n_lsoas": len(scoped),
         "price_year": p["price_year"],
@@ -2317,24 +2561,39 @@ def _a7(
         if incomplete:
             stats["partial_observed_weekday_departure_gap"] = scored_gap
         if scored_gap == 0.0:
+            stats["covered_additional_vehicle_km"] = 0.0
             stats["covered_opex_low_eur"] = 0.0
             stats["covered_opex_high_eur"] = 0.0
             if not incomplete:
+                stats["additional_vehicle_km"] = 0.0
                 stats["opex_low_eur"] = 0.0
                 stats["opex_high_eur"] = 0.0
             else:
+                reasons["additional_vehicle_km"] = NO_A7_INCOMPLETE
                 reasons["opex_low_eur"] = NO_A7_INCOMPLETE
                 reasons["opex_high_eur"] = NO_A7_INCOMPLETE
         else:
-            for field in ("covered_opex_low_eur", "covered_opex_high_eur"):
-                reasons[field] = NO_A7_INDEPENDENT_KM
-                stats["unverified"][field] = NO_A7_INDEPENDENT_KM
-            for field in ("opex_low_eur", "opex_high_eur"):
-                if incomplete:
-                    reasons[field] = NO_A7_INCOMPLETE
-                else:
-                    reasons[field] = NO_A7_INDEPENDENT_KM
-                    stats["unverified"][field] = NO_A7_INDEPENDENT_KM
+            costs = price_gap(
+                observed["mode"].iat[0],
+                deficits.set_axis(observed["iris_code"]),
+                incomplete,
+                p,
+            )
+            if costs is not None:
+                values, cost_reasons = costs
+                stats.update(values)
+                reasons.update(cost_reasons)
+            else:
+                reasons["additional_vehicle_km"] = (
+                    NO_A7_INCOMPLETE if incomplete else NO_A7_INDEPENDENT_KM
+                )
+                reasons["covered_additional_vehicle_km"] = NO_A7_INDEPENDENT_KM
+                for field in A7_COSTS:
+                    if incomplete and not field.startswith("covered_"):
+                        reasons[field] = NO_A7_INCOMPLETE
+                    else:
+                        reasons[field] = NO_A7_INDEPENDENT_KM
+                        stats["unverified"][field] = NO_A7_INDEPENDENT_KM
         reasons["total_annual_cost_m"] = (
             NO_A7_INCOMPLETE if incomplete
             else "The operating cost screen is per reference weekday."
@@ -2343,6 +2602,7 @@ def _a7(
         no_gap_reason = NO_TPC if observed.empty else "No positive weekday service target."
         stats["partial_observed_weekday_departure_gap"] = None
         reasons["partial_observed_weekday_departure_gap"] = no_gap_reason
+        reasons["covered_additional_vehicle_km"] = no_gap_reason
         reasons["covered_opex_low_eur"] = no_gap_reason
         reasons["covered_opex_high_eur"] = no_gap_reason
         reasons["gap_trips"] = NO_A7_INCOMPLETE
@@ -2351,6 +2611,7 @@ def _a7(
         reasons["total_annual_cost_m"] = NO_A7_INCOMPLETE
     if incomplete:
         reasons["gap_trips"] = NO_A7_INCOMPLETE
+        reasons["additional_vehicle_km"] = NO_A7_INCOMPLETE
     _explain(stats, tuple(stats), reasons)
     return stats
 
@@ -2358,7 +2619,7 @@ def _a7(
 def _payloads(
     areas: pd.DataFrame,
     aoms: pd.DataFrame | None,
-    studies: Mapping[SchemeKey, dict],
+    studies: Mapping[SchemeKey, dict] | None,
     screens: Mapping[SchemeKey, dict],
     p: dict[str, Any],
     factors: dict[str, float] | None,
@@ -2366,10 +2627,14 @@ def _payloads(
 ) -> pd.DataFrame:
     rows = []
     cache: dict[SchemeKey, dict] = {}
+    indexed_studies = studies or {}
 
     def appraisal(key: SchemeKey) -> dict:
         if key not in cache:
-            cache[key] = appraise(studies.get(key), p)
+            cache[key] = appraise(
+                indexed_studies.get(key), p, inventory_checked=studies is not None,
+                scenario=key[3], mode=key[2],
+            )
         return cache[key]
 
     for mode in dict.fromkeys(scope.mode for scope in FRANCE_SCOPES):
@@ -2415,11 +2680,13 @@ def _payloads(
             investment = None if pv_costs is None else pv_costs / 1e6
             stats[J2] = _alias(central, "investment_m", "pv_costs", investment)
             stats[J3] = _carbon_stats(
-                studies.get((*place, "ps1")),
+                indexed_studies.get((*place, "ps1")),
                 central,
                 p,
                 factors,
                 screen=screens.get((*place, "j3")),
+                inventory_checked=studies is not None,
+                mode=mode,
             )
             stats[A7] = _a7(scoped, target, p)
             if scored is not None:
@@ -2435,7 +2702,10 @@ def _invariants(
     p: dict[str, Any], factors: dict[str, float] | None, evidence: SecondEvidence
 ) -> None:
     """Range endpoints must be ordered; the cited factor must match the snapshot."""
-    ranges = {"opex_bounds": p["opex_bounds"], "tad_cost_benchmark": p.get("tad_cost_benchmark")}
+    ranges = {
+        "opex_bounds": p["opex_bounds"], "tad_cost_benchmark": p.get("tad_cost_benchmark"),
+        "tcsp393_modal_transfer_sensitivity": p.get("tcsp393_modal_transfer_sensitivity"),
+    }
     ranges |= {f"opex_mode_bounds.{k}": v for k, v in (p.get("opex_mode_bounds") or {}).items()}
     ranges |= {f"car_diversion.{k}": v for k, v in (p.get("car_diversion") or {}).items()}
     # The air pairs are car and bus values, not ranges, so they are not checked here.
@@ -2461,10 +2731,28 @@ def _invariants(
         )
 
 
+def _null_inputs(root: Path, p: dict[str, Any], evidence: SecondEvidence) -> None:
+    """Register inputs that prove specific published null reasons."""
+    p["aom_scope_proof"] = ()
+    sentences: tuple[str, ...] = ()
+    try:
+        path = _input(root, root / null_reasons.OUTTURN, evidence)
+        sentences = null_reasons.aom_scope_sentences(path)
+    except LOAD_ERRORS as exc:
+        evidence.notes.append(f"A-POLICY AOM outturn register unavailable: {_detail(exc)}")
+    if sentences:
+        p["aom_scope_proof"] = (register_proof_set(null_reasons.AOM_SCOPE_SET, sentences),)
+    evidence.notes.append(
+        f"A-POLICY null proofs: {len(sentences)} AOM scope sentences (pending scoped "
+        "AOM contribution evidence)"
+    )
+
+
 def prepare(db: duckdb.DuckDBPyConnection, root: Path, evidence: SecondEvidence) -> None:
     """Recompute every policy section payload for every France scope."""
     areas = _areas(db)
     p = _parameters(_input(root, root / PARAMETERS, evidence))
+    _null_inputs(root, p, evidence)
     elderly = _elderly(db)
     if elderly is None:
         areas["elderly_share"] = np.nan
@@ -2479,7 +2767,7 @@ def prepare(db: duckdb.DuckDBPyConnection, root: Path, evidence: SecondEvidence)
         reason = f"A-POLICY appraisal inputs unavailable: {_detail(exc)}"
         evidence.notes.append(reason)
         _block(evidence, reason, _is_appraisal)
-        studies = {}
+        studies = None
     try:
         screens = _screens(root, evidence)
     except LOAD_ERRORS as exc:

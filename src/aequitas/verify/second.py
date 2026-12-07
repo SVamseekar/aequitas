@@ -104,7 +104,7 @@ def _csv_view(
                     "SET VARIABLE fr_stop_sequence_missing = ?",
                     ["stop_sequence" not in relation.columns],
                 )
-                france_fields = ("arrival_time", *FLEX_CALL_COLUMNS)
+                france_fields = ("arrival_time", "shape_dist_traveled", *FLEX_CALL_COLUMNS)
                 columns += ", " + ", ".join(france_fields)
                 optional.update(("stop_id", *france_fields))
             missing = optional - set(relation.columns)
@@ -293,7 +293,13 @@ def prepare(db: duckdb.DuckDBPyConnection, country: str, root: Path) -> SecondEv
         try:
             if missing := set(dependencies[name]) - by_name.keys():
                 raise ValueError(f"missing verifier dependencies: {', '.join(sorted(missing))}")
-            module.prepare(db, root, evidence)
+            if name == "policy":
+                from aequitas.verify.france.a7 import pattern_source
+
+                with pattern_source(db):
+                    module.prepare(db, root, evidence)
+            else:
+                module.prepare(db, root, evidence)
         except (duckdb.Error, OSError, ValueError, BadZipFile) as exc:
             message = f"{module.__name__}: {str(exc).splitlines()[0]}"
             evidence.blocked.update(dict.fromkeys((m.key for m in module.SECTION_METRICS), message))

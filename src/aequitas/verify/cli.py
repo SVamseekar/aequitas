@@ -9,6 +9,7 @@ import duckdb
 
 from aequitas.pipeline.cli import main
 from aequitas.verify import warehouse
+from aequitas.verify.compare import VERIFIED_NULL
 from aequitas.verify.golden import snapshot
 from aequitas.verify.registry import Number
 from aequitas.verify.run import built_at, verify
@@ -87,8 +88,9 @@ def verify_command(
         _json(json_path, report, root)
     _json(destination, report, root)
     width = max(len("Metric"), *(len(r["metric"]) for r in report["checks"]))
+    status_width = max(len("Status"), *(len(r["status"]) for r in report["checks"]))
     click.echo(
-        f"{'Method':<6} {'Metric':<{width}} {'Status':<6} "
+        f"{'Method':<6} {'Metric':<{width}} {'Status':<{status_width}} "
         f"{'Warehouse':>14} {'Reference':>14}  Evidence"
     )
     for row in report["checks"]:
@@ -96,12 +98,13 @@ def verify_command(
         if row["mismatched_areas"] is not None:
             detail = f"{row['mismatched_areas']}/{row['compared_areas']} area mismatches"
         click.echo(
-            f"{row['method']:<6} {row['metric']:<{width}} {row['status']:<6} "
+            f"{row['method']:<6} {row['metric']:<{width}} {row['status']:<{status_width}} "
             f"{_fmt(row['actual']):>14} {_fmt(row['expected']):>14}  {detail}".rstrip()
         )
     for selected, counts in report["summary"].items():
         click.echo(
-            f"{selected}  {counts['PASS']} PASS / {counts['FAIL']} FAIL / "
+            f"{selected}  {counts['PASS']} PASS / {counts[VERIFIED_NULL]} {VERIFIED_NULL} / "
+            f"{counts['FAIL']} FAIL / "
             f"{counts['TODO']} TODO / {counts['UNVERIFIED']} UNVERIFIED"
         )
     click.echo(f"Report  {destination.relative_to(root)}")

@@ -558,11 +558,12 @@ def _extract_archive(
                 # Publishers can leave unescaped quotes in unused free-text fields.
                 db.execute("""
                     CREATE OR REPLACE TEMP TABLE area_clean_trips AS
-                    SELECT trip_id, min(route_id) AS route_id, min(service_id) AS service_id
+                    SELECT trip_id, min(route_id) AS route_id, min(service_id) AS service_id,
+                           min(to_json(t)->>'shape_id') AS shape_id
                     FROM read_csv(
                         ?, all_varchar=true, header=true, delim=',', quote='"', escape='"',
                         strict_mode=false, nullstr=''
-                    )
+                    ) t
                     GROUP BY trip_id
                     HAVING nullif(trim(trip_id), '') IS NOT NULL
                        AND count(DISTINCT (route_id, service_id)) = 1
@@ -751,14 +752,17 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
     db.execute("SET VARIABLE area_feed = ?", [path.name])
     for member, key, columns in (
         ("stops", "stop_id", ("stop_name",)),
-        ("routes", "route_id", ("route_short_name", "route_long_name")),
+        ("routes", "route_id", ("route_short_name", "route_long_name", "route_desc", "agency_id")),
     ):
         relation = _feed_csv(db, scratch / f"{member}.txt", france=True)
         projection = ", ".join(
             name if name in relation.columns else f"NULL::VARCHAR AS {name}"
             for name in (key, *columns)
         )
-        relation.project(projection).create_view(f"area_feed_{member}_labels", replace=True)
+        db.execute(
+            f"CREATE OR REPLACE TEMP VIEW area_feed_{member}_labels AS "
+            + relation.project(projection).sql_query()
+        )
     db.execute(f"""
         CREATE OR REPLACE TEMP TABLE area_trip_modes AS
         WITH routes AS (
@@ -796,6 +800,10 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
             FROM feed_stop_times
         ), sequenced AS (
             SELECT trip_id, stop_id, has_window,
+                   coalesce(pickup_type, '0') = '0' AND NOT has_window AS boardable,
+                   gtfs_seconds(coalesce(arrival_time, departure_time)) AS arrival,
+                   gtfs_seconds(coalesce(departure_time, arrival_time)) AS departure,
+                   try_cast(shape_dist_traveled AS DOUBLE) AS shape_distance,
                    CASE WHEN NOT has_window AND stop_id IS NOT NULL
                         THEN gtfs_seconds(departure_time) END AS seconds,
                    CASE WHEN NOT has_window
@@ -846,23 +854,30 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
                 PARTITION BY trip_id ORDER BY sequence NULLS LAST, row_id
             ) AS position
             FROM area_stop_rows
-        ), intervals AS (
-            SELECT trip_id, position, seconds,
-                   lead(position) OVER clock_order AS next_position,
-                   lead(seconds) OVER clock_order AS next_seconds,
-                   min_by(seconds, position) OVER (PARTITION BY trip_id) AS origin
-            FROM ordered WHERE seconds IS NOT NULL
-            WINDOW clock_order AS (PARTITION BY trip_id ORDER BY position)
+        ), bounds AS (
+            SELECT *,
+                   last_value((CASE WHEN seconds IS NOT NULL THEN position END)
+                              IGNORE NULLS) OVER preceding_calls AS prior_position,
+                   last_value(seconds IGNORE NULLS) OVER preceding_calls AS prior_seconds,
+                   first_value((CASE WHEN seconds IS NOT NULL THEN position END)
+                               IGNORE NULLS) OVER following_calls AS next_position,
+                   first_value(seconds IGNORE NULLS) OVER following_calls AS next_seconds,
+                   first_value(seconds IGNORE NULLS) OVER whole_trip AS origin
+            FROM ordered
+            WINDOW trip_order AS (PARTITION BY trip_id ORDER BY position),
+                   preceding_calls AS (trip_order ROWS BETWEEN UNBOUNDED PRECEDING AND CURRENT ROW),
+                   following_calls AS (trip_order ROWS BETWEEN CURRENT ROW AND UNBOUNDED FOLLOWING),
+                   whole_trip AS (
+                       trip_order ROWS BETWEEN UNBOUNDED PRECEDING AND UNBOUNDED FOLLOWING
+                   )
         ), placed AS (
-            SELECT t.trip_id, t.stop_id, i.origin,
-                   CASE WHEN t.seconds IS NOT NULL THEN t.seconds
-                        WHEN t.position < i.next_position THEN
-                            i.seconds + (i.next_seconds - i.seconds) * (t.position - i.position)
-                                        / (i.next_position - i.position)
+            SELECT trip_id, stop_id, origin,
+                   CASE WHEN seconds IS NOT NULL THEN seconds
+                        WHEN position < next_position THEN
+                            prior_seconds + (next_seconds - prior_seconds)
+                                * (position - prior_position) / (next_position - prior_position)
                    END AS seconds
-            FROM ordered t ASOF JOIN intervals i
-              ON t.trip_id = i.trip_id AND t.position >= i.position
-            WHERE NOT t.has_window
+            FROM bounds WHERE NOT has_window
         )
         SELECT * FROM placed WHERE seconds IS NOT NULL AND stop_id IS NOT NULL;
 
@@ -918,6 +933,9 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
     """).df()
     _project(stops)
     db.execute("INSERT INTO area_feed_stops SELECT ?, * FROM stops", [path.name])
+    from aequitas.verify.france.a7 import retain_feed
+
+    retain_feed(db, path, scratch)
     # FR-3 uses only feeds active on the shared all-mode weekday. Compare event
     # multiplicities across feeds at the route, stop-coordinate and minute grain.
     db.execute("""
@@ -938,6 +956,9 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
 
 
 def _gtfs(db: duckdb.DuckDBPyConnection, root: Path, raw: Path, evidence: SecondEvidence) -> None:
+    from aequitas.verify.france.a7 import finish_retention, initialize
+
+    initialize(db)
     db.execute("""
         CREATE TEMP TABLE area_feed_stops (
             feed VARCHAR, stop_id VARCHAR, lat DOUBLE, lon DOUBLE, name VARCHAR, x DOUBLE, y DOUBLE
@@ -988,6 +1009,7 @@ def _gtfs(db: duckdb.DuckDBPyConnection, root: Path, raw: Path, evidence: Second
     _project(supply)
     db.register("area_sfca_supply", supply)
     db.execute("DROP TABLE area_supply_events")
+    finish_retention(db)
     db.execute(Path(__file__).with_name("area_stops.sql").read_text(encoding="utf-8"))
 
 

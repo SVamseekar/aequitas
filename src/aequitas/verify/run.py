@@ -11,6 +11,7 @@ import duckdb
 from aequitas.validation.report import count_statuses
 from aequitas.verify import second, warehouse
 from aequitas.verify.compare import (
+    VERIFIED_NULL,
     Check,
     compare,
     compare_section,
@@ -170,7 +171,7 @@ def verify(country: str, root: Path, method: str) -> dict:
         "summary": {
             m: count_statuses(
                 [r for r in rows if r["method"] == m],
-                ("PASS", "FAIL", "TODO", "UNVERIFIED"),
+                ("PASS", VERIFIED_NULL, "FAIL", "TODO", "UNVERIFIED"),
             )
             for m in methods
         },
