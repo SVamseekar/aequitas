@@ -13,11 +13,11 @@ import pandas as pd
 from joblib import parallel_config
 from loguru import logger
 
-from aequitas.analytics.appraisal import SCENARIOS
+from aequitas.analytics.appraisal import SCENARIOS, parameters
+from aequitas.analytics.france_prices import carbon_unit_price
 from aequitas.france import demographics, ml, policy
 from aequitas.france.constants import REGION_NAME_BY_SLUG
 from aequitas.france.environment import PM25_SECTION, environment_result
-from aequitas.france.environment_download import ADEME_BUS_ID, ADEME_CAR_ID
 from aequitas.france.network import NetworkTables, topology_stats
 from aequitas.france.network import section_stats as network_stats
 from aequitas.france.policy import PolicyParameters, build_j3_stats, policy_chart
@@ -304,41 +304,66 @@ def _carbon_exhibit(
         "net_tonnes_saved_low", "net_tonnes_saved_high",
         "net_carbon_value_low_eur", "net_carbon_value_high_eur",
     )
-    _screen_metric(stats, "co2_saving_tonnes", screen, reviewed=scheme is not None)
-    _screen_metric(
-        stats, "co2_value_k", screen, "annual_carbon_benefit_eur", divisor=1000,
-        reviewed=scheme is not None,
-    )
-    _screen_metric(
-        stats, "modal_shift_trips", screen, "car_trips_replaced", reviewed=scheme is not None,
-    )
+    if scheme is None:
+        _screen_metric(stats, "co2_saving_tonnes", screen)
+        _screen_metric(stats, "co2_value_k", screen, "annual_carbon_benefit_eur", divisor=1000)
+        _screen_metric(stats, "modal_shift_trips", screen, "car_trips_replaced")
+        _screen_metric(stats, "incremental_bus_vehicle_km", screen, "incremental_bus_vehicle_km")
+        _screen_metric(stats, "incremental_bus_co2_tonnes", screen, "gross_bus_tonnes")
     stats["insufficient_data"] = stats["co2_saving_tonnes"] is None
-    if scheme is None and stats["co2_value_k"] is not None:
+    if scheme is None:
         for field, key in (("price_year", "price_year"), ("carbon_valuation_year", "opening_year")):
-            stats[field] = screen[key]
+            stats[field] = screen.get(key)
             if stats[field] is not None:
                 stats["unavailable"].pop(field, None)
             else:
                 stats["unavailable"][field] = (
                     f"The carbon screen has no documented {key.replace('_', ' ')}."
                 )
+        price = screen.get("carbon_price")
+        tonnes, benefit = stats["co2_saving_tonnes"], stats["co2_value_k"]
+        valuation_year, price_year = stats["carbon_valuation_year"], stats["price_year"]
+        price_reason = screen["unavailable"].get("carbon_price")
+        if price is None and not price_reason and benefit is not None and tonnes:
+            price = benefit * 1000 / tonnes
+        if (price is None and not price_reason
+                and valuation_year is not None and price_year is not None):
+            price = carbon_unit_price(valuation_year, parameters("france"), target_year=price_year)
+        stats["carbon_price"] = price
+        if price is None:
+            reason = (
+                price_reason
+                or "No cited central carbon price for the screen's valuation year."
+            )
+            stats["unavailable"]["carbon_price"] = reason
+            if tonnes is not None and benefit is None:
+                stats["unavailable"]["co2_value_k"] = (
+                    screen["unavailable"].get("annual_carbon_benefit_eur") or reason
+                )
+        else:
+            stats["unavailable"].pop("carbon_price", None)
+            if tonnes is not None and benefit is None:
+                stats["co2_value_k"] = tonnes * price / 1000
+                stats["unavailable"].pop("co2_value_k", None)
+        stats["carbon_sensitivity"]["quinet_2019"] = policy.quinet_2019_sensitivity(
+            stats["co2_saving_tonnes"], stats["carbon_valuation_year"], stats["price_year"],
+            tonnes_reason=stats["unavailable"].get("co2_saving_tonnes"),
+        )
     stats["reason"] = stats["unavailable"].get("co2_saving_tonnes")
-    stats["source"] = source
-    if source:
-        stats["provenance"] = [
-            item for item in stats["provenance"] if item["url"] != params.ademe_source_url
-        ] + [source]
-    else:
-        stats["unavailable"]["source"] = "No validated ADEME emissions factor snapshot is recorded."
+    snapshot = screen.get("ademe_snapshot") or source
+    stats["source"] = {**snapshot, "selected_factor_ids": {"car": "43791"}} if snapshot else None
+    if stats["source"] is None:
+        stats["unavailable"]["source"] = "No ADEME snapshot is attached to this exhibit."
     if region == "all":
         for slug in REGION_NAME_BY_SLUG:
             regional = studies.get((slug, urban_rural, mode, "ps1"))
             value = (
-                build_j3_stats(areas, params, _reg_name(slug), scheme=regional)["co2_saving_tonnes"]
-                if regional is not None else None
+                _scheme_screen(extras, (slug, urban_rural, mode), "j3")["value"]
+                if regional is None
+                else build_j3_stats(
+                    areas, params, _reg_name(slug), scheme=regional,
+                )["co2_saving_tonnes"]
             )
-            if value is None:
-                value = _scheme_screen(extras, (slug, urban_rural, mode), "j3")["value"]
             if value is not None:
                 stats["by_region"].append({"name": _reg_name(slug), "value": value})
 
@@ -365,21 +390,19 @@ def _carbon_exhibit(
         else f"Annual net CO₂e savings from frequency restoration in {place} "
         f"are {annual:,.2f} tonnes."
     )
-    factors = stats["factors_g_per_pkm"]
-    labels = source.get("factor_labels", {}) if source else {}
+    factors = stats["factors_kg_per_vehicle_km"]
     source_note = (
-        f"ADEME Base Carbone / Base Empreinte: {labels[ADEME_BUS_ID]} ({factors['bus']:g}) and "
-        f"{labels[ADEME_CAR_ID]} ({factors['car']:g}) gCO₂e per passenger-km."
-        if ADEME_BUS_ID in labels
-        and ADEME_CAR_ID in labels
-        and factors["bus"] is not None
-        and factors["car"] is not None
-        else "Validated ADEME Base Carbone factors are unavailable."
+        f"The ADEME average car operating factor is {factors['car']:g} kgCO₂e per vehicle-km."
     )
+    if factors["bus"] is not None:
+        source_note += (
+            f" The cited added bus fleet factor is {factors['bus']:g} kgCO₂e per vehicle-km."
+        )
     value_note = (
-        " Monetary values use the Quinet 2025 value in 2023 euros, grown to the scheme "
-        f"opening year and rebased to {stats['price_year']} euros with INSEE CPI."
-        if scheme and stats["carbon_price"] is not None
+        f" Monetary values use {stats['carbon_valuation_year']} carbon prices "
+        f"in {stats['price_year']} euros. The national trajectory starts from the Quinet "
+        "2025 value in 2023 euros and is flat from 2060."
+        if stats["co2_value_k"] is not None and stats["carbon_valuation_year"] is not None
         else " The Quinet anchor is the 2025 value in 2023 euros."
     )
     narrative = _brief(
@@ -387,9 +410,6 @@ def _carbon_exhibit(
         (
             "The screen compares avoided car emissions with emissions from added service."
             if mode == "all"
-            else "Carbon compares avoided car emissions with bus emissions "
-            "for displaced passengers."
-            if scheme
             else "The screen compares avoided car emissions with emissions from added bus service."
         ),
         source_note + value_note,

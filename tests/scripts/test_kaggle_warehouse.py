@@ -66,6 +66,7 @@ def _write_snapshot_artifacts(data: Path) -> None:
     )
     scores.to_parquet(processed / "iris_2sfca.parquet")
     metadata = {
+        "appraisal_method_sha256": schemes.appraisal_method_sha256(),
         "service_sha256_by_mode": {
             mode: schemes.scheme_service_sha256(
                 pd.read_parquet(processed / f"iris_table_{mode}.parquet"),
@@ -92,6 +93,21 @@ def test_warehouse_bundle_rejects_stale_scheme_input(warehouse_data: Path, mode:
     pd.read_parquet(service).assign(trips_per_capita=0.1).to_parquet(service)
     with pytest.raises(ValueError, match="Stale France scheme service snapshot"):
         build_bundle.warehouse_inputs(warehouse_data)
+
+
+def test_warehouse_bundle_rejects_stale_scheme_appraisal_method(warehouse_data: Path) -> None:
+    path = warehouse_data / "processed/france/schemes.parquet"
+    table = pq.read_table(path)
+    schema_metadata = dict(table.schema.metadata or {})
+    metadata = json.loads(schema_metadata[schemes.SCHEME_METADATA])
+    metadata["appraisal_method_sha256"] = "0" * 64
+    schema_metadata[schemes.SCHEME_METADATA] = json.dumps(metadata).encode()
+    pq.write_table(table.replace_schema_metadata(schema_metadata), path)
+
+    with pytest.raises(ValueError, match="Stale France scheme appraisal method"):
+        build_bundle.build_warehouse_bundle(
+            build_bundle.ROOT, warehouse_data, warehouse_data / "stage",
+        )
 
 
 def test_warehouse_bundle_requires_all_mode_sections(warehouse_data: Path) -> None:

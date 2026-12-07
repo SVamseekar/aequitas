@@ -99,12 +99,14 @@ def test_scheme_money_is_rebased_and_ps5_discloses_price_year() -> None:
             assert j1["operating_cost"] == pytest.approx(expected_cost)
             assert scenario["price_year"] == year
         else:
-            assert j1["operating_cost"] is j1["annual_benefit"] is None
+            assert j1["operating_cost"] is None
+            assert j1["annual_benefit"] > 0 and j1["n_trips"] == 200
             assert results["j2_bcr"]["stats"]["bcr"] is None
-            assert scenario["estimated_annual_cost_m"] is scenario["price_year"] is None
+            assert scenario["estimated_annual_cost_m"] is None and scenario["price_year"] == year
             assert "2026" in j1["unavailable"]["operating_cost"]
-            assert "2026" in j1["reason"]
             assert "2026" in scenario["unavailable"]["estimated_annual_cost_m"]
+            assert scenario["co2_saving_t_yr"] == 1 and scenario["co2_value_eur"] is None
+            assert "2026" in scenario["unavailable"]["co2_value_eur"]
 
 
 def test_ps1_all_missing_fedi_ranks_returns_unavailable() -> None:

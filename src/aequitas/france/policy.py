@@ -37,7 +37,16 @@ from typing import Any
 import numpy as np
 import pandas as pd
 
-from aequitas.analytics.appraisal import AnnualInputs, Scheme, _carbon, _rebase, appraise, parameters
+from aequitas.analytics.appraisal import (
+    AnnualInputs,
+    Scheme,
+    appraise,
+    france_added_bus_vehicle_km,
+    france_bus_emissions_tonnes,
+    france_carbon_tonnes,
+    parameters,
+)
+from aequitas.analytics.france_prices import carbon_unit_price, common_price_scheme, rebase_euros
 from aequitas.france.policy_sources import (
     ADEME_BASE_CARBONE_PAGE,
     CEREMA_AOM_LICENCE,
@@ -53,9 +62,10 @@ from aequitas.warehouse.stats_builders.ranking import build_ranking_stats
 
 # Value of carbon recorded in docs/parity/FR_packages.md (France Stratégie / Quinet 2025,
 # EUR 256 per tCO2e in 2023 euros). Re-verify at QUINET_VAC_URL before publication.
-QUINET_VAC_EUR_PER_TCO2E = 256.0
-QUINET_VAC_PRICE_YEAR = 2023
-QUINET_VAC_YEAR = 2025
+QUINET_VAC_EUR_PER_TCO2E = parameters("france")["carbon"].value
+QUINET_VAC_PRICE_YEAR = parameters("france")["carbon"].price_base
+QUINET_VAC_YEAR = parameters("france")["carbon_year"].value
+DGITM_EMISSIONS_URL = "https://www.ecologie.gouv.fr/sites/default/files/documents/IV.6.pdf#page=2"
 
 MIN_AREAS_DEFAULT = 30
 SCENARIO_IDS = ("ps1", "ps2", "ps3", "ps4")
@@ -315,38 +325,6 @@ def scheme_for_appraisal(scheme: Scheme) -> Scheme:
     })
 
 
-def _common_price_scheme(scheme: Scheme) -> Scheme | None:
-    target = _scheme_price_year()
-    if scheme.price_year == target:
-        return scheme
-    indices = parameters("france")["indices"].value
-    if str(scheme.price_year) not in indices or str(target) not in indices:
-        return None
-    factor = indices[str(target)] / indices[str(scheme.price_year)]
-
-    def convert(value: float | None) -> float | None:
-        return None if value is None else value * factor
-
-    def annual(inputs: AnnualInputs) -> AnnualInputs:
-        monetary_fields = (
-            "local_operating_cost", "local_fare_per_trip", "public_operating_subsidy",
-            "public_tax_loss", "net_other_external_benefits", "carbon_price",
-            "carbon_tax_per_tonne", "later_capital_cost", "adjusted_congestion_noise_per_car_km",
-        )
-        return inputs.model_copy(update={
-            field: convert(getattr(inputs, field)) for field in monetary_fields
-        })
-
-    return scheme.model_copy(update={
-        "price_year": target,
-        "capital_cost": convert(scheme.capital_cost),
-        "residual_value": convert(scheme.residual_value),
-        "wider_benefit": convert(scheme.wider_benefit),
-        "annual": None if scheme.annual is None else annual(scheme.annual),
-        "forecasts": {year: annual(inputs) for year, inputs in scheme.forecasts.items()},
-    })
-
-
 def modal_shift_effects(
     population: float | None, params: PolicyParameters, scenario_id: str | None = None
 ) -> tuple[dict[str, float | None], dict[str, str]]:
@@ -355,7 +333,7 @@ def modal_shift_effects(
     Formulas (each output is ``None`` + reason when any input is missing):
         new_trips        = population * baseline_trips_pc * elasticity * uplift
         modal_shift      = new_trips * modal_shift_fraction
-        co2_t            = modal_shift * avg_trip_km * (car_g - bus_g) / 1e6
+        co2_t            = (modal_shift * car_g - new_trips * bus_g) * avg_trip_km / 1e6
         co2_value_eur    = co2_t * Quinet value of carbon
         time_benefit_eur = new_trips * avg_trip_duration_h * value_of_time
         annual_cost_eur  = new_trips * official cost per trip
@@ -416,7 +394,10 @@ def modal_shift_effects(
     if r:
         why["co2_saved_tonnes"] = r
     else:
-        out["co2_saved_tonnes"] = vkm * (params.car_gco2e_per_pkm - params.bus_gco2e_per_pkm) / 1e6
+        bus_pkm = new_trips * params.avg_trip_km
+        out["co2_saved_tonnes"] = (
+            vkm * params.car_gco2e_per_pkm - bus_pkm * params.bus_gco2e_per_pkm
+        ) / 1e6
     co2 = out["co2_saved_tonnes"]
 
     r = (
@@ -924,45 +905,23 @@ def a7_chart_rows(
 
 
 def _appraise_section(section_id: str, region_name: str, scheme: Scheme | None) -> dict[str, Any]:
-    rebased = _common_price_scheme(scheme) if scheme is not None else None
     stats = build_economic_stats(
         section_id, None, region_name, country="france",
-        scheme=scheme_for_appraisal(rebased) if rebased is not None else None,
+        scheme=scheme_for_appraisal(scheme) if scheme is not None else None,
     )
-    reason = None
-    if scheme is not None and rebased is None:
-        reason = (
-            f"No INSEE CPI conversion from {scheme.price_year} to {_scheme_price_year()} "
-            "for France appraisal."
-        )
-        stats.update(reason=reason, price_year=None)
     stats["unavailable"] = stats["unavailable"].copy()
     for key in (
         "price_year", "opening_year", "appraisal_years", "appraisal_source", "scheme_evidence",
     ):
         if stats[key] is None:
-            stats["unavailable"][key] = (
-                reason or "No reviewed appraisal for this scenario and filter."
-            )
+            stats["unavailable"][key] = "No reviewed appraisal for this scenario and filter."
     for result in (stats, *stats["sensitivity"].values()):
-        if reason:
-            result["unavailable"] = dict.fromkeys(result["unavailable"], reason)
         if result["pv_net_public_expenditure"] is None:
-            result["unavailable"]["pv_net_public_expenditure"] = reason or (
-                "Needs a complete discounted public funding account, including tax receipts."
+            result["unavailable"].setdefault(
+                "pv_net_public_expenditure",
+                "Needs a complete discounted public funding account with tax receipts.",
             )
     return stats
-
-
-def _by_region_effects(areas: pd.DataFrame, params: PolicyParameters, field_name: str) -> list[dict[str, Any]]:
-    if _need(areas, "region", "population"):
-        return []
-    rows = []
-    for region, grp in areas.groupby("region"):
-        eff, _ = modal_shift_effects(_population(grp), params)
-        if eff[field_name] is not None:
-            rows.append({"name": str(region), "value": float(eff[field_name])})
-    return sorted(rows, key=lambda r: -r["value"])
 
 
 def build_j1_stats(
@@ -1004,63 +963,124 @@ def build_j2_stats(
     return stats
 
 
+def quinet_2019_sensitivity(
+    tonnes: float | None, valuation_year: int | None, price_year: int | None,
+    *, tonnes_reason: str | None = None,
+) -> dict[str, Any]:
+    profile = parameters("france")
+    price = (
+        carbon_unit_price(valuation_year, profile, historic=True, target_year=price_year)
+        if valuation_year is not None and price_year is not None else None
+    )
+    value = None if tonnes is None or price is None else tonnes * price / 1000
+    unavailable = {}
+    if price is None:
+        unavailable["carbon_price"] = (
+            "Needs a valuation year covered by Quinet 2019 and a cited CPI conversion."
+        )
+    if value is None:
+        unavailable["co2_value_k"] = (
+            unavailable.get("carbon_price") or tonnes_reason or "Needs scoped net CO₂e."
+        )
+    return {
+        "carbon_price": price, "co2_value_k": value, "price_year": price_year,
+        "carbon_valuation_year": valuation_year,
+        "source": profile["carbon_quinet_2019_sensitivity"].model_dump(exclude={"value"}),
+        "unavailable": unavailable,
+    }
+
+
 def build_j3_stats(
     areas: pd.DataFrame, params: PolicyParameters, scope: str = "France", *, scheme: Scheme | None = None,
 ) -> dict[str, Any]:
     """j3 carbon (carbon_reduction.j2 shape). CO2 in tonnes, value in k EUR (``co2_value_k``).
 
-    Apply ADEME factors to car and bus passenger-km for shifted trips, then
-    value the net savings using Quinet (price year in ``price_year``).
+    Value reviewed net savings or the balance of avoided car and added bus vehicle-km.
     """
-    carbon_price = params.vac_eur_per_tco2e
-    price_year = params.vac_price_year
-    valuation_year = params.vac_year
+    profile = parameters("france")
+    car_factor = profile["car_operating_factor"]
+    valuation_year = params.vac_year if scheme is None else scheme.opening_year
+    reference = params.vac_year
+    price_year = _scheme_price_year()
+    price = params.vac_eur_per_tco2e
+    carbon_price = None
+    price_reason = None
+    if None not in (price, reference, valuation_year) and valuation_year >= reference:
+        if (price, reference, params.vac_price_year) == (
+            profile["carbon"].value, profile["carbon_year"].value, profile["carbon"].price_base,
+        ):
+            carbon_price = carbon_unit_price(valuation_year, profile)
+        else:
+            carbon_price = rebase_euros(
+                price * (1 + profile["carbon_growth"].value) ** (valuation_year - reference),
+                params.vac_price_year, profile,
+            )
+    bus_factor = bus_km = None
     if scheme is None:
         effects, why = modal_shift_effects(_population(areas), params)
-        co2 = effects["co2_saved_tonnes"]
+        co2 = None
         trips = effects["modal_shift_trips"]
-        value = effects["co2_value_eur"]
-        by_region = _by_region_effects(areas, params, "co2_saved_tonnes")
-        provenance = _official_sources(params, "insee_population", "nap", "ademe", "quinet_vac")
+        why["co2_saved_tonnes"] = (
+            "Needs scoped added bus vehicle-km, a cited bus fleet emissions factor, "
+            "and avoided car vehicle-km."
+        )
+        provenance = _official_sources(params, "insee_population", "nap", "quinet_vac")
     else:
-        trips, co2, why = _appraised_modal_shift(scheme, params)
-        valuation_year = scheme.opening_year
-        price_year = _scheme_price_year()
-        if carbon_price is not None:
-            profile = parameters("france")
-            growth = profile["carbon_growth"].value
-            carbon_price = _carbon(
-                scheme.model_copy(update={"price_year": QUINET_VAC_PRICE_YEAR}),
-                AnnualInputs(), 1.0, valuation_year,
-                {"carbon": carbon_price, "carbon_growth": growth},
-                "central", set(), (valuation_year, valuation_year), {},
-            )
-            carbon_price = _rebase(
-                carbon_price, params.vac_price_year, price_year, {"indices": profile["indices"].value},
-            )
-        value = None if co2 is None or carbon_price is None else co2 * carbon_price
-        by_region = []
+        scheme = common_price_scheme(scheme, profile)
+        annual = scheme.forecasts.get(valuation_year, scheme.annual)
+        trips, co2, why = _appraised_modal_shift(scheme, annual, car_factor.value)
+        if annual is not None and scheme.mode == "bus":
+            bus_factor = annual.fr_bus_emission_factor
+            bus_km = france_added_bus_vehicle_km(annual)
+        if annual is not None:
+            price_reason = annual.fr_unavailable_money.get("carbon_price")
+            if price_reason or annual.carbon_price is not None:
+                carbon_price = annual.carbon_price
         provenance = [scheme.model_dump(include={"source_title", "url", "table_page"}),
-                      *_official_sources(params, "ademe", "quinet_vac"),
-                      parameters("france")["indices"].model_dump(exclude={"value"})]
+                      *_official_sources(params, "quinet_vac"),
+                      profile["indices"].model_dump(exclude={"value"})]
+    value = None if co2 is None or carbon_price is None else co2 * carbon_price
     unavailable = {}
     if co2 is None:
         unavailable["co2_saving_tonnes"] = why.get("co2_saved_tonnes", "unavailable")
     if value is None:
-        unavailable["co2_value_k"] = unavailable.get("co2_saving_tonnes", "No cited value of carbon.")
+        unavailable["co2_value_k"] = (
+            price_reason or unavailable.get("co2_saving_tonnes", "No cited value of carbon.")
+        )
     if carbon_price is None:
-        unavailable["carbon_price"] = "No cited value of carbon in the exhibit's price year."
+        unavailable["carbon_price"] = (
+            price_reason or "No cited value of carbon in the exhibit's price year."
+        )
         for key in ("price_year", "carbon_valuation_year"):
             unavailable[key] = unavailable["carbon_price"]
     if trips is None:
         unavailable["modal_shift_trips"] = why.get("modal_shift_trips", "No scoped displaced car trips.")
-    factors: dict[str, Any] = {"bus": params.bus_gco2e_per_pkm, "car": params.car_gco2e_per_pkm}
-    missing_factors = {
-        mode: f"No validated ADEME {mode} emissions factor per passenger-km."
-        for mode, value in factors.items() if value is None
+    factors: dict[str, Any] = {
+        "bus": bus_factor.kg_co2e_per_vehicle_km if bus_factor is not None else None,
+        "car": car_factor.value,
     }
-    if missing_factors:
-        factors["unavailable"] = missing_factors
+    if bus_factor is None:
+        factors["unavailable"] = {"bus": "No cited emissions factor for the added bus fleet."}
+    else:
+        provenance.append(bus_factor.model_dump(exclude={"kg_co2e_per_vehicle_km"}))
+    bus_tonnes = france_bus_emissions_tonnes(bus_km, bus_factor)
+    if bus_km is None:
+        unavailable["incremental_bus_vehicle_km"] = "Needs scoped additional bus vehicle-km."
+    if bus_tonnes is None:
+        unavailable["incremental_bus_co2_tonnes"] = unavailable.get(
+            "incremental_bus_vehicle_km", "Needs a cited emissions factor for the added bus fleet."
+        )
+    provenance.extend((
+        car_factor.model_dump(exclude={"value"}),
+        {"name": "DGITM, Référentiel d’évaluation des projets de transport",
+         "url": DGITM_EMISSIONS_URL,
+         "year": 2014, "note": "Fiche IV.6 §2, energy consumption and fuel or electricity factors"},
+    ))
+    plateau = profile["carbon_plateau"]
+    provenance.append({
+        "name": plateau.source_title, "url": plateau.url, "year": profile["carbon_year"].value,
+        "price_year": plateau.price_base, "note": plateau.table_page,
+    })
     return {
         "co2_saving_tonnes": co2,
         "co2_value_k": None if value is None else value / 1000.0,
@@ -1070,47 +1090,42 @@ def build_j3_stats(
         "price_year": price_year if carbon_price is not None else None,
         "carbon_valuation_year": valuation_year if carbon_price is not None else None,
         "modal_shift_trips": trips,
-        "factors_g_per_pkm": factors,
-        "by_region": by_region,
+        "incremental_bus_vehicle_km": bus_km,
+        "incremental_bus_co2_tonnes": bus_tonnes,
+        "factors_kg_per_vehicle_km": factors,
+        "by_region": [],
         "insufficient_data": co2 is None,
         "assumptions": params.assumptions(),
         "unavailable": unavailable,
         "provenance": provenance,
+        "carbon_sensitivity": {
+            "quinet_2019": quinet_2019_sensitivity(
+                co2, valuation_year, price_year,
+                tonnes_reason=unavailable.get("co2_saving_tonnes"),
+            ),
+        },
     }
 
 
-def _appraised_modal_shift(scheme: Scheme, params: PolicyParameters) -> tuple[float | None, float | None, dict[str, str]]:
-    """Value only passengers displaced from cars, using opening-year scheme inputs."""
-    annual = scheme.forecasts.get(scheme.opening_year, scheme.annual)
+def _appraised_modal_shift(
+    scheme: Scheme, annual: AnnualInputs | None, car_factor: float,
+) -> tuple[float | None, float | None, dict[str, str]]:
+    if annual is None:
+        reason = "Needs opening-year travel data."
+        return None, None, {"co2_saved_tonnes": reason}
+
+    car_pkm, car_distance = annual.removed_car_passenger_km, annual.displaced_car_trip_km
     trips = None
-    if annual is not None:
-        if (annual.removed_car_passenger_km is not None and annual.removed_car_passenger_km >= 0
-                and annual.displaced_car_trip_km is not None):
-            trips = annual.removed_car_passenger_km / annual.displaced_car_trip_km
-        elif annual.displaced_car_share is not None:
-            additional = appraise(
-                "france", scheme.scenario, scheme_for_appraisal(scheme),
-            )["additional_trips"]
-            if additional is not None and additional >= 0:
-                trips = additional * annual.displaced_car_share
-    if scheme.mode == "all":
-        if annual is not None and annual.net_tonnes_saved is not None:
-            return trips, annual.net_tonnes_saved, {}
-        reason = "Needs reviewed net emissions covering the added service mix."
-    elif trips is None:
-        reason = "Requires appraised displaced car passenger trips or evidence to derive them."
-    else:
-        bus, car = params.bus_gco2e_per_pkm, params.car_gco2e_per_pkm
-        if bus is None or car is None:
-            reason = "Requires validated ADEME bus and car passenger-kilometre factors."
-        elif trips == 0:
-            return trips, 0.0, {}
-        elif annual.displaced_car_trip_km is None or annual.bus_trip_km is None:
-            reason = "Requires appraised car and bus trip distances in kilometres."
-        else:
-            saving_g_per_trip = car * annual.displaced_car_trip_km - bus * annual.bus_trip_km
-            return trips, trips * saving_g_per_trip / 1e6, {}
-    return trips, None, {"co2_saved_tonnes": reason}
+    if car_pkm is not None and car_pkm >= 0 and car_distance is not None:
+        trips = car_pkm / car_distance
+    additional = None
+    if trips is None and annual.displaced_car_share is not None:
+        appraisal = appraise("france", scheme.scenario, scheme_for_appraisal(scheme))
+        additional = appraisal["additional_trips"]
+        if additional is not None and additional >= 0:
+            trips = additional * annual.displaced_car_share
+    co2, reason = france_carbon_tonnes(scheme, annual, additional, car_factor)
+    return trips, co2, {"co2_saved_tonnes": reason} if reason else {}
 
 
 # --------------------------------------------------------------------------- bsa1 / bsa3
@@ -1308,7 +1323,7 @@ def build_policy_section_stats(
         "g5_scenario_model": ps1,
         "j1_economic_value": build_j1_stats(areas, params, region_name, scheme=schemes.get("ps1")),
         "j2_bcr": build_j2_stats(areas, region_name, scheme=schemes.get("ps1")),
-        "j3_carbon": build_j3_stats(areas, params, region_name),
+        "j3_carbon": build_j3_stats(areas, params, region_name, scheme=schemes.get("ps1")),
         "ps1_freq_restoration": ps1,
         "ps2_evening_extension": build_ps_stats(scenarios["ps2"], params),
         "ps3_drt_rural": build_ps_stats(scenarios["ps3"], params),

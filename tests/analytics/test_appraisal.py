@@ -25,6 +25,10 @@ def study(country, scenario="ps1", annual=None, **overrides):
     return Scheme.model_validate(fields | overrides)
 
 
+# DGITM P15 commute, 2015 EUR/hour, uprated to 2022 activity and prices.
+FR_COMMUTE_2022 = 10.6 * (112.01 / 100) * 1.012 ** (7 * 0.7)
+
+
 # Opening year: (100 existing + 20 / 2 new) * 0.1 = 11 benefit hours.
 # Capital is at t=0. Resource costs, funding transfers and the denominator
 # differ by country even when the same physical project is appraised.
@@ -35,8 +39,8 @@ def study(country, scenario="ps1", annual=None, **overrides):
      (11 * 8.90 + 10) / (13 * 1.04 + 52)),
     ("netherlands", (11 * 7.62 + 10) / 1.028, 10 + 60 / 1.028,
      (11 * 7.62 + 10) / (10 * 1.028 + 60)),
-    ("france", (11 * 10.9 + 10) / 1.034, 12 + 68 / 1.034,
-     1 + (11 * 10.9 + 10 - 12 * 1.034 - 68) / (10 * 1.034 + 40)),
+    ("france", (11 * FR_COMMUTE_2022 + 10) / 1.034, 12 + 68 / 1.034,
+     1 + (11 * FR_COMMUTE_2022 + 10 - 12 * 1.034 - 68) / (10 * 1.034 + 40)),
 ])
 def test_hand_appraised_year(country, benefits, costs, bcr):
     r = appraise(country, "ps1", study(country))
@@ -53,6 +57,92 @@ def test_all_parameters_have_complete_citations(country):
     for name, record in parameters(country).items():
         assert record.url.startswith("https://") and record.url.split("/")[2], name
         assert record.table_page and record.unit and record.price_base and record.source_title, name
+
+
+@pytest.mark.parametrize("mode, factor_given", [("bus", True), ("bus", False), ("all", True)])
+def test_france_values_added_bus_vehicle_km(mode: str, factor_given: bool) -> None:
+    factor = {
+        "kg_co2e_per_vehicle_km": 0.4 * 3.10,
+        "source_title": "Fixture consumption and ADEME Base Carbone",
+        "url": "https://data.ademe.fr/datasets/base-carboner", "table_page": "B7 ID 43013",
+    }
+    scheme = study("france", opening_year=2027, mode=mode, annual={
+        "net_tonnes_saved": None, "removed_car_km": 1000,
+        "service_km_before": 500, "frequency_before": 2, "frequency_after": 3,
+        "frequency_scales_service_km": True, "added_bus_passenger_km": 100_000,
+        "fr_bus_emission_factor": factor if factor_given else None,
+    })
+    result = appraise("france", "ps1", scheme)
+    if mode == "bus" and factor_given:
+        tonnes = (1000 * (0.0532 + 0.161) - 250 * 0.4 * 3.10) / 1000
+        assert result["net_tonnes_saved"] == pytest.approx(tonnes)
+        assert result["carbon_benefit"] == pytest.approx(tonnes * 256 * 1.032**2 * 112.01 / 117.47)
+    else:
+        reason = "added service mix" if mode == "all" else "cited emissions factor"
+        for field in ("net_tonnes_saved", "carbon_benefit"):
+            assert result[field] is None and reason in result["unavailable"][field]
+
+
+@pytest.mark.parametrize(("frequency_after", "bounds"), [
+    (3, (560.05, 1680.15)), (2, (0, 0)), (None, (None, None)),
+])
+def test_france_prices_frequency_scaled_vehicle_km(
+    frequency_after: int | None, bounds: tuple[float | None, float | None],
+) -> None:
+    scheme = study("france", opening_year=2027, annual={
+        "local_operating_cost": None, "service_km_before": 500,
+        "frequency_before": 2, "frequency_after": frequency_after,
+        "frequency_scales_service_km": True,
+    })
+    result = appraise("france", "ps1", scheme)
+    assert result["operating_cost"] is None
+    for case, expected in zip(("high", "low"), bounds, strict=True):
+        sensitivity = result["sensitivity"][case]
+        if expected is None:
+            assert sensitivity["operating_cost"] is None
+            assert sensitivity["unavailable"]["operating_cost"]
+        else:
+            assert sensitivity["operating_cost"] == pytest.approx(expected)
+
+
+def test_france_missing_cpi_in_one_year_preserves_independent_benefits() -> None:
+    scheme = study("france", opening_year=2027, price_year=2010, years=2, annual={
+        "net_tonnes_saved": 2, "carbon_price": None, "later_capital_cost": 30,
+    })
+    scheme = scheme.model_copy(update={"forecasts": {2028: scheme.annual.model_copy(
+        update={"carbon_price": 300},
+    )}})
+    result = appraise("france", "ps1", scheme)
+    assert result["opening_year"] == 2027 and result["additional_trips"] == 20
+    assert result["hours_saved_per_trip"] == .1 and result["time_benefit"] > 0
+    assert result["net_tonnes_saved"] == 2
+    assert result["carbon_benefit"] == pytest.approx(2 * 256 * 1.032**2 * 112.01 / 117.47)
+    for field in ("operating_cost", "fare_revenue", "external_benefit", "public_tax_loss",
+                  "pv_costs", "pv_benefits", "bcr"):
+        assert result[field] is None
+        assert "INSEE CPI conversion from 2010" in result["unavailable"][field]
+    assert result["sensitivity"]["high"]["operating_cost"] is None
+
+
+def test_france_vot_freezes_at_2070_and_stops_after_residual_horizon() -> None:
+    commute = 10.6 * 112.01 / 100 * 1.012 ** ((2070 - 2015) * .7)
+    igedd = 10.9 * 1.012 ** ((2070 - 2022) * .7)
+    for year in (2070, 2071, 2140):
+        result = appraise("france", "ps1", study("france", opening_year=year))
+        assert result["vot"] == pytest.approx(commute)
+        assert result["parameter_sensitivity"]["igedd_vot"]["vot"] == pytest.approx(igedd)
+        assert result["bcr"] is not None
+
+    crossing = appraise("france", "ps1", study("france", opening_year=2140, years=2))
+    assert crossing["time_benefit"] == pytest.approx(11 * commute)
+    assert crossing["pv_costs"] is not None
+    for field in ("pv_benefits", "npv", "bcr"):
+        assert crossing[field] is None and "2141" in crossing["unavailable"][field]
+
+    after = appraise("france", "ps1", study("france", opening_year=2141))
+    assert after["hours_saved_per_trip"] == .1
+    for field in ("vot", "time_benefit", "bcr"):
+        assert after[field] is None and "DGITM V.1" in after["unavailable"][field]
 
 
 @pytest.mark.parametrize("year,market,factor", [
@@ -148,7 +238,10 @@ def test_ireland_rebases_operating_cost_and_revenue_to_2016():
 def test_rural_discount_and_annual_growth():
     s = study("france", "ps3", years=2)
     r = appraise("france", "ps3", s)
-    assert r["pv_benefits"] == pytest.approx((119.9 + 10) / 1.036 + (119.9 * 1.012 ** .7 + 10) / 1.036 ** 2)
+    benefit = 11 * FR_COMMUTE_2022
+    assert r["pv_benefits"] == pytest.approx(
+        (benefit + 10) / 1.036 + (benefit * 1.012 ** .7 + 10) / 1.036**2
+    )
 
 
 @pytest.mark.parametrize("country,boundary,first,second", [
@@ -377,7 +470,7 @@ def test_french_residual_is_valued_at_the_terminal_date() -> None:
     "country,discount,vot,growth",
     [
         ("england", 1.035, 15.5126, 1.015),
-        ("france", 1.034, 10.9, 1.012**0.7),
+        ("france", 1.034, FR_COMMUTE_2022, 1.012**0.7),
     ],
 )
 def test_trl593_short_and_long_run_demand_in_lifetime_benefits(

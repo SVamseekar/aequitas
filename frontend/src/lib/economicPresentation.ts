@@ -152,10 +152,13 @@ export function economicContext(section: SectionItem): EvidenceMetric[] {
   }
   if (section.section_id === 'j3_carbon') {
     const covered = nestedEvidence(scoped, '/covered_avoided_car')
-    const legacyFactors = fieldRecord(section.stats.factors_g_per_pkm)
-    const factors = nestedEvidence(section.fields, '/factors_g_per_pkm')
-    const factor = (key: string, label: string): EvidenceMetric[] => key in legacyFactors || factors[`/${key}`]
-      ? [{ label, field: evidenceField(factors, key, legacyFactors), unit: 'gCO₂e/passenger-km' }] : []
+    const vehicleFactors = nestedEvidence(section.fields, '/factors_kg_per_vehicle_km')
+    const byVehicle = 'factors_kg_per_vehicle_km' in section.stats || Object.keys(vehicleFactors).length > 0
+    const factors = byVehicle ? vehicleFactors : nestedEvidence(section.fields, '/factors_g_per_pkm')
+    const rawFactors = fieldRecord(byVehicle ? section.stats.factors_kg_per_vehicle_km : section.stats.factors_g_per_pkm)
+    const factorUnit = byVehicle ? 'kgCO₂e/vehicle-km' : 'gCO₂e/passenger-km'
+    const factor = (key: string, label: string): EvidenceMetric[] => key in rawFactors || factors[`/${key}`]
+      ? [{ label, field: evidenceField(factors, key, rawFactors), unit: factorUnit }] : []
     return [...years, ...year('carbon_valuation_year', 'Carbon valuation year'),
       ...optional('modal_shift_trips', 'Modelled modal-shift trips', 'trips/year'),
       ...optional('car_vehicle_km_avoided', 'Avoided car travel', 'vehicle-km/year'),

@@ -23,15 +23,26 @@ import shapely
 from loguru import logger
 from scipy.spatial import cKDTree
 
+from aequitas.analytics import appraisal, france_externalities, france_prices
 from aequitas.analytics.appraisal import (
     REASONS,
     AnnualInputs,
     Evidence,
+    FranceBusEmissionFactor,
     Scheme,
     SchemeKey,
     appraise,
+    france_added_bus_vehicle_km,
+    france_bus_emissions_tonnes,
     load_schemes,
     parameters,
+)
+from aequitas.analytics.france_prices import (
+    carbon_unit_price,
+    common_price_scheme,
+)
+from aequitas.analytics.france_prices import (
+    rebase_euros as rebase_france_euros,
 )
 from aequitas.core.gtfs_calendar import (
     _active_service_ids,
@@ -40,6 +51,7 @@ from aequitas.core.gtfs_calendar import (
     read_frequencies,
 )
 from aequitas.core.gtfs_tables import CLOCK_PATTERN, FeedTables, feed_tables
+from aequitas.france import policy
 from aequitas.france.constants import FR_MODES
 from aequitas.france.demographics import iris_snapshot_sha256
 from aequitas.france.environment_download import load_snapshot, parse_ademe
@@ -151,18 +163,8 @@ OUTTURN_REASON = (
 )
 UNSCOPED_ROUTE = "No reviewed regular urban bus route-to-AOM match."
 ScreenKey = tuple[str, str, str, str]
-_ANNUAL_MONEY = (
-    "local_operating_cost",
-    "local_fare_per_trip",
-    "public_operating_subsidy",
-    "public_tax_loss",
-    "net_other_external_benefits",
-    "carbon_price",
-    "carbon_tax_per_tonne",
-    "later_capital_cost",
-    "adjusted_congestion_noise_per_car_km",
-)
-
+# Bump for method changes outside the fingerprinted source files and profile.
+APPRAISAL_METHOD_VERSION = "1"
 _HAVERSINE = """
     12742.0176 * asin(sqrt(least(1, greatest(0,
         sin(radians(lat - prev_lat) / 2)^2
@@ -175,38 +177,28 @@ def price_year() -> int:
 
 
 def rebase_euros(value: float | None, source_year: int | str) -> float | None:
-    if value is None or value == 0 or str(source_year) == str(price_year()):
-        return value
-    indices = parameters("france")["indices"].value
-    source_index = indices.get(str(source_year))
-    return None if source_index is None else value * indices[str(price_year())] / source_index
+    return rebase_france_euros(value, source_year, parameters("france"))
 
 
 def _common_price_scheme(study: Scheme) -> Scheme:
-    if study.price_year == price_year():
-        return study
+    return common_price_scheme(study, parameters("france"))
 
-    def normalize(value: float | None) -> float | None:
-        result = rebase_euros(value, study.price_year)
-        if value is not None and result is None:
-            raise ValueError(f"No INSEE price index for reviewed appraisal year {study.price_year}")
-        return result
 
-    def annual(inputs: AnnualInputs) -> AnnualInputs:
-        return inputs.model_copy(
-            update={field: normalize(getattr(inputs, field)) for field in _ANNUAL_MONEY}
-        )
-
-    return study.model_copy(
-        update={
-            "price_year": price_year(),
-            "capital_cost": normalize(study.capital_cost),
-            "residual_value": normalize(study.residual_value),
-            "wider_benefit": normalize(study.wider_benefit),
-            "annual": None if study.annual is None else annual(study.annual),
-            "forecasts": {year: annual(inputs) for year, inputs in study.forecasts.items()},
-        }
+def appraisal_method_sha256() -> str:
+    profile = {key: param.model_dump(mode="json") for key, param in parameters("france").items()}
+    # Hash complete modules to include shared helpers and module-level constants.
+    source_paths = (
+        france_prices.__file__, france_externalities.__file__, appraisal.__file__,
+        policy.__file__, __file__,
     )
+    source_hashes = [
+        hashlib.sha256(Path(path).read_text(encoding="utf-8").encode()).hexdigest()
+        for path in source_paths
+    ]
+    payload = json.dumps(
+        [APPRAISAL_METHOD_VERSION, profile, source_hashes], sort_keys=True, separators=(",", ":"),
+    )
+    return hashlib.sha256(payload.encode()).hexdigest()
 
 
 def scheme_service_sha256(areas: pd.DataFrame) -> str:
@@ -238,10 +230,17 @@ def verify_scheme_snapshot(
 
 
 def _verify_scheme_metadata(
-    parquet: pq.FileMetaData, path: Path, areas_by_mode: dict[str, pd.DataFrame],
+    parquet: pq.FileMetaData, path: Path, areas_by_mode: dict[str, pd.DataFrame] | None,
     selection: FeedSelection | None, *, allow_bus_only: bool = False,
-) -> dict[str, str]:
+) -> dict[str, str] | None:
     metadata = json.loads((parquet.metadata or {}).get(SCHEME_METADATA, b"{}"))
+    if metadata.get("appraisal_method_sha256") != appraisal_method_sha256():
+        raise ValueError(
+            f"Stale France scheme appraisal method in {path}. Rebuild schemes.parquet "
+            "with the current France appraisal method and parameters."
+        )
+    if areas_by_mode is None:
+        return None
     pins = metadata.get("service_sha256_by_mode")
     if pins is None and allow_bus_only:
         pins = {"bus": metadata.get("bus_service_sha256")}
@@ -269,13 +268,11 @@ def load_france_scheme_data(
     screens: dict[ScreenKey, dict] = {}
     built = path.is_file()
     if built:
-        pins = None
         with path.open("rb") as source:
-            if areas_by_mode is not None:
-                pins = _verify_scheme_metadata(
-                    pq.read_metadata(source), path, areas_by_mode, selection, allow_bus_only=True,
-                )
-                source.seek(0)
+            pins = _verify_scheme_metadata(
+                pq.read_metadata(source), path, areas_by_mode, selection, allow_bus_only=True,
+            )
+            source.seek(0)
             rows = pd.read_parquet(
                 source, filters=[("record_type", "in", ["section", "appraisal_input"])]
             )
@@ -1397,38 +1394,44 @@ def _classify_cost_routes(routes: pd.DataFrame, feed: str) -> pd.DataFrame:
 def operating_cost_band(
     km: float | None, year: int, mode: str = "bus", *, network_type: str = "without_tcsp",
 ) -> dict:
-    """Apply Cerema vehicle bands and real growth for the operating network."""
+    """Price the vehicle-km bounds at DGITM's constant real cost and at observed growth."""
     profile = parameters("france")
     bounds = profile["opex_mode_bounds"]
-    growth_key = {"without_tcsp": "opex_growth", "with_tcsp": "opex_tcsp_growth"}.get(network_type)
-    rates = []
-    sources = []
+    growth = profile["opex_tcsp_growth" if network_type == "with_tcsp" else "opex_growth"]
+    observed = profile["opex_growth_high_sensitivity"]
     if mode == "unclassified bus":
         reason = "Needs an official line classification as standard bus or BHNS."
     elif mode == "unclassified service":
         reason = "Needs an official operating mode for this service."
-    elif mode not in bounds.value:
-        reason = f"No applicable Cerema operating-cost rate for {mode}."
-    elif growth_key is None:
-        reason = "Needs evidence of whether the operating network has TCSP."
     else:
-        growth = profile[growth_key]
-        rates = [
-            rebase_euros(rate * (1 + growth.value) ** (year - bounds.price_base), bounds.price_base)
-            for rate in bounds.value[mode]
-        ]
-        sources = [item.model_dump(exclude={"value"}) for item in (bounds, growth)]
-        reason = "Needs traced commercial vehicle-km."
-    rate_low, rate_high = rates or (None, None)
-    fields = {
-        "opex_low_eur": None if km is None or rate_low is None else km * rate_low,
-        "opex_high_eur": None if km is None or rate_high is None else km * rate_high,
-        "unit_rate_low_eur_per_vehicle_km": rate_low,
-        "unit_rate_high_eur_per_vehicle_km": rate_high,
-    }
+        reason = f"No applicable Cerema operating-cost rate for {mode}."
+
+    def band(trend: float | None, missing: str) -> dict:
+        rates = [None, None]
+        if mode in bounds.value and trend is not None:
+            rates = [
+                rebase_euros(rate * (1 + trend) ** (year - bounds.price_base), bounds.price_base)
+                for rate in bounds.value[mode]
+            ]
+            missing = "Needs traced commercial vehicle-km."
+        low, high = rates
+        fields = {
+            "unit_rate_low_eur_per_vehicle_km": low, "unit_rate_high_eur_per_vehicle_km": high,
+            "opex_low_eur": None if km is None or low is None else km * low,
+            "opex_high_eur": None if km is None or high is None else km * high,
+        }
+        return {**fields, "price_year": price_year(), "unavailable": dict.fromkeys(
+            (field for field, value in fields.items() if value is None), missing,
+        )}
+
+    high_growth = observed.value.get(network_type)
+    alternative = band(high_growth, reason if mode not in bounds.value else
+                       "Needs evidence of whether the operating network has TCSP.")
     return {
-        **fields, "cost_sources": sources,
-        "unavailable": {field: reason for field, value in fields.items() if value is None},
+        **band(growth.value, reason),
+        "price_year": price_year(),
+        "cerema_growth_sensitivity": alternative,
+        "cost_sources": [item.model_dump(exclude={"value"}) for item in (bounds, growth, observed)],
     }
 
 
@@ -1442,6 +1445,21 @@ def _sum_known(values: pd.Series) -> float | None:
     return None if pd.isna(total) else float(total)
 
 
+def _sum_growth_costs(bands: list[dict], coverage_reason: str | None) -> dict:
+    costs = {}
+    unavailable = {}
+    for field in _COST_TOTAL_FIELDS:
+        reason = coverage_reason or next(
+            (band["unavailable"][field] for band in bands if band[field] is None), None,
+        )
+        if not bands and reason is None:
+            reason = "Needs traced commercial vehicle-km by operating network."
+        costs[field] = None if reason else sum(band[field] for band in bands)
+        if reason:
+            unavailable[field] = reason
+    return {**costs, "price_year": price_year(), "unavailable": unavailable}
+
+
 def _modal_cost_band(
     contributions: pd.DataFrame, year: int, *, coverage_reason: str | None = None,
 ) -> dict:
@@ -1451,6 +1469,7 @@ def _modal_cost_band(
     sources: list[dict] = []
     for mode, parts in contributions.groupby("cost_mode", dropna=False):
         costs = []
+        alternatives = []
         reasons = []
         mode_sources: list[dict] = []
         distance_reason = coverage_reason
@@ -1463,6 +1482,7 @@ def _modal_cost_band(
                                        network_type=network_type)
             rates[mode, network_type] = band
             costs.append({field: band[field] for field in _COST_TOTAL_FIELDS})
+            alternatives.append(band["cerema_growth_sensitivity"])
             for source in band["cost_sources"]:
                 if source not in mode_sources:
                     mode_sources.append(source)
@@ -1481,6 +1501,7 @@ def _modal_cost_band(
             **{field: None if cost_reason else cost for field, cost in covered_costs.items()},
             "cost_sources": mode_sources,
         }
+        component["cerema_growth_sensitivity"] = _sum_growth_costs(alternatives, distance_reason)
         component["unavailable"] = {
             field: distance_reason if field == "vehicle_km" else cost_reason
             for field, value in component.items() if value is None
@@ -1511,6 +1532,9 @@ def _modal_cost_band(
         sources.append(classification.model_dump())
     return {
         "costs_by_mode": bands,
+        "cerema_growth_sensitivity": _sum_growth_costs(
+            [b["cerema_growth_sensitivity"] for b in bands.values()], coverage_reason,
+        ),
         "unpriced_rate_reasons": sorted(unpriced),
         **{field: single.get(field) for field in _COST_RATE_FIELDS},
         "cost_sources": sources,
@@ -1533,20 +1557,40 @@ def a7_cost_screen(
         if mode == "bus"
         else _modal_cost_band(_empty_modal_mileage(), year)
     )
-    if mode == "all" and km == 0:
+    zero_service = runs == 0 and km == 0
+    if zero_service:
+        # A complete zero gap needs no service, so its cost is zero at any rate.
+        for band in (cost, cost["cerema_growth_sensitivity"]):
+            for field in _COST_TOTAL_FIELDS:
+                band[field] = 0.0
+                band.get("unavailable", {}).pop(field, None)
+        cost.update(covered_opex_low_eur=0.0, covered_opex_high_eur=0.0)
+    elif mode == "all" and km == 0:
         cost.update(opex_low_eur=0.0, opex_high_eur=0.0)
+    profile = parameters("france")
+    benchmarks = []
+    for key in ("opex_tcu_2019", "opex_tcu_2022"):
+        source = profile[key]
+        benchmarks.append({
+            "eur_per_vehicle_km_by_tier": {
+                tier: rebase_euros(rate, source.price_base) for tier, rate in source.value.items()
+            },
+            "price_year": price_year(),
+            "source": source.model_dump(exclude={"value"}),
+        })
     return {
         "weekday_departure_gap": departure_gap,
         "additional_vehicle_runs": runs,
         "route_km": route_km,
         "additional_vehicle_km": km,
-        "covered_weekday_departure_gap": None,
-        "covered_additional_vehicle_runs": None,
-        "covered_additional_vehicle_km": None,
+        "covered_weekday_departure_gap": departure_gap if zero_service else None,
+        "covered_additional_vehicle_runs": runs if zero_service else None,
+        "covered_additional_vehicle_km": km if zero_service else None,
         "covered_opex_low_eur": None,
         "covered_opex_high_eur": None,
         "complete_cost_scope": cost["opex_low_eur"] is not None,
         "unit": "EUR per reference weekday",
+        "tcu_cost_benchmarks": benchmarks,
         **cost,
     }
 
@@ -1584,18 +1628,15 @@ def procurement_screen(lots: int | None, *, mode: str = "bus") -> dict:
 
 
 def carbon_screen(
-    trips: float | None, mode: str, year: int, *, gross_tonnes: float | None = None
+    trips: float | None, mode: str, year: int, *, gross_tonnes: float | None = None,
+    gross_reason: str | None = None,
 ) -> dict:
     profile = parameters("france")
     shares = profile["car_diversion"]
     travel = profile["car_travel_emp"]
     carbon = profile["carbon"]
-    price = rebase_euros(
-        carbon.value * (1 + profile["carbon_growth"].value) ** (year - 2025)
-        if year >= 2025
-        else None,
-        carbon.price_base,
-    )
+    price = carbon_unit_price(year, profile)
+    historic = carbon_unit_price(year, profile, historic=True)
     caveats = {
         "bus": (
             "Regular-bus sensitivity transferred from the TCSP 393 BHNS, whose realised "
@@ -1614,19 +1655,38 @@ def carbon_screen(
         "diversion_caveat": caveats.get(mode, "Sensitivity based on Île-de-France projects.")
         if endpoints else None,
         "car_diversion_share": endpoints,
+        "carbon_price": price,
+        "diversion_valuation_year": year,
+        "other_diversion_contexts": [
+            profile[key].model_dump() for key in ("diversion_free_fare_context",
+                                                 "diversion_slo_coach_context")
+        ],
+        "quinet_2019_sensitivity": {
+            "carbon_price": historic, "price_year": price_year(), "carbon_valuation_year": year,
+            "source": profile["carbon_quinet_2019_sensitivity"].model_dump(exclude={"value"}),
+            "unavailable": {},
+        },
         "car_diversion_sources": [
             item.model_dump()
             for item in (
                 shares,
                 travel,
-                profile["car_factor"],
+                profile["car_operating_factor"],
                 carbon,
                 profile["carbon_growth"],
+                profile["carbon_plateau"],
             )
         ],
         "unstored_sources": unstored_sources("carbon", "carbon_growth"),
         "gross_bus_tonnes": gross_tonnes,
+        "unavailable": {},
     }
+    if price is None:
+        out["unavailable"]["carbon_price"] = "The opening year precedes the Quinet 2025 trajectory."
+    if gross_tonnes is None:
+        out["unavailable"]["gross_bus_tonnes"] = (
+            gross_reason or "Needs scoped added bus vehicle-km and a cited fleet emissions factor."
+        )
     for endpoint, share in zip(("low", "high"), endpoints or (None, None), strict=True):
         displaced = None if trips is None or share is None else trips * share
         km = (
@@ -1634,7 +1694,7 @@ def carbon_screen(
             if displaced is None
             else displaced * travel.value["distance_km"] / travel.value["occupancy"]
         )
-        tonnes = None if km is None else km * profile["car_factor"].value / 1000
+        tonnes = None if km is None else km * profile["car_operating_factor"].value / 1000
         net = None if tonnes is None or gross_tonnes is None else tonnes - gross_tonnes
         out.update(
             {
@@ -1649,6 +1709,33 @@ def carbon_screen(
                 if net is None or price is None
                 else net * price,
             }
+        )
+        sensitivity = out["quinet_2019_sensitivity"]
+        key = f"net_carbon_value_{endpoint}_eur"
+        sensitivity[key] = None if net is None or historic is None else net * historic
+        if sensitivity[key] is None:
+            sensitivity["unavailable"][key] = "Needs scoped net emissions and a Quinet 2019 price."
+        diversion_reason = (
+            CAR_DIVERSION_REASON if share is None else "Needs scoped additional passenger trips."
+        )
+        if tonnes is None:
+            for prefix in ("car_trips_replaced", "avoided_car_km", "avoided_car_tonnes"):
+                out["unavailable"][f"{prefix}_{endpoint}"] = diversion_reason
+        if net is None:
+            out["unavailable"][f"net_tonnes_saved_{endpoint}"] = (
+                diversion_reason if tonnes is None else out["unavailable"]["gross_bus_tonnes"]
+            )
+        for prefix, amount in (("avoided_car", tonnes), ("net_carbon", net)):
+            field = f"{prefix}_value_{endpoint}_eur"
+            if out[field] is None:
+                out["unavailable"][field] = (
+                    out["unavailable"]["carbon_price"] if amount is not None
+                    else diversion_reason if prefix == "avoided_car"
+                    else out["unavailable"][f"net_tonnes_saved_{endpoint}"]
+                )
+    if historic is None:
+        out["quinet_2019_sensitivity"]["unavailable"]["carbon_price"] = (
+            "The opening year precedes the Quinet 2019 trajectory."
         )
     return out
 
@@ -1712,7 +1799,7 @@ def frequency_screen(
     *,
     mode: str = "bus",
     modal_supply: pd.DataFrame | None = None,
-    bus_factor: float | None = None,
+    bus_factor: FranceBusEmissionFactor | None = None,
     avoided_car_km: float | None = None,
     avoided_car_evidence: Evidence | None = None,
 ) -> dict:
@@ -1735,10 +1822,6 @@ def frequency_screen(
     )
     boardings = _complete_sum(cohort["baseline_boardings"])
     km = supply * uplift if supply is not None else None
-    gross = (
-        km * bus_factor / 1000
-        if km is not None and bus_factor is not None and mode == "bus" else None
-    )
     profile = parameters("france")
     bus_km = km
     coverage_reason = (
@@ -1750,6 +1833,7 @@ def frequency_screen(
         if headway is not None else "Needs observed headways and commercial vehicle-km."
     )
     classified_mileage = mode == "all" or modal_supply is not None
+    complete_bus_supply = complete_supply
     if not classified_mileage:
         cost_band = operating_cost_band(km, year)
     else:
@@ -1762,7 +1846,13 @@ def frequency_screen(
             coverage_reason = distance_reason
         cost_band = _modal_cost_band(mileage, year, coverage_reason=coverage_reason)
         bus_modes = mileage["cost_mode"].isin({"bus", "bhns", "unclassified bus"})
-        bus_km = _sum_known(mileage.loc[bus_modes, "vehicle_km"])
+        bus_mileage = mileage.loc[bus_modes]
+        bus_km = _sum_known(bus_mileage["vehicle_km"])
+        complete_bus_supply = (
+            complete_supply and slow["iris_code"].isin(bus_mileage["iris_code"]).all()
+            and not bus_mileage["missing_length"].any() and bus_mileage["vehicle_km"].notna().all()
+        )
+    gross = france_bus_emissions_tonnes(bus_km, bus_factor) if mode == "bus" else None
     partial_distance = {}
     if classified_mileage and not complete_supply:
         partial_distance = {
@@ -1773,6 +1863,10 @@ def frequency_screen(
             }.items() if amount is not None
         }
         supply = km = bus_km = None
+    elif mode == "bus" and not complete_bus_supply:
+        if bus_km is not None:
+            partial_distance["partial_added_bus_km"] = bus_km
+        bus_km = None
     wait_hours = (
         _schedule_time_hours(cohort, uplift) if uplift is not None else pd.Series(dtype=float)
     )
@@ -1784,10 +1878,11 @@ def frequency_screen(
         ), uplift)
     avoided_car_km = avoided_car_km if avoided_car_evidence is not None else None
     net = (
-        avoided_car_km * profile["car_factor"].value / 1000 - gross
-        if gross is not None and avoided_car_km is not None
+        avoided_car_km * profile["car_operating_factor"].value / 1000 - gross
+        if complete_bus_supply and gross is not None and avoided_car_km is not None
         else None
     )
+    carbon_price = carbon_unit_price(year, profile)
 
     # Value the France and Île-de-France pieces with their distinct published VoT.
     appraisal_rows, covered_rows = [], []
@@ -1846,8 +1941,12 @@ def frequency_screen(
                 appraise("france", "ps1", scheme.model_copy(update={"annual": annual}))
             )
 
-    def appraisal_total(field: str, rows: list[dict] = appraisal_rows) -> float | None:
-        return _complete_sum(pd.Series([row[field] for row in rows], dtype=float))
+    def appraisal_total(
+        field: str, rows: list[dict] = appraisal_rows, *, sensitivity: str | None = None,
+    ) -> float | None:
+        if sensitivity:
+            rows = [row.get("parameter_sensitivity", {}).get(sensitivity, {}) for row in rows]
+        return _complete_sum(pd.Series([row.get(field) for row in rows], dtype=float))
 
     result = {
         "screened_iris": len(cohort),
@@ -1878,14 +1977,22 @@ def frequency_screen(
             if "gtfs_wait_intervals" in cohort
             else None
         ),
-        "gross_bus_tonnes": gross if complete_supply else None,
+        "igedd_time_sensitivity": {
+            "annual_time_benefit_eur": appraisal_total("time_benefit", sensitivity="igedd_vot")
+            if complete_supply else None,
+            "price_year": price_year(),
+            "source": profile["vot_igedd_sensitivity"].model_dump(exclude={"value"}),
+        },
+        "gross_bus_tonnes": gross if complete_bus_supply else None,
         "covered_gross_bus_tonnes": gross,
         "avoided_car_km": avoided_car_km,
         "net_tonnes_saved": net,
         "avoided_car_evidence": (
             avoided_car_evidence.model_dump() if avoided_car_km is not None else None
         ),
-        "annual_carbon_benefit_eur": None,
+        "annual_carbon_benefit_eur": (
+            net * carbon_price if net is not None and carbon_price is not None else None
+        ),
         "unstored_sources": unstored_sources("carbon", "carbon_growth"),
         "aom_outturn": _scope_outturn(cohort),
         "iris_without_outturn": _iris_without_outturn(cohort),
@@ -1894,12 +2001,14 @@ def frequency_screen(
         cost_reason = " ".join(cost_band["unpriced_rate_reasons"]) or distance_reason
         if not complete_supply:
             result.update(dict.fromkeys(_COST_TOTAL_FIELDS))
+            result["cerema_growth_sensitivity"] = _sum_growth_costs([], distance_reason)
         result["unavailable"] = {
             field: why for field, why in {
                 "baseline_scheduled_km": distance_reason,
                 "added_vehicle_km": distance_reason,
                 "added_bus_km": (
-                    distance_reason if not complete_supply else "No bus contribution is observed."
+                    distance_reason if not complete_bus_supply
+                    else "No bus contribution is observed."
                 ),
                 **dict.fromkeys(_COST_TOTAL_FIELDS, cost_reason),
             }.items() if field in result and result[field] is None
@@ -1911,6 +2020,27 @@ def frequency_screen(
                 if result[field] is None and result[f"covered_{field}"] is not None
             },
         }
+    missing = result.setdefault("unavailable", {})
+    if result["added_bus_km"] is None:
+        missing.setdefault("added_bus_km", distance_reason)
+    if partial_distance and not classified_mileage:
+        result["partial"] = dict.fromkeys(partial_distance, distance_reason)
+    if result["gross_bus_tonnes"] is None:
+        missing["gross_bus_tonnes"] = (
+            "Needs reviewed emissions covering the added service mix." if mode == "all"
+            else distance_reason if not complete_bus_supply or bus_km is None
+            else "Needs a cited emissions factor per vehicle-km for the added bus fleet."
+        )
+    if net is None:
+        missing["net_tonnes_saved"] = missing.get(
+            "gross_bus_tonnes", "Needs scoped, cited avoided car vehicle-km."
+        )
+    if result["annual_carbon_benefit_eur"] is None:
+        missing["annual_carbon_benefit_eur"] = missing.get(
+            "net_tonnes_saved", "The opening year precedes the Quinet 2025 trajectory."
+        )
+    if bus_factor is not None and mode == "bus":
+        result["incremental_bus_factor"] = bus_factor.model_dump()
     for covered, full in (
         ("covered_annual_time_benefit_eur", "annual_time_benefit_eur"),
         ("covered_additional_trips", "additional_trips"),
@@ -1924,6 +2054,9 @@ def frequency_screen(
         result["annual_carbon_benefit_eur"] = appraise("france", "ps1", carbon_scheme)[
             "carbon_benefit"
         ]
+    alternative = result["igedd_time_sensitivity"]
+    if alternative["annual_time_benefit_eur"] is None:
+        alternative["unavailable"] = {"annual_time_benefit_eur": REASONS["time_benefit"]}
     return result
 
 
@@ -1947,18 +2080,27 @@ def _scope_outturn(areas: pd.DataFrame) -> list[dict]:
 
 
 def _a7_gap(
-    areas: pd.DataFrame, target: float, year: int, patterns: pd.DataFrame | None = None,
+    areas: pd.DataFrame, target: float | None, year: int, patterns: pd.DataFrame | None = None,
     *, mode: str = "bus",
 ) -> dict:
-    if not {"trips_per_capita", "population"} <= set(areas) or pd.isna(target):
-        return a7_cost_screen(None, None, year, mode=mode)
+    if target is None or not np.isfinite(target) or target < 0:
+        service = "bus" if mode == "bus" else "public transport"
+        reason = f"Needs a national weekday {service} target from observed service and population."
+        gap = a7_cost_screen(None, None, year, mode=mode)
+        gap[A7_OBSERVED_GAP] = None
+        gap.setdefault("unavailable", {}).update(dict.fromkeys(
+            (field for field, value in gap.items() if value is None), reason,
+        ))
+        return gap
+    if not {"trips_per_capita", "population"} <= set(areas):
+        areas = areas.reindex(columns=areas.columns.union(["trips_per_capita", "population"]))
     population, service, scored = a7_service_inputs(areas)
     unknown = ~population.eq(0).fillna(False) & ~scored
     scope_gap = A7_UNKNOWN_SCOPE if unknown.any() else None
     deficit = (target - service[scored]).clip(lower=0) * population[scored]
     deficit = deficit[deficit.gt(0)]
     n_scored = int(scored.sum())
-    departures = float(deficit.sum()) if n_scored or (not areas.empty and not scope_gap) else None
+    departures = float(deficit.sum()) if n_scored else None
     zero_gap = departures == 0 and not scope_gap
     gap = a7_cost_screen(
         0 if zero_gap else None, 0.0 if zero_gap else None, year,
@@ -1966,12 +2108,25 @@ def _a7_gap(
     )
     gap.update(n_scored=n_scored, n_unscored=len(areas) - n_scored)
     unavailable = gap.setdefault("unavailable", {})
-    if scope_gap:
+    if scope_gap or not n_scored:
+        reason = scope_gap or "No IRIS with observed weekday service and positive population."
         gap[A7_OBSERVED_GAP] = departures
-        unavailable.update({field: scope_gap for field, value in gap.items() if value is None})
         if departures is not None:
-            gap["partial"] = {A7_OBSERVED_GAP: f"Scored cohort only. {scope_gap}"}
+            gap["partial"] = {A7_OBSERVED_GAP: f"Scored cohort only. {reason}"}
+        if departures == 0:
+            covered = dict(
+                covered_weekday_departure_gap=0.0, covered_additional_vehicle_runs=0,
+                covered_additional_vehicle_km=0.0, covered_opex_low_eur=0.0,
+                covered_opex_high_eur=0.0,
+            )
+            gap.update(covered)
+            gap["partial"].update(dict.fromkeys(covered, reason))
+        unavailable.update({field: reason for field, value in gap.items() if value is None})
     if deficit.empty:
+        if reason := unavailable.get("opex_low_eur"):
+            gap["cerema_growth_sensitivity"]["unavailable"].update(
+                dict.fromkeys(_COST_TOTAL_FIELDS, reason),
+            )
         return gap
     by_iris = pd.Series(deficit.to_numpy(), index=areas.loc[deficit.index, "iris_code"])
     if patterns is None or patterns.empty:
@@ -2203,16 +2358,8 @@ def section_rows(
     # IRIS populations vary widely, so the gap target weights IRIS by residents.
     target = population_weighted_median_tpc(areas)
     service = "bus" if mode == "bus" else "public transport"
-    target_reason = (
-        f"Needs observed {service} trips per capita and population for IRIS with population > 0."
-        if target is None
-        else "The population-weighted national median of bus trips per capita is zero, "
-        "so no weekday departure gap can be measured."
-        if target <= 0 and mode == "bus"
-        else None
-    )
     top_aoms: list[str] = []
-    if target_reason is None and {"aom_id", "aom_name"} <= set(areas):
+    if target is not None and target > 0 and {"aom_id", "aom_name"} <= set(areas):
         top, _ = top_underserved_aoms(areas, areas, national_median_tpc=target)
         if top is not None and "aom_id" in top:
             top_aoms = top["aom_id"].astype(str).tolist()
@@ -2226,18 +2373,27 @@ def section_rows(
             ps1, ps1_scope_reason = ps1_scope(region_areas)
             ps2, ps2_scope_reason = ps2_scope(region_areas)
             ps3, ps3_scope_reason = ps3_scope(region_areas, elderly)
-            factor = profile.get("incremental_bus_factor")
             screen = frequency_screen(
                 region_areas.iloc[:0] if ps1 is None else ps1,
                 benchmark,
                 year,
                 mode=mode,
                 modal_supply=modal_supply,
-                bus_factor=factor.value if factor is not None else None,
             )
             carbon = carbon_screen(
-                screen["additional_trips"], mode, year, gross_tonnes=screen["gross_bus_tonnes"]
+                screen["additional_trips"], mode, year, gross_tonnes=screen["gross_bus_tonnes"],
+                gross_reason=screen["unavailable"].get("gross_bus_tonnes"),
             )
+            carbon["annual_carbon_benefit_eur"] = screen["annual_carbon_benefit_eur"]
+            if carbon["annual_carbon_benefit_eur"] is None:
+                carbon["unavailable"]["annual_carbon_benefit_eur"] = (
+                    screen["unavailable"]["annual_carbon_benefit_eur"]
+                )
+            carbon["incremental_bus_vehicle_km"] = screen["added_bus_km"]
+            if carbon["incremental_bus_vehicle_km"] is None:
+                carbon["unavailable"]["incremental_bus_vehicle_km"] = (
+                    screen["unavailable"]["added_bus_km"]
+                )
             scope_outturn = _scope_outturn(region_areas)
             exhibit_outturn = {
                 item["aom_id"]: item for item in scope_outturn if item.get("calibration_reason")
@@ -2247,9 +2403,6 @@ def section_rows(
             carbon["aom_outturn"] = exhibit_sources
             if ademe is not None:
                 carbon["ademe_snapshot"] = ademe
-            if factor is not None:
-                # This factor describes bus service only.
-                carbon["incremental_bus_factor"] = factor.model_dump()
             if (
                 screen["covered_additional_trips"] is not None
                 and screen["additional_trips"] is None
@@ -2259,11 +2412,11 @@ def section_rows(
                 )
                 if mode == "all":
                     if covered_carbon["car_diversion_share"] is None:
-                        covered_carbon["unavailable"] = dict.fromkeys(
+                        covered_carbon["unavailable"].update(dict.fromkeys(
                             (field for field, value in covered_carbon.items()
                              if value is None and field.startswith(CAR_DIVERSION_FIELDS)),
                             CAR_DIVERSION_REASON,
-                        )
+                        ))
                     else:
                         covered_carbon["partial"] = dict.fromkeys(
                             (field for field in covered_carbon
@@ -2271,15 +2424,7 @@ def section_rows(
                             "Additional trips are available for only part of the selected cohort.",
                         )
                 carbon["covered_avoided_car"] = covered_carbon
-            gap = (
-                a7_cost_screen(None, None, year, mode=mode)
-                if target_reason
-                else _a7_gap(region_areas, target, year, boarding_patterns, mode=mode)
-            )
-            if target_reason:
-                gap["unavailable"] = dict.fromkeys(
-                    (field for field, value in gap.items() if value is None), target_reason,
-                )
+            gap = _a7_gap(region_areas, target, year, boarding_patterns, mode=mode)
             gap["target_trips_per_capita"] = target
             gap["target_method"] = A7_TARGET_METHOD.format(service=service)
             gap["aom_outturn"] = scope_outturn
@@ -2337,9 +2482,8 @@ def section_rows(
                 for field, amount in procurement.items()
                 if amount is None
             }
-            j3_reason = (
-                f"Needs ADEME kgCO2e per vehicle-km for the added opening-year {service} fleet "
-                "and annual avoided car vehicle-km in the selected IRIS."
+            j3_reason = screen["unavailable"].get(
+                "net_tonnes_saved", "Needs scoped net emissions and a central carbon valuation."
             )
             ps5_reason = "A ranking needs at least two comparable scoped annual costs."
             ps2_count = None if ps2 is None else len(ps2)
@@ -2348,12 +2492,8 @@ def section_rows(
                 "a7": (
                     gap["opex_low_eur"] if gap["opex_low_eur"] == gap["opex_high_eur"] else None,
                     gap["unit"],
-                    target_reason
-                    or (
-                        gap_cost_reason
-                        if gap["opex_low_eur"] is None
-                        else "Cerema publishes a range of costs per vehicle-km."
-                    ),
+                    gap_cost_reason if gap["opex_low_eur"] is None
+                    else "Cerema publishes a range of costs per vehicle-km.",
                     gap,
                 ),
                 "j1": (
@@ -2372,6 +2512,7 @@ def section_rows(
                         },
                         "generalised_time_change_min": screen["generalised_time_change_min"],
                         "time_method": screen["time_method"],
+                        "igedd_time_sensitivity": screen["igedd_time_sensitivity"],
                     },
                 ),
                 "j2": (
@@ -2449,6 +2590,8 @@ def section_rows(
                             if value is None
                             else reason
                         )
+                    else:
+                        reason = result["unavailable"].get("operating_cost", reason)
                     comparable = low is not None
                     opening_year = study.opening_year
                     stats.update(opex_low_eur=low, opex_high_eur=high, appraisal_source=study.url)
@@ -2468,6 +2611,8 @@ def section_rows(
                     results[scenario] = value, unit, reason, stats
                 annual_costs.append(
                     {
+                        **({"cerema_growth_sensitivity": stats["cerema_growth_sensitivity"]}
+                           if "cerema_growth_sensitivity" in stats and study is None else {}),
                         "section_id": scenario,
                         "low": low,
                         "high": high,
@@ -2526,9 +2671,17 @@ def section_rows(
                             opening_year = study.opening_year
                         stats["appraisal_source"] = study.url
                     if section == "j2":
-                        stats["pv_benefits"] = result["pv_benefits"]
-                        stats["pv_costs"] = result["pv_costs"]
-                        stats["pv_net_public_expenditure"] = result["pv_net_public_expenditure"]
+                        for field in (
+                            "pv_benefits", "pv_costs", "pv_net_public_expenditure",
+                            "noise_benefit", "public_tax_loss",
+                        ):
+                            stats[field] = result[field]
+                            if field in result["unavailable"]:
+                                stats.setdefault("unavailable", {})[field] = (
+                                    result["unavailable"][field]
+                                )
+                        if value is None and result["reason"]:
+                            reason = result["reason"]
                         cases = [result["sensitivity"][case]["bcr"] for case in ("low", "high")]
                         if all(case is not None for case in cases):
                             stats["bcr_low"], stats["bcr_high"] = min(cases), max(cases)
@@ -2536,8 +2689,50 @@ def section_rows(
                             opening_year = study.opening_year
                             if value is None:
                                 reason = "The complete appraisal has sensitivity endpoints."
-                    if section == "j3" and result["carbon_benefit"] is not None:
-                        stats["annual_carbon_benefit_eur"] = result["carbon_benefit"]
+                    if section == "j3":
+                        annual = study.forecasts.get(study.opening_year, study.annual)
+                        opening_year = study.opening_year
+                        price_reason = (
+                            annual.fr_unavailable_money.get("carbon_price") if annual else None
+                        )
+                        price = annual.carbon_price if annual is not None else None
+                        if price is None and price_reason is None:
+                            price = carbon_unit_price(opening_year, profile)
+                        stats["carbon_price"] = price
+                        if price_reason:
+                            for endpoint in ("low", "high"):
+                                field = f"net_carbon_value_{endpoint}_eur"
+                                stats[field] = None
+                                stats["unavailable"][field] = price_reason
+                        if price is None:
+                            stats["unavailable"]["carbon_price"] = (
+                                price_reason
+                                or "The opening year precedes the Quinet 2025 trajectory."
+                            )
+                        stats["annual_carbon_benefit_eur"] = (
+                            result["carbon_benefit"] if price is not None else None
+                        )
+                        if stats["annual_carbon_benefit_eur"] is None:
+                            stats["unavailable"]["annual_carbon_benefit_eur"] = (
+                                stats["unavailable"]["carbon_price"] if price is None
+                                else result["unavailable"]["carbon_benefit"]
+                            )
+                        if value is None:
+                            reason = result["unavailable"]["net_tonnes_saved"]
+                        if mode == "bus" and annual is not None:
+                            km = france_added_bus_vehicle_km(annual)
+                            factor = annual.fr_bus_emission_factor
+                            stats["incremental_bus_vehicle_km"] = km
+                            stats["gross_bus_tonnes"] = france_bus_emissions_tonnes(km, factor)
+                            stats["unavailable"]["incremental_bus_vehicle_km"] = (
+                                "Needs scoped additional bus vehicle-km."
+                            )
+                            stats["unavailable"]["gross_bus_tonnes"] = (
+                                stats["unavailable"]["incremental_bus_vehicle_km"] if km is None
+                                else "Needs a cited emissions factor for the added bus fleet."
+                            )
+                            if factor is not None:
+                                stats["incremental_bus_factor"] = factor.model_dump()
                 missing = {field: reason for field, amount in stats.items() if amount is None}
                 missing.update({
                     field: why for field, why in stats.get("unavailable", {}).items()
@@ -2846,6 +3041,7 @@ def build(
         combined[column] = pd.to_numeric(combined[column], errors="raise").astype(float)
     metadata = {
         **mode_metadata["bus"],
+        "appraisal_method_sha256": appraisal_method_sha256(),
         "feed_selection": selection.catalogue_provenance,
         "reference_date": reference_date,
         "service_snapshot": selection.service_snapshot(),

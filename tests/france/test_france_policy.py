@@ -136,22 +136,23 @@ def test_top_underserved_aoms_excludes_idfm():
 
 
 def test_ps_scenarios_numbers():
-    """ps1: pop 3,800 -> new trips 38,000; shift 9,500; vkm 95,000; CO2 95,000*100/1e6 = 9.5 t;
-    value 9.5*256 = 2,432 EUR; time benefit 38,000*0.5*10 = 190,000 EUR; cost 38,000*3 = 0.114 mEUR.
-    ps2: pop 3,000 -> 30,000 trips, cost 0.09 m. ps3: 4,200 -> 42,000, CO2 10.5 t.
+    """ps1: pop 3,800 -> new trips 38,000 and car diversions 9,500.
+    Avoided car emissions are 19 t and added bus emissions are 38 t.
+    Net savings are -19 t and their value is -4,864 EUR. Cost is 0.114 mEUR.
+    ps2: pop 3,000 -> 30,000 trips, cost 0.09 m. ps3: 4,200 -> 42,000.
     ps4: A3+A1+A2 = 3,800+3,000+2,000 = 8,800 -> 88,000 trips."""
     sc = P.build_ps_scenarios(AREAS, AREAS, AOM, PARAMS, elderly_threshold=25.0)
     ps1 = sc["ps1"]
     assert ps1["population_affected"] == 3800 and ps1["n_iris"] == 3
     assert ps1["annual_additional_trips"] == 38000
-    assert ps1["co2_saving_t_yr"] == pytest.approx(9.5)
-    assert ps1["co2_value_eur"] == pytest.approx(2432.0)
+    assert ps1["co2_saving_t_yr"] == pytest.approx(-19)
+    assert ps1["co2_value_eur"] == pytest.approx(-4864.0)
     assert ps1["time_benefit_eur"] is None  # trip duration is not a saving
     assert ps1["estimated_annual_cost_m"] == pytest.approx(0.114)
     assert sc["ps2"]["population_affected"] == 3000
     assert sc["ps2"]["estimated_annual_cost_m"] == pytest.approx(0.09)
     assert sc["ps3"]["population_affected"] == 4200
-    assert sc["ps3"]["co2_saving_t_yr"] == pytest.approx(10.5)
+    assert sc["ps3"]["co2_saving_t_yr"] == pytest.approx(-21)
     assert sc["ps4"]["population_affected"] == 8800
     assert sc["ps4"]["annual_additional_trips"] == 88000
     assert sc["ps4"]["aom_ids"] == ["A3", "A1", "A2"]
@@ -333,25 +334,23 @@ def test_j2_bcr_always_null():
     assert P.policy_chart("j2_bcr", P.build_j2_stats(AREAS)) == {}
 
 
-def test_j3_carbon():
-    """pop 10,700 -> new 107,000; shift 26,750; vkm 267,500; CO2 267,500*(200-100)/1e6 = 26.75 t;
-    value 26.75*256 = 6,848 EUR = 6.848 kEUR."""
+def test_j3_legacy_passenger_factors_preserve_trips_but_cannot_value_emissions() -> None:
     s = P.build_j3_stats(AREAS, PARAMS, "France")
-    assert s["co2_saving_tonnes"] == pytest.approx(26.75)
-    assert s["co2_value_k"] == pytest.approx(6.848)
+    assert s["co2_saving_tonnes"] is None and s["co2_value_k"] is None
+    assert "added bus vehicle-km" in s["unavailable"]["co2_saving_tonnes"]
     assert s["modal_shift_trips"] == pytest.approx(26750.0)
-    assert s["carbon_price"] == 256.0 and s["price_year"] == 2023
-    assert s["factors_g_per_pkm"] == {"bus": 100.0, "car": 200.0}
-    urls = [p["url"] for p in s["provenance"]]
-    assert P.QUINET_VAC_URL in urls and S.ADEME_BASE_CARBONE_PAGE in urls
+    assert s["carbon_price"] == pytest.approx(256 * 112.01 / 117.47)
+    assert s["price_year"] == 2022
+    assert s["factors_kg_per_vehicle_km"]["bus"] is None
+    assert any(p["url"] == P.DGITM_EMISSIONS_URL for p in s["provenance"])
 
 
 def test_j3_null_without_ademe_factors():
     s = P.build_j3_stats(AREAS, EMPTY_PARAMS)
     assert s["co2_saving_tonnes"] is None and s["co2_value_k"] is None
-    assert s["carbon_price"] == 256.0  # official Quinet value still reported
+    assert s["carbon_price"] == pytest.approx(256 * 112.01 / 117.47)
     assert "co2_saving_tonnes" in s["unavailable"]
-    assert all(p["name"] != "ADEME — Base Carbone®" for p in s["provenance"])
+    assert "cited bus fleet emissions factor" in s["unavailable"]["co2_value_k"]
 
 
 # ---------------------------------------------------------------- bsa1 / bsa3
@@ -451,9 +450,10 @@ def test_missing_aom_table_marks_bsa_insufficient():
 def test_charts_non_empty_where_data_exists():
     stats = P.build_policy_section_stats(AREAS, AREAS, AOM, PARAMS, min_areas=1)
     for sid in ("ps1_freq_restoration", "g5_scenario_model", "ps5_scenario_comparison",
-                "a7_investment_gap", "j3_carbon",
+                "a7_investment_gap",
                 "bsa1_franchising_readiness", "bsa3_tier_distribution"):
         assert P.policy_chart(sid, stats[sid]), sid
+    assert P.policy_chart("j3_carbon", stats["j3_carbon"]) == {}
     assert P.policy_chart("j2_bcr", stats["j2_bcr"]) == {}
 
 

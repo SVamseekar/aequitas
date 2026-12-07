@@ -26,9 +26,18 @@ from pydantic import (
     model_validator,
 )
 
+from aequitas.analytics.france_externalities import (
+    FuelTaxExposure,
+    NoiseExposure,
+    noise_benefit,
+    public_tax_loss,
+)
+from aequitas.analytics.france_prices import carbon_unit_price, common_price_scheme
+
 Country = Literal["england", "ireland", "netherlands", "france"]
 Scenario = Literal["ps1", "ps2", "ps3", "ps4"]
 Case = Literal["low", "central", "high"]
+Purpose = Literal["business", "commute", "other", "holiday", "unspecified"]
 Amount = Annotated[float, Field(ge=0)]
 Positive = Annotated[float, Field(gt=0)]
 Share = Annotated[float, Field(ge=0, le=1)]
@@ -74,12 +83,77 @@ class Parameter(Evidence):
         return data
 
 
+class FranceBusEmissionFactor(Evidence):
+    """Upstream and operating emissions for the scoped added bus fleet (DGITM IV.6 §2)."""
+
+    kg_co2e_per_vehicle_km: Amount
+
+    def tonnes_for(self, vehicle_km: float) -> float:
+        return vehicle_km * self.kg_co2e_per_vehicle_km / 1000
+
+
 @lru_cache(maxsize=4)
 def parameters(country: Country) -> dict[str, Parameter]:
     if country not in PRICE_YEAR:
         raise ValueError(f"Unsupported country {country}")
     path = files(__package__).joinpath("appraisal_parameters", f"{country}.yaml")
     return TypeAdapter(dict[str, Parameter]).validate_python(yaml.safe_load(path.read_text()))
+
+
+class FranceRideTime(BaseModel):
+    """Measured ride time and passenger loading in one scenario (DGITM V.3)."""
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    hours: Amount
+    posture: Literal["seated", "standing"]
+    standing_passengers_per_m2: Amount
+
+    def weighted_hours(self, weights: dict) -> float:
+        if self.standing_passengers_per_m2 == 0:
+            return self.hours
+        rule = weights[self.posture]
+        return self.hours * (rule["intercept"] + rule["slope"] * self.standing_passengers_per_m2)
+
+
+class FranceReliabilityChange(BaseModel):
+    """Reduction in one measured reliability statistic, in hours per journey."""
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    measure: Literal["p90_p50", "standard_deviation", "mean_delay"]
+    hours_saved: float
+
+
+class FranceTimeChanges(BaseModel):
+    """Signed hours saved per trip. Supply each component, including observed zeros."""
+    model_config = ConfigDict(extra="forbid", allow_inf_nan=False)
+    wait: float
+    walk: float
+    transfer: float
+    in_vehicle: float | None = None
+    crowded_rides: tuple[FranceRideTime, FranceRideTime] | None = None  # reference, project
+    reliability: FranceReliabilityChange | None = None
+
+    @model_validator(mode="after")
+    def one_ride_measure(self) -> FranceTimeChanges:
+        if (self.in_vehicle is None) == (self.crowded_rides is None):
+            raise ValueError(
+                "Supply an in-vehicle change or both reference and project ride conditions"
+            )
+        return self
+
+    def weighted_hours(self, p: dict, mode: str) -> float:
+        ride = self.in_vehicle
+        if self.crowded_rides:
+            before, after = self.crowded_rides
+            weights = p["crowding_weight"]
+            ride = before.weighted_hours(weights) - after.weighted_hours(weights)
+        assert ride is not None
+        hours = (
+            ride + self.wait * p["wait_weight"]
+            + self.walk * p["walk_weight"] + self.transfer * p["transfer_weight"]
+        )
+        if self.reliability:
+            ratio = p["reliability_ratios"][self.reliability.measure][mode]
+            hours += self.reliability.hours_saved * ratio
+        return hours
 
 
 class AnnualInputs(BaseModel):
@@ -106,6 +180,8 @@ class AnnualInputs(BaseModel):
     gjt_before_minutes: Positive | None = None
     gjt_after_minutes: Positive | None = None
     time_saved_hours: float | None = None  # generalised time saved per journey
+    fr_time_changes: FranceTimeChanges | None = None
+    fr_interurban_distance_km: Positive | None = None  # distance for the monetised travellers
     random_arrivals: bool = False  # authority supports half-headway waiting
     additional_vehicle_km: Amount | None = None
     additional_vehicle_hours: Amount | None = None
@@ -117,9 +193,27 @@ class AnnualInputs(BaseModel):
     removed_car_km: float | None = None
     added_bus_passenger_km: float | None = None
     removed_car_passenger_km: float | None = None
+    fr_bus_emission_factor: FranceBusEmissionFactor | None = Field(
+        default=None, exclude_if=lambda factor: factor is None,
+    )
     net_tonnes_saved: float | None = None
     public_operating_subsidy: float | None = None  # commercial TAG provider account
     public_tax_loss: float | None = None  # France, positive for VAT/TICPE foregone
+    # Complete reviewed inventories. Empty lists document no traffic/fuel change.
+    fr_noise_segments: list[NoiseExposure] | None = None
+    fr_fuel_quantities_saved: list[FuelTaxExposure] | None = None
+    fr_fuel_tax_basis: Literal["statutory", "ams", "ame"] | None = None
+    # Taxable, nonrecoverable VAT bases, project minus reference, in scheme prices.
+    # Include fuel after duty when using statutory accounting. Exclude fuel
+    # handled separately under AMS/AME, including its evaluation-year fallback.
+    fr_general_vat_base_change_ht: float | None = None
+    fr_pt_vat_base_change_ht: float | None = None
+    fr_electricity_fixed_base_change_ht: float | None = None
+    # Signed portion eligible for the reduced rate. Required in 2025 even if the total is zero.
+    fr_electricity_fixed_reduced_base_change_ht: float | None = None
+    fr_electricity_usage_base_change_ht: float | None = None
+    fr_household_transport_spend_change_ttc: float | None = None
+    fr_other_tax_receipts_change: float | None = None
     external_real_value_factor: Positive | None = None  # dated network/fleet vs reference table
     adjusted_congestion_noise_per_car_km: float | None = None  # Ireland, TAG converted to EUR in local conditions
     net_pm25_kg_saved: float | None = None
@@ -130,7 +224,10 @@ class AnnualInputs(BaseModel):
     carbon_tax_per_tonne: Amount | None = None  # Ireland: already internalised
     real_wage_growth: float | None = Field(default=None, gt=-1)  # NL, annual from 2022
     carbon_market_price_factor: Positive | None = None  # NL basisprijs to marktprijs
-    later_capital_cost: Amount = 0  # additional capital schedule, beyond initial capital
+    later_capital_cost: Amount | None = 0  # additional capital schedule, beyond initial capital
+    fr_unavailable_money: dict[str, str] = Field(
+        default_factory=dict, exclude_if=lambda reasons: not reasons,
+    )
 
 
 class Scheme(Evidence):
@@ -153,8 +250,8 @@ class Scheme(Evidence):
     capital_risk_adjusted: bool = False  # Cited costs already include scheme contingency.
     annual: AnnualInputs | None = None
     forecasts: dict[int, AnnualInputs] = Field(default_factory=dict)
-    purpose: Literal["business", "commute", "other"] | None = None
-    purpose_shares: dict[Literal["business", "commute", "other"], Share] | None = None
+    purpose: Purpose | None = None
+    purpose_shares: dict[Purpose, Share] | None = None
     england_cost_area: Literal["outside_london", "metro", "non_metro", "london"] | None = None
     # National unit costs cover publicly procured service. A commercial
     # contract needs its actual public subsidy and provider account instead.
@@ -167,6 +264,13 @@ class Scheme(Evidence):
     nl_petrol_share: Share | None = None  # petrol/diesel car fleet, diesel buses
     density_band: str = "national"  # RWS Table 31
     ile_de_france: bool = False
+    fr_interurban_mode: Literal["car", "coach"] | None = None  # otherwise local urban PT
+    fr_asset_type: Literal["electric_new", "electric_retrofit"] | None = None
+    # Year of the study's documented fiscal evaluation, independent of opening and price years.
+    fr_fuel_tax_evaluation_year: int | None = Field(default=None, ge=1900, le=2200)
+    fr_tcu_network_size: Literal["large", "intermediate", "small"] | None = None
+    fr_tcu_tier: Literal["idf", "a_plus", "a", "b", "c"] | None = None
+    fr_tcsp_network: Literal["with_tcsp", "without_tcsp"] | None = None
     binding_public_budget: bool = False  # France: ranking under a documented constraint
     wlo: Literal["hoog_snel", "hoog_vertraagd", "laag_snel", "laag_vertraagd"] | None = None
     # Set only when the scheme documents that the complete non-carbon impact
@@ -174,15 +278,28 @@ class Scheme(Evidence):
     externalities_assessed_locally: bool = False
     wider_benefit: float | None = None  # recurring, separate sensitivity only
     wider_justification: str | None = None
+    fr_unavailable_money: dict[str, str] = Field(
+        default_factory=dict, exclude_if=lambda reasons: not reasons,
+    )
 
     @model_validator(mode="after")
     def compatible(self) -> Scheme:
         if self.price_year == "2025/26" and self.country != "england":
             raise ValueError("The BUS04 financial-year price base applies to England")
+        if self.country != "france" and any(
+            inputs is not None and inputs.later_capital_cost is None
+            for inputs in (self.annual, *self.forecasts.values())
+        ):
+            raise ValueError("The later capital cost must be numeric")
         if self.purpose_shares is not None and not math.isclose(sum(self.purpose_shares.values()), 1):
             raise ValueError("purpose shares must sum to one")
         if self.purpose_shares is not None and self.purpose:
             raise ValueError("select a purpose or a purpose mix")
+        purposes = set(self.purpose_shares or ()) | {self.purpose}
+        if "unspecified" in purposes and self.country != "france":
+            raise ValueError("Use the national default for unspecified purposes")
+        if "holiday" in purposes and (self.country != "france" or self.fr_interurban_mode is None):
+            raise ValueError("Holiday is a distinct trip purpose in the French interurban table")
         profile = parameters(self.country)
         maximum = profile.get("infrastructure_period", profile["period"]).value
         if self.years and self.years > maximum:
@@ -242,7 +359,14 @@ def _demand(
             change = a.frequency_after / a.frequency_before - 1
         else:
             return None
-        notes.add("UK TRL593 short/long-run vehicle-km benchmark")
+        if s.country == "france" and "fr_supply_elasticity" in p:
+            notes.add("P58 Cour des comptes TCU network supply elasticity sensitivity")
+            coefficient = p["fr_supply_elasticity"]
+            return None if coefficient is None else before * change * coefficient
+        source = "UK TRL593 short/long-run vehicle-km benchmark"
+        if s.country == "france":
+            source += " (non-French, no official French bus service elasticity)"
+        notes.add(source)
         elasticity = _band(p["elasticity"], year - s.opening_year + 1)
         return before * change * elasticity[case]
     if not a.frequency_before or a.frequency_after is None:
@@ -268,6 +392,9 @@ def _time_saved(
         return a.time_saved_hours
     if a.gjt_before_minutes and a.gjt_after_minutes:
         return (a.gjt_before_minutes - a.gjt_after_minutes) / 60
+    if s.country == "france" and a.fr_time_changes is not None:
+        mode = "car" if s.fr_interurban_mode == "car" else "public_transport"
+        return a.fr_time_changes.weighted_hours(p, mode)
     if s.scenario == "ps3" or not a.random_arrivals or not a.frequency_before or not a.frequency_after:
         return None
     weight = p.get("wait_weight")
@@ -279,6 +406,54 @@ def _time_saved(
     if isinstance(weight, dict):
         weight = weight[case]
     return weight * .5 * (1 / a.frequency_before - 1 / a.frequency_after)
+
+
+def _interurban_vot(distance: float, row: dict) -> float:
+    if distance <= 20:
+        return row["up_to_20"]
+    if distance == 80:
+        return row["at_80"]
+    if distance >= 400:
+        return row["from_400"]
+    slope, intercept = row["from_20_to_80" if distance < 80 else "from_80_to_400"]
+    return slope * distance + intercept
+
+
+def _france_vot(
+    s: Scheme, a: AnnualInputs, year: int, p: dict, unavailable: dict[str, str],
+) -> float | None:
+    horizon = p["vot_residual_horizon"]
+    if year > horizon["through_year"]:
+        reason = (
+            f"The {year} value of time is beyond the DGITM V.1 residual horizon "
+            f"ending in {horizon['through_year']}."
+        )
+        unavailable.update(vot=reason, time_benefit=reason)
+        return None
+    area = "idf" if s.ile_de_france else "national"
+    shares = s.purpose_shares or {s.purpose or "unspecified": 1.0}
+    if s.fr_interurban_mode:
+        distance = a.fr_interurban_distance_km
+        if distance is None and s.fr_interurban_mode == "coach":
+            distance = a.bus_trip_km
+        table = p["vot_interurban"][s.fr_interurban_mode]
+        if distance is None or any(purpose not in table for purpose in shares):
+            return None
+        base = p["price_bases"]["vot_interurban"]
+        value = sum(
+            share * _interurban_vot(distance, table[purpose]) for purpose, share in shares.items()
+        )
+    elif p.get("fr_use_igedd_vot"):
+        base = p["price_bases"]["vot_igedd_sensitivity"]
+        value = p["vot_igedd_sensitivity"][area]
+    else:
+        base = p["price_bases"]["vot"]
+        value = sum(share * p["vot"][area][purpose] for purpose, share in shares.items())
+    if year < base:
+        return None
+    growth_year = min(year, horizon["freeze_at_year"])
+    real_value = value * (1 + p["gdp_growth"]) ** ((growth_year - base) * p["vot_exponent"])
+    return _rebase(real_value, base, s.price_year, p)
 
 
 def _vot(s: Scheme, a: AnnualInputs, year: int, p: dict, case: str, notes: set[str]) -> float | None:
@@ -295,9 +470,6 @@ def _vot(s: Scheme, a: AnnualInputs, year: int, p: dict, case: str, notes: set[s
         else:
             value = p["vot"][case]
         value *= (1 + rate) ** (year - base)
-    elif s.country == "france":
-        value = p["vot"]["idf" if s.ile_de_france else "national"]
-        value *= (1 + p["gdp_growth"]) ** ((year - base) * p["vot_exponent"])
     else:
         if s.purpose:
             value = p["vot"][s.purpose]
@@ -322,12 +494,16 @@ def _vot(s: Scheme, a: AnnualInputs, year: int, p: dict, case: str, notes: set[s
 
 
 def _cost(s: Scheme, a: AnnualInputs, trips: float | None, year: int, p: dict, case: str, notes: set[str]) -> float | None:
+    if "local_operating_cost" in a.fr_unavailable_money:
+        return None
     if a.local_operating_cost is not None:
         return a.local_operating_cost
     if s.scenario == "ps4":
         return None  # package-specific contracting and transition costs
     km = a.additional_vehicle_km
-    if km is None and a.service_km_after is not None and a.service_km_before is not None:
+    if s.country == "france":
+        km = france_added_bus_vehicle_km(a)
+    elif km is None and a.service_km_after is not None and a.service_km_before is not None:
         km = a.service_km_after - a.service_km_before
     if s.country == "england":
         if km is None and a.additional_vehicle_hours is not None and a.scheduled_speed_kmh:
@@ -354,16 +530,29 @@ def _cost(s: Scheme, a: AnnualInputs, trips: float | None, year: int, p: dict, c
     elif s.country == "netherlands" and s.nl_operator and km is not None and s.scenario != "ps3":
         notes.add("ACM urban operator integral cost benchmark, fleet depreciation included")
         value, base = km * p["operator_opex"][s.nl_operator], 2019
-    elif s.country in {"france", "netherlands"} and s.scenario != "ps3":
+    elif s.country == "france" and km is not None and s.scenario != "ps3" and s.mode == "bus":
+        if "fr_use_tcu_opex" in p:
+            key = p["fr_use_tcu_opex"]
+            rate = p[key][s.fr_tcu_tier]
+            notes.add("Cour des comptes TCU operating cost for the documented network tier")
+        elif case == "central":
+            return None
+        else:
+            key = "opex_bounds"
+            rate = p[key][1 if case == "low" else 0]
+            notes.add("Endpoint of published standard-bus operating cost range")
+        base = p["price_bases"][key]
+        trend = "opex_tcsp_growth" if s.fr_tcsp_network == "with_tcsp" else "opex_growth"
+        growth = p.get("fr_opex_growth", p[trend])
+        value = km * rate * (1 + growth) ** (year - base)
+    elif s.country == "netherlands" and s.scenario != "ps3":
         # Published standard-bus ranges have no central estimate.
         if case == "central":
             return None
         rate = p["opex_bounds"][1 if case == "low" else 0]
         notes.add("Endpoint of published standard-bus operating cost range")
-        if s.country == "netherlands" and a.additional_vehicle_hours is not None:
+        if a.additional_vehicle_hours is not None:
             value, base = rate * a.additional_vehicle_hours, 2021
-        elif s.country == "france" and km is not None:
-            value, base = rate * km * (1 + p["opex_growth"]) ** (year - 2015), 2015
         else:
             return None
     else:
@@ -397,6 +586,64 @@ def _tonnes(s: Scheme, a: AnnualInputs, p: dict, case: str, notes: set[str]) -> 
     return (a.removed_car_km * p["car_factor"] - a.added_bus_passenger_km * bus) / 1000
 
 
+def france_added_bus_vehicle_km(a: AnnualInputs) -> float | None:
+    if a.additional_vehicle_km is not None:
+        return a.additional_vehicle_km
+    if a.service_km_before is not None:
+        if a.service_km_after is not None:
+            return a.service_km_after - a.service_km_before
+        if a.frequency_scales_service_km and a.frequency_before and a.frequency_after is not None:
+            return a.service_km_before * (a.frequency_after / a.frequency_before - 1)
+    return None
+
+
+def france_bus_emissions_tonnes(
+    bus_km: float | None, factor: FranceBusEmissionFactor | None,
+) -> float | None:
+    if bus_km == 0:
+        return 0.0
+    if bus_km is None or factor is None:
+        return None
+    return factor.tonnes_for(bus_km)
+
+
+def france_carbon_tonnes(
+    s: Scheme, a: AnnualInputs, trips: float | None, car_factor: float,
+) -> tuple[float | None, str | None]:
+    """Balance the DGITM IV.6 operating accounts for a year in tonnes of CO₂e."""
+    if a.net_tonnes_saved is not None:
+        return a.net_tonnes_saved, None
+    if s.mode != "bus":
+        return None, "Needs reviewed net emissions covering the added service mix."
+    bus_km = france_added_bus_vehicle_km(a)
+    car_km = a.removed_car_km
+    if car_km is None:
+        car_pkm = a.removed_car_passenger_km
+        if car_pkm is None and a.displaced_car_share is not None and trips is not None:
+            displaced = trips * a.displaced_car_share
+            if displaced == 0:
+                car_pkm = 0
+            elif a.displaced_car_trip_km is not None:
+                car_pkm = displaced * a.displaced_car_trip_km
+        if car_pkm == 0:
+            car_km = 0.0
+        elif car_pkm is not None and a.displaced_car_occupancy is not None:
+            car_km = car_pkm / a.displaced_car_occupancy
+    bus_tonnes = france_bus_emissions_tonnes(bus_km, a.fr_bus_emission_factor)
+    missing = []
+    if bus_km is None:
+        missing.append("added bus vehicle-km")
+    elif bus_tonnes is None:
+        missing.append("a cited emissions factor per vehicle-km for the added bus fleet")
+    if car_km is None:
+        missing.append(
+            "avoided car vehicle-km or displaced passenger-km with documented car occupancy"
+        )
+    if missing:
+        return None, f"Needs {', '.join(missing)}."
+    return car_km * car_factor / 1000 - bus_tonnes, None
+
+
 def _wlo_price(year: int, scenario: str, first_impact: int, p: dict) -> float:
     # WLO table 2.1 publishes rounded levels. In particular, the year from
     # which the post-2060 extrapolation starts has its own published price.
@@ -415,20 +662,26 @@ def _carbon(
     s: Scheme, a: AnnualInputs, tonnes: float | None, year: int, p: dict, case: str,
     notes: set[str], first_impact: tuple[int, int], unavailable: dict[str, str],
 ) -> float | None:
+    if (s.country == "france" and not p.get("fr_use_quinet_2019")
+            and (reason := a.fr_unavailable_money.get("carbon_price"))):
+        unavailable["carbon_benefit"] = reason
+        return None
     if tonnes is None or tonnes == 0:
         return tonnes
     if s.country == "england" and not 2010 <= year <= 2100:
         notes.add(f"No TAG A3.4.1 carbon price for {year} (published range 2010–2100)")
         return None
-    if a.carbon_price is not None:
+    if s.country == "france" and p.get("fr_use_quinet_2019"):
+        price = carbon_unit_price(year, p["fr_profile"], historic=True)
+    elif a.carbon_price is not None:
         price = a.carbon_price
+    elif s.country == "france":
+        price = carbon_unit_price(year, p["fr_profile"])
     else:
         if s.country == "england":
             base, price = 2023, p["carbon"][str(year)][case]
         elif s.country == "ireland":
             base, price = 2016, p["carbon"].get(str(min(year, 2055)))
-        elif s.country == "france" and year >= 2025:
-            base, price = 2023, p["carbon"] * (1 + p["carbon_growth"]) ** (year - 2025)
         elif s.country == "netherlands" and year >= 2025 and s.wlo and a.carbon_market_price_factor:
             base = 2021
             wlo = {"low": "hoog_vertraagd", "high": "laag_snel"}.get(case, s.wlo)
@@ -452,7 +705,9 @@ def _carbon(
     return tonnes * price
 
 
-def _external_table_value(s: Scheme, a: AnnualInputs, year: int, p: dict) -> float | None:
+def _external_table_value(
+    s: Scheme, a: AnnualInputs, year: int, p: dict, fr_noise: float | None,
+) -> float | None:
     # Local assessment covers the whole account when this flag is set.
     if s.externalities_assessed_locally:
         return None
@@ -490,11 +745,11 @@ def _external_table_value(s: Scheme, a: AnnualInputs, year: int, p: dict) -> flo
             bus += diesel_bus
         value, base = (car * a.removed_car_passenger_km - bus * a.added_bus_passenger_km) / 1000, 2018
     elif s.country == "france" and g in p["air"]:
-        if a.removed_car_km is None or a.additional_vehicle_km is None:
+        if a.removed_car_km is None or a.additional_vehicle_km is None or fr_noise is None:
             return None
         car, bus = p["air"][g]
         value = (car * a.removed_car_km - bus * a.additional_vehicle_km) / 100
-        value += a.removed_car_km * p["noise"][g] / 1000
+        local_adjustment = fr_noise  # Already in scheme prices, with GDP growth applied.
         base = 2015
     else:
         return None
@@ -546,13 +801,47 @@ def _annual(s: Scheme, a: AnnualInputs, year: int, p: dict, case: str, notes: se
             physical["removed_car_km"] = car_pkm / a.displaced_car_occupancy
         a = a.model_copy(update=physical)
     hours = _time_saved(s, a, p, case, unavailable)
-    vot = _vot(s, a, year, p, case, notes)
+    vot = (
+        _france_vot(s, a, year, p, unavailable) if s.country == "france"
+        else _vot(s, a, year, p, case, notes)
+    )
     time = None
     if trips is not None and hours is not None and vot is not None:
         time = (a.baseline_passengers + trips / 2) * hours * vot
     fare = _fare(s, a, p, notes)
-    tonnes = _tonnes(s, a, p, case, notes)
-    table_value = _external_table_value(s, a, year, p)
+    french_accounts = {}
+    if s.country == "france":
+        tonnes, carbon_reason = france_carbon_tonnes(s, a, trips, p["car_operating_factor"])
+        if carbon_reason:
+            unavailable.update(net_tonnes_saved=carbon_reason, carbon_benefit=carbon_reason)
+
+        def convert(value: float, base: int) -> float | None:
+            return _rebase(value, base, s.price_year, p)
+
+        if s.externalities_assessed_locally:
+            noise, noise_reason = None, "The local assessment covers the complete noise account."
+        else:
+            noise, noise_reason = noise_benefit(a, year, p, convert)
+        tax, tax_reason = public_tax_loss(
+            a, year, p, convert, evaluation_year=s.fr_fuel_tax_evaluation_year,
+        )
+        french_accounts = {"noise_benefit": noise, "public_tax_loss": tax}
+        if noise_reason:
+            unavailable["noise_benefit"] = noise_reason
+            if not s.externalities_assessed_locally:
+                unavailable["external_benefit"] = noise_reason
+                unavailable["external_table_benefit"] = noise_reason
+        if tax_reason:
+            unavailable["public_tax_loss"] = tax_reason
+        for source, field in (
+            ("local_operating_cost", "operating_cost"), ("local_fare_per_trip", "fare_revenue"),
+            ("net_other_external_benefits", "external_benefit"),
+        ):
+            if reason := a.fr_unavailable_money.get(source):
+                unavailable[field] = reason
+    else:
+        tonnes = _tonnes(s, a, p, case, notes)
+    table_value = _external_table_value(s, a, year, p, french_accounts.get("noise_benefit"))
     external = a.net_other_external_benefits
     if not s.externalities_assessed_locally:
         external = None if table_value is None or external is None else table_value + external
@@ -563,6 +852,7 @@ def _annual(s: Scheme, a: AnnualInputs, year: int, p: dict, case: str, notes: se
         "net_tonnes_saved": tonnes,
         "carbon_benefit": _carbon(s, a, tonnes, year, p, case, notes, first_impact, unavailable),
         "external_benefit": external, "external_table_benefit": table_value,
+        **french_accounts,
     }
 
 
@@ -575,6 +865,7 @@ def _vfm(country: str, bcr: float | None, p: dict) -> str | None:
 def _case(s: Scheme, p: dict, case: str) -> dict:
     years = s.years or p["period"]
     discount = p["rural_discount"] if s.country == "france" and s.scenario == "ps3" else p["discount"]
+    discount = p.get("fr_discount", discount)
     notes: set[str] = set()
     benefits, costs, funding = [], [], []
     wider_pv = 0.
@@ -591,6 +882,11 @@ def _case(s: Scheme, p: dict, case: str) -> dict:
     first = {}
     first_unavailable = {}
     missing_benefit_reasons: set[str] = set()
+    missing_tax_years: list[tuple[int, str]] = []
+    missing_cost_conversions = {
+        reason for field, reason in s.fr_unavailable_money.items()
+        if field in {"capital_cost", "residual_value"}
+    }
     # Missing initial capital could represent a year-zero cost. Only advance
     # past a year as an eligible WLO start if all its impacts are known zero.
     possible_start = s.opening_year - 1 if s.capital_cost != 0 else None
@@ -605,7 +901,19 @@ def _case(s: Scheme, p: dict, case: str) -> dict:
         if t == 1:
             first = flows
             first_unavailable = unavailable
-        missing_benefit_reasons.update(unavailable.values())
+        missing_benefit_reasons.update(
+            reason for key, reason in unavailable.items()
+            if key not in {
+                "noise_benefit", "public_tax_loss", "additional_trips",
+                "operating_cost", "fare_revenue",
+            }
+        )
+        missing_cost_conversions.update(
+            reason for field, reason in a.fr_unavailable_money.items()
+            if field in {"local_operating_cost", "local_fare_per_trip", "later_capital_cost"}
+        )
+        if s.public_contract is True and "public_tax_loss" in unavailable:
+            missing_tax_years.append((year, unavailable["public_tax_loss"]))
         components = [flows[k] for k in ("time_benefit", "carbon_benefit", "external_benefit")]
         op, rev = flows["operating_cost"], flows["fare_revenue"]
         rate = _band(discount, t)
@@ -633,7 +941,8 @@ def _case(s: Scheme, p: dict, case: str) -> dict:
             benefits.append(sum(components) * factor)
         if commercial and a.public_operating_subsidy is not None:
             costs.append((a.public_operating_subsidy + a.later_capital_cost * capital_factor) * factor)
-        elif op is not None and (rev is not None or s.country == "netherlands"):
+        elif (op is not None and a.later_capital_cost is not None
+              and (rev is not None or s.country == "netherlands")):
             gross = op + a.later_capital_cost * capital_factor
             if s.country == "netherlands":
                 # Social resource account. Fares are a transfer.
@@ -641,9 +950,9 @@ def _case(s: Scheme, p: dict, case: str) -> dict:
             elif s.public_contract is True:
                 net = gross - rev
                 if s.country == "france":
-                    if a.public_tax_loss is None:
+                    if flows["public_tax_loss"] is None:
                         continue
-                    net += a.public_tax_loss
+                    net += flows["public_tax_loss"]
                 funding.append(net * factor)
                 cost = gross + (mcpf - 1) * net if s.country == "france" else mcpf * net
                 costs.append(cost * factor)
@@ -667,21 +976,127 @@ def _case(s: Scheme, p: dict, case: str) -> dict:
               and s.wider_benefit is not None and s.country in {"england", "netherlands"} else None}
     result["unavailable"] = {k: why for k, why in REASONS.items() if result[k] is None}
     result["unavailable"].update(first_unavailable)
-    if missing_benefit_reasons:
-        for metric in ("pv_benefits", "npv", "bcr"):
-            result["unavailable"][metric] = " ".join(sorted(missing_benefit_reasons))
-    if s.country == "france" and first["fare_revenue"] is None:
-        result["unavailable"]["fare_revenue"] = "Needs local fare receipts per journey. France has no verified national bus fare benchmark."
-    if s.country == "france" and pvc is None and any(
-        (s.forecasts.get(y, s.annual) or AnnualInputs()).public_tax_loss is None
-        for y in range(s.opening_year, s.opening_year + years)
-    ):
-        result["unavailable"]["pv_costs"] += " French public expenditure also needs the change in tax receipts."
+    if s.country == "france":
+        if (result["operating_cost"] is None and "operating_cost" not in first_unavailable
+                and case == "central" and s.scenario in {"ps1", "ps2"}):
+            result["unavailable"]["operating_cost"] = (
+                "Needs incremental service quantity and a scoped operating cost. "
+                "France has no official national central bus rate."
+            )
+        if result["pv_net_public_expenditure"] is None:
+            result["unavailable"]["pv_net_public_expenditure"] = (
+                "Needs a complete discounted public funding account."
+            )
+    for metric in ("pv_benefits", "pv_costs", "pv_net_public_expenditure", "npv", "bcr"):
+        reasons = set()
+        if metric in {"pv_benefits", "npv", "bcr"}:
+            reasons.update(missing_benefit_reasons)
+        if metric != "pv_benefits":
+            reasons.update(missing_cost_conversions)
+        if reasons and result[metric] is None:
+            result["unavailable"][metric] = " ".join(sorted(reasons))
+    if (s.country == "france" and first["fare_revenue"] is None
+            and "fare_revenue" not in first_unavailable):
+        result["unavailable"]["fare_revenue"] = (
+            "Needs local fare receipts per journey. "
+            "France has no verified national bus fare benchmark."
+        )
+    if missing_tax_years and pvc is None:
+        year, reason = missing_tax_years[0]
+        tax_reason = f"French public tax receipts are incomplete from {year}: {reason}"
+        if len(missing_tax_years) > 1:
+            tax_reason += f" Incomplete in {len(missing_tax_years)} of {years} appraisal years."
+        for metric in ("pv_costs", "pv_net_public_expenditure", "npv", "bcr"):
+            previous = result["unavailable"].get(metric, "")
+            result["unavailable"][metric] = f"{previous} {tax_reason}".strip()
     if s.country != "england":
         result["unavailable"]["vfm_band"] = "National guidance has no categorical VfM bands."
     if result["wider_impact_pv"] is None and s.country in {"france", "ireland"}:
         result["unavailable"]["wider_impact_pv"] = "Wider impacts are excluded from this local-bus appraisal."
     return result
+
+
+def _france_sensitivity_unavailable(reason: str) -> dict:
+    fields = {
+        "igedd_vot": "vot",
+        "quinet_2019_carbon": "carbon_benefit",
+        **dict.fromkeys((
+            "dgitm_discount_non_systemic", "dgitm_discount_elementary_systemic",
+            "dgitm_discount_parameterised",
+        ), "pv_benefits"),
+        **dict.fromkeys((
+            "cour_des_comptes_elasticity_low", "cour_des_comptes_elasticity_high",
+        ), "additional_trips"),
+        **dict.fromkeys((
+            "cerema_growth_cost_low", "cerema_growth_cost_high", "tcu_opex_2022",
+        ), "operating_cost"),
+        "tcu_charges_2019": "operating_cost_including_depreciation",
+    }
+    return {name: {field: None, "unavailable": {field: reason}} for name, field in fields.items()}
+
+
+def _france_sensitivities(s: Scheme, p: dict) -> dict:
+    """Change one sourced assumption at a time and keep the main cases comparable."""
+    discount = p["discount_dgitm_sensitivity"]
+    beta = discount["beta"]["regional" if s.scenario == "ps3" else "urban"]
+    parameterised = (
+        discount["parameterised_intercept"] + discount["parameterised_beta_coefficient"] * beta
+    )
+    variants = {
+        "igedd_vot": ("central", {"fr_use_igedd_vot": True}),
+        "quinet_2019_carbon": ("central", {"fr_use_quinet_2019": True}),
+        **{
+            f"dgitm_discount_{label}": ("central", {"fr_discount": {"1": rate}})
+            for label, rate in (
+                ("non_systemic", discount["non_systemic"]),
+                ("elementary_systemic", discount["elementary_systemic"]),
+                ("parameterised", parameterised),
+            )
+        },
+    }
+    if s.fr_tcu_network_size is not None and s.mode == "bus":
+        elasticity = p["elasticity_fr_sensitivity"][s.fr_tcu_network_size]
+        for bound in ("low", "high"):
+            variants[f"cour_des_comptes_elasticity_{bound}"] = (
+                "central", {"fr_supply_elasticity": elasticity[bound]},
+            )
+    if s.mode == "bus" and s.scenario in {"ps1", "ps2"}:
+        if s.fr_tcsp_network is not None:
+            growth = p["opex_growth_high_sensitivity"][s.fr_tcsp_network]
+            for bound in ("low", "high"):
+                variants[f"cerema_growth_cost_{bound}"] = (
+                    "high" if bound == "low" else "low", {"fr_opex_growth": growth},
+                )
+        if s.fr_tcu_tier in {"a", "b", "c"}:
+            variants["tcu_opex_2022"] = ("central", {"fr_use_tcu_opex": "opex_tcu_2022"})
+    results = _france_sensitivity_unavailable(
+        "Needs an applicable bus intervention and documented French network category.",
+    )
+    for name, (case, overrides) in variants.items():
+        alternative = _case(s, {**p, **overrides}, case)
+        if "fr_supply_elasticity" in overrides and alternative["additional_trips"] is None:
+            reason = elasticity.get("reason")
+            if reason:
+                alternative["unavailable"]["additional_trips"] = reason
+        results[name] = {**alternative, "price_year": s.price_year}
+    if s.mode == "bus" and s.scenario in {"ps1", "ps2"} and s.fr_tcu_tier in {"a", "b", "c"}:
+        # The 2019 charges include depreciation and can overlap with scheme capital costs.
+        annual = s.forecasts.get(s.opening_year, s.annual) or AnnualInputs()
+        cost = _cost(
+            s, annual, None, s.opening_year, {**p, "fr_use_tcu_opex": "opex_tcu_2019"},
+            "central", set(),
+        )
+        field = "operating_cost_including_depreciation"
+        observed = cost if annual.local_operating_cost is None else None
+        results["tcu_charges_2019"] = {
+            field: observed,
+            "price_year": s.price_year,
+            "unavailable": (
+                {field: "Needs traced service kilometres and the TCU charge basis."}
+                if observed is None else {}
+            ),
+        }
+    return results
 
 
 def appraise(country: Country, scenario: Scenario, scheme: Scheme | None = None) -> dict:
@@ -692,14 +1107,30 @@ def appraise(country: Country, scenario: Scenario, scheme: Scheme | None = None)
     if scenario not in SCENARIOS.values():
         raise ValueError("Unknown bus scenario")
     p = {key: row.value for key, row in profile.items()}
+    if country == "france":
+        p["fr_profile"] = profile
+        p["price_bases"] = {key: row.price_base for key, row in profile.items()}
+        if scheme is not None:
+            scheme = common_price_scheme(scheme, profile)
+            if scheme.fr_asset_type is not None:
+                p["period"] = p["period_by_asset"][scheme.fr_asset_type]
     if scheme is None:
         central = dict.fromkeys((*REASONS, "pv_net_public_expenditure"))
         central.update(indicative=False, qualifications=[], unavailable=dict(REASONS))
+        if country == "france":
+            central.update(noise_benefit=None, public_tax_loss=None)
+            central["unavailable"].update(
+                noise_benefit="Needs a documented inventory of road noise exposure.",
+                public_tax_loss="Needs scheme-specific fuel quantities, VAT and tax receipts.",
+            )
         if country != "england":
             central["unavailable"]["vfm_band"] = "National guidance has no categorical VfM bands."
-        cases = {k: dict(central) for k in CASES}
+        cases = {k: {**central, "unavailable": central["unavailable"].copy()} for k in CASES}
     else:
         cases = {k: _case(scheme, p, k) for k in CASES}
+        if country == "france":
+            for result in cases.values():
+                result["price_year"] = scheme.price_year
     if country != "england":
         missing_contingency = country == "ireland" and not (scheme and scheme.capital_risk_adjusted)
         risk_note = {
@@ -713,10 +1144,10 @@ def appraise(country: Country, scenario: Scenario, scheme: Scheme | None = None)
         for result in cases.values():
             result["qualifications"] = sorted([*result["qualifications"], risk_note])
             result["indicative"] = result["indicative"] or missing_contingency
-    return {
+    result = {
         **cases["central"], "sensitivity": cases, "scenario_id": scenario, "country": country,
         "currency": "GBP" if country == "england" else "EUR",
-        "price_year": scheme.price_year if scheme else PRICE_YEAR[country],
+        "price_year": scheme.price_year if scheme else p.get("price_year", PRICE_YEAR[country]),
         "opening_year": scheme.opening_year if scheme else None,
         "appraisal_years": (scheme.years if scheme else None) or p["period"],
         "appraisal_method": "bus_scheme_v1",
@@ -725,3 +1156,17 @@ def appraise(country: Country, scenario: Scenario, scheme: Scheme | None = None)
         "parameter_sources": {k: v.model_dump() for k, v in profile.items()},
         "reason": cases["central"]["unavailable"].get("bcr"),
     }
+    if country == "france":
+        missing = p["unavailable_inputs"]
+        result.update(
+            parameter_sensitivity=(
+                _france_sensitivities(scheme, p) if scheme else _france_sensitivity_unavailable(
+                    "Needs a reviewed scheme appraisal for this filter.",
+                )
+            ),
+            missing_inputs={
+                **dict.fromkeys(missing),
+                "unavailable": missing.copy(),
+            },
+        )
+    return result

@@ -1,42 +1,148 @@
 vot:
-  value: {"national":10.9,"idf":13.8}
-  unit: "EUR/hour"
+  value:
+    national: {commute: 10.6, business: 18.6, other: 7.2, unspecified: 8.4}
+    idf: {commute: 13.4, business: 23.7, other: 9.3, unspecified: 11.4}
+  unit: "EUR/hour per traveller"
+  price_base: 2015
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: >-
+    P15, V.2.pdf p. 1 §1a, urban trips (all modes), €2015/h for 2015.
+    Commute includes work, study and childcare journeys. The national column covers France entière.
+
+vot_interurban:
+  value:
+    car:
+      unspecified: {up_to_20: 8.4, from_20_to_80: [0.096, 6.5], at_80: 14.1, from_80_to_400: [0.006, 13.6], from_400: 16.2}
+      business: {up_to_20: 18.6, from_20_to_80: [0.215, 14.4], at_80: 31.5, from_80_to_400: [0.017, 30.2], from_400: 37.0}
+      holiday: {up_to_20: 7.2, from_20_to_80: [0.033, 6.6], at_80: 9.3, from_80_to_400: [0.013, 8.2], from_400: 13.2}
+      other: {up_to_20: 7.2, from_20_to_80: [0.071, 5.9], at_80: 11.5, from_80_to_400: [0.020, 9.9], from_400: 18.1}
+    coach:
+      unspecified: {up_to_20: 8.4, from_20_to_80: [0.177, 4.9], at_80: 19.0, from_80_to_400: [-0.020, 20.5], from_400: 12.7}
+      business: {up_to_20: 18.6, from_20_to_80: [0.163, 15.4], at_80: 28.4, from_80_to_400: [0.004, 28.0], from_400: 29.8}
+      holiday: {up_to_20: 7.2, from_20_to_80: [0.033, 6.6], at_80: 9.3, from_80_to_400: [0.003, 8.9], from_400: 10.4}
+      other: {up_to_20: 7.2, from_20_to_80: [0.071, 5.9], at_80: 11.5, from_80_to_400: [0.006, 11.1], from_400: 13.6}
+  unit: "EUR/hour per traveller, distance in km"
+  price_base: 2015
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: >-
+    P16–P17, V.2.pdf p. 1 §1a, interurban route, €2015/h for 2015. On open intervals,
+    each pair gives slope and intercept for slope × distance (km) + intercept.
+    The 20, 80 and 400 km boundaries have printed values. Footnote 1 flags limited coach evidence.
+
+vot_igedd_sensitivity:
+  value: {national: 10.9, idf: 13.8}
+  unit: "EUR/hour per traveller"
   price_base: 2022
-  source_title: "IGEDD Approfondissement des méthodes d’appréciation de la valeur du temps"
-  url: "https://igedd.documentation.developpement-durable.gouv.fr/documents/Affaires-0012727/014363-01_rapport-publie.pdf"
-  table_page: "igedd_valeur_du_temps_2023.pdf p. 40, Tableau 5, EMP 2019 reweighted"
+  source_title: "IGEDD, Approfondissement des méthodes d’appréciation de la valeur du temps"
+  url: "https://igedd.documentation.developpement-durable.gouv.fr/documents/Affaires-0012727/014363-01_rapport-publie.pdf#page=40"
+  table_page: >-
+    P15 conflict 1 sensitivity, printed p. 40 Tableau 5, EMP 2019 reweighted
+    all-purpose short-distance values in €2022/h for 2022. For interurban
+    car and coach, §3.1.2 pp. 40–43 retains the DGITM mode, purpose and
+    distance structure. Use P16–P17 (V.2.pdf p. 1, €2015/h for 2015).
 
 wait_weight:
   value: 1.5
-  unit: "multiplier"
-  price_base: "not monetary"
-  source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
-  url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
-  table_page: "p. 137, initial wait"
+  unit: "in-vehicle time multiplier"
+  price_base: not monetary
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: >-
+    P20, V.3.pdf p. 2 Tableau 3, waiting. Price base is nonmonetary.
+
+walk_weight:
+  value: 2
+  unit: "in-vehicle time multiplier"
+  price_base: not monetary
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: >-
+    P20, V.3.pdf p. 2 Tableau 3, access and egress walking. Price base is nonmonetary.
+
+transfer_weight:
+  value: 2
+  unit: "in-vehicle time multiplier"
+  price_base: not monetary
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: >-
+    P20, V.3.pdf p. 2 Tableau 3, interchange. Price base is nonmonetary.
+
+crowding_weight:
+  value:
+    seated: {intercept: 1.00, slope: 0.08}
+    standing: {intercept: 1.25, slope: 0.09}
+  unit: "in-vehicle time multiplier"
+  price_base: not monetary
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: >-
+    P21, V.3.pdf p. 3 Tableau 5. Given p standing passengers per square metre,
+    use intercept + slope × p when p > 0. With seats available the seated multiplier is 1.00.
+
+reliability_ratios:
+  value:
+    p90_p50: {car: 0.9, public_transport: 1}
+    standard_deviation: {car: 0.8, public_transport: 0.9}
+    mean_delay: {car: 1, public_transport: 1.1}
+  unit: "multiplier on value of time"
+  price_base: not monetary
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: >-
+    P79, V_-_Fiabilité_des_temps_de_déplacements.pdf pp. 10–11, equation 2 and Tableau 1.
+    Select the row matching the measured reliability metric.
 
 gdp_growth:
   value: 0.012
-  unit: "fraction"
-  price_base: "not monetary"
-  source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
-  url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
-  table_page: "p. 136, DGITM cadrage"
+  unit: "annual real GDP per capita growth fraction"
+  price_base: not monetary
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: >-
+    P74, II_-_Scénario_de_référence.pdf p. 3 §2, national reference for 2015–2070.
 
 vot_exponent:
   value: 0.7
-  unit: "elasticity"
-  price_base: "not monetary"
-  source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
-  url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
-  table_page: "p. 136"
+  unit: "elasticity to real GDP per capita"
+  price_base: not monetary
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: >-
+    P19, V.2.pdf p. 2, Évolutions temporelles, passenger value of time.
+
+vot_residual_horizon:
+  value: {freeze_at_year: 2070, through_year: 2140}
+  unit: "calendar years"
+  price_base: not monetary
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/sites/default/files/documents/V.1.pdf#page=3"
+  table_page: >-
+    V.1 p. 3 §2 holds reference unit values, including passenger value of time,
+    at the 2070 level for residual benefits in 2071–2140. V.2 p. 2 gives the
+    GDP-per-capita elasticity and V.4 pp. 13–14 gives macro scenarios through 2070.
 
 period:
   value: 15
   unit: "years"
-  price_base: "not monetary"
-  source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
-  url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
-  table_page: "pp. 123–124, upper end of 10–15 year bus life"
+  price_base: not monetary
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: >-
+    P07, III.4.pdf p. 6, TCSP bus renewals every 10–15 years.
+    The standard-bus screen uses the upper endpoint.
+
+period_by_asset:
+  value: {electric_new: 20, electric_retrofit: 15}
+  unit: "years"
+  price_base: not monetary
+  source_title: "Ministère de la Transition écologique, CEE fiche TRA-EQ-128"
+  url: "https://www.ecologie.gouv.fr/sites/default/files/documents/TRA-EQ-128%20vA65-2%20%C3%A0%20compter%20du%2001-01-2025.pdf"
+  table_page: >-
+    P05–P06, TRA-EQ-128_vA65-2_compter_du_01-01-2025.pdf p. 2 §4.
+    Conventional life for new electric buses/coaches and electric retrofits under the CEE scheme.
 
 opex_bounds:
   value: [2,6]
@@ -44,7 +150,29 @@ opex_bounds:
   price_base: 2015
   source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
   url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
-  table_page: "cerema_guide_eval_socio_eco_tc_2021.pdf p. 127, standard bus excl. taxes and depreciation"
+  table_page: "P29–P30 conflict 6, comparable urban network observations below. cerema_guide_eval_socio_eco_tc_2021.pdf p. 127, standard bus excl. taxes and depreciation"
+
+opex_tcu_2019:
+  value: {idf: 21.7, a_plus: 6.81, a: 4.52, b: 3.84, c: 3.64}
+  unit: "EUR/vehicle-km incl. operator depreciation"
+  price_base: 2019
+  source_title: "Cour des comptes, La contribution des usagers au financement des transports collectifs urbains"
+  url: "https://www.ccomptes.fr/sites/default/files/2025-09/20250915-Contribution-usagers-transports-collectifs.pdf"
+  table_page: >-
+    P29, 20250915-Contribution-usagers-transports-collectifs.pdf p. 125 Tableau 10,
+    2019 current €. IDF and A+ (metro/tram) are multimodal. A is bus-only >100k,
+    B 50–100k, C <50k. Includes depreciation but excludes AOM capital expenditure.
+
+opex_tcu_2022:
+  value: {idf: 16.6540817464924, a_plus: 6.89275677596458, a: 5.06415022176142, b: 3.9953302601495, c: 4.13363784700378}
+  unit: "EUR/vehicle-km excl. depreciation, provisions and taxes"
+  price_base: 2022
+  source_title: "Cour des comptes, La contribution des usagers au financement des transports collectifs urbains"
+  url: "https://www.ccomptes.fr/sites/default/files/2025-10/20250915-donnees-Contribution-usagers-transports-collectifs.zip"
+  table_page: >-
+    P30, ccomptes_20250915-donnees-Contribution-usagers-transports-collectifs.zip, G32.csv row 22;
+    20250915-Contribution-usagers-transports-collectifs.pdf p. 126 fn 167, 2022 current €.
+    Constant-sample network classes as in P29, IDF contractual offer.
 
 opex_mode_bounds:
   value: {bus: [2, 6], bhns: [4.5, 6], tram: [6.5, 9.5], metro: [7, 14]}
@@ -67,20 +195,34 @@ scheduled_frequency_effect:
   table_page: "igedd_valeur_du_temps_2023.pdf printed pp. 45–46, §3.2.1 illustrative frequency effect"
 
 opex_growth:
-  value: 0.013
-  unit: "fraction"
-  price_base: "not monetary"
-  source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
-  url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
-  table_page: "cerema_guide_eval_socio_eco_tc_2021.pdf p. 128, observed real growth on networks without TCSP, used as a screening assumption"
+  value: 0.0
+  unit: "annual real growth fraction"
+  price_base: not monetary
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: >-
+    P24, III.4.pdf p. 2 and V.3.pdf p. 7, constant real unit operating costs over the medium/long term.
+    P75, II_-_Scénario_de_référence.pdf pp. 6, 10 Tableaux 6 and 16, 0% real TCU trend.
 
 opex_tcsp_growth:
-  value: 0.019
-  unit: "fraction"
-  price_base: "not monetary"
-  source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
+  value: 0.0
+  unit: "annual real growth fraction"
+  price_base: not monetary
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: >-
+    P24, III.4.pdf p. 2 and V.3.pdf p. 7, constant real unit operating costs over the medium/long term.
+    P75, II_-_Scénario_de_référence.pdf pp. 6, 10 Tableaux 6 and 16, 0% real TCU trend.
+
+opex_growth_high_sensitivity:
+  value: {without_tcsp: 0.013, with_tcsp: 0.019}
+  unit: "annual real growth fraction"
+  price_base: not monetary
+  source_title: "Cerema, Recommandations pour l’évaluation socio-économique des projets de transport collectif"
   url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
-  table_page: "pp. 128–129, observed real growth on networks with TCSP, applied to all vehicle systems on those networks"
+  table_page: >-
+    P24/P75 conflict 6 high sensitivity, cerema_guide_eval_socio_eco_tc_2021.pdf pp. 128–129.
+    Observed real production cost growth 2002–2014 distinguished by whether the network had TCSP.
 
 opex_network_classification:
   value:
@@ -122,12 +264,57 @@ air:
   table_page: "p. 155, VP and bus"
 
 noise:
-  value: {"very_dense":2.76,"dense":2.44,"urban":2.02,"diffuse":1.08,"interurban":0.67}
+  value:
+    communal:
+      interurban: {mean_vl: 11.2, mean_pl: 123.4, marginal_vl: 0.67, marginal_pl: 7.4}
+      diffuse: {mean_vl: 18.1, mean_pl: 180.6, marginal_vl: 1.08, marginal_pl: 10.8}
+      urban: {mean_vl: 33.7, mean_pl: 337.0, marginal_vl: 2.02, marginal_pl: 20.2}
+      dense: {mean_vl: 40.6, mean_pl: 406.4, marginal_vl: 2.44, marginal_pl: 24.4}
+      very_dense: {mean_vl: 46.1, mean_pl: 461.2, marginal_vl: 2.76, marginal_pl: 27.6}
+    national_departmental:
+      interurban: {mean_vl: 2.0, mean_pl: 14.6, marginal_vl: 0.13, marginal_pl: 0.9}
+      diffuse: {mean_vl: 3.5, mean_pl: 25.1, marginal_vl: 0.21, marginal_pl: 1.5}
+      urban: {mean_vl: 6.1, mean_pl: 42.5, marginal_vl: 0.36, marginal_pl: 2.6}
+      dense: {mean_vl: 9.7, mean_pl: 68.6, marginal_vl: 0.59, marginal_pl: 4.1}
+      very_dense: {mean_vl: 18.0, mean_pl: 126.3, marginal_vl: 1.08, marginal_pl: 7.6}
+    motorway:
+      interurban: {mean_vl: 0.5, mean_pl: 2.0, marginal_vl: 0.03, marginal_pl: 0.1}
+      diffuse: {mean_vl: 2.1, mean_pl: 8.4, marginal_vl: 0.13, marginal_pl: 0.5}
+      urban: {mean_vl: 6.0, mean_pl: 24.1, marginal_vl: 0.36, marginal_pl: 1.4}
+      dense: {mean_vl: 8.9, mean_pl: 35.5, marginal_vl: 0.54, marginal_pl: 2.1}
+      very_dense: {mean_vl: 15.0, mean_pl: 60.0, marginal_vl: 0.9, marginal_pl: 3.6}
   unit: "EUR/1000 vehicle-km"
   price_base: 2015
-  source_title: "Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif"
-  url: "https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf"
-  table_page: "pp. 149–150, communal road, marginal car"
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: >-
+    P52, V.2.pdf pp. 5–6 §3.3, road noise by type of area and road, €2015 for 2015.
+    VL = light vehicles, PL = heavy vehicles. Low-traffic mean costs for new infrastructure,
+    marginal costs for marginal traffic changes. Interurban and diffuse denote rural and semi-urban.
+
+noise_gdp_growth:
+  value: 0.015
+  unit: annual real GDP growth fraction
+  price_base: not monetary
+  source_title: DGITM, Référentiel d’évaluation des projets de transport
+  url: https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport
+  table_page: >-
+    P52, V.2.pdf p. 6, road noise unit values grow with total GDP.
+    P74, II_-_Scénario_de_référence.pdf p. 3 §2, national real GDP grows 1.5% annually in 2015–2070.
+
+noise_dense_traffic:
+  value:
+    capacity_share_threshold: 0.8
+    motorway: {vl: 0.7, pl: 1.3}
+    nonurban: {vl: 0.9, pl: 0.9}
+    urban: {vl: 0.9, pl: 1.1}
+  unit: "capacity share and multipliers on marginal noise costs"
+  price_base: not monetary
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: >-
+    P52, V.2.pdf p. 5, Trafic dense. Apply only above 80% of road capacity.
+    The motorway row takes precedence over the urban and nonurban road categories.
 
 capital_ob:
   value: 0
@@ -146,7 +333,7 @@ discount:
   price_base: "not monetary"
   source_title: "France Stratégie Guide de l’évaluation socioéconomique des investissements publics"
   url: "https://www.strategie-plan.gouv.fr/files/files/Publications/Rapport/fs-2023-guide-evaluation-investissements-publics-septembre.pdf"
-  table_page: "france_strategie_guide_eval_invest_2023.pdf printed pp. 165–166 (PDF pp. 167–168), 2021–2070 rate 1.2% + 2% × β, urban passenger β = 1.1"
+  table_page: "P01–P02 conflict 2, France Stratégie 2023 central. france_strategie_guide_eval_invest_2023.pdf printed pp. 165–166 (PDF pp. 167–168), 2021–2070 rate 1.2% + 2% × β, urban passenger β = 1.1"
 
 rural_discount:
   value: {"1":0.036}
@@ -154,7 +341,24 @@ rural_discount:
   price_base: "not monetary"
   source_title: "France Stratégie Guide de l’évaluation socioéconomique des investissements publics"
   url: "https://www.strategie-plan.gouv.fr/files/files/Publications/Rapport/fs-2023-guide-evaluation-investissements-publics-septembre.pdf"
-  table_page: "france_strategie_guide_eval_invest_2023.pdf printed pp. 165–166 (PDF pp. 167–168), 2021–2070 rate 1.2% + 2% × β, regional passenger β = 1.2"
+  table_page: "P01–P02 conflict 2, France Stratégie 2023 central. france_strategie_guide_eval_invest_2023.pdf printed pp. 165–166 (PDF pp. 167–168), 2021–2070 rate 1.2% + 2% × β, regional passenger β = 1.2"
+
+discount_dgitm_sensitivity:
+  value:
+    non_systemic: 0.04
+    elementary_systemic: 0.045
+    parameterised_intercept: 0.025
+    parameterised_beta_coefficient: 0.02
+    beta: {urban: 1.1, regional: 1.2}
+  unit: "annual real discount fraction"
+  price_base: not monetary
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: >-
+    P01–P02, V.4.pdf pp. 5–7. The parameterised alternative is 0.025 + 0.02 × modal beta.
+    france_strategie_guide_eval_invest_2023.pdf printed pp. 165–166 cites the corresponding
+    Quinet 2013 p. 82 urban and regional passenger betas. The unparameterised rates
+    correspond to distinct project risk assessments.
 
 mcpf:
   value: 1.2
@@ -173,10 +377,25 @@ elasticity:
   source_title: Balcombe et al. (2004), TRL593, The Demand for Public Transport
   url: https://www.trl.co.uk/uploads/trl/documents/TRL593%20-%20The%20Demand%20for%20Public%20Transport.pdf
   table_page: >-
+    P58 conflict 5. Non-French, no French official prescriptive bus supply elasticity. TRL593.pdf,
     Table 7.32 p. 83, bus means and observed ranges. Section 5.4.4 pp. 44–45
     puts full adjustment to local bus service changes at about ten years.
     Model convention: retain the short-run estimates until operating year 10,
     then use the long-run estimates. The table supplies no annual trajectory.
+
+elasticity_fr_sensitivity:
+  value:
+    large: {low: 2, high: 3}
+    intermediate: {low: 0.3, high: 0.7}
+    small: {low: null, high: null, reason: "Très faible. No numeric supply elasticity was published for networks below 100,000 inhabitants."}
+  unit: "demand elasticity to service supply"
+  price_base: not monetary
+  source_title: "Cour des comptes, La contribution des usagers au financement des transports collectifs urbains"
+  url: "https://www.ccomptes.fr/sites/default/files/2025-09/20250915-Contribution-usagers-transports-collectifs.pdf"
+  table_page: >-
+    P58, 20250915-Contribution-usagers-transports-collectifs.pdf p. 138 Tableau 15.
+    Grade C empirical urban network estimates synthesised by Cour des comptes. Large refers
+    to networks of the Grenoble type. The source gives no short/long-run split.
 
 indices:
   value:
@@ -196,6 +415,7 @@ indices:
   source_title: "INSEE Indice des prix à la consommation, moyennes annuelles"
   url: "https://www.insee.fr/fr/statistiques/8726461"
   table_page: >-
+    P08, IR08_IPCan-2025.pdf p. 2, Ensemble. CPI index base 2015=100.
     France hors Mayotte, ensemble des ménages, ensemble. Données complémentaires
     2025, sheet Moyennes annuelles, row ENSEMBLE, for 2023–2025.
     Earlier matching index levels:
@@ -203,7 +423,7 @@ indices:
     https://www.insee.fr/fr/statistiques/7750173 (2021),
     https://www.insee.fr/fr/statistiques/5012290 (2019–2020),
     https://www.insee.fr/fr/statistiques/3695758 (2017–2018),
-    https://www.insee.fr/fr/information/5017873 (2016, tableau 1).
+    https://www.insee.fr/fr/statistiques/3307808 (2016, tableau 1).
 
 price_year:
   value: 2022
@@ -211,7 +431,7 @@ price_year:
   price_base: 2022
   source_title: Aequitas France appraisal convention anchored to IGEDD values of time
   url: https://igedd.documentation.developpement-durable.gouv.fr/documents/Affaires-0012727/014363-01_rapport-publie.pdf
-  table_page: Tableau 5, p. 40
+  table_page: P15 conflict 1, igedd_valeur_du_temps_2023.pdf p. 40 Tableau 5 (€2022); P08 INSEE CPI for rebasing.
 
 carbon:
   value: 256
@@ -219,7 +439,7 @@ carbon:
   price_base: 2023
   source_title: "France Stratégie La valeur de l’action pour le climat"
   url: "https://www.strategie-plan.gouv.fr/publications/la-valeur-de-laction-pour-le-climat-une-reference-pour-evaluer-et-agir"
-  table_page: "Graphique 31 p. 108, base value 2025"
+  table_page: "P50 conflict 3, FS-2025-RAPPORT QUINET_19mars20h-COUV-vdef.pdf. Graphique 31 p. 108, base value 2025"
   local_file: null
   download_status: >-
     Source not stored locally. The 2025 Quinet report PDF could not be
@@ -232,12 +452,41 @@ carbon_growth:
   price_base: "not monetary"
   source_title: "France Stratégie La valeur de l’action pour le climat"
   url: "https://www.strategie-plan.gouv.fr/publications/la-valeur-de-laction-pour-le-climat-une-reference-pour-evaluer-et-agir"
-  table_page: "p. 108, annual Hotelling growth"
+  table_page: "P50 conflict 3, FS-2025-RAPPORT QUINET_19mars20h-COUV-vdef.pdf p. 108, annual Hotelling growth"
   local_file: null
   download_status: >-
     Source not stored locally. The 2025 Quinet report PDF could not be
     downloaded from the build machine (bot wall or refused connection):
     https://www.strategie-plan.gouv.fr/files/files/Publications/2025/2025-03-20%20-%20Valeur%20de%20l%27action%20pour%20le%20climat/FS-2025-RAPPORT%20QUINET_19mars20h-COUV-vdef.pdf
+
+carbon_year:
+  value: 2025
+  unit: valuation year
+  price_base: 2023
+  source_title: "France Stratégie La valeur de l’action pour le climat"
+  url: "https://www.strategie-plan.gouv.fr/publications/la-valeur-de-laction-pour-le-climat-une-reference-pour-evaluer-et-agir"
+  table_page: "P50 conflict 3, FS-2025-RAPPORT QUINET_19mars20h-COUV-vdef.pdf p. 108 Graphique 31."
+
+carbon_plateau:
+  value: {from_year: 2060, price: 771.3}
+  unit: "valuation year and EUR/tCO2e"
+  price_base: 2023
+  source_title: "Conseil scientifique des méthodes d’évaluation socioéconomique, avis n° 2025-2"
+  url: "https://www.strategie-plan.gouv.fr/files/files/Publications/ESE%20-%20Juin%202025/Avis%20du%20CS%20ESE%20FS%20du%2021%20mai%202025%20-%20VAC%20V2bis.pdf#page=1"
+  table_page: "P50 conflict 3, avis du 21 mai 2025, p. 1, Nouvelle trajectoire de la valeur de l’action pour le climat (€2023)."
+
+carbon_quinet_2019_sensitivity:
+  value:
+    anchors: {"2018": 53, "2030": 246, "2040": 491, "2050": 763, "2060": 1184}
+    annual_growth_after_2040: 0.045
+  unit: "EUR/tCO2e at anchors, annual real growth fraction"
+  price_base: 2015
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: >-
+    P50, V.2.pdf p. 4 §3.2, Quinet 2019 trajectory in €2015. Linear between
+    2018, 2030 and 2040, then 4.5% annual growth to the printed 2050 and 2060 values,
+    constant at 1184 after 2060.
 
 car_factor:
   value: 0.256
@@ -247,13 +496,21 @@ car_factor:
   url: "https://data.ademe.fr/datasets/base-carboner"
   table_page: "ID 43791 average car"
 
+car_operating_factor:
+  value: 0.2142
+  unit: "kgCO2e/vehicle-km"
+  price_base: "not monetary"
+  source_title: "ADEME Base Carbone v23.6"
+  url: "https://data.ademe.fr/datasets/base-carboner"
+  table_page: "ID 43791 average car, Amont 0.0532 and Combustion 0.161 kgCO2e/km (DGITM IV.6 §2)."
+
 bus_factor:
   value: 0.122
   unit: "kgCO2e/passenger-km"
   price_base: "not monetary"
   source_title: "ADEME Base Carbone"
   url: "https://data.ademe.fr/datasets/base-carboner"
-  table_page: "ID 43739 diesel bus"
+  table_page: "ID 43739 diesel bus, passenger footprint reference. France appraisal uses a scoped vehicle-km factor."
 
 infrastructure_period:
   value: 50
@@ -311,12 +568,34 @@ car_diversion:
   source_title: IGEDD ex-post Bilan LOTI, observed in Île-de-France
   url: https://igedd.documentation.developpement-durable.gouv.fr/documents/Affaires-0013583/015448-01_rapport_publi%C3%A9.pdf
   table_page: >-
+    P59–P60 conflict 9. TCSP 393 remains the regular-bus screening sensitivity.
     PDF pages: loti/loti_t3sud_2016.pdf p. 8 and loti/loti_t7_2025.pdf p. 19
     (tram). loti/loti_m8_tcsp393_2025.pdf p. 21 (rapport n° 015448-01, page
     21/42): the Métro 8 extension's realised car transfer is 4.9–7.2%
     (metro); §4.2.2 gives the TCSP 393 BHNS realised modal transfer as
     2.4–3.8% (bhns), without naming the previous mode. The regular-bus
     screen transfers the TCSP 393 BHNS range as a sensitivity convention.
+
+diversion_free_fare_context:
+  value: {car_driver: 0.246950641475127, car_passenger: 0.0689333773888601}
+  unit: "share of shifted or new trips"
+  price_base: not monetary
+  source_title: "Cour des comptes, La contribution des usagers au financement des transports collectifs urbains"
+  url: "https://www.ccomptes.fr/sites/default/files/2025-09/20250915-Contribution-usagers-transports-collectifs.pdf"
+  table_page: >-
+    P59, ccomptes_20250915-donnees-Contribution-usagers-transports-collectifs.zip G18.csv,
+    20250915-Contribution-usagers-transports-collectifs.pdf p. 87. Montpellier bus/tram
+    free-fare policy survey, reported as separate context for that intervention.
+
+diversion_slo_coach_context:
+  value: {car: 0.13, carpool: 0.23}
+  unit: "share of SLO coach trips"
+  price_base: not monetary
+  source_title: "Autorité de régulation des transports, Le transport routier de voyageurs en 2025"
+  url: "https://www.autorite-transports.fr/wp-content/uploads/2026/06/art_rapport-du-transport-routier-de-voyageurs-et-des-gares-routieres-2025.pdf"
+  table_page: >-
+    P60, art_rapport-du-transport-routier-de-voyageurs-et-des-gares-routieres-2025.pdf
+    p. 25 Annexe 0.2. Domestic long-distance coach alternatives, specific to the SLO service.
 
 car_travel_emp:
   value: {distance_km: 11.696385248935172, occupancy: 1.284699716153873}
@@ -346,3 +625,114 @@ procurement_compensation:
     Île-de-France.
     ps4/igf_idfm_2023.pdf p. 18 addresses IDFM bus competition in its
     projections. Neither gives the operating-cost impact for the selected AOMs.
+
+vat_rates:
+  value:
+    general: 0.20
+    public_transport: 0.10
+    household_basket: 0.137
+  unit: "fraction of pre-tax price"
+  price_base: not monetary
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: >-
+    P70, V.8.pdf p. 2 footnote, p. 7 table (1 Jan 2018), p. 16.
+    The household basket rate (2013) yields an indirect share t*/(1+t*) of tax-inclusive spend.
+
+electricity_vat:
+  value:
+    change_date: "2025-08-01"
+    fixed_reduced_before: 0.055
+    standard: 0.20
+  unit: "effective date and fraction of pre-tax price"
+  price_base: not monetary
+  source_title: "Loi de finances pour 2025 et délibération CRE n° 2025-155"
+  url: "https://www.legifrance.gouv.fr/loda/article_lc/LEGIARTI000051173061/2025-02-16"
+  table_page: >-
+    P70 update. Loi n° 2025-127 art. 20 II and XI, periods beginning 1 August 2025.
+    For 2025 the signed reduced-rate base and its standard-rate remainder must be identifiable
+    even when their net change is zero.
+    CRE n° 2025-155, Contexte spécifique, confirms 5.5% for eligible subscriptions up to 36 kVA
+    before the change and 20% from the effective date in continental metropolitan France.
+    https://www.legifrance.gouv.fr/jorf/id/JORFTEXT000051994167
+    DGITM V.8.pdf p. 16 gives the 20% rate on usage and the former 5.5% subscription rate.
+
+fuel_duty_2018:
+  value: {petrol: 0.6829, diesel: 0.5940, hgv_after_refund: 0.4319}
+  unit: "EUR/litre"
+  price_base: 2018
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: >-
+    P71, V.8.pdf pp. 1, 7, 15–16, statutory rates in nominal 2018 €. The reduced rate
+    for eligible heavy goods vehicles over 7.5 tonnes is stable after partial reimbursement
+    under the stated regime. VAT applies after duty and is recoverable for heavy goods vehicles.
+
+fuel_duty_2023_2024:
+  value:
+    corse: {diesel: 59.4, e5: 67.29, e10: 65.29}
+    idf: {diesel: 62.64, e5: 70.04, e10: 68.04}
+    ara: {diesel: 60.48, e5: 68.87, e10: 66.87}
+    other: {diesel: 60.75, e5: 69.02, e10: 67.02}
+  unit: "EUR/hectolitre"
+  price_base: nominal statutory 2023 and 2024
+  source_title: "SDES, Bilan annuel des transports en 2024, source DGDDI"
+  url: "https://www.statistiques.developpement-durable.gouv.fr/media/8868/download?inline"
+  table_page: >-
+    P71, 8868_download.pdf p. 56 Figure A6-2. Identical published nominal rates in both years.
+    E5 includes SP95-E5 and SP98. ARA denotes Auvergne-Rhône-Alpes; other denotes
+    the ten metropolitan regions listed in footnote 1.
+
+fuel_tax_trajectory:
+  value:
+    ams:
+      duty:
+        petrol: {"2015": 0.63, "2030": 1.02, "2050": 0.75, "2070": 0.75}
+        diesel: {"2015": 0.48, "2030": 1.09, "2050": 0.76, "2070": 0.76}
+        professional_diesel: {"2015": 0.43, "2030": 0.43, "2050": 0.77, "2070": 0.77}
+        professional_gnv: {"2015": 0.04, "2030": 0.06, "2050": 0.28, "2070": 0.28}
+        electricity: {"2015": 22.5, "2030": 22.5, "2050": 42.5, "2070": 42.5}
+      vat:
+        petrol: {"2015": 0.23, "2030": 0.39, "2050": 0.33, "2070": 0.33}
+        diesel: {"2015": 0.19, "2030": 0.4, "2050": 0.34, "2070": 0.34}
+        professional_diesel: {"2015": 0, "2030": 0, "2050": 0, "2070": 0}
+        professional_gnv: {"2015": 0, "2030": 0, "2050": 0, "2070": 0}
+        electricity: {"2015": 0.02, "2030": 0.03, "2050": 0.04, "2070": 0.04}
+    ame:
+      duty:
+        petrol: {"2015": 0.63, "2030": 0.8, "2050": 0.8, "2070": 0.8}
+        diesel: {"2015": 0.48, "2030": 0.73, "2050": 0.73, "2070": 0.73}
+        professional_diesel: {"2015": 0.43, "2030": 0.43, "2050": 0.43, "2070": 0.43}
+        electricity: {"2015": 22.5, "2030": 22.5, "2050": 22.5, "2070": 22.5}
+      vat:
+        petrol: {"2015": 0.23, "2030": 0.36, "2050": 0.39, "2070": 0.39}
+        diesel: {"2015": 0.19, "2030": 0.33, "2050": 0.36, "2070": 0.36}
+        professional_diesel: {"2015": 0, "2030": 0, "2050": 0, "2070": 0}
+        electricity: {"2015": 0.02, "2030": 0.03, "2050": 0.03, "2070": 0.03}
+  unit: "EUR/L (liquid fuels), EUR/kg (GNV), EUR/MWh (electricity duty), EUR/kWh (electricity VAT)"
+  price_base: 2015
+  source_title: "DGITM, Référentiel d’évaluation des projets de transport"
+  url: "https://www.ecologie.gouv.fr/sites/default/files/documents/II%20-%20Sc%C3%A9nario%20de%20r%C3%A9f%C3%A9rence.pdf"
+  table_page: >-
+    P77, II_-_Scénario_de_référence.pdf p. 5 Tableau 3 (AMS), p. 9 Tableau 14 (AME), constant €2015.
+    Published scenario years and fuel-specific units. Professional VAT follows the corresponding printed rows.
+    Use the printed rates at anchors and the shared level between equal adjacent anchors.
+    For other years V.8 p. 1 holds the rates in force at the fiscal evaluation date constant
+    where there is no published multiyear schedule. Apply VAT after duty per V.8 pp. 15–16.
+    https://www.ecologie.gouv.fr/sites/default/files/documents/V.8.pdf#page=1
+
+unavailable_inputs:
+  value:
+    national_marginal_congestion_eur_per_vehicle_km: "M01: No official national marginal urban congestion cost in EUR per vehicle-km."
+    national_urban_accidents_per_vehicle_km: "M02: The national urban traffic denominator is unavailable."
+    national_central_bus_opex_eur_per_vehicle_km: "M03: No official national central bus rate. Published ranges and tier observations have limited scope."
+    complete_aom_bus_outturn: "M04: Bus-only boardings, commercial vehicle-km, costs and fares are unavailable across all AOMs."
+    national_bus_kgco2e_per_vehicle_km: "M05: ADEME's national bus vehicle-km factors are archived. Active factors use passenger-km."
+    national_vfm_bands: "M06: DGITM and France Stratégie publish no categorical BCR bands."
+    national_fuel_duty_eur_per_removed_car_km: "M07: No official national composite fuel-duty rate per removed car-km. Needs scheme fuel quantities and tax treatment."
+    national_scenario_operating_plan: "M08: No national intervention specifies the required service, fleet, demand or tender-cost changes."
+  unit: field-level evidence gaps
+  price_base: not monetary
+  source_title: "France official money parameters extraction"
+  url: "https://www.ecologie.gouv.fr/politiques-publiques/evaluation-projets-transport"
+  table_page: "docs/parity/FR_money_params_extracted.md §3, M01–M08, searched sources and applicability."

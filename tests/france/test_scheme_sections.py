@@ -9,16 +9,27 @@ import pyarrow.parquet as pq
 import pytest
 from conftest import make_feed, mock_pack_demographics
 
-from aequitas.analytics.appraisal import AnnualInputs, Scheme
+from aequitas.analytics import france_prices
+from aequitas.analytics.appraisal import AnnualInputs, Scheme, appraise, parameters
+from aequitas.analytics.france_prices import carbon_unit_price
 from aequitas.core.config import PipelineConfig
 from aequitas.france import pipeline, reach, sections
 from aequitas.france.feed_selection import select_nap_feeds
 from aequitas.france.schemes import (
     SCHEME_METADATA,
+    appraisal_method_sha256,
     load_france_scheme_data,
     scheme_service_sha256,
     section_rows,
 )
+
+
+def _write_scheme_parquet(rows: pd.DataFrame, path: Path, metadata: dict | None = None) -> None:
+    table = pa.Table.from_pandas(rows)
+    if metadata is None:
+        metadata = {"appraisal_method_sha256": appraisal_method_sha256()}
+    table = table.replace_schema_metadata({SCHEME_METADATA: json.dumps(metadata).encode()})
+    pq.write_table(table, path)
 
 
 @pytest.fixture
@@ -47,6 +58,527 @@ def _stats(areas: pd.DataFrame, extras: dict) -> dict[str, dict]:
     rows = sections.precompute_france(areas, extras)
     return {row["section_id"]: row["stats"] for row in rows
             if row["region"] == "all" and row["urban_rural"] == "all"}
+
+
+def _tax_study(year: int, **inputs: object) -> Scheme:
+    return Scheme(
+        country="france", scenario="ps1", region="all", urban_rural="all",
+        opening_year=year, price_year=2022, capital_cost=100, residual_value=0,
+        public_contract=True, externalities_assessed_locally=True,
+        source_title="Fixture appraisal", url="https://example.test/study", table_page="Table 1",
+        annual=AnnualInputs.model_validate({
+            "baseline_passengers": 100, "intervention_passengers": 120, "time_saved_hours": 0.1,
+            "local_fare_per_trip": 1, "local_operating_cost": 50, "net_tonnes_saved": 2,
+            "net_other_external_benefits": 0,
+            "fr_fuel_quantities_saved": [], "fr_general_vat_base_change_ht": 0,
+            "fr_pt_vat_base_change_ht": 0, "fr_electricity_fixed_base_change_ht": 0,
+            "fr_electricity_usage_base_change_ht": 0, "fr_household_transport_spend_change_ttc": 0,
+            "fr_other_tax_receipts_change": 0, **inputs,
+        }),
+    )
+
+
+@pytest.mark.parametrize(("asset", "years"), [(None, 15), ("electric_new", 20)])
+def test_evaluation_date_fuel_tax_completes_lifetime_appraisal(
+    areas: pd.DataFrame, asset: str | None, years: int,
+) -> None:
+    scheme = _tax_study(
+        2030, fr_fuel_tax_basis="ams",
+        fr_fuel_quantities_saved=[{
+            "fuel": "petrol", "quantity_saved": 10, "pre_duty_price_per_unit": 0.8,
+        }],
+    ).model_copy(update={"fr_asset_type": asset, "fr_fuel_tax_evaluation_year": 2018})
+    result = appraise("france", "ps1", scheme)
+    assert result["appraisal_years"] == years
+    anchor = 10 * (1.02 + 0.39) * 1.1201
+    # DGITM V.8 pp. 1, 15. Apply VAT to the evaluation price including duty.
+    constant = 10 * (0.6829 + 0.20 * (0.8 + 0.6829)) * 112.01 / 103.09
+    tax_pv = anchor / 1.034 + sum(constant / 1.034 ** t for t in range(2, years + 1))
+    assert result["public_tax_loss"] == pytest.approx(anchor)
+    for case in result["sensitivity"].values():
+        for field in ("pv_costs", "pv_net_public_expenditure", "npv", "bcr"):
+            assert case[field] is not None
+            assert field not in case["unavailable"]
+        assert case["pv_net_public_expenditure"] == pytest.approx(
+            100 + sum(30 / 1.034 ** t for t in range(1, years + 1)) + tax_pv,
+        )
+    stats = _stats(areas, {"bus_appraisals": {("all", "all", "bus", "ps1"): scheme}})
+    assert stats["j2_bcr"]["bcr"] == result["bcr"]
+    assert stats["ps5_scenario_comparison"]["rows"][0]["appraisal"]["bcr"] == result["bcr"]
+
+
+def test_fuel_tax_still_requires_evaluation_evidence_between_unequal_anchors() -> None:
+    scheme = _tax_study(
+        2030, fr_fuel_tax_basis="ams",
+        fr_fuel_quantities_saved=[{"fuel": "petrol", "quantity_saved": 10}],
+    )
+    result = appraise("france", "ps1", scheme)
+    assert result["public_tax_loss"] is not None  # 2030 anchor.
+    assert result["bcr"] is None
+    assert "fiscal evaluation year for petrol in 2031" in result["unavailable"]["bcr"]
+    with_year = scheme.model_copy(update={"fr_fuel_tax_evaluation_year": 2018})
+    result = appraise("france", "ps1", with_year)
+    assert result["bcr"] is None
+    assert "2031 pre-duty petrol price in 2018 euros for VAT" in result["unavailable"]["bcr"]
+
+
+@pytest.mark.parametrize("duty", [None, 0.65])
+def test_fuel_tax_needs_duty_evidence_for_evaluation_year(duty: float | None) -> None:
+    scheme = _tax_study(
+        2031, fr_fuel_tax_basis="ams",
+        fr_fuel_quantities_saved=[{
+            "fuel": "petrol", "quantity_saved": 10, "pre_duty_price_per_unit": 0.8,
+            "evaluation_duty_per_unit": duty,
+        }],
+    ).model_copy(update={"fr_fuel_tax_evaluation_year": 2020})
+    result = appraise("france", "ps1", scheme)
+    if duty is None:
+        assert result["public_tax_loss"] is None
+        reason = result["unavailable"]["public_tax_loss"]
+        assert "statutory petrol duty for the tax zone in 2020" in reason
+    else:
+        index_2020 = parameters("france")["indices"].value["2020"]
+        before_rebase = 10 * (0.65 + (0.8 + 0.65) * 0.2)
+        assert result["public_tax_loss"] == pytest.approx(before_rebase * 112.01 / index_2020)
+
+
+@pytest.mark.parametrize(
+    ("year", "fixed", "reduced", "expected"),
+    [(2024, 100, None, -11.5), (2025, 100, None, None), (2025, 100, 40, -20.2),
+     (2025, 100, 0, -26.), (2026, 100, None, -26.), (2025, 0, None, None),
+     (2025, 0, -100, -20.5), (2025, 0, 100, 8.5), (2025, 0, 0, -6.)],
+)
+def test_electricity_vat_by_subscription_period(
+    year: int, fixed: float, reduced: float | None, expected: float | None,
+) -> None:
+    scheme = _tax_study(
+        year, fr_electricity_fixed_base_change_ht=fixed, fr_electricity_usage_base_change_ht=30,
+        fr_electricity_fixed_reduced_base_change_ht=reduced,
+    )
+    result = appraise("france", "ps1", scheme)
+    if expected is None:
+        assert result["public_tax_loss"] is None
+        reason = result["unavailable"]["public_tax_loss"]
+        assert "5.5% and 20%" in reason
+        assert "01 August 2025" in reason
+        assert result["bcr"] is None
+    else:
+        assert result["public_tax_loss"] == pytest.approx(expected)
+
+
+def test_quinet_2025_plateau(areas: pd.DataFrame) -> None:
+    profile = parameters("france")
+    plateau = 771.3 * 112.01 / 117.47  # CS ESE avis 2025-2, p. 1, €2023.
+    assert carbon_unit_price(2059, profile) == pytest.approx(256 * 1.032 ** 34 * 112.01 / 117.47)
+    for year in (2060, 2061, 2070):
+        assert carbon_unit_price(year, profile) == pytest.approx(plateau)
+    stats = sections.build_j3_stats(areas, sections.PolicyParameters(), scheme=_tax_study(2070))
+    assert stats["carbon_price"] == pytest.approx(plateau)
+
+
+def test_2016_cpi_matches_insee_ensemble_series() -> None:
+    indices = parameters("france")["indices"]
+    assert "https://www.insee.fr/fr/statistiques/3307808" in indices.table_page
+    assert indices.value["2016"] == 100.18  # INSEE, tableau 1, Ensemble, IPC 2015=100.
+
+
+def test_unreviewed_j3_values_both_carbon_cases_in_screen_year(areas: pd.DataFrame) -> None:
+    screen = {
+        "value": 2, "annual_carbon_benefit_eur": 600, "opening_year": 2030,
+        "price_year": 2022, "reason": None, "unavailable": {},
+    }
+    extras = {"scheme_screens": {("all", "all", "bus", "j3"): screen}}
+    stats, _, _ = sections._carbon_exhibit(areas, "all", "all", "bus", "France", extras)
+    alternative = stats["carbon_sensitivity"]["quinet_2019"]
+    assert stats["carbon_valuation_year"] == alternative["carbon_valuation_year"] == 2030
+    assert stats["price_year"] == alternative["price_year"] == 2022
+    assert stats["co2_value_k"] == 0.6
+    assert stats["carbon_price"] == 300
+    assert alternative["co2_value_k"] == pytest.approx(2 * 246 * 1.1201 / 1000)
+
+
+@pytest.mark.parametrize("tonnes", [None, 0., 2.])
+def test_unreviewed_j3_computes_central_quinet_price_for_2027(
+    areas: pd.DataFrame, tonnes: float | None,
+) -> None:
+    screen = {
+        "value": tonnes, "annual_carbon_benefit_eur": None, "carbon_price": None,
+        "opening_year": 2027, "price_year": 2022, "reason": None, "unavailable": {},
+    }
+    extras = {"scheme_screens": {("all", "all", "bus", "j3"): screen}}
+    stats, _, _ = sections._carbon_exhibit(areas, "all", "all", "bus", "France", extras)
+    central = 256 * 1.032 ** 2 * 112.01 / 117.47
+    assert stats["carbon_price"] == pytest.approx(central)
+    assert "carbon_price" not in stats["unavailable"]
+    if tonnes is None:
+        assert stats["co2_value_k"] is None and stats["unavailable"]["co2_value_k"]
+    else:
+        assert stats["co2_value_k"] == pytest.approx(tonnes * central / 1000)
+        assert "co2_value_k" not in stats["unavailable"]
+
+
+def test_unreviewed_j3_values_quinet_2019_without_central_benefit(areas: pd.DataFrame) -> None:
+    reason = "The central carbon trajectory starts in 2025."
+    screen = {
+        "value": 2, "annual_carbon_benefit_eur": None, "opening_year": 2024,
+        "price_year": 2022, "reason": None, "unavailable": {"annual_carbon_benefit_eur": reason},
+    }
+    extras = {"scheme_screens": {("all", "all", "bus", "j3"): screen}}
+    stats, _, _ = sections._carbon_exhibit(areas, "all", "all", "bus", "France", extras)
+    alternative = stats["carbon_sensitivity"]["quinet_2019"]
+    assert stats["co2_value_k"] is None
+    assert stats["unavailable"]["co2_value_k"] == reason
+    assert stats["carbon_price"] is None and stats["unavailable"]["carbon_price"]
+    assert alternative["carbon_valuation_year"] == 2024
+    assert alternative["price_year"] == 2022
+    assert round(alternative["co2_value_k"] * 1000, 2) == 334.91
+    assert not alternative["unavailable"]
+
+
+@pytest.mark.parametrize(("bus_km", "has_factor"), [(250, False), (250, True), (0, False)])
+def test_reviewed_j3_screen_keeps_vehicle_activity_and_valuation(
+    areas: pd.DataFrame, bus_km: int, has_factor: bool,
+) -> None:
+    factor = {
+        "kg_co2e_per_vehicle_km": 0.4 * 3.10,
+        "source_title": "Fixture fleet consumption and ADEME Base Carbone",
+        "url": "https://data.ademe.fr/datasets/base-carboner", "table_page": "ADEME B7 ID 43013",
+    }
+    study = _tax_study(
+        2027, net_tonnes_saved=None, removed_car_km=1000,
+        service_km_before=500, service_km_after=500 + bus_km, added_bus_passenger_km=10_000,
+        fr_bus_emission_factor=factor if has_factor else None,
+    )
+    studies = {("all", "all", "bus", "ps1"): study}
+    row = next(
+        row for row in section_rows(areas, 2030, studies)
+        if (row["region"], row["urban_rural"], row["section_id"]) == ("all", "all", "j3")
+    )
+    screen = {**json.loads(row["stats_json"]), **{key: row[key] for key in (
+        "value", "opening_year", "price_year", "reason",
+    )}}
+    stats, _, _ = sections._carbon_exhibit(areas, "all", "all", "bus", "France", {
+        "bus_appraisals": studies, "scheme_screens": {("all", "all", "bus", "j3"): screen},
+    })
+    assert screen["opening_year"] == stats["carbon_valuation_year"] == 2027
+    assert screen["carbon_price"] == stats["carbon_price"] == pytest.approx(
+        256 * 1.032 ** 2 * 112.01 / 117.47
+    )
+    assert screen["incremental_bus_vehicle_km"] == stats["incremental_bus_vehicle_km"] == bus_km
+    assert stats["factors_kg_per_vehicle_km"]["car"] == pytest.approx(0.0532 + 0.161)
+    assert any(item.get("url", "").endswith("IV.6.pdf#page=2") for item in stats["provenance"])
+    if has_factor:
+        assert screen["incremental_bus_factor"] == factor
+    if has_factor or bus_km == 0:
+        gross = bus_km * factor["kg_co2e_per_vehicle_km"] / 1000
+        assert screen["gross_bus_tonnes"] == stats["incremental_bus_co2_tonnes"]
+        assert screen["gross_bus_tonnes"] == pytest.approx(gross)
+        assert screen["value"] == stats["co2_saving_tonnes"] == pytest.approx(.2142 - gross)
+        assert screen["annual_carbon_benefit_eur"] == pytest.approx(stats["co2_value_k"] * 1000)
+        assert "gross_bus_tonnes" not in screen["unavailable"]
+        assert "incremental_bus_co2_tonnes" not in stats["unavailable"]
+    else:
+        for field in ("value", "gross_bus_tonnes", "annual_carbon_benefit_eur"):
+            assert screen[field] is None
+            assert "cited emissions factor" in screen["unavailable"][field]
+
+
+@pytest.mark.parametrize("embedded", [False, True])
+def test_unsupported_reviewed_price_year_preserves_physical_evidence(
+    tmp_path: Path, areas: pd.DataFrame, embedded: bool,
+) -> None:
+    folder = tmp_path / "france"
+    folder.mkdir()
+    original = _tax_study(2027, carbon_price=300, additional_vehicle_km=250).model_copy(
+        update={"price_year": 2010},
+    )
+    key = ("all", "all", "bus", "ps1")
+    records = section_rows(areas, 2027, {key: original})
+    j3_row = next(row for row in records if (
+        row["region"], row["urban_rural"], row["mode"], row["section_id"],
+    ) == ("all", "all", "bus", "j3"))
+    screen = json.loads(j3_row["stats_json"])
+    assert j3_row["value"] == 2
+    for field in ("carbon_price", "annual_carbon_benefit_eur", "net_carbon_value_low_eur"):
+        assert screen[field] is None and "INSEE CPI" in screen["unavailable"][field]
+
+    rows = pd.DataFrame(records).assign(record_type="section")
+    if embedded:
+        inputs = pd.DataFrame([{
+            "region": "all", "urban_rural": "all", "mode": "bus", "section_id": "ps1",
+            "record_type": "appraisal_input", "stats_json": original.model_dump_json(),
+        }])
+        rows = pd.concat([rows, inputs], ignore_index=True)
+    else:
+        # JSON is valid YAML and preserves the exact same review when loaded from the sidecar.
+        (folder / "bus_appraisals.yaml").write_text(f"[{original.model_dump_json()}]")
+    _write_scheme_parquet(rows, folder / "schemes.parquet")
+    data = load_france_scheme_data(tmp_path)
+    reviewed = data["bus_appraisals"][key]
+    assert reviewed.price_year == 2022 and reviewed.capital_cost is None
+    assert "2010" in reviewed.fr_unavailable_money["capital_cost"]
+    assert reviewed.annual.additional_vehicle_km == 250
+    assert reviewed.annual.net_tonnes_saved == 2 and reviewed.annual.carbon_price is None
+    assert "2010" in reviewed.annual.fr_unavailable_money["carbon_price"]
+    stats = _stats(areas, data)
+    j1, j3 = stats["j1_economic_value"], stats["j3_carbon"]
+    assert j1["annual_benefit"] > 0 and j1["n_trips"] == 20
+    assert j3["co2_saving_tonnes"] == 2 and j3["incremental_bus_vehicle_km"] == 250
+    assert j3["carbon_price"] is j3["co2_value_k"] is None
+    assert "2010" in j3["unavailable"]["co2_value_k"]
+    assert j3["carbon_sensitivity"]["quinet_2019"]["co2_value_k"] > 0
+
+
+@pytest.mark.parametrize("tonnes", [None, 0., 2.])
+def test_partial_reviewed_j3_uses_study_valuation_year(
+    areas: pd.DataFrame, tonnes: float | None,
+) -> None:
+    screen = {
+        "value": 10., "annual_carbon_benefit_eur": 3000., "opening_year": 2030,
+        "carbon_price": 300., "price_year": 2022, "reason": None, "unavailable": {},
+    }
+    scheme = _tax_study(2040, net_tonnes_saved=tonnes)
+    stats, _, _ = sections._carbon_exhibit(areas, "all", "all", "bus", "France", {
+        "bus_appraisals": {("all", "all", "bus", "ps1"): scheme},
+        "scheme_screens": {("all", "all", "bus", "j3"): screen},
+    })
+    alternative = stats["carbon_sensitivity"]["quinet_2019"]
+    assert stats["scheme_screen"]["opening_year"] == 2030
+    assert stats["carbon_valuation_year"] == alternative["carbon_valuation_year"] == 2040
+    assert stats["price_year"] == alternative["price_year"] == 2022
+    central = 256 * 1.032 ** 15 * 112.01 / 117.47
+    assert stats["carbon_price"] == pytest.approx(central)
+    assert alternative["carbon_price"] == pytest.approx(491 * 1.1201)
+    assert stats["co2_saving_tonnes"] == tonnes
+    if tonnes is None:
+        reason = stats["unavailable"]["co2_saving_tonnes"]
+        assert stats["co2_value_k"] is alternative["co2_value_k"] is None
+        assert stats["unavailable"]["co2_value_k"] == reason
+        assert alternative["unavailable"]["co2_value_k"] == reason
+    else:
+        assert stats["co2_value_k"] == pytest.approx(tonnes * central / 1000)
+        assert alternative["co2_value_k"] == pytest.approx(tonnes * 491 * 1.1201 / 1000)
+
+
+def test_reviewed_j3_can_value_quinet_2019_without_a_central_price(areas: pd.DataFrame) -> None:
+    scheme = _tax_study(2040)
+    stats, _, _ = sections._carbon_exhibit(areas, "all", "all", "bus", "France", {
+        "bus_appraisals": {("all", "all", "bus", "ps1"): scheme},
+        "carbon_parameters": sections.PolicyParameters(vac_eur_per_tco2e=None),
+    })
+    assert stats["co2_value_k"] is None
+    assert stats["unavailable"]["co2_value_k"]
+    alternative = stats["carbon_sensitivity"]["quinet_2019"]
+    assert alternative["carbon_valuation_year"] == 2040
+    assert alternative["co2_value_k"] == pytest.approx(2 * 491 * 1.1201 / 1000)
+
+
+@pytest.mark.parametrize("local_carbon", [None, 400])
+def test_france_money_decisions_reach_each_scheme_section(
+    areas: pd.DataFrame, local_carbon: float | None,
+) -> None:
+    cpi_2015 = 112.01 / 100
+    cpi_2016 = 112.01 / 100.18
+    annual = AnnualInputs(
+        baseline_passengers=1000, service_km_before=1000, service_km_after=1100,
+        additional_vehicle_km=100, local_operating_cost=200, local_fare_per_trip=1,
+        fr_time_changes={
+            "in_vehicle": 0.1, "wait": 0.02, "walk": 0.03, "transfer": 0.04,
+            "reliability": {"measure": "mean_delay", "hours_saved": 0.01},
+        },
+        removed_car_km=1000, net_tonnes_saved=2, external_real_value_factor=1,
+        carbon_price=local_carbon,
+        net_other_external_benefits=0,
+        fr_noise_segments=[
+            {"road": "communal", "density": "urban", "basis": "marginal",
+             "capacity_share": 0.85, "urban_road": True, "vl_km_saved": 1000, "pl_km_saved": -100},
+            {"road": "national_departmental", "density": "dense", "basis": "mean",
+             "capacity_share": 0.5, "vl_km_saved": 1000, "pl_km_saved": 50},
+            {"road": "motorway", "density": "interurban", "basis": "marginal",
+             "capacity_share": 0.9, "vl_km_saved": 1000, "pl_km_saved": 50},
+        ],
+        fr_fuel_tax_basis="ams",
+        fr_fuel_quantities_saved=[
+            {"fuel": "petrol", "quantity_saved": 10},
+            {"fuel": "electricity", "quantity_saved": -100},
+            {"fuel": "professional_gnv", "quantity_saved": -2},
+        ],
+        fr_general_vat_base_change_ht=-20, fr_pt_vat_base_change_ht=30,
+        fr_electricity_fixed_base_change_ht=10, fr_electricity_usage_base_change_ht=5,
+        fr_household_transport_spend_change_ttc=60, fr_other_tax_receipts_change=1,
+    )
+    study = Scheme(
+        country="france", scenario="ps1", region="all", urban_rural="all", opening_year=2030,
+        price_year=2016, years=1, purpose_shares={"business": 0.25, "commute": 0.75},
+        capital_cost=100, residual_value=0, public_contract=True, geography_class="urban",
+        fr_tcu_network_size="intermediate", fr_tcu_tier="a", annual=annual,
+        source_title="Fixture appraisal", url="https://example.test/study", table_page="Table 1",
+    )
+    studies = {
+        ("all", "all", "bus", sid): study.model_copy(update={"scenario": sid})
+        for sid in ("ps1", "ps2", "ps3", "ps4")
+    }
+    patterns = pd.DataFrame({
+        "iris_code": areas["iris_code"], "feed": "fixture", "route_id": "r", "pattern": 1,
+        "weekday_runs": 1, "boardable_stops": 1, "length_km": 4.0,
+        "uses_route_parquet": True, "uses_stop_distances": False,
+        "cost_mode": "bus", "network_type": "without_tcsp",
+    })
+    screens = {
+        (row["region"], row["urban_rural"], row["mode"], row["section_id"]): {
+            **json.loads(row["stats_json"]),
+            **{key: row[key] for key in ("value", "unit", "reason", "price_year", "opening_year")},
+        }
+        for row in section_rows(areas, 2030, studies, boarding_patterns=patterns)
+    }
+    assert {row["price_year"] for row in screens.values()} == {2022}
+    stats = _stats(areas, {"bus_appraisals": studies, "scheme_screens": screens})
+    j1, j2, j3 = (stats[key] for key in ("j1_economic_value", "j2_bcr", "j3_carbon"))
+    hours = 0.1 + 1.5 * 0.02 + 2 * 0.03 + 2 * 0.04 + 1.1 * 0.01
+    vot = (0.25 * 18.6 + 0.75 * 10.6) * cpi_2015 * 1.012 ** (15 * 0.7)
+    trips = 1000 * 0.1 * 0.38
+    assert j1["annual_benefit"] == pytest.approx((1000 + trips / 2) * hours * vot)
+    alternatives = j2["parameter_sensitivity"]
+    assert alternatives["igedd_vot"]["vot"] == pytest.approx(10.9 * 1.012 ** (8 * 0.7))
+    for bound, elasticity in (("low", 0.3), ("high", 0.7)):
+        assert alternatives[f"cour_des_comptes_elasticity_{bound}"]["additional_trips"] == (
+            pytest.approx(1000 * 0.1 * elasticity)
+        )
+
+    noise = (2.02 * 0.9 - 20.2 * 1.1 / 10 + 9.7 + 68.6 / 20 + 0.03 * 0.7 + 0.1 * 1.3 / 20)
+    noise *= cpi_2015 * 1.015 ** 15
+    assert j2["noise_benefit"] == pytest.approx(noise)
+    duty_and_vat = (10 * (1.02 + 0.39) - 100 * (22.5 / 1000 + 0.03) - 2 * 0.06) * cpi_2015
+    local_tax_loss = -(-20 * 0.2 + 30 * 0.1 + 10 * 0.2 + 5 * 0.2) + 60 * 0.137 / 1.137 - 1
+    tax_loss = duty_and_vat + local_tax_loss * cpi_2016
+    assert j2["public_tax_loss"] == pytest.approx(tax_loss)
+    net_public = (200 - trips) * cpi_2016 + tax_loss
+    assert j2["pv_net_public_expenditure"] == pytest.approx(100 * cpi_2016 + net_public / 1.034)
+    assert j2["pv_costs"] == pytest.approx(
+        120 * cpi_2016 + (200 * cpi_2016 + 0.2 * net_public) / 1.034
+    )
+    assert alternatives["dgitm_discount_non_systemic"]["pv_benefits"] == (
+        pytest.approx(j2["pv_benefits"] * 1.034 / 1.04)
+    )
+    carbon = (
+        2 * 256 * 1.032 ** 5 * 112.01 / 117.47 if local_carbon is None
+        else 2 * local_carbon * cpi_2016
+    )
+    assert j2["carbon_benefit"] == pytest.approx(carbon)
+    assert j3["co2_value_k"] == pytest.approx(carbon / 1000)
+    assert alternatives["quinet_2019_carbon"]["carbon_benefit"] == pytest.approx(2 * 246 * cpi_2015)
+    assert j3["carbon_sensitivity"]["quinet_2019"]["co2_value_k"] == (
+        pytest.approx(2 * 246 * cpi_2015 / 1000)
+    )
+    assert j3["scheme_screen"]["car_diversion_share"] == [0.024, 0.038]
+
+    a7 = stats["a7_investment_gap"]
+    assert a7["opex_low_eur"] == pytest.approx(60 * 2 * cpi_2015)
+    assert a7["scheme_screen"]["cerema_growth_sensitivity"]["opex_low_eur"] == (
+        pytest.approx(60 * 2 * cpi_2015 * 1.013 ** 15)
+    )
+    old, recent = a7["scheme_screen"]["tcu_cost_benchmarks"]
+    assert old["eur_per_vehicle_km_by_tier"]["a"] == pytest.approx(4.52 * 112.01 / 104.23)
+    assert recent["eur_per_vehicle_km_by_tier"]["a"] == pytest.approx(5.06415022176142)
+    comparison = stats["ps5_scenario_comparison"]
+    for section_id, row in zip(sections.SCENARIOS, comparison["rows"], strict=True):
+        scenario = stats[section_id]["scenario"]
+        assert scenario["price_year"] == row["price_year"] == 2022
+        assert scenario["appraisal"]["operating_cost"] == pytest.approx(200 * cpi_2016)
+        assert row["appraisal"]["public_tax_loss"] == pytest.approx(tax_loss)
+        assert row["appraisal"]["carbon_benefit"] == pytest.approx(carbon)
+        scenario_carbon = row["appraisal"]["parameter_sensitivity"]["quinet_2019_carbon"]
+        assert scenario_carbon["carbon_benefit"] == pytest.approx(2 * 246 * cpi_2015)
+    assert all(row["price_year"] == 2022 for row in (j1, j2, j3, a7, comparison))
+    missing = j2["missing_inputs"]
+    for number, (field, reason) in enumerate(missing["unavailable"].items(), start=1):
+        assert missing[field] is None and reason.startswith(f"M{number:02d}")
+
+
+@pytest.mark.parametrize(
+    ("asset", "years", "mode", "purpose", "distance", "raw_vot"),
+    [
+        (None, 15, "car", "business", 80, 31.5),
+        ("electric_new", 20, "coach", "holiday", 100, 0.003 * 100 + 8.9),
+        ("electric_retrofit", 15, "coach", "unspecified", 400, 12.7),
+    ],
+)
+def test_france_interurban_vot_life_and_opex_sensitivities(
+    asset: str | None, years: int, mode: str, purpose: str, distance: float, raw_vot: float,
+) -> None:
+    annual = AnnualInputs(
+        baseline_passengers=1000, intervention_passengers=1100, additional_vehicle_km=100,
+        fr_interurban_distance_km=distance, fr_time_changes={
+            "wait": 0, "walk": 0, "transfer": 0,
+            "crowded_rides": [
+                {"hours": 1, "posture": "standing", "standing_passengers_per_m2": 2},
+                {"hours": 0.9, "posture": "seated", "standing_passengers_per_m2": 1},
+            ],
+            "reliability": {"measure": "standard_deviation", "hours_saved": 0.1},
+        },
+    )
+    study = Scheme(
+        country="france", scenario="ps2", region="all", urban_rural="all",
+        opening_year=2025, price_year=2022, annual=annual, fr_asset_type=asset,
+        fr_interurban_mode=mode, purpose=purpose, fr_tcu_tier="a", fr_tcsp_network="with_tcsp",
+        source_title="Fixture appraisal", url="https://example.test/study", table_page="Table 1",
+    )
+    result = appraise("france", "ps2", study)
+    assert result["price_year"] == 2022 and result["appraisal_years"] == years
+    assert result["vot"] == pytest.approx(raw_vot * 1.1201 * 1.012 ** (10 * 0.7))
+    ride = 1.25 + 0.09 * 2 - 0.9 * (1 + 0.08)
+    reliability_ratio = 0.8 if mode == "car" else 0.9
+    assert result["hours_saved_per_trip"] == pytest.approx(ride + 0.1 * reliability_ratio)
+    assert result["operating_cost"] is None and result["unavailable"]["operating_cost"]
+    assert result["sensitivity"]["high"]["operating_cost"] == pytest.approx(100 * 2 * 1.1201)
+    alternatives = result["parameter_sensitivity"]
+    assert alternatives["igedd_vot"]["vot"] == pytest.approx(result["vot"])
+    assert alternatives["cerema_growth_cost_high"]["operating_cost"] == (
+        pytest.approx(100 * 6 * 1.1201 * 1.019 ** 10)
+    )
+    assert alternatives["tcu_opex_2022"]["operating_cost"] == pytest.approx(100 * 5.06415022176142)
+
+
+@pytest.mark.parametrize(
+    ("year", "basis", "fuel", "zone", "evaluation_year", "rate_2022"),
+    [
+        (2018, "statutory", "hgv_after_refund", None, None, 0.4319 * 112.01 / 103.09),
+        (2031, "statutory", "hgv_after_refund", None, 2018, 0.4319 * 112.01 / 103.09),
+        (2031, "ams", "hgv_after_refund", None, 2018, 0.4319 * 112.01 / 103.09),
+        (2023, "statutory", "diesel", "idf", None, 0.6264 * 112.01 / 117.47),
+        (2024, "statutory", "e10", "corse", None, 0.6529 * 112.01 / 119.82),
+        (2031, "statutory", "e10", "corse", 2024, 0.6529 * 112.01 / 119.82),
+        (2050, "ame", "diesel", None, None, (0.73 + 0.36) * 1.1201),
+        (2031, "ame", "professional_diesel", None, None, 0.43 * 1.1201),
+        (2040, "ame", "electricity", None, None, (0.0225 + 0.03) * 1.1201),
+        (2051, "ams", "diesel", None, None, (0.76 + 0.34) * 1.1201),
+        (2031, "ams", "diesel", None, None, None),
+    ],
+)
+def test_france_fuel_tax_uses_dated_rates(
+    year: int, basis: str, fuel: str, zone: str | None, evaluation_year: int | None,
+    rate_2022: float | None,
+) -> None:
+    study = Scheme(
+        country="france", scenario="ps4", region="all", urban_rural="all",
+        opening_year=year, price_year=2022, years=1,
+        fr_fuel_tax_evaluation_year=evaluation_year,
+        annual=AnnualInputs(
+            fr_fuel_tax_basis=basis,
+            fr_fuel_quantities_saved=[{"fuel": fuel, "quantity_saved": 100, "zone": zone}],
+            fr_general_vat_base_change_ht=0, fr_pt_vat_base_change_ht=0,
+            fr_electricity_fixed_base_change_ht=0, fr_electricity_usage_base_change_ht=0,
+            fr_household_transport_spend_change_ttc=0, fr_other_tax_receipts_change=0,
+        ),
+        source_title="Fixture appraisal", url="https://example.test/study", table_page="Table 1",
+    )
+    result = appraise("france", "ps4", study)
+    assert result["price_year"] == 2022
+    if rate_2022 is None:
+        assert result["public_tax_loss"] is None
+        assert "2031" in result["unavailable"]["public_tax_loss"]
+    else:
+        assert result["public_tax_loss"] == pytest.approx(100 * rate_2022)
 
 
 @pytest.mark.parametrize("all_share", [None, [0.11, 0.15]], ids=["uncited", "cited"])
@@ -111,6 +643,32 @@ def test_flattened_a7_covered_cost_preserves_partial_field_state() -> None:
     cost = field_states(stats)["/covered_opex_eur"]
     assert cost.state == "partial"
     assert cost.reason == reason
+
+
+@pytest.mark.parametrize("mode", ["bus", "all"])
+def test_complete_a7_zero_gap_has_zero_full_and_covered_costs(
+    areas: pd.DataFrame, mode: str,
+) -> None:
+    from aequitas.api.services.section_evidence import field_states
+
+    areas = areas.assign(trips_per_capita=0.25)
+    record = next(
+        row for row in section_rows(areas, 2027, mode=mode)
+        if (row["section_id"], row["region"], row["urban_rural"]) == ("a7", "all", "all")
+    )
+    assert record["value"] == 0
+    screen = {**json.loads(record["stats_json"]), "reason": record["reason"]}
+    assert screen["complete_cost_scope"] is True
+    for field in ("weekday_departure_gap", "additional_vehicle_runs", "additional_vehicle_km"):
+        assert screen[field] == screen[f"covered_{field}"] == 0
+    for payload in (screen, screen["cerema_growth_sensitivity"]):
+        assert payload["opex_low_eur"] == payload["opex_high_eur"] == 0
+    stats = {}
+    sections._a7_scheme_stats(stats, screen, areas, mode=mode)
+    for payload in (screen, stats):
+        covered_cost = field_states(payload)["/covered_opex_eur"]
+        assert covered_cost.state == "range"
+        assert covered_cost.low == covered_cost.high == 0
 
 
 @pytest.mark.parametrize("mode", ["bus", "all"])
@@ -300,6 +858,7 @@ def test_fr6_pack_passes_parquet_screens_into_section_stats(
     )
     selection = select_nap_feeds(build_pack.raw_dir / "france/nap_gtfs")
     metadata = {
+        "appraisal_method_sha256": appraisal_method_sha256(),
         "service_sha256_by_mode": {
             "bus": scheme_service_sha256(service), "all": scheme_service_sha256(service_all),
         },
@@ -324,7 +883,7 @@ def test_fr6_pack_passes_parquet_screens_into_section_stats(
         assert all_a7["n_iris_scored"] == 3
         assert all_a7["target"] == pytest.approx(0.5)
         assert all_a7["gap_trips"] == pytest.approx(50.0)
-        assert all_a7["covered_opex_low_eur"] == pytest.approx(60 * 6.5 * 1.019**12 * 1.1201)
+        assert all_a7["covered_opex_low_eur"] == pytest.approx(60 * 6.5 * 1.1201)
         assert all_a7["opex_low_eur"] is None
         assert "GTFS route type 2" in all_a7["unavailable"]["opex_low_eur"]
         for section in (
@@ -476,6 +1035,7 @@ def test_legacy_build_rejects_unpinned_schemes(
     path = processed / "schemes.parquet"
     table = pa.table({"record_type": ["fixture"]})
     metadata = {
+        "appraisal_method_sha256": appraisal_method_sha256(),
         "bus_service_sha256": scheme_service_sha256(service),
         "service_snapshot": selection.service_snapshot(),
     }
@@ -487,19 +1047,64 @@ def test_legacy_build_rejects_unpinned_schemes(
 
     if drift == "service_snapshot":
         metadata["service_snapshot"]["weekday"] = "2026-08-18"
-        table = table.replace_schema_metadata({SCHEME_METADATA: json.dumps(metadata).encode()})
+    else:
+        metadata.pop("bus_service_sha256")
+        metadata.pop("service_snapshot")
+    table = table.replace_schema_metadata({SCHEME_METADATA: json.dumps(metadata).encode()})
     pq.write_table(table, path)
     with pytest.raises(ValueError, match="Stale France scheme service snapshot"):
         build(cfg, dest)
+
+
+def test_appraisal_method_hash_changes_with_quinet_cutoff(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    original_hash = appraisal_method_sha256()
+    original_source = Path(france_prices.__file__).read_text(encoding="utf-8")
+    source_path = tmp_path / "france_prices.py"
+    source_path.write_text(original_source, encoding="utf-8")
+    monkeypatch.setattr(france_prices, "__file__", str(source_path))
+    assert appraisal_method_sha256() == original_hash
+
+    changed_source = original_source.replace("if year > 2060:", "if year > 2061:", 1)
+    assert changed_source != original_source
+    source_path.write_text(changed_source, encoding="utf-8")
+    assert appraisal_method_sha256() != original_hash
+
+
+@pytest.mark.parametrize("legacy_metadata", [False, True])
+def test_loader_rejects_old_prices_with_matching_service_and_euro_year(
+    tmp_path: Path, areas: pd.DataFrame, monkeypatch: pytest.MonkeyPatch, legacy_metadata: bool,
+) -> None:
+    path = tmp_path / "france" / "schemes.parquet"
+    path.parent.mkdir()
+    metadata = {"service_sha256_by_mode": {"all": scheme_service_sha256(areas)}}
+    profile = parameters("france")
+    with monkeypatch.context() as patch:
+        old_growth = profile["opex_growth"].model_copy(update={"value": .013})
+        patch.setitem(profile, "opex_growth", old_growth)
+        old_method = appraisal_method_sha256()
+    if not legacy_metadata:
+        metadata["appraisal_method_sha256"] = old_method
+    rows = pd.DataFrame([{
+        "record_type": "section", "region": "pays-de-la-loire", "urban_rural": "all",
+        "mode": "all", "section_id": "a7", "opening_year": 2027, "price_year": 2022,
+        "unit": "EUR/year", "value": None, "reason": "Partial scope",
+        "stats_json": json.dumps({"covered_opex_low_eur": 16606.42}),
+    }])
+    _write_scheme_parquet(rows, path, metadata)
+    error = r"Stale France scheme appraisal method.*Rebuild schemes.parquet"
+    for matching_service in (None, {"all": areas}):
+        with pytest.raises(ValueError, match=error):
+            load_france_scheme_data(tmp_path, areas_by_mode=matching_service)
 
 
 def test_a7_region_bars_only_cover_known_regions(tmp_path: Path, areas: pd.DataFrame) -> None:
     areas["region"] = ["bretagne", "unknown", "nan"]
     folder = tmp_path / "france"
     folder.mkdir()
-    pd.DataFrame(section_rows(areas, 2027)).assign(record_type="section").to_parquet(
-        folder / "schemes.parquet"
-    )
+    rows = pd.DataFrame(section_rows(areas, 2027)).assign(record_type="section")
+    _write_scheme_parquet(rows, folder / "schemes.parquet")
     gap = _stats(areas, load_france_scheme_data(tmp_path))["a7_investment_gap"]
     assert gap["people_gap"] == 300
     assert gap["chart_rows"] == [{"label": "Bretagne", "value": pytest.approx(15.0)}]
@@ -508,9 +1113,8 @@ def test_a7_region_bars_only_cover_known_regions(tmp_path: Path, areas: pd.DataF
 def test_null_scenario_money_has_no_price_year(tmp_path: Path, areas: pd.DataFrame) -> None:
     folder = tmp_path / "france"
     folder.mkdir()
-    pd.DataFrame(section_rows(areas, 2027)).assign(record_type="section").to_parquet(
-        folder / "schemes.parquet"
-    )
+    rows = pd.DataFrame(section_rows(areas, 2027)).assign(record_type="section")
+    _write_scheme_parquet(rows, folder / "schemes.parquet")
     stats = _stats(areas, load_france_scheme_data(tmp_path))
     for section in ("ps2_evening_extension", "ps3_drt_rural", "ps4_franchise"):
         scenario = stats[section]["scenario"]
@@ -539,7 +1143,8 @@ def test_missing_scenario_effects_have_field_specific_reasons(
             old_stats = json.loads(row["stats_json"])
             old_stats["unavailable"]["additional_trips"] = row["reason"]
             row["stats_json"] = json.dumps(old_stats)
-    pd.DataFrame(records).assign(record_type="section").to_parquet(folder / "schemes.parquet")
+    rows = pd.DataFrame(records).assign(record_type="section")
+    _write_scheme_parquet(rows, folder / "schemes.parquet")
     stats = _stats(areas, load_france_scheme_data(tmp_path))
     ps1 = stats["ps1_freq_restoration"]
     assert ps1["scenario"]["annual_additional_trips"] is None
@@ -572,7 +1177,8 @@ def test_reviewed_yaml_overrides_embedded_appraisal(tmp_path: Path, areas: pd.Da
         "region": "all", "urban_rural": "all", "mode": "bus", "section_id": "ps1",
         "stats_json": embedded.model_dump_json(), "record_type": "appraisal_input",
     }])
-    pd.concat([parquet, inputs], ignore_index=True).to_parquet(folder / "schemes.parquet")
+    rows = pd.concat([parquet, inputs], ignore_index=True)
+    _write_scheme_parquet(rows, folder / "schemes.parquet")
     stats = _stats(areas, load_france_scheme_data(tmp_path))
     assert stats["ps1_freq_restoration"]["scenario"]["estimated_annual_cost_m"] == 0.001
     (folder / "bus_appraisals.yaml").write_text(
@@ -606,9 +1212,8 @@ def test_reviewed_yaml_supersedes_screens_without_an_embedded_appraisal(
 ) -> None:
     folder = tmp_path / "france"
     folder.mkdir()
-    pd.DataFrame(section_rows(areas, 2027)).assign(record_type="section").to_parquet(
-        folder / "schemes.parquet"
-    )
+    rows = pd.DataFrame(section_rows(areas, 2027)).assign(record_type="section")
+    _write_scheme_parquet(rows, folder / "schemes.parquet")
     yaml_path = folder / "bus_appraisals.yaml"
     evening = """- country: france
   scenario: ps2

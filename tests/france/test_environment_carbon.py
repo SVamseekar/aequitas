@@ -1,7 +1,7 @@
 import pandas as pd
 import pytest
 
-from aequitas.analytics.appraisal import AnnualInputs, Scheme
+from aequitas.analytics.appraisal import AnnualInputs, FranceBusEmissionFactor, Scheme
 from aequitas.france.environment import commune_pm25, environment_result
 from aequitas.france.policy import PolicyParameters, build_j3_stats
 from aequitas.france.sections import _carbon_exhibit, _environment_exhibit
@@ -62,7 +62,16 @@ def test_environment_weights_sqi_and_counts_communes_instead_of_iris() -> None:
     assert one["n"] == one["n_communes"] == 1 and one["r"] is None
 
 
-def _scheme(**inputs: float | None) -> Scheme:
+BUS_FACTOR = FranceBusEmissionFactor(
+    kg_co2e_per_vehicle_km=1.24,  # Fixture 0.4 L/km × ADEME B7 factor 3.10 kgCO₂e/L.
+    source_title="Reviewed test fleet consumption and ADEME Base Carbone v23.6",
+    url="https://data.ademe.fr/datasets/base-carboner",
+    table_page="B7 ID 43013, applied to fixture consumption",
+)
+CAR_FACTOR = 0.0532 + 0.161  # ADEME v23.6 ID 43791 upstream plus combustion.
+
+
+def _scheme(**inputs: float | FranceBusEmissionFactor | None) -> Scheme:
     return Scheme(
         country="france",
         scenario="ps1",
@@ -77,89 +86,108 @@ def _scheme(**inputs: float | None) -> Scheme:
     )
 
 
-def test_j3_uses_appraised_displaced_trips_and_paired_distances() -> None:
-    params = PolicyParameters(bus_gco2e_per_pkm=100, car_gco2e_per_pkm=200, ademe_year=2026)
+def test_j3_uses_appraised_displaced_trips_and_documented_vehicle_km() -> None:
     scheme = _scheme(
         baseline_passengers=1000,
         intervention_passengers=3000,
         displaced_car_share=0.5,
         displaced_car_trip_km=10,
-        bus_trip_km=8,
+        displaced_car_occupancy=2,
+        added_bus_passenger_km=999_999,
+        additional_vehicle_km=500,
+        fr_bus_emission_factor=BUS_FACTOR,
     )
-    stats = build_j3_stats(pd.DataFrame(), params, scheme=scheme)
+    stats = build_j3_stats(pd.DataFrame(), PolicyParameters(), scheme=scheme)
+    tonnes = (1000 * 10 / 2 * CAR_FACTOR - 500 * 1.24) / 1000
     assert stats["modal_shift_trips"] == 1000
-    assert stats["co2_saving_tonnes"] == pytest.approx(1.2)
-    assert stats["co2_value_k"] == pytest.approx(1.2 * 264.192 * (112.01 / 117.47) / 1000)
+    assert stats["co2_saving_tonnes"] == pytest.approx(tonnes)
+    assert stats["co2_value_k"] == pytest.approx(tonnes * 264.192 * (112.01 / 117.47) / 1000)
     assert not stats["insufficient_data"]
 
 
-def test_j3_opening_year_quinet_price_and_fetched_labels() -> None:
-    params = PolicyParameters(bus_gco2e_per_pkm=100, car_gco2e_per_pkm=200, ademe_year=2026)
-    scheme = _scheme(removed_car_passenger_km=10_000, displaced_car_trip_km=10, bus_trip_km=10)
-    extras = {
-        "carbon_parameters": params,
-        "carbon_source": {"factor_labels": {"43739": "Renamed bus", "43807": "Renamed car"}},
+def test_j3_keeps_observed_zero_vehicle_activity() -> None:
+    scheme = _scheme(removed_car_km=0, additional_vehicle_km=0, fr_bus_emission_factor=BUS_FACTOR)
+    stats = build_j3_stats(pd.DataFrame(), PolicyParameters(), scheme=scheme)
+    assert stats["co2_saving_tonnes"] == stats["co2_value_k"] == 0
+    assert stats["carbon_sensitivity"]["quinet_2019"]["co2_value_k"] == 0
+
+
+def test_j3_opening_year_quinet_price_and_vehicle_factor_provenance() -> None:
+    scheme = _scheme(
+        removed_car_km=10_000, service_km_before=5000, service_km_after=5500,
+        fr_bus_emission_factor=BUS_FACTOR,
+    )
+    stats, _, narrative = _carbon_exhibit(pd.DataFrame(), "all", "all", "bus", "France", {
         "bus_appraisals": {("all", "all", "bus", "ps1"): scheme},
-    }
-    stats, _, narrative = _carbon_exhibit(pd.DataFrame(), "all", "all", "bus", "France", extras)
-    assert stats["co2_saving_tonnes"] == pytest.approx(1)
+    })
+    tonnes = (10_000 * CAR_FACTOR - 500 * 1.24) / 1000
+    assert stats["co2_saving_tonnes"] == pytest.approx(tonnes)
+    assert stats["incremental_bus_vehicle_km"] == 500
+    assert stats["incremental_bus_co2_tonnes"] == pytest.approx(500 * 1.24 / 1000)
     assert stats["carbon_price"] == pytest.approx(264.192 * (112.01 / 117.47))
-    assert stats["co2_value_k"] * 1000 == pytest.approx(stats["carbon_price"])
+    assert stats["co2_value_k"] * 1000 == pytest.approx(tonnes * stats["carbon_price"])
     assert stats["price_year"] == 2022 and stats["carbon_valuation_year"] == 2026
     assert "2025 value in 2023 euros" in narrative
-    assert "Renamed bus" in narrative and "Renamed car" in narrative
+    assert "1.24 kgCO₂e per vehicle-km" in narrative
+    assert stats["factors_kg_per_vehicle_km"] == pytest.approx({"bus": 1.24, "car": CAR_FACTOR})
+    assert any(
+        entry["url"] == BUS_FACTOR.url and entry.get("table_page") == BUS_FACTOR.table_page
+        for entry in stats["provenance"]
+    )
+    assert any(
+        entry["url"] == "https://data.ademe.fr/datasets/base-carboner"
+        and entry.get("table_page", "").startswith("ID 43791")
+        for entry in stats["provenance"]
+    )
+    assert any(entry["url"].endswith("/IV.6.pdf#page=2") for entry in stats["provenance"])
 
 
 def test_j3_reports_missing_carbon_valuation_and_source_reasons() -> None:
     params = PolicyParameters(vac_eur_per_tco2e=None)
-    scheme = _scheme(removed_car_passenger_km=10_000, displaced_car_trip_km=10, bus_trip_km=10)
+    scheme = _scheme(removed_car_km=1000, additional_vehicle_km=1000)
     stats, _, _ = _carbon_exhibit(pd.DataFrame(), "all", "all", "bus", "France", {
         "carbon_parameters": params,
         "bus_appraisals": {("all", "all", "bus", "ps1"): scheme},
     })
     for field in ("price_year", "carbon_valuation_year", "source"):
         assert stats[field] is None and stats["unavailable"][field]
-    for field in ("bus", "car"):
-        factors = stats["factors_g_per_pkm"]
-        assert factors[field] is None and factors["unavailable"][field]
+    factors = stats["factors_kg_per_vehicle_km"]
+    assert factors["bus"] is None and factors["unavailable"]["bus"]
+    assert factors["car"] == pytest.approx(CAR_FACTOR)
 
 
-@pytest.mark.parametrize(
-    "share, bus_km, expected", [(None, 8, None), (0.5, None, None), (0, None, 0)]
-)
-def test_j3_missing_inputs_and_observed_zero(
-    share: float | None,
-    bus_km: float | None,
-    expected: float | None,
-) -> None:
+@pytest.mark.parametrize(("missing", "reason"), [
+    ("displaced_car_occupancy", "documented car occupancy"),
+    ("additional_vehicle_km", "added bus vehicle-km"),
+    ("fr_bus_emission_factor", "cited emissions factor"),
+])
+def test_j3_passenger_km_do_not_fill_missing_vehicle_evidence(missing: str, reason: str) -> None:
+    inputs = {
+        "removed_car_passenger_km": 10_000, "displaced_car_occupancy": 2,
+        "added_bus_passenger_km": 10_000, "additional_vehicle_km": 500,
+        "fr_bus_emission_factor": BUS_FACTOR,
+    }
+    inputs.pop(missing)
     params = PolicyParameters(bus_gco2e_per_pkm=100, car_gco2e_per_pkm=200, ademe_year=2026)
-    stats = build_j3_stats(
-        pd.DataFrame(),
-        params,
-        scheme=_scheme(
-            baseline_passengers=1000,
-            intervention_passengers=3000,
-            displaced_car_share=share,
-            displaced_car_trip_km=10,
-            bus_trip_km=bus_km,
-        ),
-    )
-    assert stats["co2_saving_tonnes"] == expected
-    assert bool(stats["unavailable"]) == (expected is None)
+    stats = build_j3_stats(pd.DataFrame(), params, scheme=_scheme(**inputs))
+    for field in ("co2_saving_tonnes", "co2_value_k"):
+        assert stats[field] is None and reason in stats["unavailable"][field]
 
 
 def test_j3_uses_exact_filter_and_keeps_negative_net_savings() -> None:
-    params = PolicyParameters(bus_gco2e_per_pkm=120, car_gco2e_per_pkm=200, ademe_year=2026)
-    scheme = _scheme(removed_car_passenger_km=5000, displaced_car_trip_km=5, bus_trip_km=10)
+    scheme = _scheme(
+        baseline_passengers=1000, intervention_passengers=3000,
+        removed_car_passenger_km=5000, displaced_car_trip_km=5, displaced_car_occupancy=2,
+        additional_vehicle_km=1600, fr_bus_emission_factor=BUS_FACTOR,
+    )
     scheme = scheme.model_copy(update={"region": "occitanie", "urban_rural": "urban"})
     extras = {
-        "carbon_parameters": params,
         "bus_appraisals": {("occitanie", "urban", "bus", "ps1"): scheme},
     }
     areas = pd.DataFrame({"population": [100]})
     stats, chart, _ = _carbon_exhibit(areas, "occitanie", "urban", "bus", "Occitanie", extras)
     assert stats["modal_shift_trips"] == 1000
-    assert stats["co2_saving_tonnes"] == pytest.approx(-0.2)
+    assert stats["co2_saving_tonnes"] == pytest.approx((2500 * CAR_FACTOR - 1600 * 1.24) / 1000)
     assert chart["tiles"][1]["unit"] == "€k/yr"
     national, chart, _ = _carbon_exhibit(areas, "all", "all", "bus", "France", extras)
     assert national["co2_saving_tonnes"] is None

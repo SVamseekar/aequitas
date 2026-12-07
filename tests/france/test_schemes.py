@@ -4,13 +4,16 @@ from pathlib import Path
 from zipfile import ZipFile
 
 import pandas as pd
+import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import shapely
 
 from aequitas.analytics.appraisal import parameters
 from aequitas.france.schemes import (
+    SCHEME_METADATA,
     IrisLocator,
+    appraisal_method_sha256,
     build,
     calibrate_outturn,
     frequency_screen,
@@ -103,23 +106,39 @@ def test_frequency_screen_keeps_components_and_evidence_gates_distinct() -> None
     assert result["opex_low_eur"] < result["opex_high_eur"]
     assert result["annual_operating_cost_eur"] is None
     assert result["net_tonnes_saved"] is None
-    from aequitas.analytics.appraisal import Evidence
+    from aequitas.analytics.appraisal import Evidence, FranceBusEmissionFactor
 
-    uncited = frequency_screen(scoped, 20, 2027, bus_factor=1.2, avoided_car_km=100.0)
+    bus_factor = FranceBusEmissionFactor(
+        kg_co2e_per_vehicle_km=1.2, source_title="Fixture fleet",
+        url="https://example.test/bus", table_page="Fuel consumption and factor",
+    )
+    uncited = frequency_screen(scoped, 20, 2027, bus_factor=bus_factor, avoided_car_km=100.0)
     assert uncited["avoided_car_km"] is None
+    car_evidence = Evidence(
+        source_title="Fixture", url="https://example.test/car", table_page="Fixture"
+    )
     supported = frequency_screen(
         scoped.assign(random_arrivals_supported=True),
         20,
         2027,
-        bus_factor=1.2,
+        bus_factor=bus_factor,
         avoided_car_km=100.0,
-        avoided_car_evidence=Evidence(
-            source_title="Fixture", url="https://example.test/car", table_page="Fixture"
-        ),
+        avoided_car_evidence=car_evidence,
     )
     assert supported["annual_time_benefit_eur"] > 0
     assert supported["gross_bus_tonnes"] == pytest.approx(0.225)
-    assert supported["net_tonnes_saved"] == pytest.approx(-0.1994)
+    assert supported["net_tonnes_saved"] == pytest.approx((100 * (0.0532 + 0.161) - 225) / 1000)
+    assert supported["annual_carbon_benefit_eur"] == pytest.approx(
+        supported["net_tonnes_saved"] * 256 * 1.032 ** 2 * 112.01 / 117.47
+    )
+    incomplete = frequency_screen(
+        scoped.assign(untraced_run_share=[0, 0.1]), 20, 2027, bus_factor=bus_factor,
+        avoided_car_km=100.0, avoided_car_evidence=car_evidence,
+    )
+    assert incomplete["covered_gross_bus_tonnes"] == pytest.approx(0.225)
+    assert incomplete["gross_bus_tonnes"] is incomplete["net_tonnes_saved"] is None
+    assert incomplete["unavailable"]["gross_bus_tonnes"]
+    assert incomplete["added_bus_km"] is None and incomplete["unavailable"]["added_bus_km"]
 
 
 def test_section_rows_do_not_rank_benchmarks_or_treat_new_service_as_existing() -> None:
@@ -220,6 +239,7 @@ def test_real_entry_point_conserves_mileage_and_writes_null_section_reasons(
     rows = pd.read_parquet(output)
     assert set(rows.loc[rows["record_type"].eq("section"), "mode"]) == {"bus", "all"}
     assert set(metadata["service_sha256_by_mode"]) == {"bus", "all"}
+    assert metadata["appraisal_method_sha256"] == appraisal_method_sha256()
     mileage = rows[rows["record_type"].eq("iris_mileage") & rows["mode"].eq("bus")]
     assert len(mileage) == 2
     assert mileage["scheduled_km"].sum() == pytest.approx(1.112 * 104, rel=0.001)
@@ -577,7 +597,10 @@ def test_money_has_one_price_year(tmp_path: Path) -> None:
         ),
         2027,
     )
-    pd.DataFrame(rows).assign(record_type="section").to_parquet(folder / "schemes.parquet")
+    table = pa.Table.from_pandas(pd.DataFrame(rows).assign(record_type="section"))
+    metadata = {"appraisal_method_sha256": appraisal_method_sha256()}
+    table = table.replace_schema_metadata({SCHEME_METADATA: json.dumps(metadata).encode()})
+    pq.write_table(table, folder / "schemes.parquet")
     data = load_france_scheme_data(tmp_path)
     base = parameters("france")["price_year"].value
     study = data["bus_appraisals"]["bretagne", "all", "bus", "ps1"]
@@ -618,7 +641,7 @@ def test_loti_and_cerema_screens_preserve_units_and_availability() -> None:
     assert a7_cost_screen(10, None, 2027)["opex_low_eur"] is None
     gap = a7_cost_screen(10, 4, 2027)
     assert gap["additional_vehicle_km"] == 40
-    assert gap["opex_low_eur"] == pytest.approx(40 * 2 * 1.013**12 * 1.1201)
+    assert gap["opex_low_eur"] == pytest.approx(40 * 2 * 1.1201)
     assert gap["opex_high_eur"] == pytest.approx(3 * gap["opex_low_eur"])
     assert gap["unit"] == "EUR per reference weekday"
 
@@ -704,7 +727,7 @@ def test_route_parquet_fallback_prices_only_traced_positive_a7_gaps(tmp_path: Pa
     assert gap["weekday_departure_gap"] == pytest.approx(25)
     assert gap["opex_low_eur"] is None
     assert gap["covered_additional_vehicle_km"] == pytest.approx(40)
-    assert gap["covered_opex_high_eur"] == pytest.approx(40 * 6 * 1.013**12 * 1.1201)
+    assert gap["covered_opex_high_eur"] == pytest.approx(40 * 6 * 1.1201)
     assert gap["missing_route_length_iris"] == ["010020000"]
     assert gap["priced_iris_using_route_parquet"] == gap["priced_iris_using_stop_distances"] == 1
     complete = _a7_gap(areas.iloc[:1], 0.2, 2027, patterns)
@@ -887,19 +910,26 @@ def test_population_weighted_median_matches_plain_median_for_equal_weights() -> 
     assert population_weighted_median_tpc(empty_iris.iloc[:2]) is None
 
 
-def test_a7_is_unavailable_not_zero_when_weighted_target_is_zero() -> None:
+@pytest.mark.parametrize("mode", ["bus", "all"])
+def test_a7_zero_national_target_observed_subtotal_depends_on_scored_scope(mode: str) -> None:
     areas = _scheme_areas(
-        trips_per_capita=[0.0, 0.0, 0.0],
+        trips_per_capita=[None, 0.0, 0.0],
         population=[10, 10, 1000],
         route_km=[1.0, 1.0, 1.0],
+        region=["bretagne", "normandie", "normandie"],
     )
-    a7 = _national(section_rows(areas, 2027))["a7"]
-    gap = json.loads(a7["stats_json"])
-    assert a7["value"] is None
-    assert gap["opex_low_eur"] is None and gap["opex_high_eur"] is None
-    assert gap["weekday_departure_gap"] is None
-    assert "zero" in a7["reason"]
-    assert gap["unavailable"]["opex_low_eur"] == a7["reason"]
+    gaps = {
+        row["region"]: json.loads(row["stats_json"]) for row in section_rows(areas, 2027, mode=mode)
+        if row["section_id"] == "a7" and row["urban_rural"] == "all"
+    }
+    subtotal = "partial_observed_weekday_departure_gap"
+    assert gaps["all"]["target_trips_per_capita"] == 0
+    assert gaps["all"][subtotal] == 0
+    assert gaps["all"]["weekday_departure_gap"] is None
+    assert gaps["bretagne"][subtotal] is None
+    assert "unknown" in gaps["bretagne"]["unavailable"][subtotal]
+    assert gaps["normandie"]["weekday_departure_gap"] == 0
+    assert gaps["normandie"]["opex_low_eur"] == gaps["normandie"]["covered_opex_low_eur"] == 0
 
 
 def test_j1_and_j3_reasons_name_the_rejected_aom_outturn() -> None:
@@ -1126,12 +1156,15 @@ def test_reviewed_costs_rank_intervals_and_bcr_requires_complete_streams() -> No
         }
 
     rows = national(studies)
+    j3 = json.loads(rows["j3"]["stats_json"])
+    assert rows["j3"]["value"] == j3["annual_carbon_benefit_eur"] == 0
+    assert j3["carbon_price"] == pytest.approx(256 * 1.032**2 * 112.01 / 117.47)
     ps2 = json.loads(rows["ps2"]["stats_json"])
     assert rows["ps2"]["value"] is None
     assert ps2["opex_low_eur"] == pytest.approx(operating_cost_band(100, 2027)["opex_low_eur"])
     assert ps2["opex_high_eur"] > ps2["opex_low_eur"]
     bhns = operating_cost_band(1, 2027, "bhns", network_type="with_tcsp")
-    assert bhns["opex_low_eur"] == pytest.approx(4.5 * 1.019**12 * 1.1201)
+    assert bhns["opex_low_eur"] == pytest.approx(4.5 * 1.1201)
     evening_all = evening.model_copy(update={"mode": "all"})
     all_rows = section_rows(areas, 2027, {("all", "all", "all", "ps2"): evening_all}, mode="all")
     multimodal_ps2 = next(
@@ -1242,10 +1275,15 @@ def test_cerema_growth_follows_network_type_for_same_standard_bus() -> None:
     mixed = operating_cost_band(10, 2027, "bus", network_type="with_tcsp")
     bus_only = operating_cost_band(10, 2027, "bus", network_type="without_tcsp")
     unknown = operating_cost_band(10, 2027, "bus", network_type="unknown")
-    assert mixed["opex_low_eur"] == pytest.approx(20 * 1.019**12 * 1.1201)
-    assert bus_only["opex_low_eur"] == pytest.approx(20 * 1.013**12 * 1.1201)
-    assert unknown["opex_low_eur"] is None
-    assert "TCSP" in unknown["unavailable"]["opex_low_eur"]
+    assert mixed["opex_low_eur"] == pytest.approx(20 * 1.1201)
+    assert bus_only["opex_low_eur"] == pytest.approx(20 * 1.1201)
+    assert unknown["opex_low_eur"] == mixed["opex_low_eur"]
+    for screen, growth in ((mixed, 0.019), (bus_only, 0.013)):
+        high = screen["cerema_growth_sensitivity"]
+        assert high["opex_low_eur"] == pytest.approx(20 * 1.1201 * (1 + growth)**12)
+    sensitivity = unknown["cerema_growth_sensitivity"]
+    assert sensitivity["opex_low_eur"] is None
+    assert "TCSP" in sensitivity["unavailable"]["opex_low_eur"]
 
 
 def test_bus_only_view_uses_reviewed_bhns_rate_when_route_evidence_is_present() -> None:
@@ -1286,26 +1324,34 @@ def test_a7_unknown_service_does_not_turn_observed_zero_gap_into_full_zero(mode:
     for field in ("weekday_departure_gap", "opex_low_eur", "opex_high_eur"):
         assert gap[field] is None
         assert "unknown" in gap["unavailable"][field].lower()
+    assert gap["covered_opex_low_eur"] == gap["covered_opex_high_eur"] == 0
+    assert gap["complete_cost_scope"] is False
     assert gap["partial_observed_weekday_departure_gap"] == 0.0
     assert (gap["n_scored"], gap["n_unscored"]) == (1, 1)
 
 
 @pytest.mark.parametrize("mode", ["bus", "all"])
-def test_a7_without_scored_iris_has_no_observed_gap(mode: str) -> None:
+@pytest.mark.parametrize(("populations", "reason"), [
+    ([None, 100], "unknown"), ([0, 0], "positive population"),
+])
+def test_a7_without_scored_iris_has_no_observed_gap(
+    mode: str, populations: list[int | None], reason: str,
+) -> None:
     from aequitas.france.schemes import _a7_gap
 
     areas = pd.DataFrame({
         "iris_code": ["120260000", "121200000"],
         "trips_per_capita": [0.2, None],
-        "population": pd.array([None, 100], dtype="Int64"),
+        "population": pd.array(populations, dtype="Int64"),
     })
     gap = _a7_gap(areas, 0.1, 2027, mode=mode)
     assert (gap["n_scored"], gap["n_unscored"]) == (0, 2)
     for field in (
-        "weekday_departure_gap", "partial_observed_weekday_departure_gap", "opex_low_eur",
+        "weekday_departure_gap", "partial_observed_weekday_departure_gap",
+        "opex_low_eur", "opex_high_eur", "covered_opex_low_eur", "covered_opex_high_eur",
     ):
         assert gap[field] is None
-        assert "unknown" in gap["unavailable"][field].lower()
+        assert reason in gap["unavailable"][field].lower()
 
 
 @pytest.mark.parametrize("priced_bus", [False, True])
@@ -1317,7 +1363,8 @@ def test_a7_priced_figures_exclude_traced_but_unpriced_patterns(priced_bus: bool
     patterns = pd.DataFrame({
         "iris_code": ["a", "a"], "feed": ["nap", "nap"], "route_id": ["rail", "bus"],
         "pattern": [1, 1], "boardable_stops": [1, 1], "weekday_runs": [1, 1],
-        "length_km": [10.0, 5.0], "cost_mode": ["GTFS route type 2", "bus"],
+        "length_km": [10.0, 5.0],
+        "cost_mode": ["GTFS route type 2", "bus" if priced_bus else "unclassified bus"],
         "network_type": ["unknown", "without_tcsp" if priced_bus else "unknown"],
         "uses_route_parquet": [True, False], "uses_stop_distances": [False, False],
     })

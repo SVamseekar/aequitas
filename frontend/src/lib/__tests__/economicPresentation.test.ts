@@ -1,6 +1,9 @@
+import { render, screen } from '@testing-library/react'
+import { createElement } from 'react'
 import { describe, expect, it } from 'vitest'
 import type { SectionItem } from '@/api/types'
-import { bcrEvidence, economyMetrics } from '../economicPresentation'
+import { EconomicEvidence } from '@/components/dimension/EconomicEvidence'
+import { bcrEvidence, economicContext, economyMetrics } from '../economicPresentation'
 
 const section = (id: string, stats: Record<string, unknown>): SectionItem => ({
   section_id: id, dimension: 'economic', stats, chart_data: {}, narrative: '', suppressed: false,
@@ -38,6 +41,40 @@ describe('Economic display units', () => {
       expect(metrics.find(row => row.label === 'Appraisal period')?.field).toEqual({ state: 'value', value: 15 })
     },
   )
+
+  it('shows sourced France vehicle-km factors and keeps England passenger-km factors', () => {
+    const carSource = 'https://data.ademe.fr/datasets/base-carboner'
+    const busSource = 'https://example.test/fleet-evidence'
+    const france = { ...section('j3_carbon', { country: 'france' }), fields: {
+      '/factors_kg_per_vehicle_km/bus': { state: 'value', value: 1.24 },
+      '/factors_kg_per_vehicle_km/car': { state: 'value', value: 0.2142 },
+      '/provenance/0/source_title': { state: 'value', value: 'Bus fleet emissions study' },
+      '/provenance/0/url': { state: 'value', value: busSource },
+      '/provenance/1/source_title': { state: 'value', value: 'ADEME Base Carbone v23.6' },
+      '/provenance/1/url': { state: 'value', value: carSource },
+    } } satisfies SectionItem
+    const { rerender } = render(createElement(EconomicEvidence, { section: france }))
+    expect(screen.getByText('1.24 kgCO₂e/vehicle-km')).toBeVisible()
+    expect(screen.getByText('0.2142 kgCO₂e/vehicle-km')).toBeVisible()
+    expect(screen.getByRole('link', { name: 'Bus fleet emissions study' })).toHaveAttribute('href', busSource)
+    expect(screen.getByRole('link', { name: 'ADEME Base Carbone v23.6' })).toHaveAttribute('href', carSource)
+
+    const england = section('j3_carbon', {
+      country: 'england', factors_g_per_pkm: { bus: 122, car: 171 },
+    })
+    rerender(createElement(EconomicEvidence, { section: england }))
+    expect(screen.getByText('122 gCO₂e/passenger-km')).toBeVisible()
+    expect(screen.getByText('171 gCO₂e/passenger-km')).toBeVisible()
+  })
+
+  it('retains the reason for an unavailable France bus factor', () => {
+    const reason = 'No cited emissions factor for the added bus fleet.'
+    expect(economicContext(section('j3_carbon', {
+      factors_kg_per_vehicle_km: { bus: null, car: 0.2142, unavailable: { bus: reason } },
+    }))[0]).toEqual({
+      label: 'Bus emissions factor', field: { state: 'null', value: null, reason }, unit: 'kgCO₂e/vehicle-km',
+    })
+  })
 })
 
 it('keeps a typed national sensitivity interval separate from its missing central value', () => {
