@@ -57,6 +57,38 @@ def test_fixed_flex_window_adds_coverage_without_a_departure(mixed_feed: Path) -
     assert set(stops["stop_id"]) == {"1:A", "1:B", "1:C", "1:E"}
 
 
+def test_all_mode_flex_coverage_uses_overridden_weekday_bus_trips(tmp_path: Path) -> None:
+    feed = _feed(
+        tmp_path / "1.zip",
+        "trip_id,stop_sequence,stop_id,departure_time," + WINDOW_COLUMNS
+        + "active,1,A,08:00:00,,,\nactive,2,B,,08:00:00,10:00:00,2\n"
+        "inactive,1,D,19:00:00,,,\ninactive,2,C,,19:00:00,20:00:00,2\n"
+        "rail,1,E,08:00:00,,,\n",
+        **{
+            "routes.txt": "route_id,route_type\nR,3\nT,0\n",
+            "trips.txt": (
+                "route_id,trip_id,service_id\nR,active,today\nR,inactive,later\nT,rail,today\n"
+            ),
+        },
+    )
+    bus_stops, bus_service, _ = process.harvest_one_gtfs(
+        feed, "1", mode="bus", national_dates={"weekday": "2026-12-09"},
+    )
+    all_stops, all_service, _ = process.harvest_one_gtfs(
+        feed, "1", mode="all", national_dates={"weekday": DAY}, weekday_bus_ids={"inactive"},
+    )
+    assert bus_stops.set_index("stop_id")["weekday_covered"].to_dict() == {"1:C": True, "1:D": True}
+    assert bus_service.set_index("stop_id")[["weekday", "evening"]].to_dict("index") == {
+        "1:D": {"weekday": 1, "evening": 1},
+    }
+    assert all_service.set_index("stop_id")[["weekday", "evening"]].to_dict("index") == {
+        "1:D": {"weekday": 1, "evening": 1}, "1:E": {"weekday": 1, "evening": 0},
+    }
+    assert all_stops.set_index("stop_id")["weekday_covered"].to_dict() == {
+        "1:C": True, "1:D": True, "1:E": True,
+    }
+
+
 def test_fixed_flex_window_is_absent_from_supply_events(mixed_feed: Path, tmp_path: Path) -> None:
     events = tmp_path / "events.parquet"
     reach._events(mixed_feed, DAY, events)

@@ -661,12 +661,12 @@ def harvest_one_gtfs(
                     hit = flags.index.isin(trip_ids)
                     meta[f"duplicate_{day}_trips"] = int((hit & flags[day].to_numpy()).sum())
                     flags.loc[hit, day] = False
-                flex_trip_ids = flags.index[flags["weekday"]]
                 if weekday_bus_ids is not None:
                     bus_routes = routes.loc[routes["route_type"].isin(BUS_ROUTE_TYPES), "route_id"]
                     bus_trips = mode_trips.loc[mode_trips["route_id"].isin(bus_routes), "trip_id"]
                     flags.loc[flags.index.isin(bus_trips), "weekday"] = False
                     flags.loc[flags.index.isin(weekday_bus_ids), "weekday"] = True
+                flex_trip_ids = flags.index[flags["weekday"]]
                 # A day type with no reference date is NULL, not 0 (callers decide per day type).
                 active_flags = flags.loc[flags["weekday"] | flags["sunday"]]
                 with scheduled_stop_times(zf) as store:

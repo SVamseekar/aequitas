@@ -336,7 +336,10 @@ def test_flex_feed_without_stop_ids_is_skipped_with_reason(tmp_path: Path):
     assert tables.route_geometries.empty and tables.extras["n_routes"] == 0
 
 
-def test_flex_location_with_blank_stop_id_is_excluded_from_c2(tmp_path: Path) -> None:
+@pytest.mark.parametrize("blank_id", ["", " \t", "\u00a0\u2003"])
+def test_flex_location_with_blank_stop_id_is_excluded_from_c2(
+    tmp_path: Path, blank_id: str,
+) -> None:
     path = write_feed(
         tmp_path / "462.zip", routes=[("R", 3, "1", "A1")], trips=[("t", "R", "")],
         stop_times=[("t", 1, "S1", "08:00:00"), ("t", 3, "S2", "08:10:00")],
@@ -347,9 +350,9 @@ def test_flex_location_with_blank_stop_id_is_excluded_from_c2(tmp_path: Path) ->
             body = src.read(name)
             if name == "stop_times.txt":
                 body = (
-                    b"trip_id,stop_sequence,stop_id,departure_time,arrival_time,location_id\n"
-                    b"t,1,S1,08:00:00,08:00:00,\nt,2,,,,zone1\nt,3,S2,08:10:00,08:10:00,\n"
-                )
+                    "trip_id,stop_sequence,stop_id,departure_time,arrival_time,location_id\n"
+                    f"t,1,S1,08:00:00,08:00:00,\nt,2,{blank_id},,,zone1\nt,3,S2,08:10:00,08:10:00,\n"
+                ).encode()
             dst.writestr(name, body)
 
     tables = nw.build_route_tables({"463": scan(flex)}, geography(), mode="bus")

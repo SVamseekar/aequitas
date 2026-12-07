@@ -706,6 +706,56 @@ def test_all_mode_keeps_bus_stop_owners_and_five_decimal_cells(tmp_path: Path) -
         ]
 
 
+def test_all_mode_keeps_bus_owners_from_a_different_sunday(tmp_path: Path) -> None:
+    from aequitas.verify.france.area import _gtfs
+
+    raw = tmp_path / "data/raw/france"
+    feeds = raw / "nap_gtfs"
+    feeds.mkdir(parents=True)
+    with ZipFile(feeds / "z-mixed.zip", "w") as archive:
+        archive.writestr("routes.txt", "route_id,route_type\nb,3\nr,0\n")
+        archive.writestr("trips.txt", "trip_id,route_id,service_id\nw,b,w\nb,b,b\nr,r,r\n")
+        archive.writestr(
+            "calendar_dates.txt",
+            "service_id,date,exception_type\nw,20261208,1\nb,20261213,1\nr,20261220,1\n",
+        )
+        archive.writestr(
+            "stops.txt", "stop_id,stop_lat,stop_lon,stop_name\n"
+            "w,42.1,9.1,Weekday\nhub,42.2,9.200004,Hub\nonly,42.3,9.3,Bus only\n",
+        )
+        archive.writestr(
+            "stop_times.txt", "trip_id,stop_id,stop_sequence,departure_time\n"
+            "w,w,1,08:00:00\nb,hub,1,09:00:00\nb,only,2,09:15:00\nr,w,1,10:00:00\n",
+        )
+    with ZipFile(feeds / "a-tram.zip", "w") as archive:
+        archive.writestr("routes.txt", "route_id,route_type\nr,0\n")
+        archive.writestr("trips.txt", "trip_id,route_id,service_id\nt,r,t\n")
+        archive.writestr(
+            "calendar_dates.txt", "service_id,date,exception_type\nt,20261208,1\nt,20261220,1\n",
+        )
+        archive.writestr(
+            "stops.txt", "stop_id,stop_lat,stop_lon,stop_name\ntram,42.2,9.200001,Hub\n",
+        )
+        archive.writestr("stop_times.txt", "trip_id,stop_id,departure_time\nt,tram,19:00:00\n")
+
+    with closing(duckdb.connect()) as db:
+        evidence = SecondEvidence()
+        _gtfs(db, tmp_path, raw, evidence)
+        assert evidence.reference_dates["area/bus/z-mixed.zip"]["sunday"] == "2026-12-13"
+        assert evidence.reference_dates["area/all/z-mixed.zip"]["sunday"] == "2026-12-20"
+        assert db.sql("""
+            SELECT mode, feed, id, lon, weekday_covered, weekday, evening, sunday
+            FROM area_stops ORDER BY mode, feed, id
+        """).fetchall() == [
+            ("all", "z-mixed.zip", "hub", 9.200004, True, 1, 1, 1),
+            ("all", "z-mixed.zip", "only", 9.3, False, 0, 0, 0),
+            ("all", "z-mixed.zip", "w", 9.1, True, 1, 0, 1),
+            ("bus", "z-mixed.zip", "hub", 9.200004, False, 0, 0, 1),
+            ("bus", "z-mixed.zip", "only", 9.3, False, 0, 0, 1),
+            ("bus", "z-mixed.zip", "w", 9.1, True, 1, 0, 0),
+        ]
+
+
 def test_flex_group_resolves_literal_boarding_point_ids(tmp_path: Path) -> None:
     from aequitas.verify.france.area import _gtfs
 

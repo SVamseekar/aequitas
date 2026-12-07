@@ -49,13 +49,21 @@ WITH date_status AS (
     SELECT r.*, s.* EXCLUDE (feed, stop_id)
     FROM retained r JOIN area_feed_stops s USING (feed, stop_id)
     WHERE r.weekday_covered OR r.sunday > 0
+), owner_candidates AS (
+    -- All-mode retains bus stop locations even when the modes use different
+    -- Sunday dates. Only service from the all-mode reference days counts there.
+    SELECT * FROM served
+    UNION ALL
+    SELECT b.* REPLACE ('all' AS mode, false AS weekday_covered, 0 AS weekday, 0 AS evening, 0 AS sunday)
+    FROM served b ANTI JOIN served a ON a.mode = 'all' AND a.feed = b.feed AND a.stop_id = b.stop_id
+    WHERE b.mode = 'bus'
 ), owners AS (
     SELECT s.*,
         first_value(s.feed) OVER copies AS owner_feed,
         first_value(s.stop_id) OVER copies AS owner_stop,
         first_value(s.x) OVER copies AS owner_x, first_value(s.y) OVER copies AS owner_y,
         first_value(s.lat) OVER copies AS owner_lat, first_value(s.lon) OVER copies AS owner_lon
-    FROM served s
+    FROM owner_candidates s
     LEFT JOIN served b ON s.mode = 'all' AND b.mode = 'bus'
         AND b.feed = s.feed AND b.stop_id = s.stop_id
     -- Scale before ties-to-even rounding for the five-decimal coordinate cells.

@@ -863,7 +863,7 @@ def build_route_tables(
     ).reset_index()
     pair_counts = pairs.merge(agg[["feed", "route_id"]], on=["feed", "route_id"])
     # Cached route-stop pairs can include GTFS-Flex locations with a blank fixed-stop ID.
-    fixed_stop = pair_counts["stop_id"].notna() & pair_counts["stop_id"].ne("")
+    fixed_stop = pair_counts["stop_id"].str.strip().fillna("").ne("")
     stop_count = (
         fixed_stop.groupby([pair_counts["feed"], pair_counts["route_id"]]).sum()
         .rename("stop_count").reset_index()
