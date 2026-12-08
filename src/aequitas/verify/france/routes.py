@@ -29,6 +29,7 @@ from aequitas.verify.france.area import (
     _extract_archive,
     _half,
     _input,
+    _pinned_polygon_input,
     _repaired_calendar,
     _xlsx,
 )
@@ -293,9 +294,9 @@ def _ods_aoms(path: Path) -> list[tuple[str, str]]:
 def _geography(
     db: duckdb.DuckDBPyConnection, root: Path, raw: Path, evidence: SecondEvidence
 ) -> None:
+    polygons = _pinned_polygon_input(root, raw, evidence)
     density = _input(root, raw / "fr1_density_2025.xlsx", evidence)
     cog = _input(root, raw / "fr1_cog_2025.csv", evidence)
-    polygons = _input(root, raw / "fr1_iris_polygons_2154.parquet", evidence)
     db.register("route_density", _xlsx(density, "Maille communale", 5, ("CODGEO", "DENS7")))
     db.register("route_regions", pd.DataFrame(REGIONS, columns=["region_code", "region", "label"]))
     db.execute("CREATE TEMP TABLE route_aom (commune VARCHAR, aom VARCHAR)")

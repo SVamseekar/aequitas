@@ -21,9 +21,11 @@ from aequitas.france.constants import (
     COG_GEOGRAPHY_YEAR,
     FR_MODES,
     IRIS_POLYGONS_FILE,
+    IRIS_POLYGONS_RECEIPT,
     IRIS_TABLE_FILE,
 )
 from aequitas.france.demographics import BUS_SERVICE_FILE, ORIGINS_FILE, apply_processed_origins
+from aequitas.france.download import pinned_iris_polygons
 from aequitas.france.environment_download import (
     COG_DATASET,
     COMMUNE_AREAS_DATASET,
@@ -45,7 +47,7 @@ MANIFEST = "MANIFEST.sha256"
 MAX_DATASET_FILES = 50
 RERUN_COMMIT: str | None = None  # pin a commit; None = current HEAD
 WAREHOUSE_RAW = (
-    IRIS_POLYGONS_FILE, f"fr1_cog_{COG_GEOGRAPHY_YEAR}.csv",
+    IRIS_POLYGONS_FILE, IRIS_POLYGONS_RECEIPT, f"fr1_cog_{COG_GEOGRAPHY_YEAR}.csv",
     *(f"fr1_{theme}_2023_melodi.zip"
       for theme in ("population", "employment", "activity", "housing")),
     "fr1_filosofi_disposable_2021.zip", "fr1_fedi_2021.xlsx", "fr1_bpe_counts_2025.zip",
@@ -154,6 +156,8 @@ def warehouse_inputs(data: Path, *, allow_missing_schemes: bool = False) -> dict
 
     for name in WAREHOUSE_RAW:
         add(raw / name)
+    # Only the pinned IGN CONTOURS-IRIS edition matches the RP 2023 IRIS geography.
+    pinned_iris_polygons(raw)
     for name in ("grille_densite_7_niveaux_2024.xlsx", COMMUNE_AREAS_FILENAME):
         if (raw / name).is_file():
             add(raw / name)

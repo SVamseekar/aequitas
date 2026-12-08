@@ -13,8 +13,9 @@ import pandas as pd
 import pytest
 from pyproj import Transformer
 from shapely.geometry import box
-from test_area import _workbook
+from test_area import _pin_polygons, _workbook
 
+from aequitas.france.constants import IRIS_POLYGONS_FILE, IRIS_POLYGONS_RECEIPT
 from aequitas.france.network import topology_stats
 from aequitas.verify import compare, registry
 from aequitas.verify.france import a7_geometry, routes
@@ -133,7 +134,8 @@ def _raw_inputs(root: Path) -> Path:
         polygons.append(box(x - 1000, y - 1000, x + 1000, y + 1000))
     gpd.GeoDataFrame(
         {"code_iris": ["2A0010000", "350010000"]}, geometry=polygons, crs=2154
-    ).to_parquet(raw / "fr1_iris_polygons_2154.parquet")
+    ).to_parquet(raw / IRIS_POLYGONS_FILE)
+    _pin_polygons(raw)
     with ZipFile(raw / "cerema_aom_2026/base-rt-2026.ods", "w") as archive:
         archive.writestr(
             "content.xml",
@@ -463,9 +465,20 @@ def test_reference_prepares_routes_when_cerema_source_is_missing(tmp_path: Path)
     (raw / "cerema_aom_2026/base-rt-2026.ods").unlink()
     with duckdb.connect() as db:
         evidence = prepare_reference(db, "france", tmp_path)
+        assert str((raw / IRIS_POLYGONS_RECEIPT).relative_to(tmp_path)) in evidence.inputs
         assert "Cerema source unavailable" in evidence.blocked["c7_network_topology:$.n_cross_aom"]
         assert "c3_operator_hhi:$.hhi" not in evidence.blocked
         assert _read(db, "c3_operator_hhi", "hhi") == pytest.approx(50000 / 9, rel=1e-12)
+
+
+def test_route_geography_refuses_a_2026_polygon_receipt(tmp_path: Path) -> None:
+    raw = _raw_inputs(tmp_path)
+    _pin_polygons(raw, edition="2026-01-01")
+    with duckdb.connect() as db:
+        with pytest.raises(ValueError, match="not the pinned IGN CONTOURS-IRIS edition"):
+            routes._geography(db, tmp_path, raw, SecondEvidence())
+        table = db.sql("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'route_polygons'")
+        assert table.fetchone() == (0,)
 
 
 def test_frequency_rankings_deduplicate_mirror_feed_and_keep_disjoint_tails(tmp_path: Path) -> None:

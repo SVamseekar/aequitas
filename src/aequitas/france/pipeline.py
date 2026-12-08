@@ -8,7 +8,7 @@ import shutil
 import time
 from collections.abc import Sequence
 from contextlib import ExitStack
-from hashlib import file_digest, sha256
+from hashlib import sha256
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
@@ -28,7 +28,8 @@ from aequitas.france import demographics as demo
 from aequitas.france.constants import (
     COG_GEOGRAPHY_YEAR,
     FR_MODES,
-    IGN_IRIS_WFS,
+    IGN_IRIS_EDITION,
+    IGN_IRIS_PRODUCT,
     IRIS_POLYGONS_FILE,
     REGION_NAME_BY_SLUG,
     REGION_SLUG_BY_CODE,
@@ -38,8 +39,9 @@ from aequitas.france.constants import (
 from aequitas.france.destinations import atomic_json
 from aequitas.france.download import (
     download_fr1_sources,
-    download_iris_wfs,
+    download_iris_origins,
     download_region_geojson,
+    read_pinned_iris_polygons,
 )
 from aequitas.france.environment import load_pm25_by_iris
 from aequitas.france.environment_download import (
@@ -86,12 +88,8 @@ from aequitas.france.schemes import load_france_scheme_data, route_fallback_inpu
 from aequitas.france.warehouse import build_france_warehouse, france_warehouse_path
 
 _C = "france"
-# The legacy URL receipt has no edition or digest and is absent from worker bundles.
-# Bind the audited receipt and release inference to the exact parquet bytes.
-_AUDITED_IRIS_SHA256 = "d66b1a1f0cb8ad8948a46e6053d28d3a36c2b4badc100a7f9b5e813b25af7e80"
-_IGN_2026_RELEASE = (
-    "https://cartes.gouv.fr/aide/fr/partenaires/ign/generalites-ign/actualites/"
-    "2026-05-admin-express-cog/"
+_LEGACY_SMALL_AREAS = (
+    f"IGN {IGN_IRIS_PRODUCT} {IGN_IRIS_EDITION} IRIS codes matched to INSEE RP 2023"
 )
 
 
@@ -116,36 +114,29 @@ def _score_terms(df: pd.DataFrame) -> dict:
 
 
 def _load_iris_geography(raw: Path) -> tuple[gpd.GeoDataFrame, dict[str, Any]]:
-    """Read and hash the same IGN polygon snapshot for demographics and routing."""
-    with (raw / IRIS_POLYGONS_FILE).open("rb") as source:
-        polygon_sha256 = file_digest(source, "sha256").hexdigest()
-        source.seek(0)
-        polygons = gpd.read_parquet(source)
+    """Read the pinned IGN polygon snapshot shared by demographics and routing.
+
+    The parquet bytes are hashed and read from one handle, then checked against the receipt
+    that binds them to IGN CONTOURS-IRIS 2025-01-01, the IRIS geography of RP 2023.
+    """
+    polygons, receipt = read_pinned_iris_polygons(raw)
     cog = pd.read_csv(raw / f"fr1_cog_{COG_GEOGRAPHY_YEAR}.csv", dtype=str)
     provenance: dict[str, Any] = {
         "file": IRIS_POLYGONS_FILE,
-        "url": IGN_IRIS_WFS,
-        "sha256": polygon_sha256,
+        "url": receipt["url"],
+        "sha256": receipt["parquet_sha256"],
+        "archive_sha256": receipt["archive_sha256"],
         "cog_vintage": COG_GEOGRAPHY_YEAR,
+        "vintage": receipt["edition"],
+        "vintage_basis": (
+            f"IGN {IGN_IRIS_PRODUCT} édition {receipt['edition']}, the IRIS geography "
+            "of INSEE RP 2023."
+        ),
+        "url_basis": (
+            f"Pinned IGN archive, SHA-256 {receipt['archive_sha256']}; the parquet "
+            "SHA-256 is recorded in its receipt."
+        ),
     }
-    if polygon_sha256 == _AUDITED_IRIS_SHA256:
-        provenance.update(
-            url_basis="Recorded polygon download receipt.",
-            vintage="2026 (inferred)",
-            vintage_basis=(
-                "The local WFS capture is dated 2026-12-02, after IGN published the 2026 "
-                "Limites d’IRIS web services. The download receipt gives no edition."
-            ),
-            vintage_evidence_url=_IGN_2026_RELEASE,
-        )
-    else:
-        reason = "No edition is documented for this polygon file's digest."
-        provenance.update(
-            url_basis="Configured IGN WFS download URL. This digest has no audited receipt.",
-            vintage=None,
-            vintage_basis=reason,
-            unavailable={"vintage": reason},
-        )
     return demo.build_iris_geography(polygons, cog), provenance
 
 
@@ -156,6 +147,7 @@ def _load_demographics(
         theme: demo.read_rp2023_census(raw, theme)
         for theme in ("population", "employment", "activity", "housing")
     }
+    demo.require_census_grid(geography, sources["population"])
     sources.update(
         filosofi=demo.read_filosofi(raw / "fr1_filosofi_disposable_2021.zip"),
         fedi=demo.read_fedi(raw / "fr1_fedi_2021.xlsx"),
@@ -708,7 +700,7 @@ def run_france_pack(
         else:
             with StageTimer(_C, "download"):
                 download_fr1_sources(cfg.raw_dir, refresh_grid=False)
-                download_iris_wfs(cfg.raw_dir, refresh_grid=False)
+                download_iris_origins(cfg.raw_dir, refresh_grid=False)
                 download_region_geojson(
                     cfg.raw_dir,
                     public_boundaries=cfg.project_root
@@ -888,30 +880,41 @@ def _load_filosofi(path: Path | None) -> pd.DataFrame:
     ).drop_duplicates("iris_code")
 
 
+def _legacy_census_grid(raw: Path) -> pd.DataFrame:
+    try:
+        geography, _ = _load_iris_geography(raw)
+        census = demo.read_rp2023_census(raw, "population")
+        demo.require_census_grid(geography, census)
+    except (OSError, ValueError) as exc:
+        raise ValueError(
+            f"Cannot publish legacy France inputs without the pinned {IGN_IRIS_EDITION} "
+            f"polygons and matching RP 2023 census grid: {exc}"
+        ) from exc
+    return census
+
+
 def _rebuild_legacy_processed(cfg: PipelineConfig, dest: Path) -> Path:
     """Write warehouse from processed IRIS tables without re-reading 441 GTFS zips."""
-    bus_p = cfg.processed_dir / "france" / "iris_table_bus.parquet"
-    all_p = cfg.processed_dir / "france" / "iris_table_all.parquet"
-    bus = _join_access(
-        demo.apply_processed_origins(pd.read_parquet(bus_p), cfg.processed_dir / "france"),
-        pd.DataFrame(),
-    )
-    areas_by_mode = {"bus": bus}
-    extras_by_mode: dict[str, dict] = {}
+    census = _legacy_census_grid(cfg.raw_dir / "france")
+    processed = cfg.processed_dir / "france"
+    areas_by_mode = {}
+    for mode in FR_MODES:
+        path = processed / f"iris_table_{mode}.parquet"
+        if mode == "all" and not path.exists():
+            continue
+        areas = pd.read_parquet(path)
+        _require_legacy_areas(areas, census, path)
+        areas_by_mode[mode] = _join_access(
+            demo.apply_processed_origins(areas, processed), pd.DataFrame(),
+        )
+    bus = areas_by_mode["bus"]
     gtfs_dir = cfg.raw_dir / "france" / "nap_gtfs"
-    cache_dir = cfg.processed_dir / "france" / "nap_cache"
+    cache_dir = processed / "nap_cache"
     selection = select_nap_feeds(gtfs_dir)
-    extras_by_mode["bus"] = load_nap_network(
-        gtfs_dir, mode="bus", cache_dir=cache_dir, selection=selection,
-    )
-    if all_p.exists():
-        areas_by_mode["all"] = _join_access(
-            demo.apply_processed_origins(pd.read_parquet(all_p), cfg.processed_dir / "france"),
-            pd.DataFrame(),
-        )
-        extras_by_mode["all"] = load_nap_network(
-            gtfs_dir, mode="all", cache_dir=cache_dir, selection=selection,
-        )
+    extras_by_mode = {
+        mode: load_nap_network(gtfs_dir, mode=mode, cache_dir=cache_dir, selection=selection)
+        for mode in areas_by_mode
+    }
     verify_weekday_bus_subset(areas_by_mode)
     terms_idf = _score_terms(bus[bus["region"] == "ile-de-france"])
     terms_occ = _score_terms(bus[bus["region"] == "occitanie"])
@@ -926,7 +929,7 @@ def _rebuild_legacy_processed(cfg: PipelineConfig, dest: Path) -> Path:
     n_with = int(bus["fedi_score"].notna().sum()) if "fedi_score" in bus else 0
     vintages = {
         "gtfs": f"NAP merged={merged} skipped={skipped}",
-        "small_areas": f"IGN WFS CONTOURS-IRIS n={len(bus)}",
+        "small_areas": f"{_LEGACY_SMALL_AREAS} n={len(bus)}",
         "join_rate": f"{(n_with / len(bus)):.4f}" if len(bus) else "0",
         "score_idf": str(score_idf),
         "score_occ": str(score_occ),
@@ -947,8 +950,25 @@ def _rebuild_legacy_processed(cfg: PipelineConfig, dest: Path) -> Path:
     )
 
 
+def _require_legacy_areas(areas: pd.DataFrame, census: pd.DataFrame, path: Path) -> None:
+    try:
+        demo.require_census_grid(areas, census)
+    except ValueError as exc:
+        raise ValueError(
+            f"Cannot publish {path} on the {IGN_IRIS_EDITION} IRIS grid: {exc}"
+        ) from exc
+
+
 def _build_legacy_raw(cfg: PipelineConfig, dest: Path) -> Path:
     raw = cfg.raw_dir
+    census = _legacy_census_grid(raw / "france")
+    iris_cent = raw / "france" / "iris_centroids.parquet"
+    areas = pd.read_parquet(iris_cent)
+    areas["iris_code"] = areas["iris_code"].map(iris_text)
+    # drop DOM
+    areas = areas[~areas["com"].astype(str).str.startswith("97")].copy()
+    areas = areas[~areas["iris_code"].astype(str).str.startswith("97")].copy()
+    _require_legacy_areas(areas, census, iris_cent)
     fedi_path = raw / "france" / "EDI2021_IRIS_FM.xlsx"
     # also accept data/france/raw copy
     alt_fedi = data_dir(cfg.project_root) / "france" / "raw" / "EDI2021_IRIS_FM.xlsx"
@@ -958,12 +978,6 @@ def _build_legacy_raw(cfg: PipelineConfig, dest: Path) -> Path:
 
         shutil.copy2(alt_fedi, fedi_path)
 
-    iris_cent = raw / "france" / "iris_centroids.parquet"
-    areas = pd.read_parquet(iris_cent)
-    areas["iris_code"] = areas["iris_code"].map(iris_text)
-    # drop DOM
-    areas = areas[~areas["com"].astype(str).str.startswith("97")].copy()
-    areas = areas[~areas["iris_code"].astype(str).str.startswith("97")].copy()
     areas = demo.apply_processed_origins(areas, cfg.processed_dir / "france")
     fedi = _load_fedi(fedi_path)
     areas = areas.merge(fedi, on="iris_code", how="left", suffixes=("", "_fedi"))
@@ -1029,6 +1043,6 @@ def _build_legacy_raw(cfg: PipelineConfig, dest: Path) -> Path:
         vintages={
             "population": "INSEE RP 2018",
             "density": "INSEE density 2024",
-            "small_areas": "IGN WFS CONTOURS-IRIS",
+            "small_areas": _LEGACY_SMALL_AREAS,
         },
     )

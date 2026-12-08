@@ -28,7 +28,14 @@ from aequitas.analytics import coverage_model, ml_anomaly, ml_prediction
 from aequitas.api.services.warehouse import query_provenance
 from aequitas.core.config import PipelineConfig
 from aequitas.france import network, pipeline, process, warehouse
-from aequitas.france.constants import COG_GEOGRAPHY_YEAR, IGN_IRIS_WFS, IRIS_POLYGONS_FILE
+from aequitas.france.constants import (
+    COG_GEOGRAPHY_YEAR,
+    IGN_IRIS_ARCHIVE_SHA256,
+    IGN_IRIS_ARCHIVE_URL,
+    IGN_IRIS_EDITION,
+    IRIS_POLYGONS_FILE,
+    IRIS_POLYGONS_RECEIPT,
+)
 
 
 def _feed(path: Path, *, weekend: int, route_type: int = 3) -> Path:
@@ -243,9 +250,14 @@ def _section_areas() -> pd.DataFrame:
     )
 
 
-def test_polygon_replacement_changes_warehouse_provenance(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
-) -> None:
+def _write_polygon_receipt(folder: Path, digest: str) -> None:
+    (folder / IRIS_POLYGONS_RECEIPT).write_text(json.dumps({
+        "edition": IGN_IRIS_EDITION, "url": IGN_IRIS_ARCHIVE_URL,
+        "archive_sha256": IGN_IRIS_ARCHIVE_SHA256, "parquet_sha256": digest,
+    }), encoding="utf-8")
+
+
+def test_polygon_replacement_changes_warehouse_provenance(tmp_path: Path) -> None:
     path = tmp_path / IRIS_POLYGONS_FILE
     (tmp_path / f"fr1_cog_{COG_GEOGRAPHY_YEAR}.csv").write_text(
         "TYPECOM,COM,COMPARENT,REG\nCOM,75056,,11\n", encoding="utf-8",
@@ -256,8 +268,7 @@ def test_polygon_replacement_changes_warehouse_provenance(
             {"code_iris": ["750560001"]}, geometry=[box(0, 0, width, 100)], crs=2154,
         ).to_parquet(path)
         digest = sha256(path.read_bytes()).hexdigest()
-        if not records:
-            monkeypatch.setattr(pipeline, "_AUDITED_IRIS_SHA256", digest, raising=False)
+        _write_polygon_receipt(tmp_path, digest)
         geography, source = pipeline._load_iris_geography(tmp_path)
         assert geography.geometry.area.iloc[0] == width * 100
         dest = warehouse.build_france_warehouse(
@@ -268,18 +279,34 @@ def test_polygon_replacement_changes_warehouse_provenance(
             metadata = conn.execute(
                 "SELECT value FROM metadata WHERE key = 'small_areas'",
             ).fetchone()[0]
-        assert record["url"] == IGN_IRIS_WFS and record["sha256"] == digest
-        assert digest in metadata and IGN_IRIS_WFS in metadata
+        assert record["url"] == IGN_IRIS_ARCHIVE_URL and record["sha256"] == digest
+        assert record["archive_sha256"] == IGN_IRIS_ARCHIVE_SHA256
+        assert record["vintage"] == IGN_IRIS_EDITION
+        assert digest in metadata and IGN_IRIS_ARCHIVE_URL in metadata
+        assert f"IGN CONTOURS-IRIS {IGN_IRIS_EDITION}" in metadata
         assert f"INSEE COG {COG_GEOGRAPHY_YEAR}" in metadata
-        if not records:
-            assert record["vintage"] == "2026 (inferred)"
-            assert "2026-12-02" in record["vintage_basis"]
-            assert record["vintage"] in metadata
-        else:
-            assert record["vintage"] is None and record["unavailable"]["vintage"]
-            assert "unknown" in metadata and "2026 (inferred)" not in metadata
         records.append(record)
     assert records[0]["sha256"] != records[1]["sha256"]
+
+
+@pytest.mark.parametrize("defect", ["no receipt", "other bytes", "other edition"])
+def test_unpinned_polygons_fail_loudly(tmp_path: Path, defect: str) -> None:
+    path = tmp_path / IRIS_POLYGONS_FILE
+    gpd.GeoDataFrame(
+        {"code_iris": ["750560001"]}, geometry=[box(0, 0, 100, 100)], crs=2154,
+    ).to_parquet(path)
+    if defect != "no receipt":
+        _write_polygon_receipt(tmp_path, sha256(path.read_bytes()).hexdigest())
+    if defect == "other bytes":
+        gpd.GeoDataFrame(
+            {"code_iris": ["750560001"]}, geometry=[box(0, 0, 200, 100)], crs=2154,
+        ).to_parquet(path)
+    if defect == "other edition":
+        receipt_path = tmp_path / IRIS_POLYGONS_RECEIPT
+        receipt = json.loads(receipt_path.read_text())
+        receipt_path.write_text(json.dumps({**receipt, "edition": "2026-01-01"}))
+    with pytest.raises(ValueError, match="pinned"):
+        pipeline._load_iris_geography(tmp_path)
 
 
 def test_pack_writes_section_child_stage_timings(
@@ -580,7 +607,7 @@ def test_france_build_entry_points_hold_the_same_exclusive_cache_lock(
     monkeypatch.setattr(pipeline, "atomic_json", write_timing)
     monkeypatch.setattr(pipeline, "_build_pack", build)
     monkeypatch.setattr(pipeline, "_rebuild_from_processed", build)
-    for step in ("download_fr1_sources", "download_iris_wfs", "download_region_geojson",
+    for step in ("download_fr1_sources", "download_iris_origins", "download_region_geojson",
                  "harvest", "download_cerema_aom", "refresh_environment_sources"):
         monkeypatch.setattr(pipeline, step, lambda *_args, _step=step, **_kwargs: record(_step))
     monkeypatch.setattr(network, "load_nap_network", load)

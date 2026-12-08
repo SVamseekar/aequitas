@@ -1,5 +1,6 @@
 """Hand-calculated France A-AREA fixtures. No warehouse or external services."""
 
+import hashlib
 import json
 import shutil
 from collections.abc import Iterator
@@ -14,6 +15,13 @@ import pytest
 from pyproj import Transformer
 from shapely.geometry import box
 
+from aequitas.france.constants import (
+    IGN_IRIS_ARCHIVE_SHA256,
+    IGN_IRIS_ARCHIVE_URL,
+    IGN_IRIS_EDITION,
+    IRIS_POLYGONS_FILE,
+    IRIS_POLYGONS_RECEIPT,
+)
 from aequitas.verify.compare import SectionObservation, compare_section, query_section
 from aequitas.verify.registry import SectionMetric, section_metrics
 from aequitas.verify.second import SecondEvidence
@@ -21,6 +29,14 @@ from aequitas.verify.second import prepare as prepare_reference
 
 POINTS = [(42.1, 9.1), (42.2, 9.2), (48.1, -2.1), (48.2, -2.2)]
 CODES = ("2A001", "2A002", "35001", "35002")
+
+
+def _pin_polygons(raw: Path, *, edition: str = IGN_IRIS_EDITION) -> None:
+    digest = hashlib.sha256((raw / IRIS_POLYGONS_FILE).read_bytes()).hexdigest()
+    (raw / IRIS_POLYGONS_RECEIPT).write_text(json.dumps({
+        "edition": edition, "url": IGN_IRIS_ARCHIVE_URL,
+        "archive_sha256": IGN_IRIS_ARCHIVE_SHA256, "parquet_sha256": digest,
+    }), encoding="utf-8")
 
 
 def _workbook(path: Path, sheet: str, rows: list[tuple[str | int, ...]]) -> None:
@@ -90,7 +106,8 @@ def _geography(root: Path, db: duckdb.DuckDBPyConnection) -> Path:
     _workbook(raw / "EDI2021_IRIS_FM.xlsx", "EDI2021_IRIS", edi)
     polygons = db.table("polygons").df()
     geometry = gpd.GeoSeries.from_wkb(polygons.pop("geometry").map(bytes), crs=2154)
-    gpd.GeoDataFrame(polygons, geometry=geometry).to_parquet(raw / "fr1_iris_polygons_2154.parquet")
+    gpd.GeoDataFrame(polygons, geometry=geometry).to_parquet(raw / IRIS_POLYGONS_FILE)
+    _pin_polygons(raw)
     db.table("origins").write_parquet(str(raw / "iris_centroids.parquet"))
     processed = root / "data/processed/france"
     processed.mkdir(parents=True, exist_ok=True)
@@ -228,7 +245,20 @@ def test_geography_uses_only_primary_snapshot_origins(tmp_path: Path) -> None:
         expected = Transformer.from_crs(4326, 2154, always_xy=True).transform(lon, lat + 0.05)
         assert point == pytest.approx(expected)
         assert "data/processed/france/iris_origins.parquet" in evidence.inputs
+        assert str((raw / IRIS_POLYGONS_RECEIPT).relative_to(tmp_path)) in evidence.inputs
         assert "data/raw/france/iris_centroids.parquet" not in evidence.inputs
+
+
+def test_area_geography_refuses_a_2026_polygon_receipt(tmp_path: Path) -> None:
+    from aequitas.verify.france.area import _geography as prepare_geography
+
+    with closing(duckdb.connect()) as db:
+        raw = _geography(tmp_path, db)
+        _pin_polygons(raw, edition="2026-01-01")
+        with pytest.raises(ValueError, match="not the pinned IGN CONTOURS-IRIS edition"):
+            prepare_geography(db, tmp_path, raw, SecondEvidence())
+        table = db.sql("SELECT count(*) FROM duckdb_tables() WHERE table_name = 'area_land'")
+        assert table.fetchone() == (0,)
 
 
 def test_geography_rejects_an_iris_with_only_a_secondary_medoid(tmp_path: Path) -> None:

@@ -16,9 +16,25 @@ import pytest
 from shapely import box
 
 from aequitas.france import network, pipeline, reach, schemes
+from aequitas.france.constants import (
+    IGN_IRIS_ARCHIVE_SHA256,
+    IGN_IRIS_ARCHIVE_URL,
+    IGN_IRIS_EDITION,
+    IRIS_POLYGONS_FILE,
+    IRIS_POLYGONS_RECEIPT,
+)
 from aequitas.france.feed_selection import select_nap_feeds
 from scripts.kaggle import build_bundle, rerun
 from scripts.kaggle.kernel import run_reach, warehouse_worker
+
+
+def _pin_polygons(raw: Path) -> None:
+    """Bind the fixture polygon bytes to the pinned IGN edition, as download_iris_polygons does."""
+    digest = run_reach.sha256(raw / IRIS_POLYGONS_FILE)
+    (raw / IRIS_POLYGONS_RECEIPT).write_text(json.dumps({
+        "edition": IGN_IRIS_EDITION, "url": IGN_IRIS_ARCHIVE_URL,
+        "archive_sha256": IGN_IRIS_ARCHIVE_SHA256, "parquet_sha256": digest,
+    }))
 
 
 @pytest.fixture
@@ -28,6 +44,7 @@ def warehouse_data(tmp_path: Path) -> Path:
     feeds.mkdir(parents=True)
     for name in (*build_bundle.WAREHOUSE_RAW, "fr1_cog_movements_2026.csv", "cerema_aom_2026.bin"):
         (raw / name).write_text(name)
+    _pin_polygons(raw)
     (raw / "france-latest.osm.pbf").touch()
     (raw / "nap_gtfs_manifest.json").write_text(json.dumps({"feeds": [
         {"status": "present", "path": "kept.zip"},
@@ -122,6 +139,18 @@ def test_warehouse_bundle_requires_ign_polygons(warehouse_data: Path) -> None:
     polygon = warehouse_data / "raw/france/fr1_iris_polygons_2154.parquet"
     polygon.unlink()
     with pytest.raises(FileNotFoundError, match=polygon.name):
+        build_bundle.warehouse_inputs(warehouse_data)
+
+
+@pytest.mark.parametrize("defect", ["other bytes", "other edition"])
+def test_warehouse_bundle_requires_pinned_ign_edition(warehouse_data: Path, defect: str) -> None:
+    raw = warehouse_data / "raw/france"
+    if defect == "other bytes":
+        (raw / IRIS_POLYGONS_FILE).write_text("2026 edition")
+    else:
+        receipt = json.loads((raw / IRIS_POLYGONS_RECEIPT).read_text())
+        (raw / IRIS_POLYGONS_RECEIPT).write_text(json.dumps({**receipt, "edition": "2026-01-01"}))
+    with pytest.raises(ValueError, match="pinned"):
         build_bundle.warehouse_inputs(warehouse_data)
 
 
@@ -329,6 +358,7 @@ def test_warehouse_fresh_worker_passes_iris_guard_with_processed_cache_hit(
         {"code_iris": ["750560001"], "code_insee": ["75056"]},
         geometry=[box(1.995, 47.995, 2.005, 48.005)], crs=4326,
     ).to_crs(2154).to_parquet(raw / "fr1_iris_polygons_2154.parquet")
+    _pin_polygons(raw)
     (raw / "fr1_cog_2025.csv").write_text("TYPECOM,COM,COMPARENT,REG\nCOM,75056,,11\n")
     processed = warehouse_data / "processed/france"
     base = pd.DataFrame({

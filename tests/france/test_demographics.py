@@ -8,11 +8,14 @@ import pandas as pd
 import pytest
 import shapely
 from affine import Affine
+from conftest import pin_iris_polygons, write_census, write_pinned_grid
 from shapely.geometry import Point, box
 
-from aequitas.france import download
+from aequitas.france import demographics, download
+from aequitas.france.constants import IRIS_POLYGONS_FILE
 from aequitas.france.demographics import (
     CRIME_CATEGORIES,
+    align_origin_table,
     attach_commune_observations,
     build_commune_crosswalk,
     build_iris_geography,
@@ -24,6 +27,7 @@ from aequitas.france.demographics import (
     read_bpe_counts,
     read_filosofi,
     read_filosofi_population_grid,
+    require_census_grid,
     select_census_counts,
     split_cells_by_overlap,
     stable_communes,
@@ -229,21 +233,30 @@ def test_origin_of_concave_cell_piece_stays_inside_the_iris() -> None:
     assert u_shape.buffer(0.01).contains(_origin_xy(result))
 
 
-def test_download_iris_wfs_uses_shared_grid_fetch_and_keeps_original(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+@pytest.mark.parametrize("has_vertex_mean", [False, True])
+def test_download_iris_origins_uses_shared_grid_fetch_and_vertex_means(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, has_vertex_mean: bool,
 ) -> None:
     folder = tmp_path / "france"
     folder.mkdir()
     target = folder / "iris_centroids.parquet"
-    baseline = pd.DataFrame({"iris_code": ["010010101"], "lat": [46.0], "lon": [4.0]})
-    baseline.to_parquet(target, index=False)
-    original = target.read_bytes()
-    shapes = folder / "shapes.parquet"
-    gpd.GeoDataFrame(
-        {"code_iris": ["010010101"]},
+    weighted = pd.DataFrame({
+        "iris_code": ["010010101"], "lat": [46.0], "lon": [4.0],
+        "origin_method": ["filosofi_200m_2021_medoid"],
+    })
+    weighted.to_parquet(target, index=False)
+    shapes = gpd.GeoDataFrame(
+        {"code_iris": ["010010101"], "code_insee": ["01001"],
+         "nom_commune": ["Commune"], "nom_iris": ["IRIS"], "type_iris": ["H"]},
         geometry=[box(3600000, 2800000, 3600200, 2800200)],
         crs=3035,
-    ).to_parquet(shapes)
+    ).to_crs(2154)
+    shapes.to_parquet(folder / IRIS_POLYGONS_FILE)
+    pin_iris_polygons(folder)
+    expected_vertex = download.vertex_mean_origins(shapes)
+    legacy = folder / "iris_centroids_vertex_mean.parquet"
+    if has_vertex_mean:
+        expected_vertex.to_parquet(legacy, index=False)
 
     def fake_fetch(
         url: str, dest: Path, *, refresh: bool, min_bytes: int, stamp: str
@@ -258,13 +271,12 @@ def test_download_iris_wfs_uses_shared_grid_fetch_and_keeps_original(
         return FetchResult(dest, True, "test", url)
 
     monkeypatch.setattr(download, "fetch_validated", fake_fetch)
-    monkeypatch.setattr(download, "download_iris_polygons_wfs", lambda _: shapes)
-    assert download.download_iris_wfs(tmp_path) == target
+    assert download.download_iris_origins(tmp_path) == target
     first = pd.read_parquet(target)
     assert first.loc[0, "origin_method"] == "filosofi_200m_2021_medoid"
     assert first.loc[0, "origin_shift_m"] > 0
-    assert (folder / "iris_centroids_vertex_mean.parquet").read_bytes() == original
-    download.download_iris_wfs(tmp_path)
+    pd.testing.assert_frame_equal(pd.read_parquet(legacy), expected_vertex)
+    download.download_iris_origins(tmp_path)
     pd.testing.assert_frame_equal(pd.read_parquet(target), first)
 
 
@@ -573,3 +585,161 @@ def test_bpe_record_counts_assign_unknown_iris_to_parent_communes() -> None:
     assert commune["bpe_service_count"].tolist() == [2]
     assert iris["bpe_service_count"].iloc[:2].isna().all()
     assert iris["bpe_service_count"].iloc[2] == 1
+
+
+def _census(codes: list[str]) -> pd.DataFrame:
+    return pd.DataFrame({"iris_code": codes, "population": 1.0})
+
+
+def test_census_grid_must_equal_metropolitan_rp2023_codes(
+    monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    grid = pd.DataFrame({"iris_code": ["011940101", "011940102", "440150000"]})
+    monkeypatch.setattr(demographics, "IGN_IRIS_FEATURES", 3)
+    monkeypatch.setattr(demographics, "POPULATION_REFERENCE_2023", 3)
+    # Overseas census rows are outside the metropolitan polygon set.
+    require_census_grid(grid, _census(["011940101", "011940102", "440150000", "971010101"]))
+    edition_2026 = pd.DataFrame({"iris_code": ["011940103", "011940104", "440150101"]})
+    message = r"3 polygon codes have no census row, 3 census codes have no polygon; communes "
+    with pytest.raises(ValueError, match=message + "01194, 44015"):
+        require_census_grid(edition_2026, _census(["011940101", "011940102", "440150000"]))
+    with pytest.raises(ValueError, match="0 polygon codes have no census row, 1 census"):
+        require_census_grid(grid.iloc[:2], _census(["011940101", "011940102", "440150000"]))
+
+
+def test_matching_grid_still_requires_official_count_and_population(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    codes = ["011940101", "440150000"]
+    write_pinned_grid(tmp_path, codes)
+    shapes, _ = download.read_pinned_iris_polygons(tmp_path)
+    grid = shapes.rename(columns={"code_iris": "iris_code"})
+    census = pd.DataFrame({
+        "iris_code": [*codes, "971010101"], "population": [66_165_813.9999, 1, 100],
+    })
+    with pytest.raises(ValueError, match="2 areas; expected 48,512"):
+        require_census_grid(grid, census)
+    monkeypatch.setattr(demographics, "IGN_IRIS_FEATURES", 2)
+    require_census_grid(grid, census)
+    census.loc[1, "population"] = 0
+    with pytest.raises(ValueError, match="expected 66,165,815"):
+        require_census_grid(grid, census)
+    census.loc[1, "population"] = None
+    with pytest.raises(ValueError, match="missing or invalid metropolitan population"):
+        require_census_grid(grid, census)
+
+
+def test_vertex_mean_origins_average_the_first_exterior_ring_in_wgs84() -> None:
+    first = box(700_000, 6_600_000, 700_400, 6_600_200)
+    shapes = gpd.GeoDataFrame(
+        {
+            "code_iris": ["011940101", "440150000"],
+            "code_insee": ["01194", "44015"],
+            "nom_commune": ["Fareins", "Blain"],
+            "nom_iris": ["Nord", ""],
+            "type_iris": ["H", "Z"],
+        },
+        geometry=[
+            shapely.MultiPolygon([first, box(710_000, 6_600_000, 710_100, 6_600_100)]),
+            box(300_000, 6_700_000, 300_100, 6_700_100).buffer(0),
+        ],
+        crs=2154,
+    )
+    result = download.vertex_mean_origins(shapes)
+    ring = gpd.GeoSeries([shapely.Point(xy) for xy in first.exterior.coords], crs=2154).to_crs(4326)
+    assert result.loc[0, "lon"] == pytest.approx(ring.x.mean(), abs=1e-12)
+    assert result.loc[0, "lat"] == pytest.approx(ring.y.mean(), abs=1e-12)
+    # Five vertices: the closing vertex is counted, as in the WFS harvest.
+    assert len(first.exterior.coords) == 5
+    assert result["iris_code"].tolist() == ["011940101", "440150000"]
+    assert result["name"].tolist() == ["Nord", "Blain"]
+    assert result[["com", "commune_name", "type_iris"]].values.tolist() == [
+        ["01194", "Fareins", "H"], ["44015", "Blain", "Z"],
+    ]
+
+
+def test_origin_table_is_aligned_to_the_pinned_grid() -> None:
+    table = pd.DataFrame({
+        "iris_code": ["010010000", "011940103", "011940104"],
+        "com": ["01001", "01194", "01194"], "region": "auvergne-rhone-alpes",
+        "name": ["L'Abergement", "Fareins 3", "Fareins 4"],
+        "stop_count": [3, 1, 2], "no_service": [False, True, False],
+        "population": [10.0, 20.0, 30.0], "lat": 46.0, "lon": 4.8,
+    })
+    geography = pd.DataFrame({
+        "iris_code": ["010010000", "011940101", "011940102"],
+        "com": ["01001", "01194", "01194"], "region": "Auvergne-Rhône-Alpes",
+    })
+    legacy = pd.DataFrame({
+        "iris_code": ["010010000", "011940101", "011940102"],
+        "name": ["L'Abergement", "Nord", "Sud"], "commune_name": "Fareins",
+        "type_iris": ["Z", "H", "H"],
+    }).set_index("iris_code")
+    cog = pd.DataFrame({"TYPECOM": "COM", "COM": ["01001", "01194"], "REG": "84", "DEP": "01"})
+    out = align_origin_table(table, geography, legacy, cog)
+    assert out["iris_code"].tolist() == ["010010000", "011940101", "011940102"]
+    kept = out.iloc[0]
+    assert (kept["stop_count"], kept["no_service"], kept["population"]) == (3, False, 10.0)
+    added = out.iloc[1:]
+    assert added["region"].tolist() == ["auvergne-rhone-alpes"] * 2
+    assert added["name"].tolist() == ["Nord", "Sud"]
+    # The full pack rebuild fills service and population; until then they are null.
+    assert added[["stop_count", "no_service", "population", "lat", "lon"]].isna().all().all()
+    assert str(out["stop_count"].dtype) == "Int64" and str(out["no_service"].dtype) == "boolean"
+    assert "reg" not in out and "dep" not in out
+    unchanged = align_origin_table(table.iloc[:1], geography.iloc[:1], legacy, cog)
+    pd.testing.assert_frame_equal(unchanged, table.iloc[:1])
+
+
+def test_processed_origins_refuse_a_grid_other_than_rp2023(tmp_path: Path) -> None:
+    grid = ["011940103", "011940104"]
+    write_pinned_grid(tmp_path, grid)
+    write_census(tmp_path, pd.DataFrame({
+        "iris_code": ["011940101", "011940102"], "population": 100,
+    }))
+    pd.DataFrame({"iris_code": grid, "region": "auvergne-rhone-alpes"}).to_parquet(
+        tmp_path / "iris_table.parquet"
+    )
+    with pytest.raises(ValueError, match="do not match the RP 2023 IRIS geography"):
+        demographics.write_processed_origins(tmp_path, tmp_path)
+    (tmp_path / "fr1_iris_polygons_2154.parquet.source.json").unlink()
+    with pytest.raises(ValueError, match="pinned receipt"):
+        demographics.write_processed_origins(tmp_path, tmp_path)
+
+
+def test_processed_origins_gain_and_lose_iris_with_the_grid(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    grid = ["011940101", "011940102"]
+    write_pinned_grid(tmp_path, grid)
+    write_census(tmp_path, pd.DataFrame({"iris_code": grid, "population": 100}))
+    monkeypatch.setattr(demographics, "IGN_IRIS_FEATURES", 2)
+    monkeypatch.setattr(demographics, "POPULATION_REFERENCE_2023", 200)
+    pd.DataFrame({
+        "iris_code": ["011940101", "011940103"], "region": "auvergne-rhone-alpes",
+        "lat": 46.0, "lon": 4.8,
+    }).to_parquet(tmp_path / "iris_table.parquet")
+    vertex = download.vertex_mean_origins(
+        gpd.read_parquet(tmp_path / "fr1_iris_polygons_2154.parquet").assign(
+            nom_commune="Fareins", nom_iris=["Nord", "Sud"], type_iris="H",
+        )
+    )
+    vertex.to_parquet(tmp_path / "iris_centroids_vertex_mean.parquet")
+    seen = []
+
+    def pieces(
+        legacy: pd.DataFrame, _shapes: gpd.GeoDataFrame, _grid: object,
+    ) -> tuple[pd.DataFrame, pd.DataFrame]:
+        seen.append(legacy["iris_code"].tolist())
+        iris = legacy.assign(origin_shift_m=0.0, origin_method="fixture")
+        points = iris[["iris_code", "lat", "lon"]].assign(origin_rank=0, weight=1.0)
+        return iris, points
+
+    monkeypatch.setattr(demographics, "read_filosofi_population_grid", lambda *_: None)
+    monkeypatch.setattr(demographics, "weighted_iris_origin_pieces", pieces)
+    demographics.write_processed_origins(tmp_path, tmp_path)
+    assert seen == [grid]
+    table = pd.read_parquet(tmp_path / "iris_table.parquet")
+    assert table["iris_code"].tolist() == grid
+    assert table["lat"].tolist() == vertex["lat"].tolist()
+    assert pd.read_parquet(tmp_path / demographics.ORIGINS_FILE)["iris_code"].tolist() == grid

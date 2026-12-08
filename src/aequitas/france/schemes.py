@@ -54,6 +54,7 @@ from aequitas.core.gtfs_tables import CLOCK_PATTERN, FeedTables, feed_tables
 from aequitas.france import network, policy
 from aequitas.france.constants import FR_MODES
 from aequitas.france.demographics import iris_snapshot_sha256
+from aequitas.france.download import pinned_iris_polygons
 from aequitas.france.environment_download import load_snapshot, parse_ademe
 from aequitas.france.feed_selection import CATALOGUE_NAME, FeedSelection, select_nap_feeds
 from aequitas.france.gtfs_repair import Audit, ScheduleFeed
@@ -2961,6 +2962,8 @@ def build(
     reference_date = selection.require_weekday()
     week = sample_week(reference_date)
     outturn, routes = read_outturn(raw / "schemes", processed)
+    # Stops are placed on the pinned IGN CONTOURS-IRIS edition, the IRIS grid of RP 2023.
+    polygons = pinned_iris_polygons(raw)
     locator = IrisLocator.load(raw / "fr1_iris_polygons_2154.parquet")
     studies = (
         {key: _common_price_scheme(study)
@@ -2970,7 +2973,7 @@ def build(
     )
     ademe = ademe_carbon_evidence(raw)
     fallback_inputs = route_fallback_inputs(
-        selection, _sha256(raw / "fr1_iris_polygons_2154.parquet"),
+        selection, polygons["parquet_sha256"],
     )
     area_data, area_sha256 = {}, {}
     for mode in FR_MODES:

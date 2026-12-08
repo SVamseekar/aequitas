@@ -22,6 +22,8 @@ import pandas as pd
 import shapely
 from pyproj import Transformer
 
+from aequitas.france.constants import IRIS_POLYGONS_FILE, IRIS_POLYGONS_RECEIPT
+from aequitas.france.download import pinned_iris_polygons
 from aequitas.verify.compare import ChartDataMetric
 from aequitas.verify.registry import FRANCE_SCOPES, CompareKind, SectionMetric
 
@@ -165,6 +167,13 @@ def _input(root: Path, path: Path, evidence: SecondEvidence) -> Path:
     return path
 
 
+def _pinned_polygon_input(root: Path, raw: Path, evidence: SecondEvidence) -> Path:
+    polygons = _input(root, raw / IRIS_POLYGONS_FILE, evidence)
+    _input(root, raw / IRIS_POLYGONS_RECEIPT, evidence)
+    pinned_iris_polygons(raw)
+    return polygons
+
+
 def _xlsx(path: Path, sheet: str, header: int, columns: tuple[str, ...]) -> pd.DataFrame:
     """Read the named cells from an XLSX using shared, inline or numeric cell values."""
     rel = "{http://schemas.openxmlformats.org/officeDocument/2006/relationships}"
@@ -254,13 +263,13 @@ def _project(frame: pd.DataFrame) -> None:
 def _geography(
     db: duckdb.DuckDBPyConnection, root: Path, raw: Path, evidence: SecondEvidence
 ) -> None:
+    polygons = _pinned_polygon_input(root, raw, evidence)
     plain = raw / RP_MEMBER
     rp = plain if plain.is_file() else raw / "fr1_population_2023_melodi.zip"
     _population(db, _input(root, rp, evidence))
     edi = _input(root, raw / "EDI2021_IRIS_FM.xlsx", evidence)
     density = _input(root, raw / "fr1_density_2025.xlsx", evidence)
     cog = _input(root, raw / "fr1_cog_2025.csv", evidence)
-    polygons = _input(root, raw / "fr1_iris_polygons_2154.parquet", evidence)
     origins = _input(root, root / "data/processed/france/iris_origins.parquet", evidence)
     db.register("area_edi_source", _xlsx(edi, "EDI2021_IRIS", 1, ("IRIS", "EDI2021")))
     db.register("area_density_source", _xlsx(density, "Maille communale", 5, ("CODGEO", "DENS7")))

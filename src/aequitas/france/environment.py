@@ -15,8 +15,9 @@ from affine import Affine
 from rasterio.crs import CRS
 from rasterio.io import DatasetReader
 
-from aequitas.france.constants import COG_GEOGRAPHY_YEAR
+from aequitas.france.constants import COG_GEOGRAPHY_YEAR, IRIS_POLYGONS_FILE
 from aequitas.france.demographics import CORRELATIONS, _correlation, zonal_pm25
+from aequitas.france.download import read_pinned_iris_polygons
 from aequitas.france.process import ARRONDISSEMENT_PARENT
 
 INERIS_YEAR = 2024
@@ -288,9 +289,10 @@ def load_pm25_by_iris(
             }
         )
 
-    import geopandas as gpd
-
-    shapes = gpd.read_parquet(polygons, columns=["iris_code", "geometry"])
+    if polygons.name != IRIS_POLYGONS_FILE:
+        raise ValueError(f"PM₂.₅ grid requires the pinned {IRIS_POLYGONS_FILE}, got {polygons}.")
+    shapes, _receipt = read_pinned_iris_polygons(polygons.parent)
+    shapes = shapes.rename(columns={"code_iris": "iris_code"})
     shapes = shapes.loc[shapes["iris_code"].isin(iris_codes)]
     return zonal_pm25(shapes, *read_eea_pm25(path))
 

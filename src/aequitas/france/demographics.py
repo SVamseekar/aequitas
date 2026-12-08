@@ -16,7 +16,12 @@ from affine import Affine
 from loguru import logger
 from scipy.spatial.distance import cdist
 
-from aequitas.france.constants import COG_GEOGRAPHY_YEAR, FR_REGIONS, IRIS_TABLE_FILE
+from aequitas.france.constants import (
+    COG_GEOGRAPHY_YEAR,
+    FR_REGIONS,
+    IGN_IRIS_FEATURES,
+    IRIS_TABLE_FILE,
+)
 from aequitas.france.process import ARRONDISSEMENT_PARENT
 from aequitas.intelligence.chart_data_builder import (
     build_horizontal_bar,
@@ -295,6 +300,39 @@ def _census_keys(source: pd.DataFrame) -> pd.DataFrame:
     keys["iris_code"] = _codes(keys["GEO"], 9).where(area, _codes(keys["GEO"], 5) + "0000")
     subdivided = set(keys.loc[area, "iris_code"].str[:5])
     return keys.loc[area | ~keys["iris_code"].str[:5].isin(subdivided)]
+
+
+def require_census_grid(geography: pd.DataFrame, census: pd.DataFrame) -> None:
+    """Require the metropolitan census IRIS, undivided communes and population total.
+
+    RP 2023 is published on the IRIS geography of 1 January 2025. Polygons from any other
+    edition leave areas without census rows, and census totals are never split across them.
+    """
+    grid = set(_strict_keys(geography, "iris_code")["iris_code"])
+    census = _strict_keys(census, "iris_code")
+    metropolitan = census.loc[~census["iris_code"].str.startswith("97")]
+    published = set(metropolitan["iris_code"])
+    if grid != published:
+        extra, missing = sorted(grid - published), sorted(published - grid)
+        communes = sorted({code[:5] for code in (*extra, *missing)})
+        raise ValueError(
+            f"IRIS polygons do not match the RP 2023 IRIS geography: {len(extra)} polygon codes "
+            f"have no census row, {len(missing)} census codes have no polygon; communes "
+            f"{', '.join(communes[:20])}{' ...' if len(communes) > 20 else ''}"
+        )
+    if len(grid) != IGN_IRIS_FEATURES:
+        raise ValueError(
+            f"RP 2023 IRIS grid has {len(grid):,} areas; expected {IGN_IRIS_FEATURES:,}."
+        )
+    population = _numeric(metropolitan["population"])
+    if not population.ge(0).all():
+        raise ValueError("RP 2023 IRIS grid has missing or invalid metropolitan population values.")
+    total = population.sum()
+    # Mélodi publishes fractional counts. The metropolitan reference is in whole persons.
+    if round(total) != POPULATION_REFERENCE_2023:
+        raise ValueError(
+            f"RP 2023 IRIS grid population is {total:,.4f}; expected {POPULATION_REFERENCE_2023:,}."
+        )
 
 
 def select_census_counts(
@@ -622,18 +660,78 @@ def iris_snapshot_sha256(
     return sha256(csv.encode()).hexdigest()
 
 
+def align_origin_table(
+    table: pd.DataFrame, geography: pd.DataFrame, legacy: pd.DataFrame, cog: pd.DataFrame,
+) -> pd.DataFrame:
+    """Return ``table`` with exactly the IRIS of ``geography``, in a stable order.
+
+    Rows of IRIS absent from the grid are dropped. A grid IRIS without a row gets its
+    identity (commune, region, names, IRIS type) from the pinned polygons and the COG; every
+    other column is null for it until the full pack rebuild writes the table again.
+    """
+    grid = geography.set_index("iris_code", verify_integrity=True)
+    kept = table.loc[table["iris_code"].isin(grid.index)]
+    added = grid.index.difference(pd.Index(kept["iris_code"])).sort_values()
+    dropped = sorted(set(table["iris_code"]) - set(grid.index))
+    if dropped or len(added):
+        logger.warning(
+            "IRIS table aligned to the pinned grid: {} dropped ({}), {} added ({})",
+            len(dropped), ", ".join(dropped), len(added), ", ".join(added),
+        )
+    if not len(added):
+        return kept.reset_index(drop=True)
+    slug = {name: slug for slug, name, _code in FR_REGIONS}
+    local = cog.loc[cog["TYPECOM"].isin(["COM", "ARM"])].set_index("COM")
+    new = pd.DataFrame({"iris_code": added})
+    new["com"] = grid.loc[added, "com"].to_numpy()
+    new["region"] = grid.loc[added, "region"].map(slug).to_numpy()
+    commune = new["iris_code"].str[:5]
+    for column, source in (("reg", "REG"), ("dep", "DEP")):
+        if source in local:
+            new[column] = commune.map(local[source]).to_numpy()
+    names = legacy.reindex(added)
+    for column in ("name", "commune_name", "type_iris"):
+        if column in names:
+            new[column] = names[column].to_numpy()
+    out = pd.concat([kept, new.reindex(columns=kept.columns)], ignore_index=True)
+    out["iris_code"] = out["iris_code"].astype(kept["iris_code"].dtype)
+    # Keep integer and boolean columns typed now that the added rows hold nulls.
+    for column in kept.columns:
+        if pd.api.types.is_bool_dtype(kept[column]):
+            out[column] = out[column].astype("boolean")
+        elif pd.api.types.is_integer_dtype(kept[column]):
+            out[column] = out[column].astype("Int64")
+    return out
+
+
 def write_processed_origins(raw: Path, processed: Path) -> None:
-    """Refresh routing coordinates and piece weights, preserving the input IRIS population."""
+    """Refresh routing coordinates and piece weights on the pinned IRIS grid.
+
+    The table keeps its input columns, including its population, for IRIS on the grid of
+    the pinned IGN CONTOURS-IRIS edition. It loses IRIS that are not on that grid and gains
+    grid IRIS it lacks (see ``align_origin_table``). The grid must equal the RP 2023 IRIS set.
+    """
     from aequitas.france.destinations import atomic_parquet
+    from aequitas.france.download import read_pinned_iris_polygons
 
     path = processed / IRIS_TABLE_FILE
-    table = pd.read_parquet(path)
+    shapes, _receipt = read_pinned_iris_polygons(raw)
+    cog = pd.read_csv(raw / f"fr1_cog_{COG_GEOGRAPHY_YEAR}.csv", dtype=str)
+    geography = build_iris_geography(shapes, cog)
+    require_census_grid(geography, read_rp2023_census(raw, "population"))
     legacy = pd.read_parquet(raw / "iris_centroids_vertex_mean.parquet").set_index(
         "iris_code", verify_integrity=True
     )
+    absent = geography["iris_code"].loc[~geography["iris_code"].isin(legacy.index)]
+    if len(absent):
+        raise ValueError(
+            f"{len(absent)} grid IRIS missing from iris_centroids_vertex_mean.parquet "
+            f"(e.g. {', '.join(absent.head(5))}). Rebuild it with download_iris_origins."
+        )
+    table = align_origin_table(pd.read_parquet(path), geography, legacy, cog)
     iris, pieces = weighted_iris_origin_pieces(
         legacy.loc[table.iris_code].reset_index(),
-        gpd.read_parquet(raw / "fr1_iris_polygons_2154.parquet"),
+        shapes,
         read_filosofi_population_grid(raw / "fr1_filosofi_200m_2021.zip"),
     )
     origins = iris.set_index("iris_code", verify_integrity=True)
@@ -1094,14 +1192,17 @@ def run_france_demographics(
     Returns ``table`` (one row per IRIS or undivided commune), ``results`` (section -> stats and
     chart_data), ``joins`` (per-source match counts) and ``totals`` (national sums).
     """
+    from aequitas.france.download import read_pinned_iris_polygons
+
     folder = raw_dir / "france"
     cog = pd.read_csv(folder / f"fr1_cog_{COG_GEOGRAPHY_YEAR}.csv", dtype=str)
-    shapes = gpd.read_parquet(folder / "fr1_iris_polygons_2154.parquet")
+    shapes, _receipt = read_pinned_iris_polygons(folder)
     geography = build_iris_geography(shapes, cog)
     sources = {
         theme: read_rp2023_census(folder, theme)
         for theme in ("population", "employment", "activity", "housing")
     }
+    require_census_grid(geography, sources["population"])
     sources["filosofi"] = read_filosofi(folder / "fr1_filosofi_disposable_2021.zip")
     sources["fedi"] = read_fedi(folder / "fr1_fedi_2021.xlsx")
     sources["bpe"] = read_bpe_counts(folder / "fr1_bpe_counts_2025.zip", geography, bpe_types)

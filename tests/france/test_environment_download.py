@@ -10,9 +10,11 @@ import pandas as pd
 import pytest
 import rasterio
 import requests
+from conftest import pin_iris_polygons
 from shapely.geometry import box
 
 from aequitas.france import environment_download as D
+from aequitas.france.constants import IRIS_POLYGONS_FILE
 from aequitas.france.environment import load_pm25_by_iris, read_ineris_pm25
 
 
@@ -335,16 +337,23 @@ def test_eea_preferred_and_masks_nodata(tmp_path: Path, monkeypatch: pytest.Monk
     path, _ = D.load_snapshot(tmp_path, "pm25")
     assert source["resolution"] == "1 km grid" and source["year"] == D.EEA_YEAR
     codes = pd.Series(["010010000", "010020000"])
-    shapes = tmp_path / "shapes.parquet"
+    shapes = tmp_path / IRIS_POLYGONS_FILE
     gpd.GeoDataFrame(
-        {"iris_code": codes},
+        {"code_iris": codes},
         geometry=[
-            box(3_000_000, 2_999_000, 3_001_000, 3_000_000),
-            box(3_001_000, 2_999_000, 3_002_000, 3_000_000),
+            box(3_000_100, 2_999_100, 3_000_900, 2_999_900),
+            box(3_001_100, 2_999_100, 3_001_900, 2_999_900),
         ],
         crs="EPSG:3035",
-    ).to_parquet(shapes)
+    ).to_crs(2154).to_parquet(shapes)
+    with pytest.raises(ValueError, match="no pinned receipt"):
+        load_pm25_by_iris(path, source, codes, shapes)
+    pin_iris_polygons(tmp_path, edition="2026-01-01")
+    with pytest.raises(ValueError, match="not the pinned IGN CONTOURS-IRIS edition"):
+        load_pm25_by_iris(path, source, codes, shapes)
+    pin_iris_polygons(tmp_path)
     mapped = load_pm25_by_iris(path, source, codes, shapes)
+    assert mapped["iris_code"].tolist() == codes.tolist()
     assert mapped["pm25_ug_m3"].iloc[0] == 12 and pd.isna(mapped["pm25_ug_m3"].iloc[1])
     assert mapped["pm25_coverage"].tolist() == [1.0, 0.0]
 

@@ -16,7 +16,13 @@ import joblib
 import numpy as np
 import pandas as pd
 import pytest
-from conftest import FakeRouter, make_feed, run_small_reach, write_iris_inputs
+from conftest import (
+    FakeRouter,
+    make_feed,
+    run_small_reach,
+    write_iris_inputs,
+    write_pinned_grid,
+)
 from pyproj import Transformer
 
 from aequitas.france import demographics
@@ -1172,10 +1178,6 @@ def test_supply_scores_use_pinned_origins_and_rp2023_population(
     old.to_parquet(tmp_path / "iris_centroids_vertex_mean.parquet")
     new = old.assign(lon=[9.1, 9.2], origin_shift_m=0.0, origin_method="fixture")
     points = new[["iris_code", "lat", "lon"]].assign(origin_rank=0, weight=1.0)
-    monkeypatch.setattr(demographics.gpd, "read_parquet", lambda *_: None)
-    monkeypatch.setattr(demographics, "read_filosofi_population_grid", lambda *_: None)
-    monkeypatch.setattr(demographics, "weighted_iris_origin_pieces", lambda *_: (new, points))
-    demographics.write_processed_origins(tmp_path, tmp_path)
     census = tmp_path / "fr1_population_2023_melodi.zip"
     totals = new[["iris_code"]].rename(columns={"iris_code": "GEO"}).assign(
         GEO_OBJECT="IRIS", TIME_PERIOD=2023, OBS_VALUE=[1_000, 50],
@@ -1184,6 +1186,12 @@ def test_supply_scores_use_pinned_origins_and_rp2023_population(
     counts = pd.concat([totals, totals.assign(AGE="Y_GE65"), totals.assign(IMMI="1")])
     with ZipFile(census, "w") as archive:
         archive.writestr("population_data.csv", counts.to_csv(index=False, sep=";"))
+    write_pinned_grid(tmp_path, old.iris_code)
+    monkeypatch.setattr(demographics, "IGN_IRIS_FEATURES", 2)
+    monkeypatch.setattr(demographics, "POPULATION_REFERENCE_2023", 1_050)
+    monkeypatch.setattr(demographics, "read_filosofi_population_grid", lambda *_: None)
+    monkeypatch.setattr(demographics, "weighted_iris_origin_pieces", lambda *_: (new, points))
+    demographics.write_processed_origins(tmp_path, tmp_path)
     warehouse, _ = demographics.build_iris_table(
         new.drop(columns="population"),
         {"population": demographics.read_rp2023_census(tmp_path, "population")},

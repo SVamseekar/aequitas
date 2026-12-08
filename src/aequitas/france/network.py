@@ -75,7 +75,6 @@ from aequitas.france.constants import (
     ALL_PT_ROUTE_TYPES,
     BUS_ROUTE_TYPES,
     COG_GEOGRAPHY_YEAR,
-    IRIS_POLYGONS_FILE,
     REGION_NAME_BY_SLUG,
     REGION_SLUG_BY_CODE,
     URBAN_DENSITY_MAX,
@@ -285,8 +284,10 @@ def load_geography(raw_dir: Path, cache_dir: Path | None = None) -> FrGeography:
     """Official IGN/INSEE polygons, INSEE density 2025 and the Cerema AOM base."""
     from aequitas.france.demographics import build_iris_geography, read_density
 
+    from aequitas.france.download import read_pinned_iris_polygons
+
     fr_raw = Path(raw_dir) / "france"
-    shapes = gpd.read_parquet(fr_raw / IRIS_POLYGONS_FILE)
+    shapes, _receipt = read_pinned_iris_polygons(fr_raw)
     cog = pd.read_csv(fr_raw / f"fr1_cog_{COG_GEOGRAPHY_YEAR}.csv", dtype=str)
     polygons = build_iris_geography(shapes, cog)
     density = None

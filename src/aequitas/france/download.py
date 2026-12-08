@@ -5,8 +5,10 @@ from __future__ import annotations
 import json
 import shutil
 import zipfile
+from hashlib import file_digest
 from pathlib import Path
 from tempfile import TemporaryDirectory
+from typing import TYPE_CHECKING
 
 import pandas as pd
 import requests
@@ -15,17 +17,29 @@ from loguru import logger
 from aequitas.france.constants import (
     FEDI_IRIS_RESOURCE,
     FILOSOFI_IRIS_CANDIDATES,
-    IGN_IRIS_WFS,
-    IGN_IRIS_WFS_HITS,
+    IGN_IRIS_ARCHIVE_BYTES,
+    IGN_IRIS_ARCHIVE_FILE,
+    IGN_IRIS_ARCHIVE_SHA256,
+    IGN_IRIS_ARCHIVE_URL,
+    IGN_IRIS_COLUMNS,
+    IGN_IRIS_EDITION,
+    IGN_IRIS_FEATURES,
+    IGN_IRIS_GPKG_LAYER,
+    IGN_IRIS_GPKG_MEMBER,
+    IGN_IRIS_PRODUCT,
     INSEE_DENSITY_XLSX,
     INSEE_IRIS_POP_ZIP,
+    IRIS_POLYGONS_FILE,
+    IRIS_POLYGONS_RECEIPT,
     NAP_DATASETS_URL,
     iris_text,
 )
 from aequitas.ingestion.download import _stream_to, fetch_validated, read_meta
 
+if TYPE_CHECKING:
+    import geopandas as gpd
+
 _TIMEOUT = (30, 180)
-_WFS_PAGE = 1_000
 _UA = {"User-Agent": "Aequitas/0.1 (Wave 9 France pack; research)"}
 
 
@@ -190,10 +204,12 @@ def download_filosofi_iris(raw_dir: Path) -> Path | None:
     return None
 
 
-def download_iris_wfs(raw_dir: Path, *, refresh_grid: bool = True) -> Path:
-    """Build the raw origin table read by the France processing pipeline."""
-    import geopandas as gpd
+def download_iris_origins(raw_dir: Path, *, refresh_grid: bool = True) -> Path:
+    """Build the raw origin table read by the France processing pipeline.
 
+    The legacy vertex-mean table must hold exactly the pinned IRIS polygon codes. A table
+    from another IRIS edition is rebuilt from the pinned polygons with the same method.
+    """
     from aequitas.france.demographics import read_filosofi_population_grid, weighted_iris_origins
 
     dest = raw_dir / "france" / "iris_centroids.parquet"
@@ -201,20 +217,28 @@ def download_iris_wfs(raw_dir: Path, *, refresh_grid: bool = True) -> Path:
     legacy = dest.with_name("iris_centroids_vertex_mean.parquet")
     download_fr1_sources(raw_dir, ["filosofi_200m_2021"], refresh_grid=refresh_grid)
     grid = dest.parent / FR1_SOURCES["filosofi_200m_2021"]["file"]
-    polygons = download_iris_polygons_wfs(raw_dir)
+    download_iris_polygons(raw_dir)
+    shapes, _receipt = read_pinned_iris_polygons(dest.parent)
+    codes = set(shapes["code_iris"].map(iris_text))
     with TemporaryDirectory(dir=dest.parent) as temporary:
-        if not legacy.exists():
-            staged_legacy = Path(temporary) / legacy.name
-            if dest.exists():
-                shutil.copy2(dest, staged_legacy)
-            else:
-                _download_vertex_mean_origins(staged_legacy)
-                staged_legacy.with_suffix(".parquet.url.txt").replace(
-                    legacy.with_suffix(".parquet.url.txt")
-                )
-            staged_legacy.replace(legacy)
+        staged_legacy = Path(temporary) / legacy.name
+        if legacy.exists():
+            shutil.copy2(legacy, staged_legacy)
+        if not staged_legacy.exists() or set(
+            pd.read_parquet(staged_legacy, columns=["iris_code"])["iris_code"].map(iris_text)
+        ) != codes:
+            logger.info("Vertex-mean origins rebuilt from IGN CONTOURS-IRIS {}", IGN_IRIS_EDITION)
+            vertex_mean_origins(shapes).to_parquet(staged_legacy, index=False)
+            staged_legacy.with_suffix(".parquet.url.txt").write_text(
+                f"{IGN_IRIS_ARCHIVE_URL}\nedition={IGN_IRIS_EDITION} rows={len(shapes)}\n",
+                encoding="utf-8",
+            )
+            staged_legacy.with_suffix(".parquet.url.txt").replace(
+                legacy.with_suffix(".parquet.url.txt")
+            )
+        staged_legacy.replace(legacy)
         origins = weighted_iris_origins(
-            pd.read_parquet(legacy), gpd.read_parquet(polygons), read_filosofi_population_grid(grid)
+            pd.read_parquet(legacy), shapes, read_filosofi_population_grid(grid)
         )
         staged = Path(temporary) / dest.name
         origins.to_parquet(staged, index=False)
@@ -223,72 +247,35 @@ def download_iris_wfs(raw_dir: Path, *, refresh_grid: bool = True) -> Path:
     return dest
 
 
-def _download_vertex_mean_origins(dest: Path) -> None:
-    """Fetch the IGN WFS vertex means for areas without any grid weights."""
-    sess = _session()
-    hits = sess.get(IGN_IRIS_WFS_HITS, timeout=_TIMEOUT)
-    n_matched = None
-    try:
-        # numberMatched="49386"
-        text = hits.text
-        if "numberMatched=" in text:
-            n_matched = int(text.split("numberMatched=\"")[1].split("\"")[0])
-    except Exception:  # noqa: BLE001
-        n_matched = None
-    logger.info("IGN WFS hits HTTP {} numberMatched={}", hits.status_code, n_matched)
-    frames: list[pd.DataFrame] = []
-    start = 0
-    while True:
-        url = f"{IGN_IRIS_WFS}&COUNT={_WFS_PAGE}&STARTINDEX={start}"
-        logger.info("WFS IRIS start={}", start)
-        resp = sess.get(url, timeout=_TIMEOUT)
-        resp.raise_for_status()
-        payload = resp.json()
-        feats = payload.get("features") or []
-        if not feats:
-            break
-        rows = []
-        for f in feats:
-            props = f.get("properties") or {}
-            geom = f.get("geometry") or {}
-            lat = lon = None
-            coords = geom.get("coordinates")
-            if coords:
-                # MultiPolygon — average first ring vertices (cheap centroid)
-                ring = coords
-                while isinstance(ring, list) and ring and isinstance(ring[0], list) and not isinstance(ring[0][0], (int, float)):
-                    ring = ring[0]
-                if ring and isinstance(ring[0], (list, tuple)):
-                    xs = [p[0] for p in ring if isinstance(p, (list, tuple)) and len(p) >= 2]
-                    ys = [p[1] for p in ring if isinstance(p, (list, tuple)) and len(p) >= 2]
-                    if xs and ys:
-                        lon = float(sum(xs) / len(xs))
-                        lat = float(sum(ys) / len(ys))
-            rows.append(
-                {
-                    "iris_code": iris_text(props.get("code_iris")),
-                    "com": str(props.get("code_insee") or ""),
-                    "name": props.get("nom_iris") or props.get("nom_commune"),
-                    "commune_name": props.get("nom_commune"),
-                    "type_iris": props.get("type_iris"),
-                    "lat": lat,
-                    "lon": lon,
-                }
-            )
-        frames.append(pd.DataFrame(rows))
-        if len(feats) < _WFS_PAGE:
-            break
-        start += _WFS_PAGE
-        if start > 80_000:
-            break
-    if not frames:
-        raise RuntimeError("IGN WFS returned no IRIS")
-    out = pd.concat(frames, ignore_index=True).drop_duplicates("iris_code")
-    out.to_parquet(dest, index=False)
-    dest.with_suffix(".parquet.url.txt").write_text(
-        f"{IGN_IRIS_WFS}\nhits={n_matched} rows={len(out)}\n", encoding="utf-8"
+def vertex_mean_origins(shapes: pd.DataFrame) -> pd.DataFrame:
+    """Mean of the first exterior ring's WGS84 vertices, kept for areas without grid weights.
+
+    This is the method the IGN WFS harvest used: the first polygon's exterior ring, with its
+    closing vertex, averaged in longitude and latitude.
+    """
+    import geopandas as gpd
+    import shapely
+
+    frame = gpd.GeoDataFrame(shapes, geometry="geometry").to_crs(4326)
+    parts = shapely.get_parts(frame.geometry.array, return_index=True)
+    first = pd.Series(range(len(parts[1]))).groupby(parts[1]).first()
+    rings = shapely.get_exterior_ring(parts[0][first.to_numpy()])
+    xy, owner = shapely.get_coordinates(rings, return_index=True)
+    means = pd.DataFrame(xy, columns=["lon", "lat"]).groupby(owner).mean()
+    means.index = first.index[means.index]
+    means = means.reindex(range(len(frame)))
+    named = frame["nom_iris"].fillna("").astype(str).ne("")
+    return pd.DataFrame(
+        {
+            "iris_code": frame["code_iris"].map(iris_text).to_numpy(),
+            "com": frame["code_insee"].astype(str).to_numpy(),
+            "name": frame["nom_iris"].where(named, frame["nom_commune"]).to_numpy(),
+            "commune_name": frame["nom_commune"].to_numpy(),
+            "type_iris": frame["type_iris"].to_numpy(),
+            "lat": means["lat"].to_numpy(),
+            "lon": means["lon"].to_numpy(),
+        }
     )
-    logger.info("IRIS centroids {} (WFS matched {})", len(out), n_matched)
 
 
 def download_region_geojson(raw_dir: Path, public_boundaries: Path | None = None) -> Path | None:
@@ -389,6 +376,9 @@ FR1_SOURCES: dict[str, dict] = {
     "crime_2025": dict(
         file="fr1_crime_2025.parquet", url=_SSMSI_CRIME, licence=_LOV2, vintage="SSMSI 2025, geography 2026",
         kind="file"),
+    "ign_contours_iris_2025": dict(
+        file=IGN_IRIS_ARCHIVE_FILE, url=IGN_IRIS_ARCHIVE_URL, licence=_LOV2, kind="file",
+        vintage=f"IGN {IGN_IRIS_PRODUCT}, édition {IGN_IRIS_EDITION} (IRIS geography of RP 2023)"),
 }
 
 
@@ -505,36 +495,131 @@ def download_fr1_sources(
     return manifest_path
 
 
-def download_iris_polygons_wfs(raw_dir: Path) -> Path:
-    """Page IGN CONTOURS-IRIS polygons in Lambert-93 (EPSG:2154) into one parquet."""
+def _read_pinned_gpkg(archive: Path, workdir: Path) -> gpd.GeoDataFrame:
+    """Extract the one GeoPackage of the pinned archive and read its IRIS layer."""
     import geopandas as gpd
 
-    dest = raw_dir / "france" / "fr1_iris_polygons_2154.parquet"
-    if dest.exists() and dest.stat().st_size > 1_000_000:
+    try:
+        import py7zr
+    except ImportError as exc:  # optional: only needed to rebuild the polygon parquet
+        raise RuntimeError(
+            "Reading the IGN CONTOURS-IRIS 7z archive needs py7zr. "
+            "Run with: uv run --with py7zr ..."
+        ) from exc
+    with py7zr.SevenZipFile(archive) as source:
+        if IGN_IRIS_GPKG_MEMBER not in source.getnames():
+            raise RuntimeError(f"{archive.name} has no {IGN_IRIS_GPKG_MEMBER}")
+        source.extract(path=workdir, targets=[IGN_IRIS_GPKG_MEMBER])
+    return gpd.read_file(workdir / IGN_IRIS_GPKG_MEMBER, layer=IGN_IRIS_GPKG_LAYER)
+
+
+def pinned_iris_polygons(folder: Path, *, digest: str | None = None) -> dict:
+    """Return the receipt of the pinned polygon parquet, or fail if the bytes are not bound.
+
+    The receipt must name the pinned IGN archive (edition, URL, SHA-256) and the SHA-256 of
+    the parquet bytes on disk. Anything else is an unpinned IRIS geography.
+    """
+    receipt_path = folder / IRIS_POLYGONS_RECEIPT
+    polygons = folder / IRIS_POLYGONS_FILE
+    if not receipt_path.is_file():
+        raise ValueError(
+            f"{polygons} has no pinned receipt {IRIS_POLYGONS_RECEIPT}. Rebuild it from "
+            f"IGN CONTOURS-IRIS {IGN_IRIS_EDITION} with download_iris_polygons."
+        )
+    receipt = json.loads(receipt_path.read_text("utf-8"))
+    if not isinstance(receipt, dict):
+        raise ValueError(f"{receipt_path} is not a valid pinned IGN CONTOURS-IRIS receipt.")
+    expected = {
+        "edition": IGN_IRIS_EDITION,
+        "url": IGN_IRIS_ARCHIVE_URL,
+        "archive_sha256": IGN_IRIS_ARCHIVE_SHA256,
+    }
+    wrong = {key: receipt.get(key) for key, value in expected.items() if receipt.get(key) != value}
+    if wrong:
+        raise ValueError(f"{receipt_path} is not the pinned IGN CONTOURS-IRIS edition: {wrong}")
+    digest = digest or _sha256_file(polygons)
+    if receipt.get("parquet_sha256") != digest:
+        raise ValueError(
+            f"{polygons} SHA-256 {digest} differs from its pinned receipt "
+            f"{receipt.get('parquet_sha256')}. Rebuild it with download_iris_polygons."
+        )
+    return receipt
+
+
+def read_pinned_iris_polygons(folder: Path) -> tuple[gpd.GeoDataFrame, dict]:
+    """Read the polygon parquet and its receipt, hashing and reading the same bytes.
+
+    Fails unless the bytes are the pinned IGN CONTOURS-IRIS edition (see
+    ``pinned_iris_polygons``). Returns the polygons and the receipt.
+    """
+    import geopandas as gpd
+
+    with (folder / IRIS_POLYGONS_FILE).open("rb") as source:
+        digest = file_digest(source, "sha256").hexdigest()
+        receipt = pinned_iris_polygons(folder, digest=digest)
+        source.seek(0)
+        return gpd.read_parquet(source), receipt
+
+
+def download_iris_polygons(raw_dir: Path) -> Path:
+    """Write the pinned IGN CONTOURS-IRIS 2025-01-01 polygons (EPSG:2154) as one parquet.
+
+    The archive is fetched once, checked against its pinned SHA-256 and recorded in
+    ``fr1_manifest.json``. The receipt binds the parquet bytes to that archive.
+    """
+    import geopandas as gpd
+
+    folder = raw_dir / "france"
+    dest = folder / IRIS_POLYGONS_FILE
+    try:
+        pinned_iris_polygons(folder)
         return dest
-    session = _session()
-    frames, start = [], 0
-    while True:
-        url = f"{IGN_IRIS_WFS}&srsName=EPSG:2154&SORTBY=code_iris&COUNT={_WFS_PAGE}&STARTINDEX={start}"
-        for attempt in range(6):
-            try:
-                response = session.get(url, timeout=_TIMEOUT)
-                response.raise_for_status()
-                features = response.json().get("features") or []
-                break
-            except (requests.RequestException, ValueError) as exc:
-                logger.warning("IRIS WFS page {} attempt {}: {}", start, attempt + 1, exc)
-                if attempt == 5:
-                    raise
-        if not features:
-            break
-        frames.append(gpd.GeoDataFrame.from_features(features, crs=2154)[["code_iris", "code_insee", "geometry"]])
-        if len(features) < _WFS_PAGE:
-            break
-        start += _WFS_PAGE
-    if not frames:
-        raise RuntimeError("IGN WFS returned no IRIS polygons")
-    out = pd.concat(frames, ignore_index=True).drop_duplicates("code_iris")
-    gpd.GeoDataFrame(out, geometry="geometry", crs=2154).to_parquet(dest)
-    dest.with_suffix(".parquet.url.txt").write_text(f"{IGN_IRIS_WFS}\nrows={len(out)}\n", encoding="utf-8")
+    except (ValueError, FileNotFoundError):
+        pass
+    download_fr1_sources(raw_dir, ["ign_contours_iris_2025"])
+    archive = folder / IGN_IRIS_ARCHIVE_FILE
+    archive_sha256, archive_bytes = _sha256_file(archive), archive.stat().st_size
+    if archive_sha256 != IGN_IRIS_ARCHIVE_SHA256 or archive_bytes != IGN_IRIS_ARCHIVE_BYTES:
+        raise RuntimeError(
+            f"{archive} is not the pinned IGN CONTOURS-IRIS {IGN_IRIS_EDITION} archive: "
+            f"SHA-256 {archive_sha256}, {archive_bytes} bytes"
+        )
+    with TemporaryDirectory(dir=folder) as temporary:
+        shapes = _read_pinned_gpkg(archive, Path(temporary))
+        if shapes.crs is None or shapes.crs.to_epsg() != 2154:
+            raise RuntimeError(f"IGN CONTOURS-IRIS CRS is {shapes.crs}, expected EPSG:2154")
+        codes = shapes["code_iris"].map(iris_text)
+        duplicates = int(codes.duplicated().sum())
+        if len(shapes) != IGN_IRIS_FEATURES or duplicates:
+            raise RuntimeError(
+                f"IGN CONTOURS-IRIS {IGN_IRIS_EDITION}: {len(shapes)} features, {duplicates} "
+                f"duplicate codes; expected {IGN_IRIS_FEATURES} unique"
+            )
+        out = shapes.assign(code_iris=codes)[[*IGN_IRIS_COLUMNS, "geometry"]]
+        out = gpd.GeoDataFrame(
+            out.sort_values("code_iris", kind="stable").reset_index(drop=True),
+            geometry="geometry", crs=2154,
+        )
+        staged = Path(temporary) / dest.name
+        out.to_parquet(staged)
+        receipt = {
+            "product": IGN_IRIS_PRODUCT,
+            "edition": IGN_IRIS_EDITION,
+            "url": IGN_IRIS_ARCHIVE_URL,
+            "archive_file": IGN_IRIS_ARCHIVE_FILE,
+            "archive_bytes": IGN_IRIS_ARCHIVE_BYTES,
+            "archive_sha256": archive_sha256,
+            "member": IGN_IRIS_GPKG_MEMBER,
+            "layer": IGN_IRIS_GPKG_LAYER,
+            "crs": "EPSG:2154",
+            "features": len(out),
+            "parquet_sha256": _sha256_file(staged),
+            "built": pd.Timestamp.now().date().isoformat(),
+        }
+        staged_receipt = Path(temporary) / IRIS_POLYGONS_RECEIPT
+        staged_receipt.write_text(json.dumps(receipt, indent=2) + "\n", encoding="utf-8")
+        staged.replace(dest)
+        staged_receipt.replace(folder / IRIS_POLYGONS_RECEIPT)
+    dest.with_suffix(".parquet.url.txt").unlink(missing_ok=True)
+    logger.info("IGN CONTOURS-IRIS {}: {} polygons", IGN_IRIS_EDITION, len(out))
     return dest

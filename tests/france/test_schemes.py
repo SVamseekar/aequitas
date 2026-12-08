@@ -9,6 +9,7 @@ import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
 import shapely
+from conftest import pin_iris_polygons
 
 from aequitas.analytics.appraisal import parameters
 from aequitas.france.schemes import (
@@ -291,6 +292,7 @@ def test_real_entry_point_conserves_mileage_and_writes_null_section_reasons(
             "geometry": [shapely.to_wkb(polygon)],
         }
     ).to_parquet(raw / "fr1_iris_polygons_2154.parquet")
+    pin_iris_polygons(raw)
     pd.DataFrame(
         {
             "iris_code": ["123450000"],

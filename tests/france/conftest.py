@@ -1,5 +1,7 @@
 """Synthetic inputs for the France reach cache tests."""
 
+import hashlib
+import json
 import sys
 from pathlib import Path
 from types import ModuleType
@@ -10,7 +12,15 @@ import pandas as pd
 import pytest
 from shapely import box
 
-from aequitas.france import pipeline, reach
+from aequitas.france import demographics, pipeline, reach
+from aequitas.france.constants import (
+    COG_GEOGRAPHY_YEAR,
+    IGN_IRIS_ARCHIVE_SHA256,
+    IGN_IRIS_ARCHIVE_URL,
+    IGN_IRIS_EDITION,
+    IRIS_POLYGONS_FILE,
+    IRIS_POLYGONS_RECEIPT,
+)
 
 
 def mock_pack_demographics(
@@ -26,6 +36,41 @@ def mock_pack_demographics(
         pipeline, "_load_iris_geography", lambda _: (polygons, {"sha256": "fixture"}),
     )
     monkeypatch.setattr(pipeline, "_load_demographics", lambda *_: (areas, {"density": density}))
+
+
+def pin_iris_polygons(folder: Path, *, edition: str = IGN_IRIS_EDITION) -> None:
+    """Bind the fixture polygon parquet to the pinned IGN edition (see download_iris_polygons)."""
+    digest = hashlib.sha256((folder / IRIS_POLYGONS_FILE).read_bytes()).hexdigest()
+    (folder / IRIS_POLYGONS_RECEIPT).write_text(json.dumps({
+        "edition": edition, "url": IGN_IRIS_ARCHIVE_URL,
+        "archive_sha256": IGN_IRIS_ARCHIVE_SHA256, "parquet_sha256": digest,
+    }), encoding="utf-8")
+
+
+def write_pinned_grid(folder: Path, codes: list[str] | pd.Series) -> None:
+    """Write pinned 100 m square IRIS polygons and a COG placing their communes in Occitanie."""
+    codes = list(codes)
+    gpd.GeoDataFrame(
+        {"code_iris": codes, "code_insee": [code[:5] for code in codes]},
+        geometry=[box(700_000 + 200 * i, 6_200_000, 700_100 + 200 * i, 6_200_100)
+                  for i in range(len(codes))],
+        crs=2154,
+    ).to_parquet(folder / IRIS_POLYGONS_FILE)
+    pin_iris_polygons(folder)
+    communes = sorted({code[:5] for code in codes})
+    pd.DataFrame({
+        "TYPECOM": "COM", "COM": communes, "REG": "76",
+        "DEP": [code[:2] for code in communes], "COMPARENT": "",
+    }).to_csv(folder / f"fr1_cog_{COG_GEOGRAPHY_YEAR}.csv", index=False)
+
+
+def write_census(folder: Path, areas: pd.DataFrame) -> None:
+    totals = areas[["iris_code", "population"]].rename(
+        columns={"iris_code": "GEO", "population": "OBS_VALUE"},
+    ).assign(GEO_OBJECT="IRIS", TIME_PERIOD=2023, **demographics.POPULATION_FILTERS)
+    rows = pd.concat([totals, totals.assign(AGE="Y_GE65"), totals.assign(IMMI="1")])
+    with ZipFile(folder / "fr1_population_2023_melodi.zip", "w") as archive:
+        archive.writestr("population_data.csv", rows.to_csv(index=False, sep=";"))
 
 
 def write_iris_inputs(

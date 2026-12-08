@@ -7,13 +7,14 @@ from types import SimpleNamespace
 import numpy as np
 import pandas as pd
 import pytest
-from conftest import write_iris_inputs
+from conftest import pin_iris_polygons, write_census, write_iris_inputs, write_pinned_grid
 from shapely.geometry import box
 from test_demographics import _origin_case
 from test_reach import DAY, points, tiny_gtfs
 
 from aequitas.core.config import PipelineConfig
 from aequitas.france import demographics, pipeline, reach
+from aequitas.france.constants import IRIS_POLYGONS_FILE
 
 
 @pytest.mark.parametrize(
@@ -256,13 +257,14 @@ def _processed_origins(cfg: PipelineConfig, codes: pd.Series) -> None:
     ).to_parquet(folder / "iris_origins.parquet")
 
 
-def test_pipeline_loads_processed_origins_not_raw_ones(
+def test_legacy_raw_uses_processed_origins_on_the_pinned_grid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("AEQUITAS_DATA_DIR", str(tmp_path))
     cfg = PipelineConfig(project_root=tmp_path)
-    stale = _stale_areas()
+    stale = _stale_areas().assign(iris_code=lambda df: "75056" + df.iris_code.str[-4:])
     (cfg.raw_dir / "france").mkdir(parents=True)
+    _pin_legacy_grid(cfg.raw_dir / "france", stale, monkeypatch)
     stale.to_parquet(cfg.raw_dir / "france" / "iris_centroids.parquet")
     _processed_origins(cfg, stale.iris_code)
     fedi = pd.DataFrame({"iris_code": stale.iris_code, "fedi_score": np.linspace(0, 1, 12)})
@@ -282,16 +284,20 @@ def test_pipeline_loads_processed_origins_not_raw_ones(
 
     monkeypatch.setattr(pipeline, "build_fr_areas", build)
     with pytest.raises(Loaded):
-        pipeline.run_france_pack(cfg, skip_download=True)
+        pipeline._build_legacy_raw(cfg, tmp_path / "fr.duckdb")
     assert seen["areas"].lat.eq(48.8).all() and seen["areas"].lon.eq(2.3).all()
 
 
-def test_rebuild_from_processed_uses_processed_origins(
+def test_legacy_processed_uses_processed_origins_on_the_pinned_grid(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     monkeypatch.setenv("AEQUITAS_DATA_DIR", str(tmp_path))
     cfg = PipelineConfig(project_root=tmp_path)
-    stale = _stale_areas().assign(fedi_score=0.5)
+    stale = _stale_areas().assign(
+        iris_code=lambda df: "75056" + df.iris_code.str[-4:], fedi_score=0.5,
+    )
+    (cfg.raw_dir / "france").mkdir(parents=True)
+    _pin_legacy_grid(cfg.raw_dir / "france", stale, monkeypatch)
     _processed_origins(cfg, stale.iris_code)
     for mode in ("bus", "all"):
         stale.to_parquet(cfg.processed_dir / "france" / f"iris_table_{mode}.parquet")
@@ -303,6 +309,54 @@ def test_rebuild_from_processed_uses_processed_origins(
     monkeypatch.setattr(
         pipeline, "build_france_warehouse", lambda by_mode, dest, **_: seen.update(by_mode)
     )
-    pipeline._rebuild_from_processed(cfg, tmp_path / "fr.duckdb")
+    pipeline._rebuild_legacy_processed(cfg, tmp_path / "fr.duckdb")
     assert sorted(seen) == ["all", "bus"]
     assert all(frame.lat.eq(48.8).all() for frame in seen.values())
+
+
+def _pin_legacy_grid(
+    raw: Path, areas: pd.DataFrame, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    census = areas.assign(population=10)
+    write_pinned_grid(raw, census.iris_code)
+    write_census(raw, census)
+    monkeypatch.setattr(demographics, "IGN_IRIS_FEATURES", len(census))
+    monkeypatch.setattr(demographics, "POPULATION_REFERENCE_2023", 10 * len(census))
+
+
+@pytest.mark.parametrize("mode", ["centroids", "bus", "all"])
+@pytest.mark.parametrize("defect", ["missing polygons", "2026 receipt", "stale areas"])
+def test_legacy_warehouse_refuses_unproven_iris_inputs(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, mode: str, defect: str,
+) -> None:
+    cfg = PipelineConfig(
+        project_root=tmp_path, raw_dir=tmp_path / "raw", processed_dir=tmp_path / "processed",
+    )
+    raw = cfg.raw_dir / "france"
+    processed = cfg.processed_dir / "france"
+    raw.mkdir(parents=True)
+    processed.mkdir(parents=True)
+    areas = _stale_areas(2).assign(iris_code=["750560001", "750560002"])
+    _pin_legacy_grid(raw, areas, monkeypatch)
+    if mode == "centroids":
+        path = raw / "iris_centroids.parquet"
+        build = pipeline._build_legacy_raw
+    else:
+        path = processed / f"iris_table_{mode}.parquet"
+        areas.to_parquet(processed / "iris_table_bus.parquet")
+        build = pipeline._rebuild_legacy_processed
+    areas.to_parquet(path)
+    if defect == "missing polygons":
+        (raw / IRIS_POLYGONS_FILE).unlink()
+        build = pipeline._rebuild_from_processed
+        reason = rf"Cannot publish legacy France inputs.*{IRIS_POLYGONS_FILE}"
+    elif defect == "2026 receipt":
+        pin_iris_polygons(raw, edition="2026-01-01")
+        reason = r"Cannot publish legacy France inputs.*2026-01-01"
+    else:
+        areas.assign(iris_code=["750560001", "750560003"]).to_parquet(path)
+        reason = rf"Cannot publish .*{path.name}.*do not match the RP 2023 IRIS geography"
+    dest = tmp_path / "fr.duckdb"
+    with pytest.raises(ValueError, match=reason):
+        build(cfg, dest)
+    assert not dest.exists()

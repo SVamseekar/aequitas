@@ -7,13 +7,13 @@ import pandas as pd
 import pyarrow as pa
 import pyarrow.parquet as pq
 import pytest
-from conftest import make_feed, mock_pack_demographics
+from conftest import make_feed, mock_pack_demographics, write_census, write_pinned_grid
 
 from aequitas.analytics import france_prices
 from aequitas.analytics.appraisal import AnnualInputs, Scheme, appraise, parameters
 from aequitas.analytics.france_prices import carbon_unit_price
 from aequitas.core.config import PipelineConfig
-from aequitas.france import pipeline, reach, sections
+from aequitas.france import demographics, pipeline, reach, sections
 from aequitas.france.feed_selection import select_nap_feeds
 from aequitas.france.schemes import (
     SCHEME_METADATA,
@@ -1032,6 +1032,10 @@ def test_legacy_build_rejects_unpinned_schemes(
     processed = cfg.processed_dir / "france"
     processed.mkdir(parents=True)
     make_feed(raw / "nap_gtfs/1.zip", trips=2)
+    write_pinned_grid(raw, areas.iris_code)
+    write_census(raw, areas)
+    monkeypatch.setattr(demographics, "IGN_IRIS_FEATURES", len(areas))
+    monkeypatch.setattr(demographics, "POPULATION_REFERENCE_2023", areas.population.sum())
     selection = select_nap_feeds(raw / "nap_gtfs")
     service = areas.assign(sqi=50.0, evening_isolated=False, fedi_score=0.5, stops_per_1k=1.0)
     service.to_parquet(processed / "iris_table_bus.parquet")

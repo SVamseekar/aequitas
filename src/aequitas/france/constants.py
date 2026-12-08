@@ -8,18 +8,30 @@ IRIS_POLYGONS_FILE = "fr1_iris_polygons_2154.parquet"
 # NAP catalog — format=gtfs is filtered client-side (API ignores ?format=).
 NAP_DATASETS_URL = "https://transport.data.gouv.fr/api/datasets"
 
-# IGN Geoplateforme WFS — CONTOURS IRIS. numberMatched=49386 on 2026-08-17.
-IGN_IRIS_WFS = (
-    "https://data.geopf.fr/wfs/ows"
-    "?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature"
-    "&TYPENAMES=STATISTICALUNITS.IRIS:contours_iris"
-    "&outputFormat=application/json"
+# IGN CONTOURS-IRIS, pinned to the edition of 1 January 2025. INSEE publishes RP 2023 on
+# the IRIS geography of 1 January 2025, so this edition has exactly the census IRIS and
+# undivided communes (48,512 metropolitan units). The unversioned WFS layer
+# STATISTICALUNITS.IRIS:contours_iris serves the newest edition (2026: 48,522 units) and
+# must not be used: 16 of its IRIS in 01194, 34172, 34270 and 44015 have no RP 2023 row.
+IGN_IRIS_PRODUCT = "CONTOURS-IRIS 3.0 GPKG LAMB93 FXX"
+IGN_IRIS_EDITION = "2025-01-01"
+IGN_IRIS_ARCHIVE_URL = (
+    "https://data.geopf.fr/telechargement/download/CONTOURS-IRIS/"
+    "CONTOURS-IRIS_3-0__GPKG_LAMB93_FXX_2025-01-01/"
+    "CONTOURS-IRIS_3-0__GPKG_LAMB93_FXX_2025-01-01.7z"
 )
-IGN_IRIS_WFS_HITS = (
-    "https://data.geopf.fr/wfs/ows"
-    "?SERVICE=WFS&VERSION=2.0.0&REQUEST=GetFeature"
-    "&TYPENAMES=STATISTICALUNITS.IRIS:contours_iris&resultType=hits"
+IGN_IRIS_ARCHIVE_FILE = "fr1_iris_contours_2025.7z"
+IGN_IRIS_ARCHIVE_BYTES = 42_288_062
+IGN_IRIS_ARCHIVE_SHA256 = "6d0dc95116e4bf53a30cffa380b40c1fe268a2bf653818bb277d4b819d43c06d"
+IGN_IRIS_GPKG_MEMBER = (
+    "CONTOURS-IRIS_3-0__GPKG_LAMB93_FXX_2025-01-01/CONTOURS-IRIS/"
+    "1_DONNEES_LIVRAISON_2025-06-00117/CONTOURS-IRIS_3-0_GPKG_LAMB93_FXX-ED2025-01-01/iris.gpkg"
 )
+IGN_IRIS_GPKG_LAYER = "contours_iris"
+IGN_IRIS_FEATURES = 48_512
+IGN_IRIS_COLUMNS = ("code_iris", "code_insee", "nom_commune", "nom_iris", "type_iris")
+# Sidecar receipt that binds the polygon parquet bytes to the pinned archive.
+IRIS_POLYGONS_RECEIPT = "fr1_iris_polygons_2154.parquet.source.json"
 
 # F-EDI 2021 IRIS — data.gouv resource id (redirect). Geography IRIS 01.01.2023.
 FEDI_DATASET_SLUG = (
