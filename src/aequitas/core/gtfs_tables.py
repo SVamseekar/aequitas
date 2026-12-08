@@ -5,7 +5,7 @@ import os
 import shutil
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import contextmanager
+from contextlib import ExitStack, contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -36,17 +36,33 @@ class FeedTables:
     def csv_rows(self, zf: ZipFile, member: str) -> Iterator[set[str]]:
         """Expose the remaining ZIP stream as a single-use DuckDB CSV scan."""
         if SPILL_TO_FILE:
-            with zf.open(member) as src, TemporaryDirectory() as tmp:
-                header = next(csv.reader([src.readline().decode("utf-8-sig")]))
-                body = Path(tmp) / "rows.csv"
-                with body.open("wb") as dst:
-                    shutil.copyfileobj(src, dst, length=1024 * 1024)
-                try:
-                    self._read_rows(body.as_posix(), header)
-                    yield set(header)
-                finally:
-                    self.db.execute("DROP VIEW IF EXISTS csv_rows")
+            with self._spilled_rows(zf, member) as columns:
+                yield columns
             return
+        with ExitStack() as stack:
+            try:
+                columns = stack.enter_context(self._piped_rows(zf, member))
+            except duckdb.IOException:
+                # macOS can miss /dev/fd/N while other threads open and close descriptors.
+                # Nothing was scanned yet, so a file copy of the member gives the same rows.
+                columns = stack.enter_context(self._spilled_rows(zf, member))
+            yield columns
+
+    @contextmanager
+    def _spilled_rows(self, zf: ZipFile, member: str) -> Iterator[set[str]]:
+        with zf.open(member) as src, TemporaryDirectory() as tmp:
+            header = next(csv.reader([src.readline().decode("utf-8-sig")]))
+            body = Path(tmp) / "rows.csv"
+            with body.open("wb") as dst:
+                shutil.copyfileobj(src, dst, length=1024 * 1024)
+            try:
+                self._read_rows(body.as_posix(), header)
+                yield set(header)
+            finally:
+                self.db.execute("DROP VIEW IF EXISTS csv_rows")
+
+    @contextmanager
+    def _piped_rows(self, zf: ZipFile, member: str) -> Iterator[set[str]]:
         with zf.open(member) as src, ThreadPoolExecutor(max_workers=1) as worker:
             header = next(csv.reader([src.readline().decode("utf-8-sig")]))
             read_fd, write_fd = os.pipe()
