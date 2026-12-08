@@ -8,6 +8,7 @@ from pyproj import Transformer
 
 PROJECT = Transformer.from_crs(4326, 2154, always_xy=True)
 OFFSET_M = 100.0
+OFFSET_GRID_M2 = 2.0**-20
 EQUAL_M = 1.11
 OVERRUN_KM = 0.0111
 SPEED_KPH = {0: 100, 1: 150, 2: 500, 3: 150, 4: 80, 5: 30, 6: 50, 7: 50, 11: 150, 12: 150}
@@ -20,10 +21,16 @@ def _legs(latlon: np.ndarray) -> np.ndarray:
     return 12742.0 * np.arcsin(np.sqrt(np.clip(angle, 0, 1)))
 
 
+def _grid_offsets(offsets: np.ndarray) -> np.ndarray:
+    """Round squared offsets to the binary grid used for cross-CPU ties."""
+    return np.round(offsets / OFFSET_GRID_M2) * OFFSET_GRID_M2
+
+
 def _ordered(
     visits: list[tuple[np.ndarray, np.ndarray]], reverse: bool = False
 ) -> tuple[float, np.ndarray] | None:
     """Find the least squared offset with strictly increasing path positions."""
+    visits = [(positions, _grid_offsets(offsets)) for positions, offsets in visits]
     if reverse:
         visits = [(-positions[::-1], offsets[::-1]) for positions, offsets in visits]
     previous, cost = visits[0]
@@ -111,6 +118,7 @@ class Shape:
         )
 
     def _projections(self, xy: np.ndarray) -> tuple[np.ndarray, np.ndarray]:
+        # The index returns every segment in the window, so no shortlist bound is needed.
         nearby = np.sort(self.index.query(shapely.box(*(xy - OFFSET_M), *(xy + OFFSET_M))))
         if not len(nearby):
             return np.empty(0), np.empty(0)
@@ -124,16 +132,18 @@ class Shape:
         ]
         if nearby[-1] == len(self.segments) - 1 and fractions[-1] >= 1:
             vertices = np.r_[vertices, len(self.segments)]
-        positions = np.r_[
-            self.km[vertices], self.km[segments] + ratios * np.diff(self.km)[segments]
-        ]
-        points = np.vstack(
-            (self.xy[vertices], self.xy[segments] + ratios[:, None] * self.segments[segments])
-        )
-        offsets = np.sum((points - xy) ** 2, axis=1)
+        segment_km = self.km[segments + 1] - self.km[segments]
+        positions = np.r_[self.km[vertices], self.km[segments] + ratios * segment_km]
+        # Compute interior residuals relative to the segment to avoid rounding at
+        # the Lambert-93 origin before comparing the squared offsets.
+        residuals = np.vstack((
+            self.xy[vertices] - xy,
+            (xy - self.xy[segments]) - ratios[:, None] * self.segments[segments],
+        ))
+        offsets = np.sum(residuals**2, axis=1)
         accepted = np.flatnonzero(offsets <= OFFSET_M**2)
         by_distance = accepted[np.argsort(positions[accepted])]
-        return positions[by_distance], offsets[by_distance]
+        return positions[by_distance], _grid_offsets(offsets[by_distance])
 
     def _anchor(
         self, stop: np.ndarray, distance: float, final: bool
@@ -147,7 +157,9 @@ class Shape:
         km = float(np.interp(distance, self.anchor_units, self.anchor_km))
         xy = np.array([np.interp(km, self.km, axis) for axis in self.xy.T])
         offset = float(np.sum((xy - stop) ** 2))
-        return (np.array([km]), np.array([offset])) if offset <= OFFSET_M**2 else None
+        if offset <= OFFSET_M**2:
+            return np.array([km]), _grid_offsets(np.array([offset]))
+        return None
 
     def _confirmed(self, index: int, stop: np.ndarray, path: np.ndarray) -> bool:
         position = path[index]

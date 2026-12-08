@@ -43,7 +43,7 @@ import shutil
 import unicodedata
 import zipfile
 from collections import defaultdict
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from dataclasses import dataclass, field
@@ -101,7 +101,7 @@ from aequitas.france.process import (
 )
 from aequitas.processing.route_geometry import _haversine_km
 
-SCAN_VERSION = 11  # Winding legs require geometrically consistent published anchors.
+SCAN_VERSION = 12  # Squared stop offsets compare on a fixed grid, so ties match on every CPU.
 # Stop / shape points outside this box (0,0 placeholders, swapped or truncated values) are
 # treated as missing; it still spans every country a French route reaches (GB to Poland).
 COORD_BOX = (35.0, 72.0, -25.0, 45.0)  # lat min, lat max, lon min, lon max
@@ -114,6 +114,10 @@ SHAPE_STOP_OFFSET_M = 100.0
 SHAPE_EQUAL_DISTANCE_M = 1.11
 SHAPE_DISTANCE_OVERRUN_M = 11.1
 _SHAPE_PROJECTION_CANDIDATES = 128
+# Squared stop offsets (m²) are compared on this binary grid. Repeated visits on a retraced
+# shape tie exactly in theory, but x86-64 and arm64 round them a few ULP apart. Multiples
+# of 2**-20 add exactly in float64, so the documented tie rule decides on every CPU.
+_SHAPE_OFFSET_GRID_M2 = 2.0**-20
 # MobilityData fast_travel_between_consecutive_stops, applied to measured shape legs.
 SHAPE_SPEED_KPH = {0: 100, 1: 150, 2: 500, 3: 150, 4: 80, 5: 30, 6: 50, 7: 50, 11: 150, 12: 150}
 URBAN_SHARE_THRESHOLD = 0.8  # route_urban_rural._URBAN_RURAL_THRESHOLD
@@ -507,10 +511,18 @@ def _shape_projections(
         yield positions[near][order], squared[near][order]
 
 
+def _grid_offsets(
+    squared: np.ndarray, rounding: Callable[[np.ndarray], np.ndarray] = np.round,
+) -> np.ndarray:
+    """Snap squared offsets to ``_SHAPE_OFFSET_GRID_M2``. Scaling by a power of two is exact."""
+    return rounding(squared / _SHAPE_OFFSET_GRID_M2) * _SHAPE_OFFSET_GRID_M2
+
+
 def _ordered_projections(
     matches: list[tuple[np.ndarray, np.ndarray]], direction: int,
 ) -> tuple[float, np.ndarray] | None:
     """Minimize squared offset with strictly ordered visits in one direction."""
+    matches = [(positions, _grid_offsets(offsets)) for positions, offsets in matches]
     if direction == -1:
         matches = [(-positions[::-1], offsets[::-1]) for positions, offsets in matches]
     previous, costs = matches[0]
@@ -597,9 +609,11 @@ def _match_shape(
     if np.any(omitted <= SHAPE_STOP_OFFSET_M):
         # Any better (or tied) assignment must contain at least one omitted projection.
         # Compare against a lower bound on that assignment before returning the shortcut.
-        best_offsets = np.array([offsets.min() for _, offsets in matches])
+        # Bound the gridded costs that _ordered_projections compares. Flooring keeps the
+        # omitted projections' bound below their gridded offsets.
+        best_offsets = np.array([_grid_offsets(offsets).min() for _, offsets in matches])
         omitted_offsets = np.full(len(matches), np.inf)
-        omitted_offsets[~anchored] = omitted**2
+        omitted_offsets[~anchored] = _grid_offsets(omitted**2, np.floor)
         lower = np.minimum(best_offsets, omitted_offsets)
         alternative = lower.sum() + (omitted_offsets - lower).min()
         if (

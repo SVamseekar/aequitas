@@ -4,6 +4,11 @@ CREATE TEMP MACRO route_haversine(a, b, c, d) AS
             + cos(radians(a)) * cos(radians(c)) * sin(radians(d - b) / 2)^2)))
     END;
 
+CREATE TEMP MACRO route_published_distance(s) AS
+    CASE WHEN nullif(trim(s), '') IS NULL THEN NULL
+         WHEN isfinite(try_cast(s AS DOUBLE)) THEN try_cast(s AS DOUBLE)
+         ELSE 'Infinity'::DOUBLE END;
+
 CREATE TEMP TABLE route_trips (
     feed VARCHAR, mode VARCHAR, route_id VARCHAR, trip_id VARCHAR,
     route_label VARCHAR, operator VARCHAR, weight BIGINT, undated BOOLEAN,
@@ -66,7 +71,7 @@ LEFT JOIN operators a USING (agency_id)
 LEFT JOIN operators single ON single.agency_count = 1 AND m.agency_id IS NULL
 WHERE f.service_id IS NOT NULL OR NOT getvariable('route_has_calendar');
 
-CREATE OR REPLACE TEMP TABLE route_feed_calls AS
+CREATE OR REPLACE TEMP TABLE route_feed_all_calls AS
 WITH stops AS (
     SELECT stop_id, try_cast(stop_lat AS DOUBLE) AS lat, try_cast(stop_lon AS DOUBLE) AS lon
     FROM route_raw_stops WHERE stop_id IS NOT NULL
@@ -76,14 +81,60 @@ WITH stops AS (
     SELECT stop_id, CASE WHEN lat BETWEEN 35 AND 72 AND lon BETWEEN -25 AND 45 THEN lat END AS lat,
            CASE WHEN lat BETWEEN 35 AND 72 AND lon BETWEEN -25 AND 45 THEN lon END AS lon
     FROM stops
-), calls AS (
-    SELECT t.trip_id, t.stop_id, try_cast(t.stop_sequence AS DOUBLE) AS seq, t.row_id,
-           gtfs_clock_minute(coalesce(t.departure_time, t.arrival_time)) AS minute,
-           s.lat, s.lon
-    FROM route_raw_stop_times t LEFT JOIN checked_stops s USING (stop_id)
-    SEMI JOIN route_feed_trips USING (trip_id)
 )
-SELECT * FROM calls WHERE isfinite(seq) AND stop_id IS NOT NULL;
+SELECT t.trip_id, t.stop_id, try_cast(t.stop_sequence AS DOUBLE) AS seq, t.row_id,
+       gtfs_clock_minute(coalesce(t.departure_time, t.arrival_time)) AS minute,
+       gtfs_seconds(coalesce(t.arrival_time, t.departure_time)) AS arrival,
+       gtfs_seconds(coalesce(t.departure_time, t.arrival_time)) AS departure,
+       route_published_distance(t.shape_dist_traveled) AS distance, s.lat, s.lon
+FROM route_raw_stop_times t LEFT JOIN checked_stops s USING (stop_id)
+SEMI JOIN route_feed_trips USING (trip_id);
+
+CREATE OR REPLACE TEMP VIEW route_feed_calls AS
+SELECT * FROM route_feed_all_calls WHERE isfinite(seq) AND stop_id IS NOT NULL;
+
+CREATE OR REPLACE TEMP TABLE route_feed_shape_points AS
+SELECT shape_id, try_cast(shape_pt_lat AS DOUBLE) AS lat,
+       try_cast(shape_pt_lon AS DOUBLE) AS lon,
+       try_cast(shape_pt_sequence AS DOUBLE) AS seq, row_id,
+       route_published_distance(shape_dist_traveled) AS distance
+FROM route_raw_shapes SEMI JOIN route_feed_trips USING (shape_id)
+WHERE shape_id <> '';
+
+CREATE OR REPLACE TEMP MACRO route_in_shape_batch(shape) AS
+    hash(shape) % getvariable('route_shape_batches') = getvariable('route_shape_batch');
+
+CREATE OR REPLACE TEMP VIEW route_feed_shapes AS
+SELECT shape_id, list(lat ORDER BY seq, row_id) AS latitudes,
+       list(lon ORDER BY seq, row_id) AS longitudes,
+       list(seq ORDER BY seq, row_id) AS sequences,
+       list(distance ORDER BY seq, row_id) AS distances
+FROM route_feed_shape_points WHERE route_in_shape_batch(shape_id) GROUP BY shape_id;
+
+CREATE OR REPLACE TEMP VIEW route_feed_shape_patterns AS
+WITH shaped AS (
+    SELECT DISTINCT trip_id, shape_id, route_type FROM route_feed_trips
+    WHERE shape_id <> '' AND route_in_shape_batch(shape_id)
+), legs AS (
+    SELECT c.*, shape_id, route_type, arrival - lag(departure) OVER w AS elapsed,
+           seq > lag(seq, 1, -1) OVER w AS increasing
+    FROM route_feed_all_calls c JOIN shaped USING (trip_id)
+    WINDOW w AS (PARTITION BY trip_id ORDER BY seq, row_id)
+), trips AS (
+    SELECT trip_id, shape_id, route_type, list(lat ORDER BY seq, row_id) AS latitudes,
+           list(lon ORDER BY seq, row_id) AS longitudes,
+           list(distance ORDER BY seq, row_id) AS distances,
+           list(elapsed ORDER BY seq, row_id)[2:] AS elapsed
+    FROM legs GROUP BY trip_id, shape_id, route_type
+    HAVING count(*) >= 2 AND bool_and(lat IS NOT NULL AND lon IS NOT NULL
+        AND coalesce(isfinite(seq) AND seq = trunc(seq) AND increasing, false))
+)
+SELECT shape_id, route_type, latitudes, longitudes, distances, elapsed, list(trip_id) AS trip_ids
+FROM trips GROUP BY ALL;
+
+CREATE OR REPLACE TEMP TABLE route_feed_shape_lengths (trip_id VARCHAR, km DOUBLE);
+
+-- measure shapes
 
 INSERT INTO route_stops
 SELECT DISTINCT getvariable('route_feed'), t.mode, t.route_id, c.stop_id, c.lat, c.lon
@@ -104,17 +155,6 @@ WITH trip_geometry AS (
         ) AS leg
         FROM route_feed_calls WINDOW w AS (PARTITION BY trip_id ORDER BY seq, row_id)
     ) GROUP BY trip_id
-), shape_points AS (
-    SELECT shape_id, try_cast(shape_pt_lat AS DOUBLE) AS lat,
-           try_cast(shape_pt_lon AS DOUBLE) AS lon,
-           try_cast(shape_pt_sequence AS DOUBLE) AS seq, row_id
-    FROM route_raw_shapes SEMI JOIN route_feed_trips USING (shape_id)
-), shape_lengths AS (
-    SELECT shape_id, nullif(sum(leg), 0) AS km FROM (
-        SELECT shape_id, route_haversine(lag(lat) OVER w, lag(lon) OVER w, lat, lon) AS leg
-        FROM shape_points WHERE isfinite(seq) AND lat BETWEEN 35 AND 72 AND lon BETWEEN -25 AND 45
-        WINDOW w AS (PARTITION BY shape_id ORDER BY seq, row_id)
-    ) GROUP BY shape_id
 )
 SELECT getvariable('route_feed'), mode, route_id, trip_id, route_label, operator,
        weight, undated, weekday, saturday, sunday,
@@ -122,9 +162,14 @@ SELECT getvariable('route_feed'), mode, route_id, trip_id, route_label, operator
                  AND c IS NOT NULL AND d IS NOT NULL AND (a != c OR b != d)
             THEN concat_ws('|', route_type, a, b, c, d, start_minute, coalesce(end_minute, -1), n)
        END,
-       CASE WHEN stop_km IS NULL OR km BETWEEN stop_km * 0.5 AND stop_km * 3 THEN km END,
+       km,
        stop_km, (/*BUS_TYPES*/)
-FROM route_feed_trips JOIN trip_geometry USING (trip_id) LEFT JOIN shape_lengths USING (shape_id);
+FROM route_feed_trips JOIN trip_geometry USING (trip_id)
+LEFT JOIN route_feed_shape_lengths USING (trip_id);
+
+DROP TABLE route_feed_all_calls;
+DROP TABLE route_feed_shape_points;
+DROP TABLE route_feed_shape_lengths;
 
 -- next phase
 -- Resolve mirror feeds by schedule fingerprint and date. Keep same-feed

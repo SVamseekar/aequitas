@@ -8,6 +8,7 @@ from zipfile import ZipFile
 
 import duckdb
 import geopandas as gpd
+import numpy as np
 import pandas as pd
 import pytest
 from pyproj import Transformer
@@ -16,7 +17,7 @@ from test_area import _workbook
 
 from aequitas.france.network import topology_stats
 from aequitas.verify import compare, registry
-from aequitas.verify.france import routes
+from aequitas.verify.france import a7_geometry, routes
 from aequitas.verify.second import SecondEvidence
 from aequitas.verify.second import prepare as prepare_reference
 
@@ -155,6 +156,122 @@ def _raw_inputs(root: Path) -> Path:
             + "</table:table></office:document-content>",
         )
     return raw
+
+
+def test_route_projection_preserves_exact_offset_ties() -> None:
+    stop = np.array([700_000.0, 6_600_000.0])
+    # The first and last segments are quarter-turn rotations about the stop.
+    points = stop + np.array([[-100, 49], [100, -51], [250, 250], [-49, -100], [51, 100]])
+    km = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1) / 1000)]
+    shape = routes._RouteShape(points, km, np.full(len(points), np.nan), km)
+
+    positions, offsets = shape._projections(stop)
+
+    assert offsets[0] == offsets[-1]
+    assert offsets[0] == pytest.approx(0.8)
+    assert positions[0] < km[1] and positions[-1] > km[-2]
+
+
+def test_route_projection_ties_ignore_last_bit_rounding() -> None:
+    stop = np.array([700_000.0, 6_600_000.0])
+    points = stop + np.array([[-100, 49], [100, -51], [250, 250], [-49, -100], [51, 100]])
+    km = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1) / 1000)]
+    shape = routes._RouteShape(points, km, np.full(len(points), np.nan), km)
+
+    # A nanometre shift moves the raw squared offsets about 1e-9 m² apart (well
+    # inside one 2**-20 m² grid step), like CPU rounding on a retraced shape.
+    _, offsets = shape._projections(stop + [1e-9, 0])
+
+    assert offsets[0] == offsets[-1]
+    assert offsets[0] * 2**20 == round(offsets[0] * 2**20)
+
+
+def test_route_length_breaks_exact_ties_in_traversal_order(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(a7_geometry, "PROJECT", Transformer.from_crs(2154, 2154, always_xy=True))
+    points = np.array([
+        [0, 0], [-200, 0], [0, 0], [200, 0], [200, 200],
+        [0, 200], [0, 0], [0, -200], [200, -200], [200, 0],
+    ], dtype=float)
+    km = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1) / 1000)]
+    shape = routes._RouteShape(points, km, np.full(len(points), np.nan), km)
+
+    # Both directions have zero-cost solutions. Forward picks the first visit to
+    # the final stop (vertex 3) and the latest preceding start (vertex 2).
+    trace = shape.trace(points[[0, 3], ::-1], np.full(2, np.nan), np.array([0.2]))
+
+    assert trace is not None
+    assert trace[0] == pytest.approx([0.2])
+
+
+def test_route_lengths_require_shape_endpoints_for_anchored_detours(tmp_path: Path) -> None:
+    raw = _raw_inputs(tmp_path)
+    project = Transformer.from_crs(4326, 2154, always_xy=True)
+    unproject = Transformer.from_crs(2154, 4326, always_xy=True)
+    x, y = project.transform(9, 42)
+
+    def point(east: int, north: int) -> str:
+        lon, lat = unproject.transform(x + east, y + north)
+        return f"{lat},{lon}"
+
+    detour = [(-300, 0), (0, 0), (0, 400), (260, 400), (260, 0), (260, -300)]
+    patterns = [
+        ("anchored", "complete", "a", "b", 300, 1360, "08:02:00"),
+        ("unanchored", "interior", "a", "b", 300, 1360, "08:02:00"),
+        ("misaligned", "complete", "a", "b", 300, 1420, "08:02:00"),
+        ("too_fast", "complete", "a", "b", 300, 1360, "08:00:25"),
+        ("full_shape", "endpoints", "past", "b", 0, 1060, "08:02:00"),
+        ("reverse", "short", "b", "a", "", "", "08:02:00"),
+        ("blank", "", "a", "b", "", "", "08:02:00"),
+    ]
+    with ZipFile(raw / "nap_gtfs/lengths.zip", "w") as archive:
+        archive.writestr(
+            "stops.txt", f"stop_id,stop_lat,stop_lon\na,{point(0, 0)}\nb,{point(260, 0)}\n"
+            f"past,{point(0, -40)}\n",
+        )
+        archive.writestr("calendar_dates.txt", "service_id,date,exception_type\nw,20261208,1\n")
+        archive.writestr(
+            "routes.txt", "route_id,route_type\n" + "".join(f"{r},3\n" for r, *_ in patterns)
+        )
+        archive.writestr(
+            "trips.txt", "trip_id,route_id,service_id,shape_id\n"
+            + "".join(f"{r},{r},w,{shape}\n" for r, shape, *_ in patterns),
+        )
+        archive.writestr(
+            "stop_times.txt",
+            "trip_id,stop_id,stop_sequence,arrival_time,departure_time,shape_dist_traveled\n"
+            + "".join(
+                f"{r},{b},20,{arrival},08:03:00,{end}\n{r},{a},10,08:00:00,08:00:20,{start}\n"
+                for r, _, a, b, start, end, arrival in patterns
+            ),
+        )
+        archive.writestr(
+            "shapes.txt",
+            "shape_id,shape_pt_lat,shape_pt_lon,shape_pt_sequence,shape_dist_traveled\n"
+            + "".join(
+                f"{shape},{point(*xy)},{i},{distance}\n"
+                for shape, points, distances in (
+                    ("complete", detour, [0, 300, 700, 960, 1360, 1660]),
+                    ("interior", detour, ["", 300, 700, 960, 1360, ""]),
+                    ("endpoints", detour[1:-1], [0, 400, 660, 1060]),
+                    ("short", [(-40, 0), (0, 0), (130, 100), (260, 0), (300, 0)], [""] * 5),
+                )
+                for i, (xy, distance) in enumerate(zip(points, distances, strict=True))
+            ),
+        )
+    with duckdb.connect() as db:
+        routes.prepare(db, tmp_path, SecondEvidence())
+        lengths = dict(db.sql("""
+            SELECT route_id, length_km FROM route_lines WHERE feed = 'lengths.zip' AND mode = 'bus'
+        """).fetchall())
+    assert lengths == pytest.approx({
+        "anchored": 1.060,
+        "unanchored": 0.260,
+        "misaligned": 0.260,
+        "too_fast": 0.260,
+        "full_shape": 1.060,
+        "reverse": 0.328,
+        "blank": 0.260,
+    }, abs=0.004)
 
 
 def _observe(

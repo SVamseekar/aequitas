@@ -8,9 +8,10 @@ import duckdb
 import numpy as np
 import pandas as pd
 import pytest
+from pyproj import Transformer
 
 from aequitas.verify.compare import SectionObservation, compare_section
-from aequitas.verify.france import a7, policy
+from aequitas.verify.france import a7, a7_geometry, policy
 from aequitas.verify.france.a7_geometry import PROJECT, Shape, _legs, trace_km
 from aequitas.verify.france.area import _gtfs
 from aequitas.verify.second import SecondEvidence
@@ -165,6 +166,25 @@ def test_shape_trims_projects_reverse_and_checks_scheduled_speed() -> None:
     assert trace_km(trace, np.array([180]), direct, 3) == pytest.approx(direct.sum(), abs=0.0001)
     assert trace_km(trace, np.array([10]), direct, 3) is None
     assert shape.trace(calls, np.array([1.7, 1.7]), direct) is None
+
+
+def test_shape_uses_latest_predecessor_for_last_bit_tie(monkeypatch: pytest.MonkeyPatch) -> None:
+    monkeypatch.setattr(a7_geometry, "PROJECT", Transformer.from_crs(2154, 2154, always_xy=True))
+    # The second pass is one representable step farther from the first stop.
+    farther = np.nextafter(1.0, np.inf)
+    points = np.array([
+        [-200, 1], [200, 1], [200, 200], [-200, 200],
+        [-200, farther], [200, farther], [200, -200],
+    ])
+    km = np.r_[0.0, np.cumsum(np.linalg.norm(np.diff(points, axis=0), axis=1) / 1000)]
+    shape = Shape(points, km, np.full(len(points), np.nan), km)
+    calls = np.array([[0.0, 0.0], [-180.0, 200.0]])
+    direct = np.linalg.norm(np.diff(calls, axis=0), axis=1) / 1000
+
+    trace = shape.trace(calls, np.full(len(calls), np.nan), direct)
+
+    assert trace is not None
+    assert trace_km(trace, np.array([60.0]), direct, 3) == pytest.approx(0.381)
 
 
 def test_shape_detour_needs_consistent_anchors_and_a_scheduled_interval() -> None:

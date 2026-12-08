@@ -378,6 +378,27 @@ def test_shape_rejects_calls_that_are_out_of_order_in_both_directions(tmp_path: 
     assert scan(path)["trips"]["shape_rejection_reason"].item() == "stops_match_shape_out_of_order"
 
 
+def test_shape_visit_ties_do_not_depend_on_last_bit_rounding() -> None:
+    # Feed 84251 trip 1000637-1005743 passes its second-last stop twice on a terminal
+    # loop. arm64 computed the two squared offsets 2 ULP apart and x86-64 did not, so
+    # the Mac and Kaggle builds chose different visits and different detour verdicts.
+    tied = 6.565990958862031
+
+    def path(first: float, second: float) -> np.ndarray:
+        matches = [
+            (np.array([15.6]), np.array([0.0])),
+            (np.array([17.06, 17.82]), np.array([first, second])),
+            (np.array([18.14]), np.array([0.0])),
+        ]
+        return nw._ordered_projections(matches, 1)[1]
+
+    exact = path(tied, tied)
+    assert exact[1] == 17.82  # the last tied predecessor (gotchas.md, GTFS route length)
+    above, below = np.nextafter(tied, np.inf), np.nextafter(tied, -np.inf)
+    for first, second in ((tied, above), (above, tied), (below, tied), (tied, 6.565990958862035)):
+        np.testing.assert_array_equal(path(first, second), exact)
+
+
 def test_shape_length_uses_projected_termini_and_excludes_unused_tails(tmp_path: Path) -> None:
     path = write_feed(
         tmp_path / "150.zip", routes=[("R", 3, "1", "A1")], trips=[("t", "R", "S")],

@@ -4,16 +4,19 @@ from __future__ import annotations
 
 import shutil
 from contextlib import closing
+from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from xml.etree import ElementTree
 from zipfile import BadZipFile, ZipFile
 
 import duckdb
+import numpy as np
 import pandas as pd
 import shapely
 
 from aequitas.verify.compare import ChartDataMetric
+from aequitas.verify.france.a7_geometry import OVERRUN_KM, Shape, _legs, trace_km
 from aequitas.verify.france.area import (
     ALL_TYPES,
     BUS_TYPES,
@@ -112,8 +115,13 @@ MEMBERS = {
     "routes": ("route_id", "route_type", "agency_id", "route_short_name", "route_long_name"),
     "trips": ("trip_id", "route_id", "service_id", "shape_id"),
     "stops": ("stop_id", "stop_lat", "stop_lon"),
-    "stop_times": ("trip_id", "stop_id", "stop_sequence", "departure_time", "arrival_time"),
-    "shapes": ("shape_id", "shape_pt_lat", "shape_pt_lon", "shape_pt_sequence"),
+    "stop_times": (
+        "trip_id", "stop_id", "stop_sequence", "departure_time", "arrival_time",
+        "shape_dist_traveled",
+    ),
+    "shapes": (
+        "shape_id", "shape_pt_lat", "shape_pt_lon", "shape_pt_sequence", "shape_dist_traveled",
+    ),
     "agency": ("agency_id", "agency_name"),
 }
 REQUIRED = {
@@ -155,6 +163,76 @@ def _feed_members(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> N
             db.execute(f"CREATE OR REPLACE TEMP VIEW route_raw_{member} AS {query}")
 
 
+class _RouteShape(Shape):
+    def _confirmed(self, index: int, stop: np.ndarray, path: np.ndarray) -> bool:
+        # At a full-shape endpoint, the endpoint itself can be the local visit.
+        # The incident-segment overrun check applies when trimming the shape.
+        if index in (0, len(path) - 1):
+            end = self.km[0 if index == 0 else -1]
+            if abs(path[index] - end) <= OVERRUN_KM:
+                visits, _ = self._projections(stop)
+                if end in visits:
+                    return True
+        return super()._confirmed(index, stop, path)
+
+
+def _measure_shape_batch(db: duckdb.DuckDBPyConnection) -> None:
+    """Use the independent mileage matcher on one batch of shape IDs."""
+    shapes = {
+        shape_id: fields
+        for shape_id, *fields in db.execute("SELECT * FROM route_feed_shapes").fetchall()
+    }
+    if not shapes:
+        return
+
+    @lru_cache(maxsize=256)
+    def shape_for(shape_id: str) -> Shape | None:
+        fields = shapes.get(shape_id)
+        return _RouteShape.from_rows(*fields) if fields is not None else None
+
+    @lru_cache(maxsize=4096)
+    def trace_for(
+        shape_id: str, latitudes: tuple[float, ...], longitudes: tuple[float, ...],
+        distances: tuple[float | None, ...],
+    ) -> tuple[np.ndarray, tuple[np.ndarray, np.ndarray, bool, bool] | None]:
+        coordinates = np.column_stack((latitudes, longitudes))
+        direct = _legs(coordinates)
+        shape = shape_for(shape_id)
+        trace = (
+            shape.trace(coordinates, np.asarray(distances, dtype=float), direct) if shape else None
+        )
+        return direct, trace
+
+    rows = db.execute("SELECT * FROM route_feed_shape_patterns ORDER BY shape_id")
+    measured = []
+    while batch := rows.fetchmany(512):
+        for shape_id, route_type, latitudes, longitudes, distances, elapsed, trip_ids in batch:
+            direct, trace = trace_for(
+                shape_id, tuple(latitudes), tuple(longitudes), tuple(distances)
+            )
+            if trace is not None:
+                km = trace_km(trace, np.asarray(elapsed, dtype=float), direct, int(route_type))
+                if km is not None:
+                    measured.extend((trip_id, km) for trip_id in trip_ids)
+
+    if measured:
+        db.register("route_measured_shapes", pd.DataFrame(measured, columns=["trip_id", "km"]))
+        try:
+            db.execute("INSERT INTO route_feed_shape_lengths SELECT * FROM route_measured_shapes")
+        finally:
+            db.unregister("route_measured_shapes")
+
+
+def _measure_shapes(db: duckdb.DuckDBPyConnection) -> None:
+    # Grouping ordered call lists can exhaust memory on national and Île-de-France feeds.
+    n_calls = db.sql("SELECT count(*) FROM route_feed_all_calls").fetchone()[0]
+    batches = max(1, (n_calls + 999_999) // 1_000_000)
+    db.execute("SET VARIABLE route_shape_batches = ?", [batches])
+    for batch in range(batches):
+        db.execute("SET VARIABLE route_shape_batch = ?", [batch])
+        _measure_shape_batch(db)
+
+
 def _feed(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path, sql: str) -> None:
     _extract_archive(db, path, scratch, calendar_only=True)
     _repaired_calendar(db)
@@ -163,7 +241,11 @@ def _feed(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path, sql: str) ->
     db.execute("SET VARIABLE route_has_calendar = ?", [
         any((scratch / f"{member}.txt").is_file() for member in ("calendar", "calendar_dates"))
     ])
-    db.execute(sql.replace("/*BUS_TYPES*/", BUS_TYPES).replace("/*ALL_TYPES*/", ALL_TYPES))
+    sql = sql.replace("/*BUS_TYPES*/", BUS_TYPES).replace("/*ALL_TYPES*/", ALL_TYPES)
+    calls, trips = sql.split("-- measure shapes\n")
+    db.execute(calls)
+    _measure_shapes(db)
+    db.execute(trips)
 
 
 def _ods_aoms(path: Path) -> list[tuple[str, str]]:
