@@ -4,7 +4,8 @@ The service side of each pair (stops per 1,000, trips per capita, SQI and the
 F-EDI score) comes from A-AREA's ``area_service`` table. The harness prepares
 that dependency before A-CORR. Every socio-economic input is read here from
 the raw INSEE, DREES, SSMSI and INERIS files. APL and crime pairs require
-stable communes across their comparison windows. PM2.5 follows INSEE commune
+stable communes across their comparison windows and prefer published municipal
+arrondissement observations. PM2.5 follows INSEE commune
 successors to COG 2025, combining predecessor readings with INSEE population
 or area weights. Pearson r comes from DuckDB ``corr()``. The two-sided p-value comes
 from the t distribution of r with n - 2 degrees of freedom, through the regularised
@@ -172,12 +173,15 @@ CRIME_CATEGORIES = (
 APL_SHEET = "APL 2024"
 APL_CODE = "Code commune INSEE"
 APL_VALUE = "APL aux médecins généralistes"
-# Paris, Lyon and Marseille arrondissements take their parent commune's value.
+# Municipal arrondissement codes and their parent communes.
 ARRONDISSEMENTS = {
     **{f"751{n:02d}": "75056" for n in range(1, 21)},
     **{f"6938{n}": "69123" for n in range(1, 10)},
     **{f"132{n:02d}": "13055" for n in range(1, 17)},
 }
+ARRONDISSEMENT_ROWS = ", ".join(
+    f"('{code}', '{parent}')" for code, parent in ARRONDISSEMENTS.items()
+)
 # A-AREA builds area_service on the COG of 1 January 2025 (fr1_cog_2025.csv).
 GEOGRAPHY_YEAR = 2025
 # APL and crime use different starting vintages and check changes through COG 2026.
@@ -222,7 +226,7 @@ MOVES = """
     FROM read_csv(?, delim=',', header=true, all_varchar=true)
 """
 
-PAIRS = """
+PAIRS = f"""
 CREATE OR REPLACE TEMP TABLE corr_members AS
 SELECT s.mode, s.region AS scope_region, s.urban_rural AS scope_type, a.iris_code, a.commune,
        a.population::DOUBLE AS population, a.fedi_score::DOUBLE AS fedi_score,
@@ -234,13 +238,17 @@ FROM corr_scopes s JOIN area_service a
   ON a.mode = s.mode AND (s.region = 'all' OR a.region = s.region)
  AND (s.urban_rural = 'all' OR a.urban_rural = s.urban_rural);
 
--- Commune service uses every IRIS of the commune, not only those in scope.
--- A total exists only when no IRIS of the commune is missing the component.
+-- Service uses every IRIS of the commune or arrondissement, regardless of scope.
+-- A total exists only when every IRIS in that geography has the component.
 CREATE OR REPLACE TEMP TABLE corr_commune_service AS
-WITH parts AS (
-    SELECT mode, commune, population::DOUBLE AS population, weekday::DOUBLE AS weekday,
-           CASE WHEN population = 0 THEN 0 ELSE sqi * population END AS weighted
-    FROM area_service
+WITH arrondissements(code, parent) AS (VALUES {ARRONDISSEMENT_ROWS}), parts AS (
+    SELECT a.mode, g.code AS commune, a.population::DOUBLE AS population,
+           a.weekday::DOUBLE AS weekday,
+           CASE WHEN a.population = 0 THEN 0 ELSE a.sqi * a.population END AS weighted
+    FROM area_service a
+    LEFT JOIN arrondissements r ON r.code = left(a.iris_code, 5) AND r.parent = a.commune
+    CROSS JOIN LATERAL (VALUES (a.commune), (r.code)) g(code)
+    WHERE g.code IS NOT NULL
 ), totals AS (
     SELECT mode, commune,
            CASE WHEN count(population) = count(*) THEN sum(population) END AS population,
@@ -252,6 +260,33 @@ SELECT mode, commune,
        CASE WHEN population > 0 THEN weekday / population END AS trips_per_capita,
        CASE WHEN population > 0 THEN weighted / population END AS sqi
 FROM totals;
+
+CREATE OR REPLACE TEMP TABLE corr_commune_observations AS
+WITH geographies AS (
+    SELECT DISTINCT commune AS parent, left(iris_code, 5) AS local FROM area_service
+), sources AS (
+    SELECT 'apl' AS period, commune AS code, gp_apl AS value FROM corr_apl
+    UNION ALL
+    SELECT 'crime', commune, crime_per_1k FROM corr_crime
+), selected AS (
+    SELECT g.parent, g.local, p.period, coalesce(l.code, c.code) AS code,
+           CASE WHEN l.code IS NOT NULL THEN l.value ELSE c.value END AS value
+    FROM geographies g CROSS JOIN (VALUES ('apl'), ('crime')) p(period)
+    LEFT JOIN corr_affected a ON a.period = p.period AND a.code = g.parent
+    LEFT JOIN sources l ON l.period = p.period AND l.code = g.local AND a.code IS NULL
+    LEFT JOIN sources c ON c.period = p.period AND c.code = g.parent AND a.code IS NULL
+)
+SELECT * REPLACE (CASE WHEN isfinite(value) THEN value END AS value), CASE
+    WHEN code IS NULL AND period = 'apl'
+        THEN 'No comparable DREES GP APL observation for this area or its parent commune.'
+    WHEN code IS NULL
+        THEN 'No comparable SSMSI crime observation for this area or its parent commune.'
+    WHEN NOT coalesce(isfinite(value), false) AND period = 'apl'
+        THEN 'DREES did not publish a GP APL value for this area.'
+    WHEN NOT coalesce(isfinite(value), false)
+        THEN 'SSMSI did not publish all inputs for the selected-offence rate for this area.'
+END AS reason
+FROM selected;
 
 CREATE OR REPLACE TEMP TABLE corr_pairs AS
 WITH census AS (
@@ -296,20 +331,17 @@ WITH census AS (
     ) v(section_id, xv, yv)
 ), scope_communes AS (
     SELECT DISTINCT mode, scope_region, scope_type, commune FROM corr_members
+), scope_observations AS (
+    SELECT DISTINCT m.mode, m.scope_region, m.scope_type, o.period, o.code, o.value
+    FROM corr_members m
+    JOIN corr_commune_observations o ON o.parent = m.commune AND o.local = left(m.iris_code, 5)
+    WHERE o.reason IS NULL
 ), commune_pairs AS (
-    SELECT s.mode, s.scope_region, s.scope_type, s.commune AS key,
-           'd9a_health_access' AS section_id, h.gp_apl AS xv, c.trips_per_capita AS yv
-    FROM scope_communes s
-    JOIN corr_commune_service c ON c.mode = s.mode AND c.commune = s.commune
-    JOIN corr_apl h ON h.commune = s.commune
-    WHERE s.commune NOT IN (SELECT code FROM corr_affected WHERE period = 'apl')
-    UNION ALL
-    SELECT s.mode, s.scope_region, s.scope_type, s.commune,
-           'd9c_crime_access', k.crime_per_1k, c.sqi
-    FROM scope_communes s
-    JOIN corr_commune_service c ON c.mode = s.mode AND c.commune = s.commune
-    JOIN corr_crime k ON k.commune = s.commune
-    WHERE s.commune NOT IN (SELECT code FROM corr_affected WHERE period = 'crime')
+    SELECT s.mode, s.scope_region, s.scope_type, s.code AS key,
+           CASE s.period WHEN 'apl' THEN '{D9A}' ELSE '{D9C}' END AS section_id,
+           s.value AS xv, CASE s.period WHEN 'apl' THEN c.trips_per_capita ELSE c.sqi END AS yv
+    FROM scope_observations s
+    JOIN corr_commune_service c ON c.mode = s.mode AND c.commune = s.code
     UNION ALL
     SELECT s.mode, s.scope_region, s.scope_type, s.commune,
            'd9e_barriers_access', b.bpe_count, c.trips_per_capita
@@ -535,9 +567,6 @@ def _income(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> None:
 def _bpe(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> None:
     """Count located and unlocated BPE equipment once per parent commune."""
     types = ", ".join(f"'{code}'" for code in BPE_TYPES)
-    arrondissements = ", ".join(
-        f"('{code}', '{parent}')" for code, parent in ARRONDISSEMENTS.items()
-    )
     db.execute(
         f"""
         INSERT INTO corr_bpe
@@ -560,7 +589,7 @@ def _bpe(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> None:
                 SELECT commune, value FROM located
                 UNION ALL
                 SELECT coalesce(a.parent, u.local_code), u.value FROM unlocated u
-                LEFT JOIN (VALUES {arrondissements}) a(code, parent) ON a.code = u.local_code
+                LEFT JOIN (VALUES {ARRONDISSEMENT_ROWS}) a(code, parent) ON a.code = u.local_code
             ) GROUP BY commune
         )
         SELECT u.commune, coalesce(t.value, 0)

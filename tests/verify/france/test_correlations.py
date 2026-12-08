@@ -388,6 +388,67 @@ def test_commune_correlations_use_whole_commune_service_and_stable_codes(
     assert crime["unavailable"]["r"]
 
 
+def test_health_and_crime_resolve_published_arrondissements_independently(tmp_path: Path) -> None:
+    raw = _raw(tmp_path)
+    _workbook(raw / "fr1_apl.xlsx", "APL 2024", [
+        ("Code commune INSEE", "APL aux médecins généralistes"),
+        ("75056", 2), ("75101", 5), ("75103", ""), ("13201", 4),
+    ])
+    pd.DataFrame(
+        [
+            (2025, category, "Infraction", code, 1000, count, status)
+            for code, count, status in (
+                ("75056", 2, "diff"), ("75101", 3, "ndiff"), ("75102", 4, "diff"),
+                ("13201", 5, "diff"),
+            )
+            for category in correlations.CRIME_CATEGORIES
+        ],
+        columns=["annee", "indicateur", "unite_de_compte", "CODGEO_2026",
+                 "insee_pop", "nombre", "est_diffuse"],
+    ).to_parquet(raw / "fr1_crime_2025.parquet")
+    with duckdb.connect() as db:
+        _service(db)
+        db.execute("""
+            INSERT INTO area_service VALUES
+                ('bus', '751010101', '75056', 'ile-de-france', 'urban', 100, 0, 1, 1, 20, 100),
+                ('bus', '751010102', '75056', 'ile-de-france', 'rural', 300, 0, 1, 3, 40, 900),
+                ('bus', '751020101', '75056', 'ile-de-france', 'urban', 100, 0, 1, 2, 50, 200),
+                ('bus', '751030101', '75056', 'ile-de-france', 'urban', 100, 0, 1, 4, 60, 400),
+                ('bus', '751040101', '75056', 'ile-de-france', 'urban', 100, 0, 1, 5, 70, 500),
+                ('bus', '693810101', '69123', 'auvergne-rhone-alpes', 'urban',
+                    100, 0, 1, 1, 20, 100),
+                ('bus', '132010101', '13055', 'provence-alpes-cote-d-azur', 'urban',
+                    100, 0, 1, 2, 30, 200)
+        """)
+        prepare(db, tmp_path, SecondEvidence())
+        pairs = db.execute("""
+            SELECT section_id, key, xv, yv FROM corr_pairs
+            WHERE mode = 'bus' AND scope_region = 'ile-de-france' AND scope_type = 'urban'
+              AND section_id IN (?, ?)
+        """, [correlations.D9A, correlations.D9C]).fetchall()
+        assert len(pairs) == 4
+        assert {(section, key): (x, y) for section, key, x, y in pairs} == {
+            (correlations.D9A, "75101"): (5, 2.5),
+            (correlations.D9A, "75056"): (2, 3),
+            (correlations.D9C, "75102"): (12, 50),
+            (correlations.D9C, "75056"): (6, pytest.approx(320 / 7)),
+        }
+        missing = db.execute("""
+            SELECT period, local, code, value, reason FROM corr_commune_observations
+            WHERE local IN ('75103', '75101', '69381') AND reason IS NOT NULL
+            ORDER BY period, local
+        """).fetchall()
+        assert [(period, local, code, value) for period, local, code, value, _ in missing] == [
+            ("apl", "69381", None, None), ("apl", "75103", "75103", None),
+            ("crime", "69381", None, None), ("crime", "75101", "75101", None),
+        ]
+        marseille = db.execute("""
+            SELECT period, code, value FROM corr_commune_observations WHERE local = '13201'
+            ORDER BY period
+        """).fetchall()
+        assert marseille == [("apl", "13201", 4), ("crime", "13201", 15)]
+
+
 def test_environment_follows_the_commune_crosswalk(
     prepared: tuple[duckdb.DuckDBPyConnection, SecondEvidence],
 ) -> None:
