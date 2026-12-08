@@ -3,9 +3,10 @@
 import csv
 import os
 import shutil
+import sys
 from collections.abc import Iterator
 from concurrent.futures import ThreadPoolExecutor
-from contextlib import ExitStack, contextmanager
+from contextlib import contextmanager
 from contextvars import ContextVar
 from pathlib import Path
 from tempfile import TemporaryDirectory
@@ -15,7 +16,9 @@ import duckdb
 
 CLOCK_PATTERN = r"^\s*(\d+):([0-5]\d):([0-5]\d)\s*$"
 # Windows has no /dev/fd, so ZIP members are spilled to a temporary file there.
-SPILL_TO_FILE = os.name == "nt"
+# macOS DuckDB intermittently reports "No files found" for /dev/fd/N under parallel load
+# (the lookup runs lazily at query time), which silently emptied feeds; spill there too.
+SPILL_TO_FILE = os.name == "nt" or sys.platform == "darwin"
 
 
 class FeedTables:
@@ -36,33 +39,17 @@ class FeedTables:
     def csv_rows(self, zf: ZipFile, member: str) -> Iterator[set[str]]:
         """Expose the remaining ZIP stream as a single-use DuckDB CSV scan."""
         if SPILL_TO_FILE:
-            with self._spilled_rows(zf, member) as columns:
-                yield columns
+            with zf.open(member) as src, TemporaryDirectory() as tmp:
+                header = next(csv.reader([src.readline().decode("utf-8-sig")]))
+                body = Path(tmp) / "rows.csv"
+                with body.open("wb") as dst:
+                    shutil.copyfileobj(src, dst, length=1024 * 1024)
+                try:
+                    self._read_rows(body.as_posix(), header)
+                    yield set(header)
+                finally:
+                    self.db.execute("DROP VIEW IF EXISTS csv_rows")
             return
-        with ExitStack() as stack:
-            try:
-                columns = stack.enter_context(self._piped_rows(zf, member))
-            except duckdb.IOException:
-                # macOS can miss /dev/fd/N while other threads open and close descriptors.
-                # Nothing was scanned yet, so a file copy of the member gives the same rows.
-                columns = stack.enter_context(self._spilled_rows(zf, member))
-            yield columns
-
-    @contextmanager
-    def _spilled_rows(self, zf: ZipFile, member: str) -> Iterator[set[str]]:
-        with zf.open(member) as src, TemporaryDirectory() as tmp:
-            header = next(csv.reader([src.readline().decode("utf-8-sig")]))
-            body = Path(tmp) / "rows.csv"
-            with body.open("wb") as dst:
-                shutil.copyfileobj(src, dst, length=1024 * 1024)
-            try:
-                self._read_rows(body.as_posix(), header)
-                yield set(header)
-            finally:
-                self.db.execute("DROP VIEW IF EXISTS csv_rows")
-
-    @contextmanager
-    def _piped_rows(self, zf: ZipFile, member: str) -> Iterator[set[str]]:
         with zf.open(member) as src, ThreadPoolExecutor(max_workers=1) as worker:
             header = next(csv.reader([src.readline().decode("utf-8-sig")]))
             read_fd, write_fd = os.pipe()
