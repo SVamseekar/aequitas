@@ -51,7 +51,8 @@ def initialize(db: duckdb.DuckDBPyConnection) -> None:
         CREATE TEMP TABLE a7_trip_geometry (
             feed VARCHAR, trip_id VARCHAR, route_id VARCHAR, route_type INTEGER,
             agency_id VARCHAR, short_name VARCHAR, long_name VARCHAR, description VARCHAR,
-            stops VARCHAR[], pickup BOOLEAN[], distances DOUBLE[], elapsed BIGINT[],
+            stops VARCHAR[], pickup BOOLEAN[], distances DOUBLE[],
+            arrivals BIGINT[], departures BIGINT[],
             sequences_valid BOOLEAN, shape_id VARCHAR
         );
         CREATE TEMP TABLE a7_runs (
@@ -206,7 +207,7 @@ def _feed_distances(db: duckdb.DuckDBPyConnection, feed: str) -> list[tuple]:
     rows = db.execute(
         """
         SELECT mode, pattern, route_id, route_type, agency_id, short_name, description,
-               stops, shape_id, distances, sequences_valid, elapsed, runs
+               stops, shape_id, distances, sequences_valid, arrivals, departures, runs
         FROM a7_patterns WHERE feed = ? ORDER BY mode, pattern
     """,
         [feed],
@@ -224,7 +225,8 @@ def _feed_distances(db: duckdb.DuckDBPyConnection, feed: str) -> list[tuple]:
         shape_id,
         distances,
         valid,
-        elapsed,
+        arrivals,
+        departures,
         runs,
     ) in rows:
         direct, trace = geometry(tuple(stop_ids), shape_id, tuple(distances), valid)
@@ -233,7 +235,8 @@ def _feed_distances(db: duckdb.DuckDBPyConnection, feed: str) -> list[tuple]:
             if trace is None
             else trace_km(
                 trace,
-                np.array(elapsed[1:], dtype=float),
+                np.array(arrivals, dtype=float),
+                np.array(departures, dtype=float),
                 direct,
                 route_type,
             )

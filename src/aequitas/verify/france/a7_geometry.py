@@ -11,6 +11,7 @@ OFFSET_M = 100.0
 OFFSET_GRID_M2 = 2.0**-20
 EQUAL_M = 1.11
 OVERRUN_KM = 0.0111
+FAR_KM = 10.0
 SPEED_KPH = {0: 100, 1: 150, 2: 500, 3: 150, 4: 80, 5: 30, 6: 50, 7: 50, 11: 150, 12: 150}
 
 
@@ -263,19 +264,47 @@ class Shape:
         return legs, detours & ~(confirmed[:-1] & confirmed[1:]), loop, bool(confirmed.all())
 
 
+def _speed_elapsed(arrival: np.ndarray, departure: np.ndarray | np.float64) -> np.ndarray:
+    delta = arrival - departure
+    minute_aligned = (arrival % 60 == 0) & (departure % 60 == 0)
+    return np.where(delta <= 0, 60, delta + 60 * minute_aligned)
+
+
+def _far_span_too_fast(
+    legs: np.ndarray, arrivals: np.ndarray, departures: np.ndarray, speed: int
+) -> bool:
+    positions = np.r_[0.0, np.cumsum(legs)]
+    can_span_far = positions[-1] - positions[:-2] > FAR_KM
+    for start in np.flatnonzero(can_span_far & np.isfinite(departures[:-2])):
+        # Use the span's own endpoint clocks, including any intermediate dwell.
+        end_positions = positions[start + 2 :]
+        distances = end_positions - positions[start]
+        far = distances > FAR_KM
+        elapsed = _speed_elapsed(arrivals[start + 2 :][far], departures[start])
+        if np.any(distances[far] * 3600 > speed * elapsed):
+            return True
+    return False
+
+
 def trace_km(
     trace: tuple[np.ndarray, np.ndarray, bool, bool],
-    elapsed: np.ndarray,
+    arrivals: np.ndarray,
+    departures: np.ndarray,
     direct: np.ndarray,
     route_type: int,
 ) -> float | None:
     legs, unconfirmed_detours, loop, confirmed = trace
     default_speed = 150 if 700 <= route_type <= 799 else 200
-    if np.any(legs * 3600 > SPEED_KPH.get(route_type, default_speed) * elapsed):
+    speed = SPEED_KPH.get(route_type, default_speed)
+    elapsed = _speed_elapsed(arrivals[1:], departures[:-1])
+    if np.any(legs * 3600 > speed * elapsed):
         return None
     detours = legs > 3 * direct
     # For a two-call loop trace() has checked the absence of an immediate retrace.
     unsupported = np.any(unconfirmed_detours) or np.any(detours & ~np.isfinite(elapsed))
     if unsupported and not (loop and (np.isfinite(elapsed[0]) or confirmed)):
         return None
-    return float(legs.sum())
+    km = float(legs.sum())
+    if km > FAR_KM and _far_span_too_fast(legs, arrivals, departures, speed):
+        return None
+    return km

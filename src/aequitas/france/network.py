@@ -101,7 +101,7 @@ from aequitas.france.process import (
 )
 from aequitas.processing.route_geometry import _haversine_km
 
-SCAN_VERSION = 12  # Squared stop offsets compare on a fixed grid, so ties match on every CPU.
+SCAN_VERSION = 13  # Shape speed check reads minute-rounded times as MobilityData does.
 # Stop / shape points outside this box (0,0 placeholders, swapped or truncated values) are
 # treated as missing; it still spans every country a French route reaches (GB to Poland).
 COORD_BOX = (35.0, 72.0, -25.0, 45.0)  # lat min, lat max, lon min, lon max
@@ -118,8 +118,11 @@ _SHAPE_PROJECTION_CANDIDATES = 128
 # shape tie exactly in theory, but x86-64 and arm64 round them a few ULP apart. Multiples
 # of 2**-20 add exactly in float64, so the documented tie rule decides on every CPU.
 _SHAPE_OFFSET_GRID_M2 = 2.0**-20
-# MobilityData fast_travel_between_consecutive_stops, applied to measured shape legs.
+# MobilityData fast_travel_between_consecutive_stops / fast_travel_between_far_stops, applied
+# to measured shape legs with the validator's minute-rounding time rule
+# (StopTimeTravelSpeedValidator.getTimeBetweenStops, see _schedule_seconds).
 SHAPE_SPEED_KPH = {0: 100, 1: 150, 2: 500, 3: 150, 4: 80, 5: 30, 6: 50, 7: 50, 11: 150, 12: 150}
+SHAPE_FAR_SPAN_KM = 10.0
 URBAN_SHARE_THRESHOLD = 0.8  # route_urban_rural._URBAN_RURAL_THRESHOLD
 TOP_N = 5  # route_frequency._TOP_N
 _PT = frozenset(ALL_PT_ROUTE_TYPES)
@@ -707,13 +710,45 @@ def _consistent_shape_anchors(
     return consistent
 
 
+def _schedule_seconds(departure: np.ndarray, arrival: np.ndarray) -> np.ndarray:
+    """Scheduled seconds between a departure and a later arrival, read at minute precision.
+
+    MobilityData StopTimeTravelSpeedValidator.getTimeBetweenStops: a non-positive gap
+    counts as 60 s; when both times are whole minutes, either may have been rounded, so
+    the gap gains 60 s. Missing times stay NaN (no speed test).
+    """
+    delta = arrival - departure
+    with np.errstate(invalid="ignore"):
+        minutes = (np.fmod(departure, 60) == 0) & (np.fmod(arrival, 60) == 0)
+        return np.where(delta <= 0, 60.0, np.where(minutes, delta + 60, delta))
+
+
+def _shape_too_fast(
+    positions: np.ndarray, departure: np.ndarray, arrival: np.ndarray, speed: float,
+) -> bool:
+    """Apply MobilityData's consecutive and far-stop speed tests to measured shape km."""
+    legs = np.diff(positions)
+    with np.errstate(invalid="ignore"):
+        if np.any(legs * 3600 > speed * _schedule_seconds(departure, arrival)):
+            return True
+        # Far stops: every run of consecutive legs covering more than 10 km of shape.
+        start, end = np.triu_indices(len(legs), k=1)
+        span = positions[end + 1] - positions[start]
+        far = span > SHAPE_FAR_SPAN_KM
+        start, end, span = start[far], end[far], span[far]
+        elapsed = _schedule_seconds(departure[start], arrival[end])
+        return bool(np.any(span * 3600 > speed * elapsed))
+
+
 def _shape_leg_rejection(
-    positions: np.ndarray, direct: np.ndarray, elapsed: np.ndarray,
+    positions: np.ndarray, direct: np.ndarray, departure: np.ndarray, arrival: np.ndarray,
     speed: float, turnbacks: np.ndarray, anchored: np.ndarray,
 ) -> str | None:
-    legs = np.diff(positions)
-    if np.any(legs * 3600 > speed * elapsed):
+    """departure[i] leaves call i and arrival[i] reaches call i + 1, both in seconds."""
+    if _shape_too_fast(positions, departure, arrival, speed):
         return "shape_too_fast_for_schedule"
+    legs = np.diff(positions)
+    elapsed = arrival - departure
     confirmed = anchored[:-1] & anchored[1:] & np.isfinite(elapsed)
     if not np.any((legs > SHAPE_MAX_RATIO * direct) & ~confirmed):
         return None
@@ -812,15 +847,22 @@ def _shape_lengths(
                 if stop_km > 0 and length < SHAPE_MIN_RATIO * stop_km:
                     reason = "shape_shorter_than_stop_path"
                 else:
-                    elapsed = arrival[indices[1:]] - departure[indices[:-1]]
+                    leaves = departure[indices[:-1]]
+                    reaches = arrival[indices[1:]]
                     route_type = route_types[trip_row]
-                    # Trips with the same geometry can have different scheduled leg times.
-                    schedule_key = route_type, elapsed.tobytes()
+                    # Trips with the same geometry can have different scheduled times. The
+                    # check depends on times relative to one origin and on minute alignment.
+                    times = np.r_[leaves, reaches]
+                    known = times[np.isfinite(times)]
+                    origin = known[0] if len(known) else 0.0
+                    schedule_key = (
+                        route_type, float(np.fmod(origin, 60)), (times - origin).tobytes(),
+                    )
                     if schedule_key not in schedule_checks:
                         default_speed = 150 if route_type in BUS_ROUTE_TYPES else 200
                         speed = SHAPE_SPEED_KPH.get(route_type, default_speed)
                         schedule_checks[schedule_key] = _shape_leg_rejection(
-                            positions, direct, elapsed, speed, turnbacks, anchored,
+                            positions, direct, leaves, reaches, speed, turnbacks, anchored,
                         )
                     reason = schedule_checks[schedule_key]
             lengths[trip_row] = np.nan if reason else length

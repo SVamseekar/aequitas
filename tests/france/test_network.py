@@ -173,6 +173,67 @@ def test_shape_speed_check_applies_below_detour_ratio(tmp_path: Path) -> None:
     assert route["length_km"] == pytest.approx(0.996104, abs=1e-6)
 
 
+def _speed_reason(legs: list[float], departs: list[float], arrives: list[float]) -> str | None:
+    """Bus (150 km/h) speed check on a straight shape whose legs equal the stop gaps."""
+    legs_km = np.array(legs)
+    positions = np.r_[0.0, np.cumsum(legs_km)]
+    return nw._shape_leg_rejection(
+        positions, legs_km, np.array(departs, dtype=float), np.array(arrives, dtype=float),
+        150, np.array([]), np.zeros(len(positions), dtype=bool),
+    )
+
+
+@pytest.mark.parametrize(("leg_km", "reason"), [
+    (2.49, None), (2.5, None), (2.51, "shape_too_fast_for_schedule"),
+])
+def test_zero_second_leg_counts_as_one_minute(leg_km: float, reason: str | None) -> None:
+    # Same clock minute: MobilityData reads the gap as 60 s, so 150 km/h allows 2.5 km.
+    assert _speed_reason([leg_km], [28_800], [28_800]) == reason
+    # A non-positive gap also gets the 60 s floor, even off the minute.
+    assert _speed_reason([leg_km], [28_830], [28_815]) == reason
+
+
+def test_minute_aligned_times_gain_sixty_seconds() -> None:
+    # 08:00:00 to 08:01:00 can be 60-120 s before rounding: 120 s allows 5 km at 150 km/h.
+    assert _speed_reason([4.99], [28_800], [28_860]) is None
+    assert _speed_reason([5.01], [28_800], [28_860]) == "shape_too_fast_for_schedule"
+    # Times with seconds are exact: the same 60 s gap allows only 2.5 km.
+    assert _speed_reason([4.99], [28_830], [28_890]) == "shape_too_fast_for_schedule"
+    assert _speed_reason([2.49], [28_830], [28_890]) is None
+
+
+def test_far_span_over_ten_km_uses_whole_run_time() -> None:
+    # Five 2.4 km legs each pass the 60 s floor, but the 12 km run takes 0 s (60 s floor).
+    same_minute = [28_800] * 5
+    assert _speed_reason([2.4] * 5, same_minute, same_minute) == "shape_too_fast_for_schedule"
+    # Four legs (9.6 km) stay below the 10 km far threshold, so only the leg test applies.
+    assert _speed_reason([2.4] * 4, same_minute[:4], same_minute[:4]) is None
+    # 12 km from 08:00:00 departure to 08:04:00 arrival: 300 s allows 12.5 km.
+    departs = [28_800, 28_800, 28_860, 28_860, 28_920]
+    arrives = [28_800, 28_860, 28_860, 28_920, 29_040]
+    assert _speed_reason([2.4] * 5, departs, arrives) is None
+    # Same run arriving 08:03:00: 240 s allows 10 km, below the 12 km shape.
+    arrives[-1] = 28_980
+    assert _speed_reason([2.4] * 5, departs, arrives) == "shape_too_fast_for_schedule"
+
+
+def test_missing_times_skip_the_speed_test() -> None:
+    nan = float("nan")
+    assert _speed_reason([30.0], [nan], [28_800]) is None
+    assert _speed_reason([2.4] * 5, [28_800, nan, nan, nan, nan], [nan] * 5) is None
+
+
+def test_same_minute_shape_leg_keeps_measured_length(tmp_path: Path) -> None:
+    path = write_feed(
+        tmp_path / "160.zip", routes=[("R", 3, "1", "A1")], trips=[("t", "R", "SH")],
+        stop_times=[("t", 1, "S1", "08:00:00"), ("t", 2, "S2", "08:00:00")],
+        shapes=[("SH", 1, *STOPS["S1"]), ("SH", 2, *STOPS["S2"])],
+    )
+    trip = scan(path)["trips"].iloc[0]
+    assert pd.isna(trip["shape_rejection_reason"])
+    assert trip["shape_km"] == pytest.approx(km("S1", "S2"), rel=1e-6)
+
+
 @pytest.mark.parametrize("detour", [False, True])
 def test_shape_detour_check_applies_to_each_leg_of_a_closed_trip(
     tmp_path: Path, detour: bool,

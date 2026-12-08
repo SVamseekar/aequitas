@@ -163,9 +163,45 @@ def test_shape_trims_projects_reverse_and_checks_scheduled_speed() -> None:
     direct = _legs(calls)
     trace = shape.trace(calls, np.array([np.nan, np.nan]), direct)
     assert trace is not None
-    assert trace_km(trace, np.array([180]), direct, 3) == pytest.approx(direct.sum(), abs=0.0001)
-    assert trace_km(trace, np.array([10]), direct, 3) is None
+    assert trace_km(trace, np.array([0, 180]), np.array([0, 180]), direct, 3) == pytest.approx(
+        direct.sum(), abs=0.0001
+    )
+    assert trace_km(trace, np.array([0, 10]), np.array([0, 10]), direct, 3) is None
     assert shape.trace(calls, np.array([1.7, 1.7]), direct) is None
+
+
+@pytest.mark.parametrize(
+    ("legs", "arrivals", "departures", "expected"),
+    [
+        pytest.param([2.4], [0, 0], [0, 0], 2.4, id="zero-gap-kept"),
+        pytest.param([2.6], [0, 0], [0, 0], None, id="zero-gap-rejected"),
+        pytest.param([2.5], [0, 0], [0, 0], 2.5, id="at-ceiling-kept"),
+        pytest.param([2.4], [0, 0], [1, 1], 2.4, id="negative-gap"),
+        pytest.param([4.0], [0, 60], [0, 60], 4.0, id="minute-aligned"),
+        pytest.param([4.0], [1, 61], [1, 61], None, id="delta-alone-not-minute-aligned"),
+        pytest.param([4.0], [0, np.nan], [0, np.nan], 4.0, id="missing-arrival"),
+        pytest.param([2.2] * 5, [0] * 6, [0] * 6, None, id="far-zero-gap"),
+        pytest.param([2.0] * 5, [0] * 6, [0] * 6, 10.0, id="exactly-ten-km"),
+        pytest.param(
+            [3.0] * 4, [0, 60, 120, 180, 240], [0, 60, 120, 180, 240], 12.0,
+            id="far-minute-aligned",
+        ),
+        pytest.param(
+            [1.0] + [2.2] * 5, [0, 600, 600, 600, 600, 600, 600],
+            [0, 600, 600, 600, 600, 600, 600], None, id="fast-subspan",
+        ),
+        pytest.param(
+            [2.2] * 5, [0, 0, 0, 0, 0, np.nan], [0] * 6, 11.0, id="far-missing-arrival",
+        ),
+    ],
+)
+def test_shape_speed_uses_scheduled_leg_and_span_endpoints(
+    legs: list[float], arrivals: list[float], departures: list[float], expected: float | None
+) -> None:
+    direct = np.asarray(legs)
+    trace = (direct, np.zeros(len(legs), dtype=bool), False, False)
+    km = trace_km(trace, np.asarray(arrivals), np.asarray(departures), direct, 3)
+    assert km == (None if expected is None else pytest.approx(expected))
 
 
 def test_shape_uses_latest_predecessor_for_last_bit_tie(monkeypatch: pytest.MonkeyPatch) -> None:
@@ -184,7 +220,7 @@ def test_shape_uses_latest_predecessor_for_last_bit_tie(monkeypatch: pytest.Monk
     trace = shape.trace(calls, np.full(len(calls), np.nan), direct)
 
     assert trace is not None
-    assert trace_km(trace, np.array([60.0]), direct, 3) == pytest.approx(0.381)
+    assert trace_km(trace, np.array([0, 60]), np.array([0, 60]), direct, 3) == pytest.approx(0.381)
 
 
 def test_shape_detour_needs_consistent_anchors_and_a_scheduled_interval() -> None:
@@ -203,10 +239,12 @@ def test_shape_detour_needs_consistent_anchors_and_a_scheduled_interval() -> Non
     direct = _legs(calls)
     trace = shape.trace(calls, np.array([0.0, 4.0]), direct)
     assert trace is not None
-    assert trace_km(trace, np.array([300]), direct, 3) == pytest.approx(_legs(points).sum())
-    assert trace_km(trace, np.array([np.nan]), direct, 3) is None
+    assert trace_km(trace, np.array([0, 300]), np.array([0, 300]), direct, 3) == pytest.approx(
+        _legs(points).sum()
+    )
+    assert trace_km(trace, np.array([0, np.nan]), np.array([0, np.nan]), direct, 3) is None
     calls[-1, 0] = 48.0011
     direct = _legs(calls)
     trace = shape.trace(calls, np.array([0.0, 4.0]), direct)
     assert trace is not None
-    assert trace_km(trace, np.array([300]), direct, 3) is None
+    assert trace_km(trace, np.array([0, 300]), np.array([0, 300]), direct, 3) is None

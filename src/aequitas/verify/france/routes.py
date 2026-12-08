@@ -206,12 +206,22 @@ def _measure_shape_batch(db: duckdb.DuckDBPyConnection) -> None:
     rows = db.execute("SELECT * FROM route_feed_shape_patterns ORDER BY shape_id")
     measured = []
     while batch := rows.fetchmany(512):
-        for shape_id, route_type, latitudes, longitudes, distances, elapsed, trip_ids in batch:
+        for row in batch:
+            (
+                shape_id, route_type, latitudes, longitudes, distances, arrivals, departures,
+                trip_ids,
+            ) = row
             direct, trace = trace_for(
                 shape_id, tuple(latitudes), tuple(longitudes), tuple(distances)
             )
             if trace is not None:
-                km = trace_km(trace, np.asarray(elapsed, dtype=float), direct, int(route_type))
+                km = trace_km(
+                    trace,
+                    np.asarray(arrivals, dtype=float),
+                    np.asarray(departures, dtype=float),
+                    direct,
+                    int(route_type),
+                )
                 if km is not None:
                     measured.extend((trip_id, km) for trip_id in trip_ids)
 

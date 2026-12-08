@@ -36,7 +36,7 @@ WITH publisher_sizes AS (
 ), variants AS (
     SELECT w.mode, t.feed, t.route_id, t.route_type, t.agency_id, t.short_name,
            t.long_name, t.description, t.stops, t.pickup, t.shape_id,
-           t.sequences_valid, t.distances, t.elapsed, sum(w.runs)::BIGINT AS runs
+           t.sequences_valid, t.distances, t.arrivals, t.departures, sum(w.runs)::BIGINT AS runs
     FROM weights w JOIN a7_trip_geometry t USING (feed, trip_id)
     GROUP BY ALL
 )

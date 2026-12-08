@@ -116,7 +116,7 @@ WITH shaped AS (
     SELECT DISTINCT trip_id, shape_id, route_type FROM route_feed_trips
     WHERE shape_id <> '' AND route_in_shape_batch(shape_id)
 ), legs AS (
-    SELECT c.*, shape_id, route_type, arrival - lag(departure) OVER w AS elapsed,
+    SELECT c.*, shape_id, route_type,
            seq > lag(seq, 1, -1) OVER w AS increasing
     FROM route_feed_all_calls c JOIN shaped USING (trip_id)
     WINDOW w AS (PARTITION BY trip_id ORDER BY seq, row_id)
@@ -124,12 +124,14 @@ WITH shaped AS (
     SELECT trip_id, shape_id, route_type, list(lat ORDER BY seq, row_id) AS latitudes,
            list(lon ORDER BY seq, row_id) AS longitudes,
            list(distance ORDER BY seq, row_id) AS distances,
-           list(elapsed ORDER BY seq, row_id)[2:] AS elapsed
+           list(arrival ORDER BY seq, row_id) AS arrivals,
+           list(departure ORDER BY seq, row_id) AS departures
     FROM legs GROUP BY trip_id, shape_id, route_type
     HAVING count(*) >= 2 AND bool_and(lat IS NOT NULL AND lon IS NOT NULL
         AND coalesce(isfinite(seq) AND seq = trunc(seq) AND increasing, false))
 )
-SELECT shape_id, route_type, latitudes, longitudes, distances, elapsed, list(trip_id) AS trip_ids
+SELECT shape_id, route_type, latitudes, longitudes, distances, arrivals, departures,
+       list(trip_id) AS trip_ids
 FROM trips GROUP BY ALL;
 
 CREATE OR REPLACE TEMP TABLE route_feed_shape_lengths (trip_id VARCHAR, km DOUBLE);
