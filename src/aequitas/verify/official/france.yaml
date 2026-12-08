@@ -1,25 +1,46 @@
+# Census references match the warehouse vintage: INSEE RP 2023 (Mélodi), communes on COG 2025.
+# Source grade A = INSEE primary official statistics. Retrieved 2026-12-02 (sha256 in
+# data/raw/france/fr1_manifest.json); published rows read on 2026-12-08.
 - metric: area_count
-  value: 48592
+  value: 48512
   tolerance: 0
-  source_url: https://www.insee.fr/fr/statistiques/5650720
-  publication: INSEE Recensement 2018 population IRIS, metropolitan IRIS and undivided communes
-  year: 2018
-  local_evidence: data/raw/france/iris_pop_extract/base-ic-evol-struct-pop-2018.CSV, distinct IRIS excluding overseas
+  source_url: https://api.insee.fr/melodi/file/DS_RP_POPULATION_PRINC_IRIS/DS_RP_POPULATION_PRINC_IRIS_2023_CSV_FR
+  publication: >-
+    Grade A. INSEE Recensement de la population 2023, Mélodi DS_RP_POPULATION_PRINC_IRIS
+    (DS_RP_POPULATION_PRINC_IRIS_2023_data.csv), retrieved 2026-12-02, accessed 2026-12-08
+  year: 2023
+  local_evidence: >-
+    data/raw/france/fr1_population_2023_melodi.zip (sha256 37cde0a1…c7): non-overseas rows with
+    SEX/AGE/IMMI/NATIONALITY_TYPE/HAR=_T, RP_MEASURE=POP are 15,571 IRIS + 32,941 COM = 48,512.
+    The warehouse polygons are IGN CONTOURS-IRIS 3.0 édition 2025-01-01, the IRIS geography of
+    RP 2023 (archive sha256 6d0dc951…6d): 48,512 metropolitan units, the same code set
+    (checked 2026-12-08).
 - metric: total_population
-  value: 64844037
+  value: 66165815
   tolerance: 1
-  source_url: https://www.insee.fr/fr/statistiques/5650720
-  publication: INSEE Recensement 2018 population IRIS, metropolitan sum of P18_POP
-  year: 2018
-  local_evidence: data/raw/france/iris_pop_extract/base-ic-evol-struct-pop-2018.CSV, excluding overseas
+  source_url: https://api.insee.fr/melodi/file/DS_RP_POPULATION_PRINC/DS_RP_POPULATION_PRINC_2023_CSV_FR
+  publication: >-
+    Grade A. INSEE Recensement de la population 2023, Mélodi DS_RP_POPULATION_PRINC
+    (DS_RP_POPULATION_PRINC_2023_data.csv), GEO_OBJECT=FRANCE GEO=FM, retrieved 2026-12-02,
+    accessed 2026-12-08
+  year: 2023
+  local_evidence: >-
+    data/raw/france/fr1_population_communes_2023_melodi.zip (sha256 553ab601…bf): France
+    métropolitaine (FM) row, TIME_PERIOD=2023, SEX=_T, AGE=_T, RP_MEASURE=POP = 66,165,815.
+    The 48,512 IRIS rows on the IGN 2025-01-01 polygons sum to 66,165,814.9999.
 - metric: total_population
   region: ile-de-france
-  value: 12213447
+  value: 12463067
   tolerance: 1
-  source_url: https://www.insee.fr/fr/statistiques/5650720
-  publication: INSEE Recensement 2018 population IRIS, Île-de-France sum of P18_POP
-  year: 2018
-  local_evidence: data/raw/france/iris_pop_extract/base-ic-evol-struct-pop-2018.CSV, departments 75/77/78/91–95
+  source_url: https://api.insee.fr/melodi/file/DS_RP_POPULATION_PRINC/DS_RP_POPULATION_PRINC_2023_CSV_FR
+  publication: >-
+    Grade A. INSEE Recensement de la population 2023, Mélodi DS_RP_POPULATION_PRINC
+    (DS_RP_POPULATION_PRINC_2023_data.csv), GEO_OBJECT=REG GEO=11 Île-de-France, retrieved
+    2026-12-02, accessed 2026-12-08
+  year: 2023
+  local_evidence: >-
+    data/raw/france/fr1_population_communes_2023_melodi.zip (sha256 553ab601…bf): REG 11 row,
+    TIME_PERIOD=2023, SEX=_T, AGE=_T, RP_MEASURE=POP = 12,463,067.
 - metric: decile_share
   value: 0.10
   tolerance: 0.01

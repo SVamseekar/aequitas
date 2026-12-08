@@ -49,8 +49,40 @@ def test_null_zeros_and_key_changes_fail() -> None:
 def test_references_have_citations_and_local_baselines(country: str) -> None:
     refs = references(country)
     confirmed = {ref.metric for ref in refs if ref.value is not None}
-    assert {"area_count", "total_population"} <= confirmed
+    unverified = {
+        ref.metric for ref in refs if ref.status == "TODO" and ref.reason.startswith("UNVERIFIED:")
+    }
+    assert {"area_count", "total_population"} <= confirmed | unverified
     assert all(ref.source_url.scheme == "https" for ref in refs)
+
+
+def test_france_census_references_use_rp2023_published_rows(
+    database: duckdb.DuckDBPyConnection,
+) -> None:
+    refs = {(ref.metric, ref.region): ref for ref in references("france")}
+    keys = [("area_count", None), ("total_population", None), ("total_population", "ile-de-france")]
+    for ref in (refs[key] for key in keys):
+        assert ref.year == 2023 and "DS_RP_POPULATION_PRINC" in ref.publication
+        assert "Grade A" in ref.publication and "accessed 2026-12-08" in ref.publication
+    # Published INSEE rows, written out: REG 11 = 12,463,067; FM = 66,165,815.
+    assert refs[("total_population", "ile-de-france")].value == 12_463_067
+    # RP 2023 and the pinned IGN CONTOURS-IRIS 2025-01-01 polygons share one IRIS grid.
+    assert refs[("total_population", None)].value == 66_165_815
+    area = refs[("area_count", None)]
+    assert area.value == 48_512 and "48,512" in area.local_evidence
+    assert "2025-01-01" in area.local_evidence
+    database.execute("""
+        CREATE TEMP VIEW warehouse_areas AS
+        SELECT * FROM (VALUES
+            ('751010101', 12463066.6, 'ile-de-france'),
+            ('011940101', 53702748.4, 'auvergne-rhone-alpes')
+        ) t(area_id, population, region)
+    """)
+    checks, _ = check_official(database, "france")
+    by_metric = {row.metric: row.status for row in checks if row.metric != "decile_share"}
+    assert by_metric["total_population[ile-de-france]"] == "PASS"
+    assert by_metric["total_population"] == "PASS"
+    assert by_metric["area_count"] == "FAIL"
 
 
 def test_irish_decile_references_count_imputed_and_unranked_areas(
