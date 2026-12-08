@@ -8,6 +8,59 @@ import numpy as np
 import pandas as pd
 
 _INCOME_CODES = {"GPIIA01C01": "median_gross_income_eur", "GPIIA01C03": "median_net_income_eur"}
+HP_UNAVAILABLE = "Pobal HP 2022 source is unavailable."
+HP_RANK_UNAVAILABLE = "A Pobal HP decile could not be calculated from the available scores."
+HP_COUNTY_ONLY = "Pobal HP values are available only as county means for this fallback geography."
+HP_PROVENANCE_COLUMNS = ("hp_note", "hp_url", "hp_relative_reason", "hp_decile_reason")
+
+
+def record_hp_provenance(
+    areas: pd.DataFrame,
+    *,
+    missing_note: str,
+    note: str | None = None,
+    url: str | None = None,
+    grain: str | None = None,
+) -> None:
+    """Record the source and missing fields of the HP values being published."""
+    matched = areas["hp_relative"].notna()
+    has_scores = matched.any()
+    areas.attrs["hp_join"] = note if has_scores else missing_note
+    areas.attrs["hp_url"] = url if has_scores else None
+    notes = pd.Series(note, index=areas.index, dtype="string")
+    areas["hp_note"] = notes.where(matched, missing_note)
+    areas["hp_url"] = pd.Series(url, index=areas.index, dtype="string").where(matched)
+    areas["hp_relative_reason"] = areas["hp_note"].where(~matched)
+    areas["hp_decile_reason"] = areas["hp_note"].where(~matched, HP_RANK_UNAVAILABLE).where(
+        areas["hp_decile"].isna()
+    )
+    if has_scores and grain is not None:
+        areas.attrs["ie1_pobal_grain"] = grain
+    else:
+        areas.attrs.pop("ie1_pobal_grain", None)
+
+
+def restrict_county_hp(areas: pd.DataFrame) -> pd.DataFrame:
+    """Keep fallback county means out of Small Area scores and ranks."""
+    if areas.empty or "county_hp_relative" in areas:
+        return areas
+    grain = areas.attrs.get("ie1_pobal_grain")
+    legacy_counties = (
+        grain is None and "sa_code" in areas
+        and areas["sa_code"].astype("string").str.startswith("HP-", na=False).all()
+    )
+    if grain != "county" and not legacy_counties:
+        return areas
+    return areas.assign(
+        county_hp_relative=areas.get("hp_relative"),
+        hp_relative=np.nan,
+        hp_relative_reason=HP_COUNTY_ONLY,
+        hp_decile=np.nan,
+        hp_decile_reason=HP_COUNTY_ONLY,
+        hp_equity_decile=np.nan,
+        imd_score=np.nan,
+        imd_decile=np.nan,
+    )
 
 
 def read_pobal_sa(path: Path) -> pd.Series:
@@ -21,11 +74,12 @@ def read_pobal_sa(path: Path) -> pd.Series:
 
 
 def attach_pobal_sa(areas: pd.DataFrame, scores: pd.Series) -> pd.DataFrame:
+    from aequitas.ireland.download import POBAL_SA_QUERY
     from aequitas.ireland.process import hp_decile_from_relative
 
     keys = areas["sa_pub"].astype("string").str.strip()
     values = keys.map(scores)
-    ranks = hp_decile_from_relative(values) if values.nunique() > 1 else values * np.nan
+    ranks = hp_decile_from_relative(values)
     out = areas.assign(
         observed_hp_relative=values,
         hp_relative=values,
@@ -34,7 +88,13 @@ def attach_pobal_sa(areas: pd.DataFrame, scores: pd.Series) -> pd.DataFrame:
         hp_decile=ranks,
         imd_decile=ranks,
     )
-    out.attrs["ie1_pobal_grain"] = "small_area"
+    record_hp_provenance(
+        out,
+        note="Pobal HP 2022 Small Area relative index joined via CSO SA_PUB2022.",
+        url=POBAL_SA_QUERY,
+        grain="small_area",
+        missing_note="No Pobal HP 2022 Small Area score matched via CSO SA_PUB2022.",
+    )
     return out
 
 
@@ -92,7 +152,9 @@ def _verified_air_quality_source(raw: Path) -> tuple[str | None, dict[str, Path]
     return None, {}
 
 
-def load_ie1_areas(areas: pd.DataFrame, raw_dir: Path) -> pd.DataFrame:
+def load_ie1_areas(
+    areas: pd.DataFrame, raw_dir: Path, *, refresh_hp: bool = True,
+) -> pd.DataFrame:
     """Enrich the normal national Small Area frame from validated IE-1 snapshots."""
     import geopandas as gpd
     from loguru import logger
@@ -124,8 +186,12 @@ def load_ie1_areas(areas: pd.DataFrame, raw_dir: Path) -> pd.DataFrame:
 
     if "saps_population" not in out:
         out["saps_population"] = np.nan
-    out["observed_hp_relative"] = np.nan
-    hp_sa = verified_ie1_file(raw / "pobal_hp_2022_sa.csv")
+    observed = areas.get("observed_hp_relative") if not refresh_hp else None
+    has_hp_provenance = "hp_relative_reason" in out
+    if observed is None and has_hp_provenance and out.attrs.get("ie1_pobal_grain") != "county":
+        observed = out.get("hp_relative")
+    out["observed_hp_relative"] = np.nan if observed is None else observed
+    hp_sa = verified_ie1_file(raw / "pobal_hp_2022_sa.csv") if refresh_hp else None
     if hp_sa is not None and "sa_pub" in out:
         out = attach_pobal_sa(out, read_pobal_sa(hp_sa))
     geo_path = raw / "sa_2022.geojson"
@@ -160,7 +226,7 @@ def load_ie1_areas(areas: pd.DataFrame, raw_dir: Path) -> pd.DataFrame:
     if hp_sa is not None and "sa_pub" not in out:
         out["sa_pub"] = out["sa_code"].map(boundaries["SA_PUB2022"])
         out = attach_pobal_sa(out, read_pobal_sa(hp_sa))
-    elif hp_sa is None and pobal.exists():
+    elif hp_sa is None and pobal.exists() and not has_hp_provenance and observed is None:
         hp = load_pobal_hp(pobal)
         if hp["sa_code"].nunique() > 5000:
             scores = hp.drop_duplicates("sa_code").set_index("sa_code")["hp_relative"]

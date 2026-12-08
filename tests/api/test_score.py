@@ -1,8 +1,15 @@
 """Score API serialisation and compare labels stay English."""
 
+import json
+from pathlib import Path
+from typing import Any
+
+import duckdb
+import pytest
 from fastapi.testclient import TestClient
 
 from aequitas.analytics.score import compute_score
+from aequitas.api.deps import _state
 
 
 def test_score_payload_schema() -> None:
@@ -35,3 +42,49 @@ def test_score_endpoint_on_client(api_client: TestClient) -> None:
     assert 'rather than population-weighted' in body['coverage_note']
     coverage = next(c for c in body['components'] if c['id'] == 'pop_within_400m')
     assert coverage['label'] == 'Share of LSOAs with a non-zero access score'
+
+
+@pytest.mark.parametrize(
+    ("country", "db_key", "d1", "reason"),
+    [
+        (
+            "ireland",
+            "ie_db_path",
+            {"unavailable": {"hp_relative": "No Pobal HP score matched this area."}},
+            "No Pobal HP score matched this area.",
+        ),
+        (
+            "france",
+            "fr_db_path",
+            {"unavailable": {"r": "There are too few paired IRIS observations."}},
+            "There are too few paired IRIS observations.",
+        ),
+        (
+            "netherlands",
+            "nl_db_path",
+            {"reason": "CBS SES-WOA is missing for this filter."},
+            "CBS SES-WOA is missing for this filter.",
+        ),
+    ],
+)
+def test_score_response_reports_deprivation_reason(
+    api_client: TestClient, tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+    country: str, db_key: str, d1: dict[str, Any], reason: str,
+) -> None:
+    db_path = tmp_path / "score.duckdb"
+    with duckdb.connect(str(db_path)) as db:
+        db.execute("CREATE TABLE section_results (region TEXT, urban_rural TEXT, "
+                   "section_id TEXT, stats JSON)")
+        db.executemany("INSERT INTO section_results VALUES ('all', 'all', ?, ?)", [
+            ("a3_walking_distance", json.dumps({"pct_covered": 70, "n_lsoas": 10})),
+            ("d1_coverage_deprivation", json.dumps({"r": None, **d1})),
+        ])
+
+    monkeypatch.setitem(_state, db_key, db_path)
+    response = api_client.get("/api/score", params={"country": country})
+    assert response.status_code == 200
+    body = response.json()
+    assert body["score"] == 70
+    assert "deprivation_service" in body["dropped"]
+    assert "Deprivation–service gap" in body["note"]
+    assert reason in body["note"]

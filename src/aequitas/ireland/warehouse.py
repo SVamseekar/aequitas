@@ -19,7 +19,13 @@ from aequitas.ireland.constants import (
     IRELAND_EVENING_NOTE,
     URBAN_RURAL_NOTE,
 )
-from aequitas.ireland.demographics import IE1_EXTERNAL_COLUMNS, load_ie1_areas
+from aequitas.ireland.demographics import (
+    HP_PROVENANCE_COLUMNS,
+    HP_UNAVAILABLE,
+    IE1_EXTERNAL_COLUMNS,
+    load_ie1_areas,
+    restrict_county_hp,
+)
 from aequitas.ireland.saps import SAPS_OUTPUTS
 from aequitas.ireland.sections import catalogue_counts, precompute_ireland
 
@@ -41,10 +47,11 @@ def build_ireland_warehouse(
     dest: Path,
     *,
     stops: pd.DataFrame | None = None,
-    vintages: dict[str, str] | None = None,
+    vintages: dict[str, str | None] | None = None,
     extras: dict[str, Any] | None = None,
 ) -> Path:
     """Write Ireland DuckDB. Atomic replace — never touches aequitas.duckdb."""
+    areas = restrict_county_hp(areas)
     dest.parent.mkdir(parents=True, exist_ok=True)
     tmp = dest.with_suffix(".duckdb.tmp")
     if tmp.exists():
@@ -103,6 +110,7 @@ def build_ireland_warehouse(
                 "urban_rural",
                 "hp_decile",
                 "hp_relative",
+                "county_hp_relative",
                 "imd_decile",
                 "imd_score",
                 "stop_count",
@@ -123,6 +131,7 @@ def build_ireland_warehouse(
                 "ed_code",
                 "sa_pub",
                 "hp_equity_decile",
+                *HP_PROVENANCE_COLUMNS,
                 *SAPS_OUTPUTS,
                 *IE1_EXTERNAL_COLUMNS,
             )
@@ -132,13 +141,15 @@ def build_ireland_warehouse(
         conn.register("demo_df", demo)
         conn.execute("CREATE TABLE lsoa_demographics AS SELECT * FROM demo_df")
         conn.execute("CREATE TABLE lsoa_service_quality AS SELECT * FROM demo_df")
-        cents = demo.rename(
+        centroid_columns = ["area", "lat", "lon", "pop", "imd_decile", "region", "name"]
+        centroid_columns.extend(column for column in HP_PROVENANCE_COLUMNS if column in demo)
+        cents = demo.drop(columns="imd_decile", errors="ignore").rename(
             columns={
                 "sa_code": "area",
                 "population": "pop",
                 "hp_decile": "imd_decile",
             }
-        )[["area", "lat", "lon", "pop", "imd_decile", "region", "name"]]
+        )[centroid_columns]
         conn.register("cents_df", cents)
         conn.execute("CREATE TABLE lsoa_centroids AS SELECT * FROM cents_df")
         if stops is not None and not stops.empty:
@@ -175,8 +186,9 @@ def build_ireland_warehouse(
             "small_areas": vintages.get("small_areas", "CSO Small Areas 2022"),
             "scope": "Republic of Ireland only. Northern Ireland excluded.",
             "join_rate": vintages.get("join_rate", ""),
-            "hp_url": vintages.get("hp", ""),
-            "hp_note": vintages.get("hole", ""),
+            "hp_url": areas.attrs.get("hp_url", vintages.get("hp")),
+            "hp_note": areas.attrs.get("hp_join", vintages.get("hole", HP_UNAVAILABLE)),
+            "hp_grain": areas.attrs.get("ie1_pobal_grain"),
             "catalogue_same": str(counts["same"]),
             "catalogue_replace": str(counts["replace"]),
             "catalogue_omit": str(counts["omit"]),
@@ -261,8 +273,16 @@ def rewrite_ireland_section_results(dest: Path) -> int:
     try:
         extras = _extras_from_section_results(conn)
         areas = conn.execute("SELECT * FROM lsoa_demographics").df()
+        metadata = dict(conn.execute(
+            "SELECT key, value FROM metadata WHERE key IN ('hp_note', 'hp_url', 'hp_grain')"
+        ).fetchall())
+        for key, attr in (
+            ("hp_note", "hp_join"), ("hp_url", "hp_url"), ("hp_grain", "ie1_pobal_grain"),
+        ):
+            if metadata.get(key):
+                areas.attrs[attr] = metadata[key]
         root = dest.resolve().parent.parent
-        areas = load_ie1_areas(areas, data_dir(root) / "raw")
+        areas = load_ie1_areas(restrict_county_hp(areas), data_dir(root) / "raw", refresh_hp=False)
         rows = precompute_ireland(areas, extras)
         conn.execute("BEGIN TRANSACTION")
         conn.register("_ie_areas_saps", areas)

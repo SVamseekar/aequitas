@@ -25,6 +25,12 @@ from aequitas.ireland.constants import (
     in_northern_ireland,
     slug_county,
 )
+from aequitas.ireland.demographics import (
+    HP_PROVENANCE_COLUMNS,
+    HP_UNAVAILABLE,
+    record_hp_provenance,
+    restrict_county_hp,
+)
 from aequitas.netherlands.process import on_demand_trip_ids
 
 # Same 400 m walk as England.
@@ -293,14 +299,16 @@ def join_sa_stops(
 def assign_urban_rural(areas: pd.DataFrame) -> pd.DataFrame:
     """Density rule. Labelled in metadata — not England RUC."""
     out = areas.copy()
+    population = pd.to_numeric(out["population"], errors="coerce").astype(float)
     if "area_km2" in out.columns and out["area_km2"].notna().any():
-        dens = out["population"].astype(float) / out["area_km2"].replace(0, np.nan)
+        dens = population / out["area_km2"].replace(0, np.nan)
         out["urban_rural"] = np.where(dens >= URBAN_DENSITY_PER_KM2, "urban", "rural")
     else:
         # No area: treat as urban if pop ≥ national median (documented fallback).
-        med = float(out["population"].median()) if len(out) else 0
-        out["urban_rural"] = np.where(out["population"].astype(float) >= med, "urban", "rural")
+        med = population.median() if population.notna().any() else np.nan
+        out["urban_rural"] = np.where(population >= med, "urban", "rural")
         out.attrs["urban_rural_rule"] = "population-median fallback (no SA area)"
+    out.loc[population.isna(), "urban_rural"] = None
     return out
 
 
@@ -366,6 +374,8 @@ def attach_service_flags(
 
 
 def hp_decile_from_relative(series: pd.Series) -> pd.Series:
+    if series.nunique() < 2:
+        return series * np.nan
     ranks = series.rank(method="average", ascending=True)
     return pd.qcut(ranks, 10, labels=False, duplicates="drop") + 1
 
@@ -381,20 +391,24 @@ def build_ireland_areas(
     missing = need - set(areas.columns)
     if missing:
         raise ValueError(f"areas missing {missing}")
-    joined = join_sa_stops(areas, stops)
+    joined = join_sa_stops(restrict_county_hp(areas), stops)
     joined = attach_service_flags(joined, stop_times, stops)
     if stop_times is not None:
         joined.attrs.update(reference_provenance(stop_times))
-    if "hp_relative" in joined.columns and "hp_decile" not in joined.columns:
-        joined["hp_decile"] = hp_decile_from_relative(joined["hp_relative"])
+    if "hp_relative" not in joined.columns:
+        joined["hp_relative"] = np.nan
     if "hp_decile" not in joined.columns:
-        joined["hp_decile"] = 5
-        joined["hp_relative"] = 0.0
+        joined["hp_decile"] = hp_decile_from_relative(joined["hp_relative"])
+    joined["hp_decile"] = joined["hp_decile"].where(joined["hp_relative"].notna())
+    if (
+        "hp_relative_reason" not in joined
+        and joined[["hp_relative", "hp_decile"]].isna().any().any()
+    ):
+        record_hp_provenance(joined, missing_note=HP_UNAVAILABLE)
     if "region" not in joined.columns:
         joined["region"] = "dublin"
     if "name" not in joined.columns:
         joined["name"] = joined["sa_code"].astype(str)
-    joined = assign_urban_rural(joined)
     pop = pd.to_numeric(joined["population"], errors="coerce")
     pop_pos = pop.where(pop.gt(0))
     infinite_pop = np.isinf(pop).fillna(False)
@@ -409,7 +423,8 @@ def build_ireland_areas(
     joined.loc[pop.le(0), "stops_per_1k_reason"] = "Population is nonpositive."
     joined.loc[infinite_pop, "stops_per_1k_reason"] = "Population is not finite."
     # Keep infinities out of downstream population totals after recording the reason.
-    joined["population"] = joined["population"].mask(infinite_pop)
+    joined["population"] = pop.mask(infinite_pop)
+    joined = assign_urban_rural(joined)
     joined["imd_decile"] = joined["hp_decile"]  # warehouse reuse only — UI says HP
     joined["imd_score"] = joined["hp_relative"]
     joined["lsoa_code"] = joined["sa_code"]
@@ -426,7 +441,9 @@ def write_processed(areas: pd.DataFrame, processed_dir: Path) -> dict[str, Path]
     areas.to_parquet(demo, index=False)
     paths["sa_table"] = demo
     cents = ie / "sa_centroids.parquet"
-    areas[["sa_code", "lat", "lon", "population", "hp_decile", "region", "name"]].rename(
+    columns = ["sa_code", "lat", "lon", "population", "hp_decile", "region", "name"]
+    columns.extend(column for column in HP_PROVENANCE_COLUMNS if column in areas)
+    areas[columns].rename(
         columns={"sa_code": "area", "population": "pop", "hp_decile": "imd_decile"}
     ).to_parquet(cents, index=False)
     paths["centroids"] = cents

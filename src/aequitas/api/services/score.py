@@ -6,7 +6,12 @@ from typing import Any
 
 import duckdb
 
-from aequitas.analytics.score import ScoreResult, compute_score, terms_from_section_stats
+from aequitas.analytics.score import (
+    ScoreResult,
+    compute_score,
+    deprivation_service_reason,
+    terms_from_section_stats,
+)
 from aequitas.warehouse.json_values import read_json_values
 
 try:
@@ -88,18 +93,23 @@ def score_for_filter(
         return compute_score({}, n_areas=0, region=region, urban_rural=urban_rural)
     by_id = load_section_stats(db, region, urban_rural, mode=mode)
     a3 = by_id.get("a3_walking_distance") or {}
+    d1 = by_id.get("d1_coverage_deprivation")
     if a3.get("insufficient_data") and int(a3.get("n_lsoas") or a3.get("n_sas") or 0) == 0:
-        return compute_score({}, n_areas=0, region=region, urban_rural=urban_rural)
-    frequency = by_id.get("b1_frequency") or {}
-    if region != "all":
-        frequency = {**frequency, "national_avg": None}
-    terms, n_areas = terms_from_section_stats(
-        by_id.get("a3_walking_distance"),
-        by_id.get("b2_operating_hours"),
-        frequency,
-        by_id.get("d1_coverage_deprivation"),
+        terms, n_areas = {}, 0
+    else:
+        frequency = by_id.get("b1_frequency") or {}
+        if region != "all":
+            frequency = {**frequency, "national_avg": None}
+        terms, n_areas = terms_from_section_stats(
+            a3, by_id.get("b2_operating_hours"), frequency, d1,
+        )
+    return compute_score(
+        terms,
+        deprivation_reason=deprivation_service_reason(d1),
+        n_areas=n_areas,
+        region=region,
+        urban_rural=urban_rural,
     )
-    return compute_score(terms, n_areas=n_areas, region=region, urban_rural=urban_rural)
 
 
 def _mode_clause(db: duckdb.DuckDBPyConnection, mode: str | None) -> tuple[str, list[Any]]:

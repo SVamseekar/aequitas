@@ -14,6 +14,7 @@ from aequitas.intelligence.chart_data_builder import (
     build_scatter_regression,
 )
 from aequitas.ireland.constants import COUNTY_NAME_BY_SLUG, IRELAND_EVENING_NOTE
+from aequitas.ireland.demographics import HP_RANK_UNAVAILABLE, HP_UNAVAILABLE, restrict_county_hp
 from aequitas.warehouse.stats_builders.correlation import display_coefficient, pearson_stats
 from aequitas.warehouse.stats_builders.economic import apply_country_appraisals
 from aequitas.warehouse.stats_builders.equity import (
@@ -213,8 +214,11 @@ def _brief(key: str, so_what: str, caveat: str) -> str:
     return f"**Key finding.** {key}\n\n**So what.** {so_what}\n\n**Caveat.** {caveat}"
 
 
-def _lorenz_payload(areas: pd.DataFrame, gini: float | None, n: int, pop: float) -> dict[str, Any]:
-    title = f"Lorenz — TFI weekday trips per capita ({int(pop):,} people, {n:,} Small Areas)"
+def _lorenz_payload(
+    areas: pd.DataFrame, gini: float | None, n: int, pop: float | None,
+) -> dict[str, Any]:
+    people = f"{int(pop):,} people" if pop is not None else "population unavailable"
+    title = f"Lorenz — TFI weekday trips per capita ({people}, {n:,} Small Areas)"
     if n < 3 or "trips_per_capita" not in areas or "population" not in areas:
         return {"type": "lorenz_curve", "title": title, "gini": gini, "curve_points": []}
     ranked = areas[["trips_per_capita", "population"]].dropna().copy()
@@ -298,19 +302,66 @@ def _box_from_values(label: str, values: list[float]) -> dict[str, Any] | None:
     }
 
 
-def _hp_urban_matrix(areas: pd.DataFrame) -> list[list[float]]:
-    grid: list[list[float]] = []
+def _population_total(population: pd.Series) -> float | None:
+    if population.empty:
+        return 0.0
+    total = population.sum(skipna=True, min_count=1)
+    return float(total) if pd.notna(total) else None
+
+
+def _population_coverage(areas: pd.DataFrame) -> float | None:
+    total = _population_total(areas["population"])
+    if total is None:
+        return None
+    if total == 0:
+        return 0.0
+    covered = areas.loc[areas["within_400m"], "population"].sum(skipna=True)
+    return float(covered) / total * 100.0
+
+
+def _people_gap(reference: float | None, coverage: float | None, pop: float | None) -> float | None:
+    if reference is None or coverage is None or pop is None:
+        return None
+    return max(0.0, (reference - coverage) / 100.0 * pop)
+
+
+def _population_missing_reason(areas: pd.DataFrame) -> str | None:
+    missing = int(areas["population"].isna().sum())
+    if missing:
+        note = areas.attrs.get("pop_note", "Population is missing from the input data.")
+        return f"Excluded {missing:,} of {len(areas):,} areas with unknown population. {note}"
+    return None
+
+
+def _hp_urban_matrix(areas: pd.DataFrame) -> list[list[float | None]]:
+    grid: list[list[float | None]] = []
     if "hp_decile" not in areas or "urban_rural" not in areas:
-        return [[0.0, 0.0] for _ in range(10)]
+        return [[None, None] for _ in range(10)]
     for d in range(1, 11):
         row = []
         for ur in ("urban", "rural"):
             sub = areas[(areas["hp_decile"] == d) & (areas["urban_rural"] == ur)]
-            p = float(sub["population"].sum()) if len(sub) else 0.0
-            cov = float(sub.loc[sub["within_400m"], "population"].sum()) / p * 100.0 if p else 0.0
+            p = _population_total(sub["population"])
+            cov = _population_coverage(sub) if p else None
             row.append(cov)
         grid.append(row)
     return grid
+
+
+def _hp_missing_reason(areas: pd.DataFrame, column: str, default: str) -> str | None:
+    if areas.empty or (column in areas and areas[column].notna().all()):
+        return None
+    reason_column = f"{column}_reason"
+    if reason_column in areas:
+        reasons = areas[reason_column].dropna().unique()
+        if len(reasons):
+            return " ".join(sorted(reasons))
+    return default
+
+
+def _mean_hp(areas: pd.DataFrame, column: str = "hp_relative") -> float | None:
+    value = areas[column].mean() if column in areas else None
+    return float(value) if pd.notna(value) else None
 
 
 _ETHNIC_LABELS = (
@@ -435,7 +486,7 @@ def _ie1_values(areas: pd.DataFrame) -> pd.DataFrame:
     )])
     if "observed_hp_relative" not in areas and "hp_relative" in areas:
         values["observed_hp_relative"] = areas["hp_relative"]
-        if "hp_equity_decile" in areas:
+        if "hp_equity_decile" in areas and "hp_relative_reason" not in areas:
             values["observed_hp_relative"] = values["observed_hp_relative"].where(areas["hp_equity_decile"].notna())
     if "saps_population" in areas:
         columns = ["stops_per_1k", "trips_per_capita"]
@@ -447,7 +498,14 @@ def _ie1_values(areas: pd.DataFrame) -> pd.DataFrame:
 
 
 def _ie1_correlation(
-    values: pd.DataFrame, sid: str, place: str, *, pobal_at_sa: bool, aq_source: str | None = None,
+    values: pd.DataFrame,
+    sid: str,
+    place: str,
+    *,
+    pobal_at_sa: bool,
+    aq_source: str | None = None,
+    pobal_note: str | None = None,
+    pobal_missing: str | None = None,
 ) -> tuple[dict[str, Any], dict[str, Any], str]:
     x, y, x_label, source = _IE1_CORRELATIONS[sid]
     y_label = _IE1_Y_LABELS[y]
@@ -469,10 +527,17 @@ def _ie1_correlation(
         display_r = display_coefficient(result.r, "ireland")
         message = f"{x_label} and {y_label} in {place} have Pearson r = {display_r:.4f} (n={n:,})."
     if sid == "d1_coverage_deprivation":
-        source += (
-            " Official Small Area scores joined by published Small Area ID."
-            if pobal_at_sa else " Electoral Division values are shared by constituent Small Areas."
-        )
+        if values[x].notna().any():
+            source += f" {pobal_note}" if pobal_note else (
+                " Official Small Area scores joined by published Small Area ID."
+                if pobal_at_sa
+                else " Electoral Division values are shared by constituent Small Areas."
+            )
+        if pobal_missing:
+            source += f" {pobal_missing}"
+            stats["unavailable"] = {"hp_relative": pobal_missing}
+            if values[x].isna().all():
+                stats["reason"] = pobal_missing
     if sid == "d9d_environment_access":
         if aq_source in {"eea_rimm_1km", "eea_rimm_1km_epa_residual"}:
             aq_desc = (
@@ -516,7 +581,7 @@ def _ie1_correlation(
         }:
             source += f" {_RIMM_GAP_METHOD}"
     if sid in {"d5_coverage_income", "d9c_crime_access"} or (
-        sid == "d1_coverage_deprivation" and not pobal_at_sa
+        sid == "d1_coverage_deprivation" and not pobal_at_sa and values[x].notna().any()
     ):
         source += " The Pearson p-value is nominal because areas can share the same source value."
     return stats, chart, (
@@ -567,6 +632,9 @@ def _add_ie1_exhibits(
         aq_source = str(all_areas["air_quality_source"].dropna().iloc[0])
     elif all_areas.attrs.get("air_quality_source"):
         aq_source = str(all_areas.attrs["air_quality_source"])
+    hp_missing = _hp_missing_reason(areas, "hp_relative", HP_UNAVAILABLE)
+    if len(values) and values["observed_hp_relative"].isna().all() and not hp_missing:
+        hp_missing = "No observed Pobal HP scores are available for this filter."
     for sid in _IE1_CORRELATIONS:
         stats_map[sid], charts[sid], narratives[sid] = _ie1_correlation(
             values,
@@ -574,6 +642,8 @@ def _add_ie1_exhibits(
             place,
             pobal_at_sa=all_areas.attrs.get("ie1_pobal_grain") == "small_area",
             aq_source=aq_source,
+            pobal_note=all_areas.attrs.get("hp_join"),
+            pobal_missing=hp_missing,
         )
     if "eth_total" in areas:
         observed = int(areas["eth_total"].count())
@@ -591,17 +661,13 @@ def _section_bundle(
 ) -> list[dict[str, Any]]:
     n = len(areas)
     empty = n == 0
-    pop = float(areas["population"].sum()) if n else 0.0
-    nat_pop = float(all_areas["population"].sum()) if len(all_areas) else 0.0
-    covered_pop = float(areas.loc[areas["within_400m"], "population"].sum()) if n else 0.0
-    pct_covered = (covered_pop / pop * 100.0) if pop else 0.0
-    nat_cov = (
-        float(all_areas.loc[all_areas["within_400m"], "population"].sum()) / nat_pop * 100.0
-        if nat_pop
-        else 0.0
-    )
+    pop = _population_total(areas["population"])
+    covered_pop = _population_total(areas.loc[areas["within_400m"], "population"])
+    pct_covered = _population_coverage(areas)
+    nat_cov = pct_covered if region == urban_rural == "all" else _population_coverage(all_areas)
     n_zero = int((~areas["within_400m"]).sum()) if n else 0
-    pop_zero = float(areas.loc[~areas["within_400m"], "population"].sum()) if n else 0.0
+    pop_zero = _population_total(areas.loc[~areas["within_400m"], "population"])
+    population_reason = _population_missing_reason(areas)
     mean_sqi = float(areas["sqi"].mean()) if n and "sqi" in areas else 0.0
     n_eve, n_eve_obs = _flag_counts(areas, "evening_isolated") if n else (None, 0)
     n_sun, n_sun_obs = _flag_counts(areas, "sunday_desert") if n else (None, 0)
@@ -623,65 +689,87 @@ def _section_bundle(
     else:
         deprivation = build_deprivation_stats(equity_areas, "hp_decile")
     if n >= 3 and "trips_per_capita" in areas:
-        gini = _population_weighted_gini(
-            areas["trips_per_capita"].astype(float), areas["population"].astype(float)
-        )
+        observed = areas.dropna(subset=["population"])
+        if len(observed) >= 3:
+            gini = _population_weighted_gini(observed["trips_per_capita"], observed["population"])
 
     # County rankings from the unfiltered pack (national view) or this cut.
     src = all_areas if region == "all" else areas
     county_rows = []
+    county_hp_column = "county_hp_relative" if "county_hp_relative" in src else "hp_relative"
     for slug, grp in src.groupby("region"):
-        p = float(grp["population"].sum())
-        cov = float(grp.loc[grp["within_400m"], "population"].sum()) / p * 100.0 if p else 0.0
+        county_pop = _population_total(grp["population"])
+        county_cov = _population_coverage(grp)
         county_rows.append(
             {
                 "code": str(slug),
                 "name": _county_name(str(slug)),
-                "pct_covered": cov,
+                "pct_covered": county_cov,
                 "mean_sqi": float(grp["sqi"].mean()) if "sqi" in grp else 0.0,
                 "stops": int(grp["stop_count"].sum()) if "stop_count" in grp else 0,
-                "pop": p,
+                "pop": county_pop,
                 "area_km2": float(grp["area_km2"].sum()) if "area_km2" in grp else 0.0,
-                "pop_desert": float(grp.loc[~grp["within_400m"], "population"].sum()),
-                "mean_hp": float(grp["hp_relative"].mean()) if "hp_relative" in grp else 0.0,
+                "pop_desert": _population_total(grp.loc[~grp["within_400m"], "population"]),
+                "mean_hp": _mean_hp(grp, county_hp_column),
             }
         )
+    county_gaps = [
+        {"label": row["name"], "value": _people_gap(nat_cov, row["pct_covered"], row["pop"])}
+        for row in county_rows
+    ]
 
-    def density_rank(key: str) -> list[dict[str, Any]]:
+    def density_rank() -> list[dict[str, Any]]:
         out = []
         for row in county_rows:
-            area = row["area_km2"] or 1.0
-            val = (row["stops"] / area) if key == "stops" else (row["stops"] / max(row["pop"], 1) * 1000)
+            val = row["stops"] / max(row["pop"], 1) * 1000 if row["pop"] is not None else None
             out.append({"name": row["name"], "value": val, "code": row["code"]})
-        return sorted(out, key=lambda x: x["value"], reverse=True)
+        return sorted(out, key=lambda x: (x["value"] is not None, x["value"]), reverse=True)
 
     # Urban / rural
     ur_stats = {}
     if n and "urban_rural" in areas:
         for label, grp in areas.groupby("urban_rural"):
-            p = float(grp["population"].sum())
             ur_stats[str(label)] = {
                 "n": int(len(grp)),
-                "pop": p,
-                "pct_covered": float(grp.loc[grp["within_400m"], "population"].sum()) / p * 100.0 if p else 0.0,
+                "pop": _population_total(grp["population"]),
+                "pct_covered": _population_coverage(grp),
                 "mean_sqi": float(grp["sqi"].mean()) if "sqi" in grp else 0.0,
             }
+    urban = ur_stats.get("urban", {})
+    rural_stats = ur_stats.get("rural", {})
+    urban_cov = urban.get("pct_covered", 0.0)
+    rural_cov = rural_stats.get("pct_covered", 0.0)
+    gap_pp = urban_cov - rural_cov if urban_cov is not None and rural_cov is not None else None
+    if population_reason and not {"urban", "rural"}.issubset(ur_stats):
+        gap_pp = None
 
     # HP decile slope
     by_decile = []
-    if n and "hp_decile" in areas:
-        for d, grp in areas.groupby("hp_decile"):
-            p = float(grp["population"].sum())
-            cov = float(grp.loc[grp["within_400m"], "population"].sum()) / p * 100.0 if p else 0.0
-            desert_pop = float(grp.loc[~grp["within_400m"], "population"].sum()) if p else 0.0
+    ranked = areas.dropna(subset=["hp_decile"]) if "hp_decile" in areas else areas.iloc[:0]
+    n_ranked = len(ranked)
+    if n_ranked:
+        for d, grp in ranked.groupby("hp_decile"):
+            reason = _population_missing_reason(grp)
             by_decile.append(
                 {
                     "decile": int(d),
-                    "pct_covered": cov,
+                    "pct_covered": _population_coverage(grp),
                     "n": int(len(grp)),
-                    "pop_desert": desert_pop,
+                    "pop_desert": _population_total(grp.loc[~grp["within_400m"], "population"]),
+                    **({"population_reason": reason} if reason else {}),
                 }
             )
+    deserts = areas.loc[~areas["within_400m"]]
+    poverty = ranked
+    if n_ranked:
+        poverty = ranked.loc[(ranked["hp_decile"] <= 3) & (~ranked["within_400m"])]
+    poverty_pop = _population_total(poverty["population"]) if n_ranked else None
+    poverty_reason = _population_missing_reason(poverty)
+    anomaly_count = None
+    if n_ranked:
+        anomaly_count = int(
+            (ranked["within_400m"] & (ranked["hp_decile"] <= 2) & (ranked["sqi"] < 20)).sum()
+        )
 
     # Tiers: Dublin urban high coverage → BusConnects; rural served → Connecting Ireland / Local Link; else desert
     def _tier(row) -> str:
@@ -709,19 +797,28 @@ def _section_bundle(
         else areas.iloc[0:0]
     )
     rural_desert = rural[~rural["within_400m"]] if len(rural) else rural
-    ps1_pop = (float(low_freq["population"].sum()) if len(low_freq) else 0.0) if wk_known or not n else None
-    ps2_pop = (float(eve["population"].sum()) if len(eve) else 0.0) if n_eve is not None or not n else None
-    ps3_pop = float(rural_desert["population"].sum()) if len(rural_desert) else 0.0
-    ps4_pop = float(areas.loc[~areas["within_400m"], "population"].sum()) if n else 0.0
+    ps1_pop = _population_total(low_freq["population"]) if wk_known or not n else None
+    ps2_pop = _population_total(eve["population"]) if n_eve is not None or not n else None
+    ps3_pop = (
+        _population_total(rural_desert["population"])
+        if "rural" in ur_stats or not population_reason else None
+    )
+    ps4_pop = pop_zero
 
     empty_note = "No Small Areas match this county / urban-rural cut."
     place = _filter_label(region, urban_rural)
-    hp_grain = "SA" if all_areas.attrs.get("ie1_pobal_grain") == "small_area" else "ED"
-    vintage = f"TFI GTFS_All.zip, Pobal HP 2022 ({hp_grain} join), CSO Small Areas 2022."
+    hp_note = all_areas.attrs.get("hp_join", "Pobal HP Deprivation Index 2022.")
+    hp_reason = _hp_missing_reason(areas, "hp_relative", HP_UNAVAILABLE)
+    rank_reason = _hp_missing_reason(areas, "hp_decile", HP_RANK_UNAVAILABLE)
+    if hp_reason and hp_reason != hp_note:
+        hp_note = f"{hp_note} {hp_reason}"
+    vintage = f"TFI GTFS_All.zip, CSO Small Areas 2022. {hp_note}"
     caveat_base = (
         f"{n:,} Small Areas in {place}. {vintage} "
         "Ranks stay inside the Republic (Pobal HP 2022 × TFI)."
     )
+    if population_reason:
+        caveat_base = f"{caveat_base} {population_reason}"
 
     # Per-county urban vs rural coverage (paired exhibit)
     paired_rows: list[dict[str, Any]] = []
@@ -730,8 +827,7 @@ def _section_bundle(
         for slug, grp in src_ur.groupby("region"):
             rec: dict[str, Any] = {"name": _county_name(str(slug)), "code": str(slug)}
             for label, sub in grp.groupby("urban_rural"):
-                p = float(sub["population"].sum())
-                rec[str(label)] = float(sub.loc[sub["within_400m"], "population"].sum()) / p * 100.0 if p else 0.0
+                rec[str(label)] = _population_coverage(sub)
             paired_rows.append(rec)
 
     top_agency_share = None
@@ -767,24 +863,20 @@ def _section_bundle(
         "a5_service_deserts": {
             "n_desert_sas": n_zero,
             "pop_affected": pop_zero,
-            "mean_hp_relative": float(areas.loc[~areas["within_400m"], "hp_relative"].mean()) if n_zero else None,
+            "mean_hp_relative": _mean_hp(deserts),
             "n_sas": n,
             "insufficient_data": empty,
         },
         "a6_urban_rural_gap": {
             "urban": ur_stats.get("urban", {}),
             "rural": ur_stats.get("rural", {}),
-            "gap_pp": (
-                ur_stats.get("urban", {}).get("pct_covered", 0) - ur_stats.get("rural", {}).get("pct_covered", 0)
-            )
-            if ur_stats
-            else 0.0,
+            "gap_pp": gap_pp,
             "insufficient_data": empty,
         },
         "a7_investment_gap": {
             "national_pct_covered": nat_cov,
             "local_pct_covered": pct_covered,
-            "people_gap": max(0.0, (nat_cov - pct_covered) / 100.0 * pop),
+            "people_gap": _people_gap(nat_cov, pct_covered, pop),
             "currency": None,
             "note": "People below the Republic 400 m average. No free NTA unit cost applied — not € invented.",
             "insufficient_data": empty,
@@ -876,16 +968,15 @@ def _section_bundle(
         },
         "d6_transport_poverty": {
             "method": "HP decile 1–3 and not within 400 m",
-            "n_sas": int(((areas["hp_decile"] <= 3) & (~areas["within_400m"])).sum()) if n else 0,
-            "population": float(areas.loc[(areas["hp_decile"] <= 3) & (~areas["within_400m"]), "population"].sum())
-            if n
-            else 0.0,
-            "insufficient_data": empty,
+            "n_sas": len(poverty) if n_ranked else None,
+            "population": poverty_pop,
+            "n_ranked": n_ranked,
+            "insufficient_data": not n_ranked,
         },
         "d7_deprivation_urban_rural": {
-            "cells": ur_stats,
+            "cells": ur_stats if n_ranked else {},
             "index": "Pobal HP 2022",
-            "insufficient_data": empty,
+            "insufficient_data": not n_ranked,
         },
         "d8_feature_importance": {
             "features": [
@@ -906,23 +997,25 @@ def _section_bundle(
             "index": "Pobal HP 2022",
             "ratio": (
                 (by_decile[-1]["pct_covered"] / by_decile[0]["pct_covered"])
-                if len(by_decile) >= 2 and by_decile[0]["pct_covered"]
+                if len(by_decile) >= 2
+                and by_decile[0]["pct_covered"]
+                and by_decile[-1]["pct_covered"] is not None
                 else None
             ),
-            "insufficient_data": empty,
+            "insufficient_data": not n_ranked,
         },
         "f5_rural_penalty": {
             "urban": ur_stats.get("urban", {}),
             "rural": ur_stats.get("rural", {}),
-            "penalty_pp": (
-                ur_stats.get("urban", {}).get("pct_covered", 0) - ur_stats.get("rural", {}).get("pct_covered", 0)
-            )
-            if ur_stats
-            else 0.0,
+            "penalty_pp": gap_pp,
             "insufficient_data": empty,
         },
         "f6_equitable_regions": {
-            "ranking": sorted(county_rows, key=lambda r: r["pct_covered"], reverse=True)[:10],
+            "ranking": sorted(
+                county_rows,
+                key=lambda r: (r["pct_covered"] is not None, r["pct_covered"]),
+                reverse=True,
+            )[:10],
             "insufficient_data": not county_rows,
         },
         "g1_route_clusters": {
@@ -931,11 +1024,10 @@ def _section_bundle(
             "insufficient_data": empty,
         },
         "g2_anomalies": {
-            "n_flagged": int(((areas["within_400m"]) & (areas["hp_decile"] <= 2) & (areas["sqi"] < 20)).sum())
-            if n
-            else 0,
+            "n_flagged": anomaly_count,
+            "n_ranked": n_ranked,
             "rule": "HP decile ≤2, a stop nearby, SQI < 20",
-            "insufficient_data": empty,
+            "insufficient_data": not n_ranked,
         },
         "g3_coverage_model": {
             "r": r_hp,
@@ -971,7 +1063,14 @@ def _section_bundle(
             "insufficient_data": True,
         },
         "j4_investment_priority": {
-            "ranking": sorted(county_rows, key=lambda r: (r["pop_desert"], -r["mean_hp"]), reverse=True)[:12],
+            "ranking": sorted(
+                county_rows,
+                key=lambda r: (
+                    r["pop_desert"] is not None, r["pop_desert"],
+                    r["mean_hp"] is not None, -(r["mean_hp"] or 0),
+                ),
+                reverse=True,
+            )[:12],
             "insufficient_data": not county_rows,
         },
         "bsa1_franchising_readiness": {
@@ -1036,13 +1135,14 @@ def _section_bundle(
             narratives[sid] = empty_note
 
     if not empty:
-        gap_pp = stats_map["a6_urban_rural_gap"]["gap_pp"]
         people_gap = stats_map["a7_investment_gap"]["people_gap"]
         eve_pct = stats_map["b2_operating_hours"]["pct_evening_isolated"]
         sun_pct = stats_map["b3_weekend_penalty"]["pct_sunday_deserts"]
         gini_txt = f"{gini:.3f}" if gini is not None else "not computed"
         r_hp_txt = f"{r_hp:.3f}" if r_hp is not None else "n/a"
         r_freq_txt = f"{r_freq:.3f}" if r_freq is not None else "n/a"
+        covered_txt = f"{int(covered_pop):,}" if covered_pop is not None else "unknown"
+        desert_txt = f"{int(pop_zero):,}" if pop_zero is not None else "unknown"
         narratives.update(
             {
                 "a1_route_density": _brief(
@@ -1052,7 +1152,9 @@ def _section_bundle(
                 ),
                 "a3_walking_distance": _brief(
                     f"{pct_covered:.1f}% of people in {place} live within 400 m of a TFI stop "
-                    f"({int(covered_pop):,} in, {int(pop_zero):,} out).",
+                    f"({covered_txt} in, {desert_txt} out)."
+                    if pct_covered is not None
+                    else f"Population coverage in {place} is unavailable.",
                     "This is the people count behind the 400 m access door — not another county ranking.",
                     caveat_base,
                 ),
@@ -1062,17 +1164,23 @@ def _section_bundle(
                     caveat_base,
                 ),
                 "a5_service_deserts": _brief(
-                    f"{int(pop_zero):,} people in {n_zero:,} Small Areas in {place} live beyond 400 m of a TFI stop.",
+                    f"{desert_txt} people in {n_zero:,} Small Areas in {place} "
+                    "live beyond 400 m of a TFI stop."
+                    if pop_zero is not None
+                    else f"The population beyond 400 m in {place} is unavailable.",
                     "The map is people, not a count of empty polygons.",
                     caveat_base,
                 ),
                 "a6_urban_rural_gap": _brief(
-                    f"In {place} the urban–rural 400 m gap is {gap_pp:.1f} percentage points.",
+                    f"In {place} the urban–rural 400 m gap is {gap_pp:.1f} percentage points."
+                    if gap_pp is not None
+                    else f"Urban–rural population coverage in {place} is unavailable.",
                     "Each county is a pair of urban and rural coverage — not a third ranking bar.",
                     f"{caveat_base} Urban/rural is the ≥150 people/km² density rule.",
                 ),
                 "a7_investment_gap": _brief(
-                    f"{people_gap:,.0f} people in {place} sit below the Republic 400 m average.",
+                    f"{people_gap:,.0f} people in {place} sit below the Republic 400 m average."
+                    if people_gap is not None else f"The population gap in {place} is unavailable.",
                     "People-gap only: no free NTA/CAF unit cost, so no invented euro.",
                     caveat_base,
                 ),
@@ -1161,17 +1269,29 @@ def _section_bundle(
                     caveat_base,
                 ),
                 "d6_transport_poverty": _brief(
-                    f"{stats_map['d6_transport_poverty']['n_sas']:,} Small Areas in {place} are HP deciles 1–3 and beyond 400 m "
-                    f"({int(stats_map['d6_transport_poverty']['population']):,} people).",
+                    (
+                        f"{len(poverty):,} of {n_ranked:,} ranked Small Areas in {place} are in "
+                        "HP deciles 1–3 and beyond 400 m."
+                        + (
+                            f" Their known population is {int(poverty_pop):,}."
+                            if poverty_pop is not None else " Their population is unavailable."
+                        )
+                    )
+                    if n_ranked
+                    else f"Transport poverty by HP decile is unavailable in {place}. {rank_reason}",
                     "Transport-poverty cluster, Republic only.",
                     caveat_base,
                 ),
                 "d7_deprivation_urban_rural": _brief(
                     (
-                        f"In {place}, urban 400 m coverage is {ur_stats.get('urban', {}).get('pct_covered', 0):.1f}% "
-                        f"({int(ur_stats.get('urban', {}).get('pop') or 0):,} people) vs "
-                        f"rural {ur_stats.get('rural', {}).get('pct_covered', 0):.1f}% "
-                        f"({int(ur_stats.get('rural', {}).get('pop') or 0):,} people), crossed with Pobal HP 2022."
+                        f"In {place}, urban 400 m coverage is {urban_cov:.1f}% "
+                        f"({int(urban.get('pop', 0)):,} people) vs rural {rural_cov:.1f}% "
+                        f"({int(rural_stats.get('pop', 0)):,} people), crossed with Pobal HP 2022."
+                    )
+                    if n_ranked and gap_pp is not None
+                    else (
+                        f"Coverage by HP decile and urban/rural class is unavailable in {place}."
+                        + (f" {rank_reason}" if rank_reason else "")
                     ),
                     f"Where HP disadvantage and rural density stack in {place}, walk-to-stop coverage is thinner — a Local Link / Connecting Ireland hole, not a missing matrix.",
                     caveat_base,
@@ -1183,7 +1303,8 @@ def _section_bundle(
                 ),
                 "f1_gini": _brief(
                     f"Gini of TFI weekday trips per capita in {place} is {gini_txt} "
-                    f"({int(pop):,} people).",
+                    f"({int(pop):,} people)."
+                    if pop is not None else f"Population in {place} is unavailable.",
                     "The Lorenz curve shows service distribution. Palma and the concentration index rank people by Pobal HP deprivation.",
                     caveat_base,
                 ),
@@ -1191,16 +1312,24 @@ def _section_bundle(
                     (
                         f"HP 2022 decile slope of 400 m coverage in {place}"
                         + (
-                            f": decile 1 {by_decile[0]['pct_covered']:.1f}% vs decile 10 {by_decile[-1]['pct_covered']:.1f}%."
+                            f": decile {by_decile[0]['decile']} {by_decile[0]['pct_covered']:.1f}%"
+                            f" vs decile {by_decile[-1]['decile']} "
+                            f"{by_decile[-1]['pct_covered']:.1f}%."
                             if len(by_decile) >= 2
+                            and by_decile[0]["pct_covered"] is not None
+                            and by_decile[-1]["pct_covered"] is not None
                             else "."
                         )
-                    ),
+                    )
+                    if n_ranked
+                    else f"Coverage by HP decile is unavailable in {place}. {rank_reason}",
                     f"People-weighted 400 m coverage by HP decile in {place} is the equity slope — who can walk to TFI.",
                     caveat_base,
                 ),
                 "f5_rural_penalty": _brief(
-                    f"Rural 400 m coverage in {place} trails urban by {stats_map['f5_rural_penalty']['penalty_pp']:.1f} pp.",
+                    f"Rural 400 m coverage in {place} trails urban by {gap_pp:.1f} pp."
+                    if gap_pp is not None
+                    else f"Urban–rural population coverage in {place} is unavailable.",
                     "Paired county dots, distinct from the Access urban–rural scatter.",
                     caveat_base,
                 ),
@@ -1215,7 +1344,10 @@ def _section_bundle(
                     caveat_base,
                 ),
                 "g2_anomalies": _brief(
-                    f"{stats_map['g2_anomalies']['n_flagged']:,} Small Areas in {place} are HP ≤2, near a stop, SQI < 20.",
+                    f"{anomaly_count:,} of {n_ranked:,} ranked Small Areas in {place} are "
+                    "HP ≤2, near a stop, SQI < 20."
+                    if anomaly_count is not None
+                    else f"Anomalies by HP decile are unavailable in {place}. {rank_reason}",
                     "A nearby stop with thin weekday service is a different hole from a desert.",
                     caveat_base,
                 ),
@@ -1235,12 +1367,14 @@ def _section_bundle(
                     caveat_base,
                 ),
                 "j1_economic_value": _brief(
-                    f"{int(pop_zero):,} people in {place} live beyond 400 m.",
+                    f"{desert_txt} people in {place} live beyond 400 m."
+                    if pop_zero is not None
+                    else f"The population beyond 400 m in {place} is unavailable.",
                     "CAF/PAG scope. People only — no invented euro.",
                     caveat_base,
                 ),
                 "j2_bcr": _brief(
-                    f"No published CAF € for {place}. People-gap is {int(pop_zero):,}.",
+                    f"No published CAF € for {place}. People-gap is {desert_txt}.",
                     "People-gap only.",
                     caveat_base,
                 ),
@@ -1255,7 +1389,10 @@ def _section_bundle(
                     caveat_base,
                 ),
                 "bsa1_franchising_readiness": _brief(
-                    f"NTA programme coverage proxy in {place}: {pct_covered:.1f}% of people within 400 m.",
+                    f"NTA programme coverage proxy in {place}: "
+                    f"{pct_covered:.1f}% of people within 400 m."
+                    if pct_covered is not None
+                    else f"Population coverage in {place} is unavailable.",
                     "Connecting Ireland, BusConnects, Local Link, and PSO are the Republic programmes this filter can see.",
                     caveat_base,
                 ),
@@ -1272,6 +1409,7 @@ def _section_bundle(
                 "ps1_freq_restoration": _brief(
                     f"{int(ps1_pop):,} people in {place} live in Small Areas below median weekday TFI trips."
                     if ps1_pop is not None
+                    else f"The affected population in {place} is unavailable." if wk_known
                     else f"Weekday TFI trips in {place} are unavailable.",
                     "Restore TFI / Local Link weekday frequency — people only.",
                     caveat_base,
@@ -1279,17 +1417,23 @@ def _section_bundle(
                 "ps2_evening_extension": _brief(
                     f"{int(ps2_pop):,} people in {place} live in Small Areas with no TFI departure after 19:00."
                     if ps2_pop is not None
+                    else f"The affected population in {place} is unavailable." if n_eve is not None
                     else f"Evening service in {place} is unavailable (no GTFS reference date).",
                     "Evening Local Link / urban TFI — not the weekday-frequency card.",
                     caveat_base,
                 ),
                 "ps3_drt_rural": _brief(
-                    f"{int(ps3_pop):,} people in rural Small Areas of {place} are beyond 400 m.",
+                    f"{int(ps3_pop):,} people in rural Small Areas of {place} are beyond 400 m."
+                    if ps3_pop is not None
+                    else f"The rural population beyond 400 m in {place} is unavailable.",
                     "Connecting Ireland / rural RTP. Hidden on an urban-only filter.",
                     caveat_base,
                 ),
                 "ps4_franchise": _brief(
-                    f"{int(ps4_pop):,} people in {place} live beyond 400 m — combined Connecting Ireland + BusConnects.",
+                    f"{int(ps4_pop):,} people in {place} live beyond 400 m"
+                    " — combined Connecting Ireland + BusConnects."
+                    if ps4_pop is not None
+                    else f"The population beyond 400 m in {place} is unavailable.",
                     "Combined Connecting Ireland + BusConnects on people and HP, not a euro BCR.",
                     caveat_base,
                 ),
@@ -1310,7 +1454,7 @@ def _section_bundle(
     else:
         charts = {
             "a1_route_density": _ranking_chart(
-                density_rank("area"),
+                density_rank(),
                 title=f"TFI stops per km² — {place}",
                 x_label="Stops per km²",
             ),
@@ -1345,22 +1489,20 @@ def _section_bundle(
                 "y_label": "Rural % within 400 m",
                 "data": [
                     {
-                        "x": float(r.get("urban") or 0),
-                        "y": float(r.get("rural") or 0),
+                        "x": r.get("urban", 0.0),
+                        "y": r.get("rural", 0.0),
                         "id": r["name"],
                     }
                     for r in paired_rows
-                    if "urban" in r or "rural" in r
+                    if ("urban" in r or "rural" in r) and all(
+                        r.get(group, 0.0) is not None for group in ("urban", "rural")
+                    )
                 ],
             },
             "a7_investment_gap": _ranking_chart(
-                [
-                    {
-                        "label": r["name"],
-                        "value": max(0.0, (nat_cov - r["pct_covered"]) / 100.0 * r["pop"]),
-                    }
-                    for r in sorted(county_rows, key=lambda x: -max(0.0, (nat_cov - x["pct_covered"]) / 100.0 * x["pop"]))
-                ],
+                sorted(
+                    county_gaps, key=lambda r: (r["value"] is not None, r["value"]), reverse=True,
+                ),
                 title=f"People below Republic 400 m average — {place}",
                 x_label="People",
             ),
@@ -1368,7 +1510,10 @@ def _section_bundle(
                 "type": "shap_bar",
                 "title": f"Irish features (HP + density) — {place}",
                 "features": [
-                    {"name": "Pobal HP relative 2022", "importance": abs(r_hp) if r_hp is not None else 0.0},
+                    {
+                        "name": "Pobal HP relative 2022",
+                        "importance": abs(r_hp) if r_hp is not None else None,
+                    },
                     {"name": "Density class (≥150/km²)", "importance": 0.5},
                 ],
             },
@@ -1486,13 +1631,13 @@ def _section_bundle(
                 "y_label": "Stops per 1,000",
                 "scatter_suppressed": True,
                 "cluster_sizes": [
-                    {
-                        "label": "HP 1–3 beyond 400 m",
-                        "n": int(stats_map["d6_transport_poverty"]["n_sas"]),
-                    },
-                    {"label": "Other Small Areas", "n": max(n - int(stats_map["d6_transport_poverty"]["n_sas"]), 0)},
-                ],
-            },
+                    {"label": "HP 1–3 beyond 400 m", "n": len(poverty)},
+                    {"label": "Other ranked Small Areas", "n": n_ranked - len(poverty)},
+                ] + (
+                    [{"label": "HP decile unavailable", "n": n - n_ranked}]
+                    if n_ranked < n else []
+                ),
+            } if n_ranked else {},
             "d7_deprivation_urban_rural": {
                 "type": "heatmap",
                 "title": f"HP decile × urban/rural coverage % — {place}",
@@ -1504,7 +1649,7 @@ def _section_bundle(
                 "type": "shap_bar",
                 "title": "Irish feature importance",
                 "features": [
-                    {"name": "hp_relative", "importance": abs(r_hp) if r_hp is not None else 0.0},
+                    {"name": "hp_relative", "importance": abs(r_hp) if r_hp is not None else None},
                     {"name": "density_rule", "importance": 0.4},
                 ],
             },
@@ -1527,8 +1672,8 @@ def _section_bundle(
                     item
                     for r in paired_rows
                     for item in (
-                        {"label": r["name"], "group": "Urban", "value": float(r.get("urban") or 0)},
-                        {"label": r["name"], "group": "Rural", "value": float(r.get("rural") or 0)},
+                        {"label": r["name"], "group": "Urban", "value": r.get("urban", 0.0)},
+                        {"label": r["name"], "group": "Rural", "value": r.get("rural", 0.0)},
                     )
                 ],
             },
@@ -1568,7 +1713,7 @@ def _section_bundle(
                 "type": "shap_bar",
                 "title": "HP + density",
                 "features": [
-                    {"name": "hp_relative", "importance": abs(r_hp) if r_hp is not None else 0.0},
+                    {"name": "hp_relative", "importance": abs(r_hp) if r_hp is not None else None},
                     {"name": "density_rule", "importance": 0.4},
                 ],
             },
@@ -1585,7 +1730,11 @@ def _section_bundle(
             "j1_economic_value": _ranking_chart(
                 [
                     {"label": r["name"], "value": r["pop_desert"]}
-                    for r in sorted(county_rows, key=lambda x: -x["pop_desert"])
+                    for r in sorted(
+                        county_rows,
+                        key=lambda x: (x["pop_desert"] is not None, x["pop_desert"]),
+                        reverse=True,
+                    )
                 ],
                 title=f"People beyond 400 m by county — {place}",
                 x_label="People",
@@ -1597,7 +1746,7 @@ def _section_bundle(
                 "data": [
                     {
                         "label": f"HP {row['decile']}",
-                        "value": row.get("pop_desert") or 0.0,
+                        "value": row["pop_desert"],
                     }
                     for row in sorted(by_decile, key=lambda x: x["decile"])
                 ],
@@ -1610,7 +1759,7 @@ def _section_bundle(
                 "y_label": "People beyond 400 m",
                 "data": [
                     {"x": r["mean_hp"], "y": r["pop_desert"], "id": r["name"]}
-                    for r in county_rows
+                    for r in county_rows if r["mean_hp"] is not None
                 ],
             },
             "bsa1_franchising_readiness": {
@@ -1683,6 +1832,37 @@ def _section_bundle(
         }
 
     _add_ie1_exhibits(areas, all_areas, region, place, stats_map, charts, narratives)
+    if hp_reason:
+        for sid in (
+            "a8_coverage_prediction", "b5_frequency_deprivation", "c5_length_vs_frequency",
+            "d8_feature_importance", "g3_coverage_model", "g4_shap",
+        ):
+            stats_map[sid].setdefault("unavailable", {})["hp_relative"] = hp_reason
+    if county_hp_reason := _hp_missing_reason(src, county_hp_column, HP_UNAVAILABLE):
+        county_unavailable = stats_map["j4_investment_priority"].setdefault("unavailable", {})
+        county_unavailable["mean_hp"] = county_hp_reason
+    desert_hp_reason = _hp_missing_reason(deserts, "hp_relative", HP_UNAVAILABLE)
+    if desert_hp_reason:
+        stats_map["a5_service_deserts"]["unavailable"] = {"mean_hp_relative": desert_hp_reason}
+    if rank_reason:
+        for sid in (
+            "d6_transport_poverty", "d7_deprivation_urban_rural", "f1_gini", "f2_disparity_ratio",
+            "g2_anomalies", "j2_bcr",
+        ):
+            stats_map[sid].setdefault("unavailable", {})["hp_decile"] = rank_reason
+    if population_reason:
+        for sid in (
+            "a1_route_density", "a3_walking_distance", "a4_coverage_equity", "a5_service_deserts",
+            "a6_urban_rural_gap", "a7_investment_gap", "d7_deprivation_urban_rural", "f1_gini",
+            "f2_disparity_ratio", "f5_rural_penalty", "f6_equitable_regions", "j1_economic_value",
+            "j2_bcr", "j4_investment_priority", "bsa1_franchising_readiness",
+            "ps1_freq_restoration", "ps2_evening_extension", "ps3_drt_rural", "ps4_franchise",
+            "ps5_scenario_comparison",
+        ):
+            stats_map[sid].setdefault("unavailable", {})["population"] = population_reason
+    if d6_population_reason := poverty_reason or (population_reason if not n_ranked else None):
+        poverty_unavailable = stats_map["d6_transport_poverty"].setdefault("unavailable", {})
+        poverty_unavailable["population"] = d6_population_reason
     if {"stops_per_1k", "stops_per_1k_reason"}.issubset(areas.columns):
         reasons = areas.loc[areas["stops_per_1k"].isna(), "stops_per_1k_reason"].dropna()
         if not reasons.empty:
@@ -1716,6 +1896,7 @@ def _section_bundle(
 
 
 def precompute_ireland(areas: pd.DataFrame, extras: dict[str, Any] | None = None) -> list[dict[str, Any]]:
+    areas = restrict_county_hp(areas)
     extras = extras or {}
     regions = ["all"] + sorted({str(r) for r in areas["region"].dropna().unique()})
     area_types = ["all", "urban", "rural"]

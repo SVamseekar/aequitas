@@ -9,6 +9,7 @@ import pandas as pd
 import pytest
 
 from aequitas.api.services.warehouse import query_sections
+from aequitas.ireland.pipeline import _county_fallback_areas
 from aequitas.ireland.process import build_ireland_areas
 from aequitas.ireland.sections import precompute_ireland
 from aequitas.ireland.warehouse import build_ireland_warehouse
@@ -136,3 +137,58 @@ def test_real_zeros_stay_zero() -> None:
     assert st["n_observed"] == 6 and st["unavailable"] is False
     ps2 = _row(_with("evening_isolated", [False] * 6), "ps2_evening_extension")
     assert ps2["stats"]["scenario"]["population_affected"] == 0.0
+
+
+@pytest.mark.parametrize("observed", [None, 120])
+def test_hp_sections_sum_only_observed_population(observed: int | None) -> None:
+    areas = _base().iloc[:3].copy()
+    areas["hp_decile"] = 2
+    areas["within_400m"] = [True, False, False]
+    areas["population"] = pd.array([None, None, observed], dtype="Int64")
+    rows = {
+        r["section_id"]: r
+        for r in precompute_ireland(areas) if r["region"] == r["urban_rural"] == "all"
+    }
+
+    poverty = rows["d6_transport_poverty"]
+    assert poverty["stats"]["n_sas"] == 2
+    assert poverty["stats"]["population"] == observed
+    assert "population" in poverty["stats"]["unavailable"]
+    if observed is None:
+        assert "population is unavailable" in poverty["narrative"].lower()
+    disparity = rows["f2_disparity_ratio"]["stats"]
+    assert disparity["by_decile"][0]["pct_covered"] == (0.0 if observed is not None else None)
+    assert "population" in disparity["unavailable"]
+
+
+@pytest.mark.parametrize("has_saps", [True, False], ids=["unmatched-saps", "missing-saps"])
+def test_county_fallback_publishes_no_small_area_ranks(tmp_path: Path, *, has_saps: bool) -> None:
+    hp = pd.DataFrame({"region": ["cork", "cork", "dublin"], "hp_relative": [-14.0, -10.0, 6.0]})
+    saps = None
+    if has_saps:
+        saps = tmp_path / "saps.csv"
+        saps.write_text("GUID,T1_1AGETT\nSA001,400\n", encoding="utf-8")
+    stops = pd.DataFrame()
+    counties = _county_fallback_areas(hp, stops, saps, None)
+    built = build_ireland_areas(areas=counties, stops=stops)
+    rows = {
+        r["section_id"]: r
+        for r in precompute_ireland(built) if r["region"] == r["urban_rural"] == "all"
+    }
+
+    assert built["population"].isna().all()
+    assert built[["hp_decile", "imd_decile", "hp_relative"]].isna().all().all()
+    assert built["hp_decile_reason"].str.contains("county", case=False).all()
+    assert rows["d6_transport_poverty"]["stats"]["population"] is None
+    assert rows["d7_deprivation_urban_rural"]["stats"]["cells"] == {}
+    assert rows["g2_anomalies"]["stats"]["n_flagged"] is None
+    assert rows["f2_disparity_ratio"]["stats"]["by_decile"] == []
+    for sid in (
+        "d6_transport_poverty", "d7_deprivation_urban_rural", "g2_anomalies", "f2_disparity_ratio",
+    ):
+        assert "county" in rows[sid]["stats"]["unavailable"]["hp_decile"].lower()
+    coverage = rows["a3_walking_distance"]["stats"]
+    assert coverage["pct_covered"] is None and coverage["pop_zero_access"] is None
+    assert "population" in coverage["unavailable"]
+    ranking = rows["j4_investment_priority"]["stats"]["ranking"]
+    assert {r["mean_hp"] for r in ranking} == {-12.0, 6.0}

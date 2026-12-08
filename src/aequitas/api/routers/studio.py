@@ -93,6 +93,10 @@ def _load_centroids(
     demo = _load_demographics(db)
     if demo.empty or pts.empty:
         return empty
+    if ie_mode:
+        from aequitas.ireland.demographics import restrict_county_hp
+
+        demo = restrict_county_hp(demo)
     return filter_centroids_for_studio(demo, pts, region=region, urban_rural=urban_rural)
 
 

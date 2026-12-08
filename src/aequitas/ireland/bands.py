@@ -9,6 +9,7 @@ from loguru import logger
 
 from aequitas.analytics.bands import assign_service_band
 from aequitas.core.config import PipelineConfig
+from aequitas.ireland.demographics import HP_PROVENANCE_COLUMNS, HP_RANK_UNAVAILABLE
 
 
 def write_ireland_bands(cfg: PipelineConfig | None = None) -> Path | None:
@@ -20,7 +21,6 @@ def write_ireland_bands(cfg: PipelineConfig | None = None) -> Path | None:
     df = pd.read_parquet(table)
     rows = []
     for row in df.itertuples(index=False):
-        decile = getattr(row, "hp_decile", None)
         stop_count = getattr(row, "stop_count", None)
         band, why = assign_service_band(
             stop_count=stop_count,
@@ -36,7 +36,6 @@ def write_ireland_bands(cfg: PipelineConfig | None = None) -> Path | None:
                 "region_code": str(row.region),
                 "urban_rural": str(getattr(row, "urban_rural", "all")),
                 "population": float(row.population),
-                "imd_decile": int(decile) if pd.notna(decile) else 0,
                 "stop_count": int(stop_count) if pd.notna(stop_count) else None,
                 "band": band,
                 "band_reason": why,
@@ -44,6 +43,17 @@ def write_ireland_bands(cfg: PipelineConfig | None = None) -> Path | None:
             }
         )
     out = pd.DataFrame(rows)
+    deciles = df.get("hp_decile", pd.Series(index=df.index, dtype="Int64"))
+    out["imd_decile"] = deciles.astype("Int64").array
+    for column in HP_PROVENANCE_COLUMNS:
+        if column in df:
+            out[column] = df[column].array
+    if "hp_decile_reason" not in out and out["imd_decile"].isna().any():
+        reasons = pd.Series(HP_RANK_UNAVAILABLE, index=out.index, dtype="string")
+        out["hp_decile_reason"] = reasons.where(out["imd_decile"].isna())
+    for key in ("hp_join", "hp_url", "ie1_pobal_grain"):
+        if key in df.attrs:
+            out.attrs[key] = df.attrs[key]
     dest = cfg.processed_dir / "ireland" / "sa_access_bands.parquet"
     dest.parent.mkdir(parents=True, exist_ok=True)
     out.to_parquet(dest, index=False)

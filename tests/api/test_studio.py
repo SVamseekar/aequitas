@@ -1,5 +1,7 @@
 """Studio job / result schema."""
 
+import csv
+import io
 import time
 from pathlib import Path
 
@@ -28,8 +30,23 @@ def test_job_and_result_schema(
                 "lat": 52.48,
                 "lon": -1.9,
                 "pop": 100,
+                "imd_decile": None,
+                "imd_decile_reason": "No matching deprivation rank.",
+            },
+            {
+                "area": "fixture-ranked-zero",
+                "lat": 52.48,
+                "lon": -1.9,
+                "pop": 10,
+                "imd_decile": 0,
+            },
+            {
+                "area": "fixture-unknown-population",
+                "lat": 52.48,
+                "lon": -1.9,
+                "pop": None,
                 "imd_decile": 1,
-            }
+            },
         ]
     )
     monkeypatch.setattr(studio, "_load_centroids", lambda *args: centroids)
@@ -78,11 +95,17 @@ def test_job_and_result_schema(
     # Never invent a 45-min bar when reach is missing
     if not data["reach_available"]:
         assert data["mode"] != "r5_delta"
-    assert data["people_gained"] == 100
+    assert data["people_gained"] == 110
     assert data["people_lost"] == 0
-    csv = api_client.get(f"/api/studio/jobs/{job_id}/winners.csv")
-    assert csv.status_code == 200
-    assert "fixture-area" in csv.text
+    assert data["n_areas_unknown_population"] == 1
+    assert "1 area with unknown population" in data["note"]
+    export = api_client.get(f"/api/studio/jobs/{job_id}/winners.csv")
+    assert export.status_code == 200
+    rows = {row["Area code"]: row for row in csv.DictReader(io.StringIO(export.text))}
+    assert rows["fixture-area"]["IMD decile (England ranks)"] == ""
+    assert rows["fixture-area"]["imd_decile_reason"] == "No matching deprivation rank."
+    assert rows["fixture-ranked-zero"]["IMD decile (England ranks)"] == "0"
+    assert rows["fixture-ranked-zero"]["imd_decile_reason"] == ""
 
 
 def test_bad_patch_is_english(api_client: TestClient) -> None:
