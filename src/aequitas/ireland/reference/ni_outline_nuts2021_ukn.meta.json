@@ -1,0 +1,11 @@
+{
+  "source": "Eurostat GISCO NUTS 2021, level 1, 1:1 million, EPSG:4326",
+  "url": "https://gisco-services.ec.europa.eu/distribution/v2/nuts/geojson/NUTS_RG_01M_2021_4326_LEVL_1.geojson",
+  "feature": "NUTS_ID == UKN (Northern Ireland), geometry copied unchanged",
+  "source_sha256": "7f13c393f05af372df81c24f303c96ba17d74adb32db003a6fd609a57585fbb9",
+  "retrieved": "2026-12-09",
+  "licence": "Eurostat GISCO administrative units: (c) EuroGeographics for the administrative boundaries; reuse permitted with attribution",
+  "grade": "A (official statistical boundary)",
+  "sha256": "34a8034fff0458b06f9f03bbe3a3ff647a6e6237501b8542307c7ec7043ae6c4",
+  "scale_note": "1:1M generalisation; border positions accurate to roughly a few hundred metres"
+}

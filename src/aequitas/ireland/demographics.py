@@ -63,6 +63,13 @@ def restrict_county_hp(areas: pd.DataFrame) -> pd.DataFrame:
     )
 
 
+def apply_pm25_residuals(grid: pd.Series, offsets: pd.Series) -> tuple[pd.Series, int]:
+    """Add station residuals to the EEA grid; a negative result keeps the grid cell value."""
+    corrected = grid + offsets.fillna(0)
+    negative = corrected.lt(0)
+    return corrected.where(~negative, grid), int(negative.sum())
+
+
 def read_pobal_sa(path: Path) -> pd.Series:
     fields = ["small_area_id", "pobal_hp_index_2022"]
     csv = pd.read_csv(path, usecols=fields, dtype=str)
@@ -287,7 +294,8 @@ def load_ie1_areas(
                     pd.Series(corrections.to_numpy(), index=sa_for_aq["sa_code"])
                 )
                 if (pm25.notna() & offsets.notna()).any():
-                    out["pm25_ugm3"] = pm25 + offsets.fillna(0)
+                    out["pm25_ugm3"], n_negative = apply_pm25_residuals(pm25, offsets)
+                    out.attrs["pm25_negative_residual_grid_kept"] = n_negative
                     aq_source = "eea_rimm_1km_epa_residual"
         else:
             out["pm25_station_idw_ugm3"] = np.nan

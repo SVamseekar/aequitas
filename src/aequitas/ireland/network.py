@@ -25,7 +25,11 @@ from aequitas.core.gtfs_calendar import (
 )
 from aequitas.core.gtfs_tables import FeedTables, feed_tables
 from aequitas.intelligence.calculators import describe_distribution
-from aequitas.ireland.constants import COUNTY_NAME_BY_SLUG, slug_county
+from aequitas.ireland.constants import (
+    COUNTY_NAME_BY_SLUG,
+    northern_ireland_outline,
+    slug_county,
+)
 from aequitas.ireland.process import (
     ITM,
     WALK_M,
@@ -85,17 +89,24 @@ def _assign_stop_areas(
     result = (
         pd.concat([matched, nearby]).sort_values("sa_code").drop_duplicates("stop_id")
     )
-    if saps is not None:
-        sap = pd.read_csv(
-            saps, usecols=lambda col: col in {"GUID", "SA_GUID_2022", "UR_Category"},
-        )
-        guid = "GUID" if "GUID" in sap else "SA_GUID_2022"
-        category = pd.to_numeric(sap["UR_Category"], errors="coerce")
-        urban_rural = category.map(dict.fromkeys((1, 2, 3), "Urban") |
-                                   dict.fromkeys((4, 5, 6), "Rural"))
-        lookup = pd.Series(urban_rural.to_numpy(), index=sap[guid].str.lower())
+    lookup = _saps_urban_rural(saps) if saps is not None else None
+    if lookup is not None:
         result["urban_rural"] = result["sa_code"].map(lookup)
     return result
+
+
+def _saps_urban_rural(saps: Path) -> pd.Series | None:
+    """CSO urban/rural category by Small Area GUID; None when the file lacks either column."""
+    sap = pd.read_csv(saps, usecols=lambda col: col in {"GUID", "SA_GUID_2022", "UR_Category"})
+    guid = next((col for col in ("GUID", "SA_GUID_2022") if col in sap), None)
+    if guid is None or "UR_Category" not in sap:
+        logger.warning("SAPS file {} has no Small Area GUID or UR_Category; urban/rural left null",
+                       saps.name)
+        return None
+    category = pd.to_numeric(sap["UR_Category"], errors="coerce")
+    classes = dict.fromkeys((1, 2, 3), "Urban") | dict.fromkeys((4, 5, 6), "Rural")
+    urban_rural = category.map(classes)
+    return pd.Series(urban_rural.to_numpy(), index=sap[guid].astype(str).str.lower())
 
 
 def _stop_geography(
@@ -150,6 +161,20 @@ def _in_country_km(trace: BaseGeometry) -> float:
     return 0.0
 
 
+def _shape_km(xy: np.ndarray, republic: BaseGeometry | None, *, must_clip: bool) -> float:
+    """Shape length inside the Republic: clip calls abroad and corridors that leave it."""
+    if republic is None:
+        return _trace_km(xy)
+    line = LineString(xy)
+    if must_clip:
+        return _in_country_km(line.intersection(republic))
+    if republic.covers(line):
+        return _trace_km(xy)
+    # Generalised county polygons cut coasts; only the stretch inside Northern Ireland
+    # is abroad. Sea and coastline slivers stay in the route length.
+    return _trace_km(xy) - _in_country_km(line.intersection(northern_ireland_outline()))
+
+
 def _route_lengths(
     zf: ZipFile, member: str | None, store: FeedTables, trips: pd.DataFrame,
     counties: gpd.GeoDataFrame | None,
@@ -159,6 +184,8 @@ def _route_lengths(
     if member is not None and not variants.empty:
         clip_shapes = set(trips.loc[trips["has_outside_calls"], "shape_id"])
         republic = counties.to_crs(4326).geometry.union_all() if counties is not None else None
+        if republic is not None:
+            shapely.prepare(republic)
         store.db.register("tfi_shape_ids", variants[["shape_id"]].drop_duplicates())
         try:
             with store.csv_rows(zf, member) as columns:
@@ -181,10 +208,7 @@ def _route_lengths(
                         for shape_id, points in zip(*batch.columns, strict=True):
                             key = shape_id.as_py()
                             xy = np.asarray(points.as_py())
-                            if key in clip_shapes and republic is not None:
-                                km = _in_country_km(LineString(xy).intersection(republic))
-                            else:
-                                km = _trace_km(xy)
+                            km = _shape_km(xy, republic, must_clip=key in clip_shapes)
                             if np.isfinite(km) and km > 0:
                                 lengths[key] = km
         finally:

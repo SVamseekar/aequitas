@@ -153,9 +153,10 @@ def load_tfi_stop_times_sample(gtfs_zip: Path, *, max_rows: int | None = None) -
     counties = _tfi_geography_path(gtfs_zip, "counties_2019.geojson")
     with ZipFile(gtfs_zip) as zf, feed_tables(zf) as store:
         names = {Path(n).name.lower(): n for n in zf.namelist()}
+        # Without county polygons, load_tfi_stops falls back to the NI / bbox clip.
         stop_ids = (
             load_tfi_stops(gtfs_zip, county_boundaries=counties)["stop_id"]
-            if counties is not None and "stops.txt" in names else None
+            if "stops.txt" in names else None
         )
         trips = _scheduled_tfi_trips(zf, names, store, stop_ids)
         flags = load_trip_flags(zf, trips, country="ireland")
