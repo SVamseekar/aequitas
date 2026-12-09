@@ -1847,6 +1847,47 @@ def test_tcu_2016_sensitivity_column() -> None:
     assert report.loc[missing, "tcu_2016_calibration_reason"].notna().all()
 
 
+def test_tcu_2016_only_aom_keeps_its_validation_row() -> None:
+    from aequitas.france.schemes import add_tcu_2016_sensitivity, central_outturn
+
+    utpf, local = _utpf_case()
+    local = pd.concat([local, _local_outturn(
+        {"aom_id": "777777777", "year": 2016, "boardings": 500.0, "vehicle_km": 250.0,
+         "source_file": TCU_FILE, "page": "enq_id=77", "scope": BUS_DEADHEAD_SCOPE,
+         "method": "TCU", "source_url": "https://example.test/tcu.csv"},
+    )], ignore_index=True)
+    central, tcu, _ = central_outturn(
+        utpf, local, "https://example.test/utpf.pdf", bhns_routes=NO_BHNS,
+    )
+    assert "777777777" not in set(central["aom_id"])
+    supply = pd.DataFrame({
+        "aom_id": ["111111111", "111111111", "222222222"],
+        "iris_code": ["1", "2", "3"],
+        "scheduled_km": [60.0, 40.0, 50.0],
+    })
+    _, report = calibrate_outturn(supply, central)
+    before = report.copy()
+    out = add_tcu_2016_sensitivity(report, supply, tcu)
+    # AOMs already present keep every value and their order (a null year row
+    # turns the int year column to float; the values are unchanged).
+    pd.testing.assert_frame_equal(
+        out.iloc[: len(before)][before.columns], before, check_dtype=False,
+    )
+    assert out["aom_id"].is_unique
+    # A TCU-only AOM stays, with its sensitivity values.
+    row = out.set_index("aom_id").loc["777777777"]
+    assert row["tcu_2016_year"] == 2016
+    assert row["tcu_2016_boardings"] == pytest.approx(500.0)
+    assert row["tcu_2016_vehicle_km"] == pytest.approx(250.0)
+    # Central UTPF fields are null, with a field-level reason.
+    for field in ("year", "boardings", "vehicle_km", "source_file", "calibration_factor",
+                  "raw_implied_boardings", "rate_basis"):
+        assert pd.isna(row[field]), field
+    for field in ("calibration_reason", "outturn_reason"):
+        assert "No UTPF 2023 network" in row[field]
+    assert TCU_FILE not in set(out["source_file"].dropna())
+
+
 def _receipts(directory: Path, *names: str) -> None:
     lines = []
     for name in names:

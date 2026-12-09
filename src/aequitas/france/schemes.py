@@ -170,6 +170,11 @@ UTPF_CENTRAL = "UTPF Chiffres clés 2023"
 UTPF_YEAR = 2023
 UTPF_SOURCE_FILE = f"utpf/{utpf.PDF_NAME}"
 TCU_2016_SOURCE = "open-data-tcu-dataenq.csv"
+TCU_ONLY_REASON = (
+    "No UTPF 2023 network is matched to this AOM and no AOM report row is loaded, so "
+    "central demand has no source. UTPF networks without an AOM match are listed in "
+    "utpf_networks_without_aom. Cerema TCU 2016 is a sensitivity only (tcu_2016_* columns)."
+)
 ScreenKey = tuple[str, str, str, str]
 # Bump for method changes outside the fingerprinted source files and profile.
 APPRAISAL_METHOD_VERSION = "3"
@@ -1644,7 +1649,18 @@ def add_tcu_2016_sensitivity(
         out["tcu_2016_calibration_reason"].notna() | out["tcu_2016_calibration_factor"].notna(),
         "AOM not reported in Cerema TCU 2016.",
     )
-    return out
+    # An AOM in TCU 2016 with no central row (no matched UTPF network, no AOM
+    # report, no scheduled km) keeps its row: sensitivity values, null central fields.
+    tcu_only = sensitivity.loc[
+        sensitivity["aom_id"].isin(tcu["aom_id"]) & ~sensitivity["aom_id"].isin(report["aom_id"])
+    ]
+    if tcu_only.empty:
+        return out
+    extra = tcu_only.reindex(columns=out.columns)
+    extra["calibration_reason"] = TCU_ONLY_REASON
+    if "outturn_reason" in extra:
+        extra["outturn_reason"] = TCU_ONLY_REASON
+    return pd.concat([out, extra], ignore_index=True)
 
 
 def _complete_sum(values: pd.Series) -> float | None:
