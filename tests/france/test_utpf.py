@@ -22,6 +22,7 @@ from aequitas.france.utpf import (
     build_crosswalk,
     class_reconciliation,
     cog_current_names,
+    crosswalk_from_cerema,
     load_utpf,
     norm_name,
 )
@@ -484,6 +485,30 @@ def test_cog_current_names_drop_a_name_held_by_two_codes(tmp_path: Path) -> None
         encoding="utf-8",
     )
     assert norm_name("Omega") not in cog_current_names(path)
+
+
+def test_cog_current_names_ignore_a_split_off_commune(tmp_path: Path) -> None:
+    # MOD 21: Boismé was re-established out of Bressuire; Bressuire still exists.
+    row = '"21","1990-01-01","COM","79049","0","","Bressuire","Bressuire","COM","79038","0","","Boismé","Boismé"\n'  # noqa: E501
+    path = tmp_path / "mvt.csv"
+    path.write_text(COG_HEADER + row, encoding="utf-8")
+    assert norm_name("Bressuire") not in cog_current_names(path)
+
+
+def test_cog_current_names_drop_a_name_that_is_still_a_commune(tmp_path: Path) -> None:
+    path = tmp_path / "mvt.csv"
+    path.write_text(
+        COG_HEADER + _cog_row("31", "2019-01-01", "79185", "Moulins", "COM", "Saint-Amand"),
+        encoding="utf-8",
+    )
+    assert norm_name("Moulins") in cog_current_names(path)
+    assert norm_name("Moulins") not in cog_current_names(path, current={norm_name("Moulins")})
+
+
+def test_crosswalk_from_cerema_requires_the_cog_file(tmp_path: Path) -> None:
+    ods = tmp_path / "cerema_aom_2026" / "base-rt-2026.ods"
+    with pytest.raises(FileNotFoundError, match="v_mvt_commune_2026.csv"):
+        crosswalk_from_cerema(ods, ["Cherbourg"])
 
 
 def test_crosswalk_matches_a_renamed_town_through_the_cog() -> None:

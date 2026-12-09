@@ -55,6 +55,8 @@ NETWORKS_CSV = "utpf_2023_networks.csv"
 CROSSWALK_CSV = "network_aom.csv"
 # INSEE COG 2026 commune events since 1943 (name changes, mergers); see cog/SOURCE.json.
 COG_EVENTS = Path("cog/v_mvt_commune_2026.csv")
+# COG event types that create a commune out of another one which keeps existing.
+SPLIT_MODS = ("20", "21")
 
 # (left data page, UTPF class). The right page is left + 1.
 DATA_SPREADS: tuple[tuple[int, int], ...] = (
@@ -464,16 +466,25 @@ def norm_name(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", s)
 
 
-def cog_current_names(path: Path) -> dict[str, tuple[str, str]]:
+def cog_current_names(
+    path: Path, current: set[str] | None = None
+) -> dict[str, tuple[str, str]]:
     """Former commune name (``norm_name``) -> (INSEE code, current name), from the COG.
 
     Each event row maps a name before the event to the commune after it. A former name
     is followed by its code through later events of type COM until none is left, so a
     chain of renames and mergers ends at today's commune. A former name held by more
     than one code is dropped: the COG cannot say which town a printed name means.
+    Creation and re-establishment rows (MOD 20, 21) are skipped: the commune before
+    them still exists, so its name does not move to the new commune. A former name in
+    ``current`` (``norm_name`` of communes that exist today) is dropped as well.
     """
     events = pd.read_csv(path, dtype=str, keep_default_na=False)
-    events = events[events["TYPECOM_AV"].eq("COM") & events["TYPECOM_AP"].eq("COM")]
+    events = events[
+        events["TYPECOM_AV"].eq("COM")
+        & events["TYPECOM_AP"].eq("COM")
+        & ~events["MOD"].isin(SPLIT_MODS)
+    ]
     events = events.sort_values("DATE_EFF", kind="stable")
     later: dict[str, list[tuple[str, str, str]]] = {}
     for row in events.itertuples(index=False):
@@ -486,7 +497,7 @@ def cog_current_names(path: Path) -> dict[str, tuple[str, str]]:
         first.setdefault((key, row.COM_AV), row.DATE_EFF)
     out: dict[str, tuple[str, str]] = {}
     for key, held in codes.items():
-        if len(held) != 1:
+        if len(held) != 1 or (current is not None and key in current):
             continue
         code = next(iter(held))
         date, name = first[(key, code)], ""
@@ -599,8 +610,16 @@ def _town_sirens(
 def crosswalk_from_cerema(
     ods_path: Path, networks: list[str], cog_path: Path | None = None
 ) -> pd.DataFrame:
-    """``build_crosswalk`` on the Cerema base ``cerema_aom_2026/base-rt-2026.ods``."""
+    """``build_crosswalk`` on the Cerema base ``cerema_aom_2026/base-rt-2026.ods``.
+
+    ``cog_path`` defaults to ``COG_EVENTS`` beside the Cerema folder; it must exist,
+    because renamed towns in ``UNMATCHED_REASONS`` are matched only through it.
+    """
     from aequitas.france.network import read_ods_sheet
+
+    cog_path = cog_path or ods_path.parent.parent / COG_EVENTS
+    if not cog_path.exists():
+        raise FileNotFoundError(f"INSEE COG commune events missing: {cog_path}")
 
     aom = read_ods_sheet(
         ods_path,
@@ -621,7 +640,7 @@ def crosswalk_from_cerema(
             "N° SIRENAOM": "aom_siren",
         },
     )
-    renamed = cog_current_names(cog_path) if cog_path is not None else None
+    renamed = cog_current_names(cog_path, current=set(members["commune_name"].map(norm_name)))
     out = build_crosswalk(networks, aom, members, renamed)
     unmatched = out["aom_siren"].eq("")
     if set(out.loc[unmatched, "network"]) != set(UNMATCHED_REASONS):
