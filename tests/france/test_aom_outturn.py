@@ -5,12 +5,15 @@ from zipfile import ZipFile
 import pandas as pd
 import pytest
 
-from aequitas.france.schemes import read_outturn
+from aequitas.france.schemes import OUTTURN_SCOPE, read_outturn
 from scripts.fr_aom_outturn import (
+    LINK_FIELDS,
     NETWORK_SCOPE,
     OUTTURN_FIELDS,
     TCU_BUS_SCOPE,
+    TCU_DATA,
     TCU_NETWORK_SCOPE,
+    feed_links,
     latest_outturn,
     numbers,
     route_inventory,
@@ -65,7 +68,7 @@ def test_tcu_joins_the_official_lookups_and_keeps_latest_complete_pair(tmp_path:
     )
     communes = pd.DataFrame(
         {
-            "com": ["01010", "01020", "01030", "01040", "01050", "01060", "01070", "01080", "01090"],
+            "com": [f"010{n}0" for n in range(1, 10)],
             "aom_id": [
                 "123456789",
                 "987654321",
@@ -88,8 +91,96 @@ def test_tcu_joins_the_official_lookups_and_keeps_latest_complete_pair(tmp_path:
     assert missing["scope"] == TCU_NETWORK_SCOPE and "TAD" in missing["scope_reason"]
     assert absent["scope"] == TCU_BUS_SCOPE and absent["voyages"] == 12_500
     assert school["scope"] == TCU_NETWORK_SCOPE and "school" in school["scope_reason"]
-    fresh = dict(bus, year=2025, voyages=15_000, scope=NETWORK_SCOPE)
-    assert latest_outturn([bus, mixed, fresh]) == [fresh, mixed]
+    fresh = dict(bus, year=2025, voyages=15_000, scope=NETWORK_SCOPE, source_file="report.pdf")
+    # The newest AOM report row is central; the TCU row stays beside it as sensitivity.
+    assert latest_outturn([bus, mixed, fresh]) == [bus, fresh, mixed]
+
+
+def test_latest_outturn_keeps_newest_tcu_and_newest_report_per_aom() -> None:
+    def row(year: int, source: str) -> dict:
+        return {"aom": "123456789", "year": year, "source_file": source}
+
+    tcu16, tcu17 = row(2016, TCU_DATA), row(2017, TCU_DATA)
+    old, new = row(2023, "aom_reports/a.pdf"), row(2025, "aom_reports/b.pdf")
+    assert latest_outturn([new, tcu17, old, tcu16]) == [tcu17, new]
+    with pytest.raises(ValueError, match="same AOM and year"):
+        latest_outturn([old, dict(old)])
+
+
+def _dataset(
+    ident: str, owners: list[str], resources: list[tuple[int, str]], sub_types: list[str]
+) -> dict:
+    return {
+        "id": ident,
+        "title": f"Réseau {ident}",
+        "type": "public-transit",
+        "sub_types": sub_types,
+        "page_url": f"https://transport.data.gouv.fr/datasets/{ident}",
+        "legal_owners": [{"siren": siren, "type": "aom"} for siren in owners],
+        "resources": [{"id": rid, "format": fmt} for rid, fmt in resources],
+    }
+
+
+def test_feed_links_use_only_sole_owner_urban_datasets_and_give_reasons() -> None:
+    aoms = {
+        "111111111": "Linked",
+        "222222222": "Aggregate only",
+        "333333333": "No dataset",
+        "444444444": "Feed not selected",
+        "555555555": "School only",
+    }
+    datasets = [
+        _dataset("own", ["111111111"], [(10, "GTFS"), (11, "gtfs-rt"), (12, "GTFS")], ["urban"]),
+        _dataset("agg", ["111111111", "222222222", None], [(20, "GTFS")], ["urban"]),
+        _dataset("late", ["444444444"], [(40, "GTFS")], ["urban"]),
+        _dataset("school", ["555555555"], [(50, "GTFS")], ["school"]),
+        # A name or place match alone never links: this dataset has no owner SIREN.
+        _dataset("No dataset town", [], [(30, "GTFS")], ["urban"]),
+    ]
+    provenance = {"api_url": "https://api", "api_sha256": "ab" * 32, "fetched_at": "2026-12-09"}
+    rows = feed_links(datasets, aoms, {"10", "11", "20", "30", "50"}, provenance)
+    linked = [r for r in rows if r["status"] == "linked"]
+    assert [(r["aom_id"], r["feed"]) for r in linked] == [("111111111", "10")]
+    assert linked[0]["source_url"] == "https://transport.data.gouv.fr/datasets/own"
+    assert linked[0]["api_sha256"] == "ab" * 32 and not linked[0]["reason"]
+    reasons = {r["aom_id"]: r["reason"] for r in rows if r["status"] == "unlinked"}
+    assert set(reasons) == {"222222222", "333333333", "444444444", "555555555"}
+    assert "aggregate" in reasons["222222222"] and "agg" in reasons["222222222"]
+    assert "No transport.data.gouv.fr dataset" in reasons["333333333"]
+    assert "333333333" in reasons["333333333"] and "https://api" in reasons["333333333"]
+    assert "40" in reasons["444444444"] and "not in the selected" in reasons["444444444"]
+    assert "school" in reasons["555555555"]
+    assert all(set(r) == set(LINK_FIELDS) for r in rows)
+
+
+def test_feed_links_reject_a_feed_owned_by_two_aoms() -> None:
+    datasets = [
+        _dataset("a", ["111111111"], [(10, "GTFS")], ["urban"]),
+        _dataset("b", ["222222222"], [(10, "GTFS")], ["urban"]),
+    ]
+    with pytest.raises(ValueError, match="two AOMs"):
+        feed_links(datasets, {"111111111": "A", "222222222": "B"}, {"10"}, {})
+
+
+def test_route_inventory_scopes_every_bus_route_of_a_linked_feed(tmp_path: Path) -> None:
+    with ZipFile(tmp_path / "500.zip", "w") as feed:
+        feed.writestr("routes.txt", "route_id,route_type,route_short_name\n1,3,1\n2,3,N\nt,0,T\n")
+        feed.writestr("trips.txt", "route_id,service_id,trip_id\n1,s,a\n2,s,b\nt,s,c\n")
+        feed.writestr("calendar_dates.txt", "service_id,date,exception_type\ns,20261208,1\n")
+        feed.writestr("stops.txt", "stop_id,stop_lat,stop_lon\nx,48.0,2.0\n")
+        feed.writestr(
+            "stop_times.txt", "trip_id,stop_id,departure_time\na,x,08:00:00\nb,x,08:00:00\n"
+            "c,x,08:00:00\n",
+        )
+    links = {"500": ("111111111", "NAP dataset https://x legal owner SIREN 111111111")}
+    rows = route_inventory(tmp_path, links)
+    assert [(r["route_id"], r["aom_id"], r["scope"]) for r in rows] == [
+        ("1", "111111111", OUTTURN_SCOPE),
+        ("2", "111111111", OUTTURN_SCOPE),
+    ]
+    assert all(r["source"].startswith("NAP dataset https://x") and r["feed_sha256"] for r in rows)
+    with pytest.raises(ValueError, match="route rule"):
+        route_inventory(tmp_path, {"81678": ("111111111", "x")} | links)
 
 
 def test_route_inventory_enumerates_only_bus_routes_with_trips(tmp_path: Path) -> None:

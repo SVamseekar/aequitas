@@ -5,10 +5,13 @@ from __future__ import annotations
 import argparse
 import csv
 import hashlib
+import json
 import re
+from datetime import UTC, datetime
 from math import isclose
 from pathlib import Path
 from subprocess import run
+from urllib.request import urlopen
 from zipfile import ZipFile
 
 import pandas as pd
@@ -24,6 +27,8 @@ from aequitas.france.schemes import (
     NETWORK_DEADHEAD_SCOPE,
     OUTTURN_SCOPE,
     UNSCOPED_ROUTE,
+    _utpf_rows,
+    read_utpf_source,
     source_receipts,
     verify_source,
 )
@@ -60,6 +65,14 @@ TCU_VARS = {**TCU_JOURNEYS, **TCU_MILEAGE, **TCU_SERVICES}
 THOUSANDS = r"([0-9]{1,3}(?:[ \u00a0\u202f][0-9]{3})+)"
 MILLIONS = r"([0-9]+(?:,[0-9]+)?)"
 ROUTE_FIELDS = ["route_id", "feed", "aom_id", "scope", "scope_reason", "source", "feed_sha256"]
+NAP_API = "https://transport.data.gouv.fr/api/datasets"
+LINKS_CSV = "aom_feed_links.csv"
+LINK_FIELDS = [
+    "aom_id", "network", "status", "feed", "dataset_id", "dataset_title", "sub_types",
+    "source_url", "api_url", "api_sha256", "fetched_at", "reason",
+]
+# Feeds whose routes are split by reviewed per-route rules for an AOM report (route_match).
+RULE_FEEDS = frozenset({"81678", "80590", "39589"})
 
 
 def pdf_text(path: Path, first: int, last: int | None = None) -> str:
@@ -296,7 +309,10 @@ def tcu_outturn(directory: Path, communes: pd.DataFrame) -> list[dict]:
                 else:
                     missing.append(label)
             if missing:
-                reason = f"No reconcilable {' or '.join(missing)} journey subtotal or confirmed absence."
+                reason = (
+                    f"No reconcilable {' or '.join(missing)} journey subtotal "
+                    "or confirmed absence."
+                )
             elif sum(deductions.values()) > journeys:
                 reason = "TCU TAD and PMR journey subtotals exceed total journeys."
             elif row.school_service == 1 and row.includes_school_journeys != 0:
@@ -326,13 +342,144 @@ def tcu_outturn(directory: Path, communes: pd.DataFrame) -> list[dict]:
 
 
 def latest_outturn(rows: list[dict]) -> list[dict]:
+    """Newest TCU row and newest other-source row per AOM, so TCU stays as sensitivity."""
     keys = {(r["aom"], r["year"]) for r in rows}
     if len(keys) != len(rows):
         raise ValueError("More than one outturn for the same AOM and year")
     latest = {}
     for row in sorted(rows, key=lambda r: r["year"]):
-        latest[row["aom"]] = row
-    return [latest[aom] for aom in sorted(latest)]
+        latest[(row["aom"], row["source_file"] == TCU_DATA)] = row
+    return sorted(latest.values(), key=lambda r: (r["aom"], r["year"]))
+
+
+def calibratable_aoms(networks: pd.DataFrame) -> dict[str, str]:
+    """AOM SIREN -> UTPF network, for single-network bus-only UTPF 2023 rows with values.
+
+    The same tests as the scheme builder's UTPF rows (one network per AOM, in the
+    panel, trips and km printed, no TCSP icon). The Cerema BHNS census check stays
+    in the scheme builder, so census-BHNS AOMs are linked too and nulled there.
+    """
+    matched = networks.loc[networks["aom_siren"].notna()]
+    rows = _utpf_rows(matched, "", {})
+    usable = rows.loc[rows["scope"].eq(BUS_DEADHEAD_SCOPE) & rows["outturn_reason"].isna()]
+    names = matched.set_index("aom_siren")["network"]
+    return {aom: str(names[aom]) for aom in usable["aom_id"]}
+
+
+def fetch_datasets(url: str = NAP_API) -> tuple[list[dict], dict[str, str]]:
+    """transport.data.gouv.fr dataset list plus its provenance (URL, SHA-256, fetch time)."""
+    with urlopen(url, timeout=300) as response:  # noqa: S310 (fixed https URL)
+        body = response.read()
+    provenance = {
+        "api_url": url,
+        "api_sha256": hashlib.sha256(body).hexdigest(),
+        "fetched_at": datetime.now(UTC).strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    logger.info("Fetched {} ({} bytes, sha256 {})", url, len(body), provenance["api_sha256"])
+    return json.loads(body), provenance
+
+
+def feed_links(
+    datasets: list[dict], aoms: dict[str, str], feeds: set[str], provenance: dict[str, str]
+) -> list[dict]:
+    """Link each AOM to the selected GTFS feeds of NAP datasets it alone legally owns.
+
+    A link needs the dataset's ``legal_owners`` to list exactly one SIREN, the AOM's,
+    and the NAP ``sub_types`` to include "urban". Multi-owner aggregates, school-only
+    or other datasets and feeds outside the selection never link. Names and places
+    are not read. An AOM without a link gets one row with the search in its reason.
+    """
+    found: dict[str, list[tuple[dict, list[str | None]]]] = {aom: [] for aom in aoms}
+    for dataset in datasets:
+        if dataset.get("type") != "public-transit":
+            continue
+        owners = [owner.get("siren") for owner in dataset.get("legal_owners") or []]
+        for siren in set(owners) & found.keys():
+            found[siren].append((dataset, owners))
+    base = {field: "" for field in LINK_FIELDS} | {
+        key: provenance.get(key, "") for key in ("api_url", "api_sha256", "fetched_at")
+    }
+    rows: list[dict] = []
+    owner_of: dict[str, str] = {}
+    for aom in sorted(aoms):
+        linked = []
+        for dataset, owners in found[aom]:
+            if owners != [aom] or "urban" not in (dataset.get("sub_types") or []):
+                continue
+            for resource in dataset.get("resources") or []:
+                feed = str(resource.get("id"))
+                if str(resource.get("format", "")).upper() != "GTFS" or feed not in feeds:
+                    continue
+                if owner_of.setdefault(feed, aom) != aom:
+                    raise ValueError(
+                        f"NAP feed {feed} is owned by two AOMs: {owner_of[feed]}, {aom}"
+                    )
+                linked.append(base | {
+                    "aom_id": aom,
+                    "network": aoms[aom],
+                    "status": "linked",
+                    "feed": feed,
+                    "dataset_id": dataset.get("id", ""),
+                    "dataset_title": dataset.get("title", ""),
+                    "sub_types": "|".join(dataset.get("sub_types") or []),
+                    "source_url": dataset.get("page_url", ""),
+                })
+        if linked:
+            rows.extend(linked)
+            continue
+        rows.append(base | {
+            "aom_id": aom,
+            "network": aoms[aom],
+            "status": "unlinked",
+            "reason": _unlinked_reason(aom, found[aom], provenance),
+        })
+    return rows
+
+
+def _unlinked_reason(
+    aom: str, found: list[tuple[dict, list[str | None]]], provenance: dict[str, str]
+) -> str:
+    searched = (
+        f"Searched legal_owners SIREN {aom} in {provenance.get('api_url', 'the NAP API')} "
+        f"(fetched {provenance.get('fetched_at', 'unknown')})."
+    )
+    if not found:
+        return f"No transport.data.gouv.fr dataset lists legal owner SIREN {aom}. {searched}"
+    notes = []
+    for dataset, owners in found:
+        gtfs = [
+            str(r.get("id")) for r in dataset.get("resources") or []
+            if str(r.get("format", "")).upper() == "GTFS"
+        ]
+        label = f"{dataset.get('page_url') or dataset.get('id')}"
+        if owners != [aom]:
+            notes.append(f"{label} is a multi-owner aggregate ({len(owners)} legal owners)")
+        elif "urban" not in (dataset.get("sub_types") or []):
+            kinds = "|".join(dataset.get("sub_types") or []) or "none"
+            notes.append(f"{label} has NAP sub_types {kinds}, not urban")
+        elif not gtfs:
+            notes.append(f"{label} has no GTFS resource")
+        else:
+            notes.append(f"{label} GTFS {', '.join(gtfs)} not in the selected NAP feeds")
+    return f"No sole-owner urban GTFS feed in the selection: {'; '.join(notes)}. {searched}"
+
+
+def read_links(path: Path) -> dict[str, tuple[str, str]]:
+    """Feed -> (AOM SIREN, cited source) from the linked rows of ``aom_feed_links.csv``."""
+    if not path.is_file():
+        return {}
+    links = pd.read_csv(path, dtype=str, keep_default_na=False)
+    linked = links.loc[links["status"].eq("linked")]
+    if linked["feed"].duplicated().any() or not linked["source_url"].str.startswith("https://").all():
+        raise ValueError(f"{path.name}: each linked feed needs one AOM and a cited URL")
+    return {
+        row.feed: (
+            row.aom_id,
+            f"NAP dataset {row.source_url} legal owner SIREN {row.aom_id} (sole, urban); "
+            f"UTPF 2023 network {row.network}",
+        )
+        for row in linked.itertuples(index=False)
+    }
 
 
 def route_match(feed: str, short_name: str) -> tuple[str, str]:
@@ -365,7 +512,13 @@ def route_match(feed: str, short_name: str) -> tuple[str, str]:
     return "", ""
 
 
-def route_inventory(directory: Path) -> list[dict]:
+def route_inventory(
+    directory: Path, links: dict[str, tuple[str, str]] | None = None
+) -> list[dict]:
+    """Bus routes with trips per selected feed; ``links`` scope whole feeds to one AOM."""
+    links = links or {}
+    if clash := sorted(RULE_FEEDS & links.keys()):
+        raise ValueError(f"Feeds {clash} are linked to an AOM and also split by a route rule")
     rows = []
     for path in select_feed_zips(directory):
         with ZipFile(path) as feed:
@@ -386,7 +539,7 @@ def route_inventory(directory: Path) -> list[dict]:
                 aom, source = "", ""
                 reason = "Route identifier is repeated in the GTFS routes table."
             else:
-                aom, source = route_match(
+                aom, source = links.get(path.stem) or route_match(
                     path.stem, str(getattr(route, "route_short_name", "")).strip()
                 )
                 reason = "" if aom else UNSCOPED_ROUTE
@@ -453,6 +606,11 @@ def main() -> None:
     parser.add_argument(
         "--outturn-only", action="store_true", help="Leave the route crosswalk as is"
     )
+    parser.add_argument(
+        "--fetch-links",
+        action="store_true",
+        help=f"Refresh {LINKS_CSV} from the transport.data.gouv.fr dataset API",
+    )
     args = parser.parse_args()
     directory = args.raw / "schemes"
     receipts = source_receipts(directory)
@@ -470,7 +628,18 @@ def main() -> None:
     args.processed.mkdir(parents=True, exist_ok=True)
     write_csv(args.processed / "aom_outturn.csv", OUTTURN_FIELDS, outturn)
     if not args.outturn_only:
-        routes = route_inventory(args.raw / "nap_gtfs")
+        feeds_dir = args.raw / "nap_gtfs"
+        links_path = args.processed / LINKS_CSV
+        if args.fetch_links:
+            networks, _ = read_utpf_source(args.raw)
+            aoms = calibratable_aoms(networks)
+            datasets, provenance = fetch_datasets()
+            selected = {path.stem for path in select_feed_zips(feeds_dir)}
+            link_rows = feed_links(datasets, aoms, selected, provenance)
+            write_csv(links_path, LINK_FIELDS, link_rows)
+            linked = {row["aom_id"] for row in link_rows if row["status"] == "linked"}
+            logger.info("Linked {} of {} calibratable UTPF AOMs to feeds", len(linked), len(aoms))
+        routes = route_inventory(feeds_dir, read_links(links_path))
         write_csv(args.processed / "bus_route_scope.csv", ROUTE_FIELDS, routes)
         logger.info("Inventoried {} bus routes", len(routes))
     fresh = sum(row["year"] > 2017 for row in outturn)
