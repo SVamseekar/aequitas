@@ -305,7 +305,7 @@ def test_rebuilt_france_warehouse_parity() -> None:
                 assert pm25["p_value"] is None
             assert stats["a8_coverage_prediction"]["rf_r2_test"] is not None
             assert stats["b4_route_frequency"]["top_routes"]
-            assert stats["c7_network_topology"]["n_cross_aom"] > 0
+            assert stats["c7_network_topology"]["n_cross_la"] > 0
             assert stats["bsa3_tier_distribution"]["n_total"] > 0
         rural_missing, rural_zero = connection.execute("""
             SELECT count(*) FILTER (WHERE median_disposable_income IS NULL),

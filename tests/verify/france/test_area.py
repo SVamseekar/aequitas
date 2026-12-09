@@ -208,7 +208,7 @@ def test_scoped_proximity_and_dated_service(
     assert _metric(db, a3, "pop_total").value == 7500
     assert _metric(db, a3, "pct_covered", "bus", "corse", "rural").value == 0
     assert _metric(db, "a5_service_deserts", "pop_affected").value == 4500
-    assert _metric(db, "a5_service_deserts", "n_desert_sas").value == 30
+    assert _metric(db, "a5_service_deserts", "n_desert_lsoas").value == 30
     assert _metric(db, "a6_urban_rural_gap", "gap_pp", "bus", "corse", "rural").value == 100
     assert _metric(db, "f5_rural_penalty", "penalty_pp", "all", "corse").value == 0
     density = _metric(db, "a2_stop_density", "ranking").value

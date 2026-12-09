@@ -478,9 +478,9 @@ _ROUTE_FIELDS = {
     "c1_route_length": _DISTRIBUTION_FIELDS,
     "c2_stops_per_route": _DISTRIBUTION_FIELDS,
     "c3_operator_hhi": ("hhi", "by_region"),
-    "c4_urban_rural_routes": ("n_urban", "n_rural", "n_mixed", "n_cross_aom", "pct_cross_aom"),
+    "c4_urban_rural_routes": ("n_urban", "n_rural", "n_mixed", "n_cross_la", "pct_cross_la"),
     "c5_length_vs_frequency": ("r", "n"),
-    "c7_network_topology": ("n_cross_aom", "pct_cross_aom", "mean_length", "cross_aom_by_region"),
+    "c7_network_topology": ("n_cross_la", "pct_cross_la", "mean_length", "cross_aom_by_region"),
     "bsa2_operator_concentration": ("hhi", "by_region"),
 }
 _ROUTE_CHART_FIELDS = {
@@ -538,10 +538,26 @@ def _proximity(areas: pd.DataFrame) -> dict:
         "pop_total": pop,
         "n_zero_access": int((~covered).sum()) if len(observed) else None,
         "pct_zero_access": _pct(int((~covered).sum()), len(observed)),
-        "n_IRIS": len(areas),
+        "n_lsoas": len(areas),
         "n_sas": len(areas),
         "entity_type": "IRIS",
     }
+
+
+def _most_desert_iris(areas: pd.DataFrame) -> tuple[str | None, int | None, str | None]:
+    """Région with the most observed IRIS beyond 400 m, as (name, count, null reason)."""
+    observed = areas.loc[areas["within_400m"].notna() & areas["population"].notna()]
+    beyond = observed.loc[~observed["within_400m"].astype(bool)]
+    if beyond.empty:
+        reason = (
+            "No IRIS with observed stop proximity in this filter."
+            if observed.empty
+            else "No observed IRIS is beyond 400 m of a stop in this filter."
+        )
+        return None, None, reason
+    counts = beyond.groupby("region").size()
+    slug = counts.idxmax()
+    return _reg_name(str(slug)), int(counts.loc[slug]), None
 
 
 def _coverage_comparison(areas: pd.DataFrame) -> tuple[dict, list[dict]]:
@@ -556,6 +572,8 @@ def _coverage_comparison(areas: pd.DataFrame) -> tuple[dict, list[dict]]:
         **both,
         "urban_value": urban,
         "rural_value": rural,
+        "n_urban": both["urban"]["n_lsoas"],
+        "n_rural": both["rural"]["n_lsoas"],
         "gap_pp": urban - rural if urban is not None and rural is not None else None,
         "unit": "% of population within 400 m",
         "insufficient_data": urban is None or rural is None,
@@ -602,6 +620,10 @@ def _area_sections(
     proximity = _proximity(areas)
     in_pct = proximity["pct_covered"]
     away = proximity["pop_zero_access"]
+    top_region, top_count, top_reason = _most_desert_iris(areas)
+    proximity["worst_region"] = top_region
+    if top_reason:
+        proximity["unavailable"] = {"worst_region": top_reason}
     coverage = _unavailable("Population with observed stop proximity is unavailable.", **proximity)
     if in_pct is not None:
         coverage = _payload(
@@ -637,6 +659,7 @@ def _area_sections(
         "type": "choropleth",
         "geography": "france_region",
         "title": TITLES["a5_service_deserts"],
+        "metric": "pop_zero_access",
         "metric_label": "People beyond 400 m",
         "data": [
             {"area_code": row["code"], "area_name": row["label"], "value": row["pop_zero_access"]}
@@ -645,18 +668,25 @@ def _area_sections(
     }
     for row in desert_chart["data"]:
         _add_null_reasons(row, "No observed stop proximity for this région.")
+    desert_stats = {
+        "pop_affected": away,
+        "n_desert_lsoas": proximity["n_zero_access"],
+        "n_lsoas": len(areas),
+        "largest_region": top_region,
+        "largest_region_count": top_count,
+    }
+    if top_reason:
+        desert_stats["unavailable"] = dict.fromkeys(
+            ("largest_region", "largest_region_count"), top_reason
+        )
     deserts = (
         _payload(
-            {
-                "pop_affected": away,
-                "n_desert_sas": proximity["n_zero_access"],
-                "n_IRIS": len(areas),
-            },
+            desert_stats,
             desert_chart,
             f"{away:,.0f} residents are beyond 400 m of a scheduled stop.",
         )
         if away is not None
-        else _unavailable("Stop proximity observations are unavailable.", pop_affected=None)
+        else _unavailable("Stop proximity observations are unavailable.", **desert_stats)
     )
     gap, paired = _coverage_comparison(region_df)
     gap_chart = {
@@ -1014,14 +1044,15 @@ def _route_sections(
             if (regional := build_market_concentration_stats("c3_operator_hhi", group, r))
         ]
     stats["c3_operator_hhi"] = stats["bsa2_operator_concentration"] = concentration
-    stats["c7_network_topology"] = topology_stats(routes, region, name)
-    stats["c4_urban_rural_routes"].update(
-        {
-            key: value
-            for key, value in stats["c7_network_topology"].items()
-            if key in ("n_cross_aom", "pct_cross_aom")
-        }
-    )
+    topology = topology_stats(routes, region, name)
+    # Contract names: cross-AOM routes publish as n_cross_la / pct_cross_la in every country.
+    c4 = stats["c4_urban_rural_routes"]
+    for old, new in (("n_cross_aom", "n_cross_la"), ("pct_cross_aom", "pct_cross_la")):
+        if old in c4:
+            c4[new] = c4.pop(old)
+        if old in topology:
+            c4[new] = topology[new] = topology.pop(old)
+    stats["c7_network_topology"] = topology
     results = {"a1_route_density": density}
     route_reason = "Insufficient observed routes or route attributes for this filter."
     for sid, st in stats.items():
@@ -1059,12 +1090,12 @@ def _route_sections(
                     [
                         {
                             "label": "Routes crossing AOM boundaries",
-                            "value": st["n_cross_aom"],
+                            "value": st["n_cross_la"],
                             "unit": "routes",
                         },
                         {
                             "label": "Share crossing AOM boundaries",
-                            "value": round(st["pct_cross_aom"], 1),
+                            "value": round(st["pct_cross_la"], 1),
                             "unit": "%",
                         },
                         {
@@ -1077,8 +1108,8 @@ def _route_sections(
                 )
             )
             finding = (
-                f"{st['n_cross_aom']:,} routes cross AOM boundaries "
-                f"({st['pct_cross_aom']:.1f}% of routes with known geography)."
+                f"{st['n_cross_la']:,} routes cross AOM boundaries "
+                f"({st['pct_cross_la']:.1f}% of routes with known geography)."
             )
         else:
             if sid in _HHI_SECTIONS and region == "all" and len(st["by_region"]) < 2:

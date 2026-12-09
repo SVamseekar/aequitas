@@ -251,10 +251,10 @@ WITH basis AS (
         ('a4_coverage_equity', json_object('gini', b.gini,
             'unavailable', json_object('gini', area_why(b.gini,
                 'Requires at least 30 observed IRIS and two F-EDI deciles')))),
-        ('a5_service_deserts', json_object('pop_affected', b.pop_zero_access, 'n_desert_sas', b.n_deserts,
+        ('a5_service_deserts', json_object('pop_affected', b.pop_zero_access, 'n_desert_lsoas', b.n_deserts,
             'unavailable', json_object(
                 'pop_affected', area_why(b.pop_zero_access, 'No observed population and proximity'),
-                'n_desert_sas', area_why(b.n_deserts, 'No observed population and proximity')))),
+                'n_desert_lsoas', area_why(b.n_deserts, 'No observed population and proximity')))),
         ('a6_urban_rural_gap', json_object(
             'urban_value', b.urban_value, 'rural_value', b.rural_value, 'gap_pp', b.gap_pp,
             'unavailable', json_object(

@@ -124,7 +124,7 @@ SECTION_METRICS = (
     ),
     _metric("a4_coverage_equity", "gini", _half(4)),
     _metric("a5_service_deserts", "pop_affected", SUMMATION_DRIFT),
-    _metric("a5_service_deserts", "n_desert_sas"),
+    _metric("a5_service_deserts", "n_desert_lsoas"),
     *(
         _metric("a6_urban_rural_gap", field, 1e-8)
         for field in ("urban_value", "rural_value", "gap_pp")

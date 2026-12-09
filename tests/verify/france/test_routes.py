@@ -397,11 +397,11 @@ def test_spatial_authority_counts_and_operator_concentration(
     db, evidence = prepared
     mix = "c4_urban_rural_routes"
     assert [_read(db, mix, field) for field in ("n_urban", "n_rural", "n_mixed")] == [1, 1, 1]
-    assert _read(db, mix, "n_cross_aom") == 1
-    assert _read(db, mix, "pct_cross_aom") == pytest.approx(100 / 3, abs=1e-12)
-    assert _read(db, mix, "n_cross_aom", urban_rural="urban") == 0
+    assert _read(db, mix, "n_cross_la") == 1
+    assert _read(db, mix, "pct_cross_la") == pytest.approx(100 / 3, abs=1e-12)
+    assert _read(db, mix, "n_cross_la", urban_rural="urban") == 0
     assert _read(db, "c7_network_topology", "cross_aom_by_region") == {"Corse": 1}
-    assert _read(db, "c7_network_topology", "n_cross_aom", region="bretagne") == 0
+    assert _read(db, "c7_network_topology", "n_cross_la", region="bretagne") == 0
     assert _read(db, "c7_network_topology", "mean_length", region="bretagne") == pytest.approx(
         1.7, abs=0.05
     )
@@ -429,9 +429,9 @@ def test_correct_nulls_and_missing_scopes_carry_field_reasons(
         ("c2_stops_per_route", "groups"),
         ("c3_operator_hhi", "hhi"),
         ("bsa2_operator_concentration", "by_region"),
-        ("c4_urban_rural_routes", "n_cross_aom"),
+        ("c4_urban_rural_routes", "n_cross_la"),
         ("c5_length_vs_frequency", "r"),
-        ("c7_network_topology", "pct_cross_aom"),
+        ("c7_network_topology", "pct_cross_la"),
     ):
         missing = _observe(db, section, field, region="normandie")
         assert missing.present and missing.value is None and missing.reason, (section, field)
@@ -448,7 +448,7 @@ def test_correct_nulls_and_missing_scopes_carry_field_reasons(
 def test_rounded_route_values_pass_at_the_rounding_boundary() -> None:
     for key, rounded, unrounded in (
         ("c3_operator_hhi:$.hhi", 5555.6, 5555.55),
-        ("c4_urban_rural_routes:$.pct_cross_aom", 33.4, 33.35),
+        ("c4_urban_rural_routes:$.pct_cross_la", 33.4, 33.35),
         ("c7_network_topology:$.mean_length", 1.8, 1.75),
         ("c2_stops_per_route:$.mean", 2.3334, 2.33335),
         ("c5_length_vs_frequency:$.r", 0.9999, 0.99985),
@@ -466,7 +466,7 @@ def test_reference_prepares_routes_when_cerema_source_is_missing(tmp_path: Path)
     with duckdb.connect() as db:
         evidence = prepare_reference(db, "france", tmp_path)
         assert str((raw / IRIS_POLYGONS_RECEIPT).relative_to(tmp_path)) in evidence.inputs
-        assert "Cerema source unavailable" in evidence.blocked["c7_network_topology:$.n_cross_aom"]
+        assert "Cerema source unavailable" in evidence.blocked["c7_network_topology:$.n_cross_la"]
         assert "c3_operator_hhi:$.hhi" not in evidence.blocked
         assert _read(db, "c3_operator_hhi", "hhi") == pytest.approx(50000 / 9, rel=1e-12)
 

@@ -100,12 +100,12 @@ SECTION_METRICS = (
     _metric(C1, "bins", kind="list", chart_data=True),
     _metric(C3, "hhi", _half(1)),
     _metric(C3, "by_region", _half(1), "list"),
-    *(_metric(C4, field) for field in ("n_urban", "n_rural", "n_mixed", "n_cross_aom")),
-    _metric(C4, "pct_cross_aom", _half(1)),
+    *(_metric(C4, field) for field in ("n_urban", "n_rural", "n_mixed", "n_cross_la")),
+    _metric(C4, "pct_cross_la", _half(1)),
     _metric("c5_length_vs_frequency", "r", _half(4)),
     _metric("c5_length_vs_frequency", "n"),
-    _metric(C7, "n_cross_aom"),
-    _metric(C7, "pct_cross_aom", _half(1)),
+    _metric(C7, "n_cross_la"),
+    _metric(C7, "pct_cross_la", _half(1)),
     _metric(C7, "mean_length", _half(1)),
     _metric(C7, "cross_aom_by_region", kind="map", national=True),
     _metric("bsa2_operator_concentration", "hhi", _half(1)),
@@ -308,7 +308,7 @@ def _geography(
     except (OSError, ValueError, BadZipFile, KeyError, ElementTree.ParseError) as exc:
         for metric in SECTION_METRICS:
             if metric.section_id == C7 or (
-                metric.section_id == C4 and "cross_aom" in metric.json_path
+                metric.section_id == C4 and "cross_la" in metric.json_path
             ):
                 evidence.blocked[metric.key] = f"A-ROUTE Cerema source unavailable: {exc}"
 

@@ -419,7 +419,7 @@ FROM hhi h JOIN hhi_regions r USING (mode, urban_rural),
 UNION ALL
 SELECT s.*, 'c4_urban_rural_routes',
     json_object('n_urban', n_urban, 'n_rural', n_rural, 'n_mixed', n_mixed,
-                'n_cross_aom', n_cross_aom, 'pct_cross_aom', pct_cross_aom)
+                'n_cross_la', n_cross_aom, 'pct_cross_la', pct_cross_aom)
 FROM route_scopes s LEFT JOIN mix m USING (mode, region)
 LEFT JOIN topology t USING (mode, region, urban_rural)
 UNION ALL
@@ -428,7 +428,7 @@ SELECT mode, region, urban_rural, 'c5_length_vs_frequency',
 FROM correlation
 UNION ALL
 SELECT t.mode, t.region, t.urban_rural, 'c7_network_topology',
-    json_object('n_cross_aom', n_cross_aom, 'pct_cross_aom', pct_cross_aom,
+    json_object('n_cross_la', n_cross_aom, 'pct_cross_la', pct_cross_aom,
                 'mean_length', mean_length,
                 -- Nationally, no crossing route is an observed empty map, not unknown.
                 'cross_aom_by_region', CASE WHEN t.region = 'all'
@@ -475,12 +475,12 @@ WITH fields(section_id, field, reason) AS (VALUES
     ('c4_urban_rural_routes', 'n_urban', 'No classified route in this région'),
     ('c4_urban_rural_routes', 'n_rural', 'No classified route in this région'),
     ('c4_urban_rural_routes', 'n_mixed', 'No classified route in this région'),
-    ('c4_urban_rural_routes', 'n_cross_aom', 'No route with stops in a Cerema AOM in this scope'),
-    ('c4_urban_rural_routes', 'pct_cross_aom', 'No route with stops in a Cerema AOM in this scope'),
+    ('c4_urban_rural_routes', 'n_cross_la', 'No route with stops in a Cerema AOM in this scope'),
+    ('c4_urban_rural_routes', 'pct_cross_la', 'No route with stops in a Cerema AOM in this scope'),
     ('c5_length_vs_frequency', 'r', 'Requires at least three routes with length and stop count'),
     ('c5_length_vs_frequency', 'n', 'No route in this scope'),
-    ('c7_network_topology', 'n_cross_aom', 'No route with stops in a Cerema AOM in this scope'),
-    ('c7_network_topology', 'pct_cross_aom', 'No route with stops in a Cerema AOM in this scope'),
+    ('c7_network_topology', 'n_cross_la', 'No route with stops in a Cerema AOM in this scope'),
+    ('c7_network_topology', 'pct_cross_la', 'No route with stops in a Cerema AOM in this scope'),
     ('c7_network_topology', 'mean_length',
      'No route with stops in a Cerema AOM and an observed length in this scope'),
     ('c7_network_topology', 'cross_aom_by_region', 'Published for the national scope only')
