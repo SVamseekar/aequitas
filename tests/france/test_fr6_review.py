@@ -176,7 +176,9 @@ def test_f2_and_d7_use_french_labels() -> None:
     sections = _scope(precompute_france(_areas()))
     title = sections["f2_disparity_ratio"]["chart_data"]["title"]
     assert "F-EDI" in title and "IMD" not in title
-    assert sections["d7_deprivation_urban_rural"]["chart_data"]["x_labels"] == ["Urbain", "Rural"]
+    d7 = sections["d7_deprivation_urban_rural"]
+    assert d7["stats"]["coverage_by_cell"]["x_labels"] == ["Urbain", "Rural"]
+    assert "F-EDI" in d7["chart_data"]["title"] and "IMD" not in d7["chart_data"]["title"]
 
 
 def test_sections_fit_four_coverage_exhibits_within_scope() -> None:

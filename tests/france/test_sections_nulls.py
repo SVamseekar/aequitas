@@ -67,8 +67,8 @@ def test_all_null_sunday_is_none_with_reason() -> None:
     assert "unavailable" in st["reason"].lower()
     for field in ("pct_sunday_deserts", "pct_sunday_desert", "n_sunday_deserts", "n_sunday_desert"):
         assert st["unavailable"][field] == st["reason"]
-    assert all(d["value"] is None for d in row["chart_data"]["data"])
-    assert all(d["unavailable"]["value"] == st["reason"] for d in row["chart_data"]["data"])
+    assert all(d["value"] is None for d in st["by_région"])
+    assert all(d["unavailable"]["value"] == st["reason"] for d in st["by_région"])
     assert "unavailable" in row["narrative"].lower()
 
 
@@ -120,7 +120,7 @@ def test_mixed_flags_use_observed_denominator_only() -> None:
     assert st["n_observed"] == 3 and st["n_sunday_deserts"] == 2
     assert abs(st["pct_sunday_deserts"] - 200 / 3) < 1e-9  # not 2/6
     # per-région %: bretagne 1/2 observed, normandie 1/1, occitanie nothing observed -> None, not 0
-    assert [d["value"] for d in row["chart_data"]["data"]] == [50.0, 100.0, None]
+    assert [d["value"] for d in st["by_région"]] == [50.0, 100.0, None]
     assert "of 3 observed" in row["narrative"]
 
 
@@ -149,7 +149,7 @@ def test_scoped_heatmap_and_frequency_explain_null_cells_and_rows() -> None:
         row["section_id"]: row for row in rows
         if row["region"] == "all" and row["urban_rural"] == "urban"
     }
-    heat = urban["d7_deprivation_urban_rural"]["chart_data"]
+    heat = urban["d7_deprivation_urban_rural"]["stats"]["coverage_by_cell"]
     assert heat["values"][0] == [100.0, None]
     assert heat["unavailable"]["values"]
     frequency = urban["b1_frequency"]["stats"]
@@ -161,9 +161,11 @@ def test_scoped_heatmap_and_frequency_explain_null_cells_and_rows() -> None:
 
 
 def test_all_null_heatmap_keeps_the_reference_matrix_and_its_reason() -> None:
-    heat = _row(_base().assign(within_400m=None), "d7_deprivation_urban_rural")["chart_data"]
+    heat = _row(_base().assign(within_400m=None), "d7_deprivation_urban_rural")["stats"][
+        "coverage_by_cell"
+    ]
     assert heat["values"] == [[None, None]] * 10
-    assert heat["empty_reason"] == heat["unavailable"]["values"]
+    assert heat["unavailable"]["values"].startswith("No IRIS with both F-EDI")
 
 
 def test_small_scope_gini_has_field_reasons() -> None:

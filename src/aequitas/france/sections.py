@@ -177,6 +177,55 @@ def _filter_areas(df: pd.DataFrame, region: str, urban_rural: str) -> pd.DataFra
 
 _EVENING_UNAVAILABLE = "Evening service unavailable: no usable GTFS reference date for the feed."
 _SUNDAY_UNAVAILABLE = "Sunday service unavailable: no usable GTFS reference date for the feed."
+_FIRST_LAST_UNAVAILABLE = (
+    "The France IRIS service table (process.py) keeps departure counts by day type, not "
+    "first and last departure times, so median first and last service are not computed."
+)
+_SATURDAY_UNAVAILABLE = (
+    "The France IRIS service table (process.py) counts weekday and Sunday departures only; "
+    "Saturday departures per IRIS are not computed."
+)
+_WEEKEND_COUNTS_UNAVAILABLE = (
+    "Weekday and Sunday departure counts are both needed and are not observed for this filter."
+)
+
+
+def _paired_departures(areas: pd.DataFrame) -> pd.DataFrame:
+    """IRIS with both weekday and Sunday departure counts observed (NULL = unknown day)."""
+    cols = ["weekday_trips", "sunday_trips"]
+    if not set(cols) <= set(areas.columns):
+        return pd.DataFrame(columns=cols, dtype="Float64")
+    return areas[cols].astype("Float64").dropna()
+
+
+def _weekend_drop(areas: pd.DataFrame) -> dict:
+    """England's weekend penalty (misc._build_weekend_penalty): 1 - Sunday / weekday departures."""
+    paired = _paired_departures(areas)
+    weekday, sunday = float(paired["weekday_trips"].sum()), float(paired["sunday_trips"].sum())
+    drop = (1 - sunday / weekday) * 100 if weekday else None
+    unavailable = {"saturday_pct_drop": _SATURDAY_UNAVAILABLE}
+    if drop is None:
+        unavailable["sunday_pct_drop"] = _WEEKEND_COUNTS_UNAVAILABLE
+    return {"saturday_pct_drop": None, "sunday_pct_drop": drop, "unavailable": unavailable}
+
+
+def _weekend_chart(local: list[tuple[str, pd.DataFrame]], title: str) -> dict:
+    """England's b3 chart: mean weekday and Sunday departures per région."""
+    means = [(slug, _paired_departures(group).mean()) for slug, group in local]
+    rows = [(slug, m) for slug, m in means if not m.isna().any()]
+    out = chart.build_grouped_bar(
+        categories=[_reg_name(slug) for slug, _ in rows],
+        series=[
+            {"name": name, "values": [round(float(m[col]), 1) for _, m in rows]}
+            for name, col in (
+                ("Weekday departures", "weekday_trips"), ("Sunday departures", "sunday_trips"),
+            )
+        ],
+        title=title,
+    )
+    if not rows:
+        out["empty_reason"] = _WEEKEND_COUNTS_UNAVAILABLE
+    return out
 
 
 def _flag_counts(areas: pd.DataFrame, col: str) -> tuple[int | None, int]:
@@ -375,6 +424,14 @@ def _carbon_exhibit(
 
     annual = stats["co2_saving_tonnes"]
     chart = policy_chart("j3_carbon", stats)
+    if region == "all" and not chart:
+        # England's national j3 is always a région bar (chart_dispatch._build_carbon).
+        chart = {
+            "type": "horizontal_bar",
+            "title": TITLES["j3_carbon"],
+            "empty_reason": stats["reason"]
+            or "No région has an appraised or screened net CO₂e saving for this filter.",
+        }
     if not chart and annual is not None:
         chart = build_kpi_tiles(
             [
@@ -628,21 +685,17 @@ def _area_sections(
         proximity["unavailable"] = {"worst_region": top_reason}
     coverage = _unavailable("Population with observed stop proximity is unavailable.", **proximity)
     if in_pct is not None:
+        # England's shape (chart_dispatch._build_walking_distance_chart): shares of population.
         coverage = _payload(
             proximity,
-            {
-                "type": "stacked_bar",
-                "title": TITLES["a3_walking_distance"],
-                "x_label": "People",
-                "data": [
-                    {
-                        "label": "Population",
-                        "group": "Within 400 m",
-                        "value": proximity["pop_covered"],
-                    },
-                    {"label": "Population", "group": "Beyond 400 m", "value": away},
+            chart.build_stacked_bar(
+                categories=["Population"],
+                series=[
+                    {"name": "Within 400 m of a stop", "values": [round(in_pct, 1)]},
+                    {"name": "Not within 400 m", "values": [round(100 - in_pct, 1)]},
                 ],
-            },
+                title=TITLES["a3_walking_distance"],
+            ),
             f"{in_pct:.1f}% of residents are within 400 m of a scheduled NAP stop, "
             "measured from IRIS origins.",
         )
@@ -778,18 +831,30 @@ def _area_sections(
             "insufficient_data": not observed,
             "reason": reason if pct is None else None,
         }
-        if sid == "b3_weekend_penalty":
+        local = [
+            (slug, group) for slug, group in regions.groupby("region")
+            if region == "all" or slug == region
+        ]
+        # The per-région share stays in stats; the chart takes England's grouped shape.
+        stats["by_région"] = [
+            {"name": _reg_name(slug), "value": _pct(*_flag_counts(group, flag))}
+            for slug, group in local
+        ]
+        for row in stats["by_région"]:
+            _add_null_reasons(row, reason)
+        if sid == "b2_operating_hours":
+            stats.update(median_first_service=None, median_last_service=None)
+            stats["unavailable"] = dict.fromkeys(
+                ("median_first_service", "median_last_service"), _FIRST_LAST_UNAVAILABLE
+            )
+            display = {
+                **chart.build_grouped_bar([], [], TITLES[sid]),
+                "empty_reason": _FIRST_LAST_UNAVAILABLE,
+            }
+        else:
             stats.update(pct_sunday_desert=pct, n_sunday_desert=count)
-        display = _ranking_chart(
-            [
-                {"label": _reg_name(slug), "value": _pct(*_flag_counts(group, flag))}
-                for slug, group in regions.groupby("region")
-                if region == "all" or slug == region
-            ],
-            title=TITLES[sid],
-            x_label="% of observed IRIS",
-            unavailable_reason=reason,
-        )
+            stats.update(_weekend_drop(areas))
+            display = _weekend_chart(local, TITLES[sid])
         departure = "departure from 19:00" if flag == "evening_isolated" else "Sunday departure"
         finding = (
             reason
@@ -809,33 +874,68 @@ def _area_sections(
     labels = ("urban", "rural")
     values = [[_number(heat.get((d, ur), np.nan)) for ur in labels] for d in range(1, 11)]
     sid = "d7_deprivation_urban_rural"
-    stats = {
+    # Coverage matrix stays in stats; chart and cells follow England (misc.py, chart_dispatch).
+    matrix: dict[str, Any] = {
+        "values": values,
+        "x_labels": ["Urbain", "Rural"],
+        "y_labels": [f"D{d}" for d in range(1, 11)],
+        "unit": "% of observed IRIS within 400 m",
+    }
+    if not heat.notna().any():
+        matrix["unavailable"] = {
+            "values": "No IRIS with both F-EDI and observed stop proximity in this filter."
+        }
+    elif any(value is None for row in values for value in row):
+        matrix["unavailable"] = {"values": "A cell has no observed IRIS stop proximity."}
+    sqi = areas.groupby(["fedi_decile", "urban_rural"])["sqi"].mean().dropna()
+    stats: dict[str, Any] = {
         "index": "F-EDI 2021",
         "n_with_fedi": int(areas["fedi_decile"].notna().sum()),
         "n_without_fedi": int(areas["fedi_decile"].isna().sum()),
+        "x_dimension": "F-EDI decile",
+        "y_dimension": "INSEE density (urban/rural)",
+        "metric_name": "service quality index",
+        "best_cell": None,
+        "worst_cell": None,
+        "coverage_by_cell": matrix,
     }
-    if heat.notna().any():
-        result = _payload(
-            stats,
-            {
-                "type": "heatmap", "title": TITLES[sid], "values": values, "z": values,
-                "x_labels": ["Urbain", "Rural"], "y_labels": [f"D{d}" for d in range(1, 11)],
-            },
-            "The share of observed IRIS within 400 m of a stop is split by F-EDI decile "
-            "and INSEE density.",
+
+    def _cell(idx: tuple) -> dict:
+        decile, area_type = idx
+        value = round(float(sqi.loc[idx]), 1)
+        return {"label": f"Decile {int(decile)}, {area_type}", "value": value}
+
+    if sqi.empty:
+        stats["unavailable"] = dict.fromkeys(
+            ("best_cell", "worst_cell"), "No IRIS with both F-EDI and an observed weekday SQI."
         )
     else:
-        result = _unavailable(
-            "No IRIS with both F-EDI and observed stop proximity in this filter.", **stats,
-        )
-        result["chart_data"]["values"] = values
-    if any(value is None for row in values for value in row):
-        result["chart_data"]["unavailable"] = {
-            "values": result["chart_data"].get(
-                "empty_reason", "A cell has no observed IRIS stop proximity."
-            )
-        }
-    out[sid] = result
+        stats.update(best_cell=_cell(sqi.idxmax()), worst_cell=_cell(sqi.idxmin()))
+    by_decile = sqi.unstack()
+    gap = (
+        (by_decile["urban"] - by_decile["rural"]).dropna().sort_index()
+        if {"urban", "rural"} <= set(by_decile.columns)
+        else pd.Series(dtype=float)
+    )
+    bar = {
+        "type": "horizontal_bar",
+        "title": f"{TITLES[sid]} — urban minus rural SQI gap by F-EDI decile",
+        "x_label": "Urban − rural SQI gap (positive = urban better-served)",
+        "y_label": "F-EDI decile (1 = most deprived)",
+        "data": [
+            {"label": f"Decile {int(d)}", "value": round(float(v), 4)} for d, v in gap.items()
+        ],
+    }
+    if gap.empty:
+        bar["empty_reason"] = "No F-EDI decile has both urban and rural IRIS with an observed SQI."
+    narrative = (
+        f"Mean SQI is lowest in {stats['worst_cell']['label']} "
+        f"({stats['worst_cell']['value']:.1f}) and highest in {stats['best_cell']['label']} "
+        f"({stats['best_cell']['value']:.1f})."
+        if stats["best_cell"]
+        else stats["unavailable"]["best_cell"]
+    )
+    out[sid] = _payload(stats, bar, narrative)
     return out
 
 
@@ -1532,9 +1632,7 @@ def _missing_scope_sections(areas: pd.DataFrame, reason: str) -> dict:
                  f1_gini=dict.fromkeys(("gini", "palma", "concentration_index")))
     sections = {sid: _unavailable(reason, **stats.get(sid, {})) for sid in SECTION_REGISTRY}
     sections.update({sid: _unavailable_route(sid, reason) for sid in _ROUTE_FIELDS})
-    sid = "d7_deprivation_urban_rural"
-    sections[sid]["chart_data"].update(values=area_sections[sid]["chart_data"]["values"],
-                                      unavailable={"values": reason})
+    stats["d7_deprivation_urban_rural"]["coverage_by_cell"]["unavailable"] = {"values": reason}
     return sections
 
 
