@@ -9,7 +9,7 @@ import json
 import re
 import shutil
 import unicodedata
-from collections.abc import Sequence
+from collections.abc import Mapping, Sequence
 from dataclasses import dataclass
 from io import BytesIO
 from pathlib import Path
@@ -158,8 +158,22 @@ MILEAGE_COLUMNS = [
     "reference_straight_line_km",
 ]
 GEO_COLUMNS = ["iris_code", "aom_id"]
-# Independent coverage check, following the England review's 25% mismatch flag.
-MIN_COVERAGE, MAX_COVERAGE = 0.75, 1.25
+# No source sets a tolerance between scheduled and commercial bus-km (FR-05c search
+# trail: Cerema, UTPF, GART, DSP contracts). Commercial-scope outturn is judged on the
+# scope rules alone; coverage_ratio is still reported for review.
+COVERAGE_BAND_REASON = (
+    "No cited tolerance between scheduled and commercial bus-km. Commercial-scope outturn "
+    "is judged on scope rules only; deadhead-inclusive outturn uses deadhead_share_range."
+)
+# FR-05c ruling: calibration needs proven complete coverage, every network of the
+# AOM linked to a feed in the FR-05b link table. No numeric threshold.
+LINKS_CSV = "aom_feed_links.csv"
+LINK_REQUIRED_FIELDS = ["aom_id", "network", "status"]
+LINK_STATUSES = frozenset({"linked", "unlinked"})
+UNLINKED_NETWORKS_REASON = (
+    "Not every network of this AOM is linked to a GTFS feed in the FR-05b link table "
+    "(aom_feed_links.csv), so its outturn would land on the served IRIS only. Unlinked: "
+)
 OUTTURN_REASON = (
     "Needs regular-bus boardings (journeys/year) and commercial bus vehicle-km/year "
     "for the same operating scope of each contributing AOM, aligned with the reference timetable."
@@ -1172,13 +1186,49 @@ def collect_supply(
     )
 
 
+def read_network_links(processed: Path) -> dict[str, list[str]]:
+    """AOM SIREN -> its networks not linked to a GTFS feed in the FR-05b link table.
+
+    ``aom_feed_links.csv`` (written by ``scripts/fr_aom_outturn.py``) has one row per
+    linked feed, or one ``unlinked`` row with the search trail, for each network of a
+    calibratable AOM. AOMs absent from the table are scoped by the reviewed per-route
+    rules in ``bus_route_scope.csv`` alone. A missing table is an error, so the gate
+    never switches off silently.
+    """
+    path = processed / LINKS_CSV
+    if not path.is_file():
+        raise FileNotFoundError(
+            f"{path} is missing; run scripts/fr_aom_outturn.py to write {LINKS_CSV}"
+        )
+    links = pd.read_csv(path, dtype=str, keep_default_na=False)
+    if not set(LINK_REQUIRED_FIELDS) <= set(links):
+        raise ValueError(f"{path.name} lacks required link fields {LINK_REQUIRED_FIELDS}")
+    if not links["status"].isin(LINK_STATUSES).all():
+        raise ValueError(f"{path.name} has a status outside {sorted(LINK_STATUSES)}")
+    linked = set(
+        links.loc[links["status"].eq("linked"), ["aom_id", "network"]].itertuples(index=False)
+    )
+    unlinked: dict[str, list[str]] = {}
+    for aom, name in links[["aom_id", "network"]].drop_duplicates().itertuples(index=False):
+        if (aom, name) not in linked:
+            unlinked.setdefault(aom, []).append(name)
+    return {aom: sorted(names) for aom, names in unlinked.items()}
+
+
 def calibrate_outturn(
-    supply: pd.DataFrame, outturn: pd.DataFrame, *, mode: str = "bus",
+    supply: pd.DataFrame,
+    outturn: pd.DataFrame,
+    *,
+    mode: str = "bus",
+    unlinked_networks: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame]:
     """Apply comparable AOM rates to scheduled shares only after the coverage check.
 
     Each AOM's newest row is retained, including rejected rows for provenance.
-    Only regular-bus journeys paired with commercial bus-km can calibrate.
+    Only regular-bus journeys paired with commercial bus-km can calibrate, and
+    only when every network of the AOM is linked to a feed (``unlinked_networks``
+    from :func:`read_network_links`); otherwise boardings would be moved onto the
+    IRIS of the linked part alone. ``coverage_ratio`` is written either way.
     """
     columns = ["vehicle_km", "boardings"]
     official = outturn.set_index("aom_id")
@@ -1250,7 +1300,7 @@ def calibrate_outturn(
         inclusive, "boardings per scheduled vehicle-km",
         np.where(km.notna(), "boardings per commercial vehicle-km", None),
     )
-    eligible = commercial_ratio.between(MIN_COVERAGE, MAX_COVERAGE) | (
+    eligible = commercial_ratio.gt(0) | (
         inclusive & inclusive_ratio.between(1 - high_share, 1 - low_share)
     )
     untraced = (
@@ -1259,6 +1309,16 @@ def calibrate_outturn(
         else pd.Series(False, index=report.index)
     )
     eligible &= ~untraced
+    missing_networks = pd.Series(
+        [
+            ", ".join(unlinked_networks.get(aom, ())) if unlinked_networks else ""
+            for aom in report.index
+        ],
+        index=report.index,
+        dtype=object,
+    )
+    partly_linked = missing_networks.ne("")
+    eligible &= ~partly_linked
     factor = (km / report["scheduled_km"]).where(~inclusive, 1.0).where(
         eligible & report["boardings"].notna()
     )
@@ -1270,6 +1330,7 @@ def calibrate_outturn(
             historical_bus & report["vehicle_km"].notna() & ~inclusive,
             ~compatible & ~inclusive & report["vehicle_km"].notna(),
             km.isna() & ~inclusive,
+            partly_linked,
             report["scheduled_km"].isna(),
             untraced,
             ~eligible,
@@ -1281,6 +1342,7 @@ def calibrate_outturn(
             DEADHEAD_REASON,
             "Unrecognised outturn scope. Needs bus-only boardings and bus-km.",
             "No reviewed commercial bus-km outturn.",
+            UNLINKED_NETWORKS_REASON + missing_networks + ".",
             "No observed scheduled bus-km.",
             "Some scheduled bus runs have no route geometry.",
             np.where(
@@ -1288,7 +1350,7 @@ def calibrate_outturn(
                 f"Scheduled-to-outturn bus-km ratio is outside {1 - high_share:.1%}–"
                 f"{1 - low_share:.1%}, the cited deadhead share range "
                 f"({low_share:.1%}–{high_share:.1%}).",
-                "Scheduled-to-outturn bus-km ratio is outside 75–125%.",
+                "No positive scheduled bus-km to scale to the commercial outturn.",
             ),
             "No reviewed annual bus boarding outturn.",
         ],
@@ -1633,10 +1695,17 @@ def central_outturn(
 
 
 def add_tcu_2016_sensitivity(
-    report: pd.DataFrame, supply: pd.DataFrame, tcu: pd.DataFrame, *, mode: str = "bus",
+    report: pd.DataFrame,
+    supply: pd.DataFrame,
+    tcu: pd.DataFrame,
+    *,
+    mode: str = "bus",
+    unlinked_networks: Mapping[str, Sequence[str]] | None = None,
 ) -> pd.DataFrame:
     """Add ``tcu_2016_*`` columns: the same calibration run on Cerema TCU 2016 alone."""
-    _, sensitivity = calibrate_outturn(supply, tcu, mode=mode)
+    _, sensitivity = calibrate_outturn(
+        supply, tcu, mode=mode, unlinked_networks=unlinked_networks
+    )
     columns = ["year", "boardings", "vehicle_km", "scope", "raw_implied_boardings",
                "calibration_factor", "calibration_reason"]
     sensitivity = sensitivity.reindex(columns=["aom_id", *columns]).rename(
@@ -3128,8 +3197,14 @@ def _build_mode(
     )
     # The reviewed route crosswalk attaches bus outturn only to its own routes.
     # Network totals remain in the validation report with scope/coverage reasons.
-    allocated, validation = calibrate_outturn(supply, outturn, mode=mode)
-    validation = add_tcu_2016_sensitivity(validation, supply, tcu_2016, mode=mode)
+    # Calibration also needs every network of the AOM linked to a feed (FR-05c).
+    unlinked = read_network_links(processed)
+    allocated, validation = calibrate_outturn(
+        supply, outturn, mode=mode, unlinked_networks=unlinked
+    )
+    validation = add_tcu_2016_sensitivity(
+        validation, supply, tcu_2016, mode=mode, unlinked_networks=unlinked
+    )
     mapped = allocated.dropna(subset=["iris_code"])
     measures = mapped.groupby("iris_code")[MILEAGE_COLUMNS].sum(min_count=1)
     # Missing authority evidence on a positive-distance contribution makes the
@@ -3226,7 +3301,8 @@ def _build_mode(
         "utpf_networks_without_aom": utpf_unmatched,
         "outturn_rows": len(outturn),
         "calibrated_aoms": calibrated_aoms,
-        "aom_coverage_band": [MIN_COVERAGE, MAX_COVERAGE],
+        "aom_coverage_band": None,
+        "aom_coverage_band_reason": COVERAGE_BAND_REASON,
         "mileage_all_traces_km": float(supply["scheduled_km"].sum()),
         "mileage_allocated_iris_km": float(mapped["scheduled_km"].sum()),
         "mileage_straight_line_iris_km": float(mapped["straight_line_km"].sum()),
@@ -3241,6 +3317,7 @@ def _build_mode(
                 sources / "SOURCES.txt",
                 processed / "aom_outturn.csv",
                 processed / "bus_route_scope.csv",
+                processed / LINKS_CSV,
                 raw / utpf.UTPF_SUBDIR / utpf.NETWORKS_CSV,
                 raw / utpf.UTPF_SUBDIR / utpf.CROSSWALK_CSV,
                 sources / BHNS_ROUTES_CSV,

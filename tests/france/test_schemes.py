@@ -14,6 +14,8 @@ from conftest import pin_iris_polygons
 from aequitas.analytics.appraisal import parameters
 from aequitas.france.schemes import (
     BUS_DEADHEAD_SCOPE,
+    LINKS_CSV,
+    OUTTURN_SCOPE,
     SCHEME_METADATA,
     IrisLocator,
     appraisal_method_sha256,
@@ -21,6 +23,7 @@ from aequitas.france.schemes import (
     calibrate_outturn,
     frequency_screen,
     read_feed,
+    read_network_links,
     sample_week,
     section_rows,
 )
@@ -152,7 +155,7 @@ def test_calendar_and_geometry_preserve_missing_and_expand_frequencies(tmp_path:
     assert multimodal["cost_mode"].tolist() == ["bhns"] * 3 + ["GTFS route type 2"]
 
 
-def test_calibration_conserves_totals_and_rejects_bad_or_unmatched_coverage() -> None:
+def test_calibration_conserves_totals_and_rejects_unmatched_coverage() -> None:
     supply = pd.DataFrame(
         {
             "aom_id": ["a", "a", "a", "b", "c"],
@@ -170,7 +173,9 @@ def test_calibration_conserves_totals_and_rejects_bad_or_unmatched_coverage() ->
     calibrated, report = calibrate_outturn(supply, outturn)
     assert calibrated["calibrated_km"].iloc[:3].tolist() == pytest.approx([44, 55, 11])
     assert calibrated["baseline_boardings"].iloc[:3].tolist() == pytest.approx([88, 110, 22])
-    assert calibrated["baseline_boardings"].iloc[3:].isna().all()
+    # b: commercial scope, no uncited coverage band (FR-05c); c: no outturn row.
+    assert calibrated["baseline_boardings"].iloc[3] == pytest.approx(100)
+    assert pd.isna(calibrated["baseline_boardings"].iloc[4])
     assert report.set_index("aom_id").loc["a", "coverage_ratio"] == pytest.approx(100 / 110)
     assert pd.isna(report.set_index("aom_id").loc["d", "scheduled_km"])
 
@@ -317,6 +322,7 @@ def test_real_entry_point_conserves_mileage_and_writes_null_section_reasons(
         ),
     }
     all_areas.to_parquet(processed / "iris_table_all.parquet")
+    (processed / LINKS_CSV).write_text("aom_id,network,status\n", encoding="utf-8")
     _write_utpf_fixture(raw)
     scratch = tmp_path / "scratch"
     scratch.mkdir()
@@ -972,6 +978,70 @@ def test_deadhead_scope_band_is_the_cited_deadhead_range_alone(
         assert "75" not in row["calibration_reason"]
         assert f"{1 - high:.1%}" in row["calibration_reason"]
         assert f"{1 - low:.1%}" in row["calibration_reason"]
+
+
+@pytest.mark.parametrize("scheduled", [10.0, 60.0, 100.0, 140.0])
+def test_commercial_scope_outturn_has_no_uncited_coverage_band(scheduled: float) -> None:
+    # FR-05c: no source sets a tolerance between scheduled and commercial bus-km,
+    # so a scope-matched commercial row calibrates at any observed ratio.
+    supply = pd.DataFrame({"aom_id": ["a"], "iris_code": ["1"], "scheduled_km": [scheduled]})
+    source = pd.DataFrame({
+        "aom_id": ["a"], "year": [2023], "vehicle_km": [100.0], "boardings": [200.0],
+        "scope": [OUTTURN_SCOPE],
+    })
+    allocated, report = calibrate_outturn(supply, source)
+    row = report.set_index("aom_id").loc["a"]
+    assert row["coverage_ratio"] == pytest.approx(scheduled / 100)
+    assert row["calibration_factor"] == pytest.approx(100 / scheduled)
+    assert pd.isna(row["calibration_reason"])
+    assert allocated["baseline_boardings"].tolist() == pytest.approx([200.0])
+
+
+def test_partly_linked_aom_stays_null_and_fully_linked_aom_calibrates(tmp_path: Path) -> None:
+    # FR-05c ruling: calibrate only when every network of the AOM is linked to a
+    # feed in the FR-05b link table. No numeric threshold.
+    (tmp_path / LINKS_CSV).write_text(
+        "aom_id,network,status,feed,source_url,reason\n"
+        "a,Réseau A1,linked,f1,https://example.org/a1,\n"
+        "a,Réseau A2,unlinked,,,No dataset lists legal owner SIREN a.\n"
+        "b,Réseau B,linked,f2,https://example.org/b,\n",
+        encoding="utf-8",
+    )
+    unlinked = read_network_links(tmp_path)
+    assert unlinked == {"a": ["Réseau A2"]}
+    supply = pd.DataFrame({
+        "aom_id": ["a", "b"], "iris_code": ["1", "2"], "scheduled_km": [40.0, 80.0],
+    })
+    source = pd.DataFrame({
+        "aom_id": ["a", "b"], "year": [2023, 2023], "vehicle_km": [100.0, 100.0],
+        "boardings": [200.0, 300.0], "scope": [OUTTURN_SCOPE, OUTTURN_SCOPE],
+    })
+    allocated, report = calibrate_outturn(supply, source, unlinked_networks=unlinked)
+    rows = report.set_index("aom_id")
+    assert rows.loc["a", "coverage_ratio"] == pytest.approx(0.4)
+    assert rows.loc["b", "coverage_ratio"] == pytest.approx(0.8)
+    assert pd.isna(rows.loc["a", "calibration_factor"])
+    assert "Réseau A2" in rows.loc["a", "calibration_reason"]
+    assert "Réseau A1" not in rows.loc["a", "calibration_reason"]
+    assert rows.loc["b", "calibration_factor"] == pytest.approx(100 / 80)
+    assert pd.isna(rows.loc["b", "calibration_reason"])
+    boardings = allocated.set_index("aom_id")["baseline_boardings"]
+    assert pd.isna(boardings["a"])
+    assert boardings["b"] == pytest.approx(300.0)
+
+
+def test_network_links_reject_unknown_status(tmp_path: Path) -> None:
+    (tmp_path / LINKS_CSV).write_text(
+        "aom_id,network,status\na,Réseau A,maybe\n", encoding="utf-8"
+    )
+    with pytest.raises(ValueError, match="status"):
+        read_network_links(tmp_path)
+
+
+def test_network_links_missing_table_is_an_error(tmp_path: Path) -> None:
+    # A missing link table must not silently switch the full-link gate off.
+    with pytest.raises(FileNotFoundError, match=LINKS_CSV):
+        read_network_links(tmp_path)
 
 
 def test_multimodal_outturn_without_bus_split_is_excluded_with_reason() -> None:
