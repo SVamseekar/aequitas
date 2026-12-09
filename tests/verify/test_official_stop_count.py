@@ -213,6 +213,7 @@ def test_empty_resource_map_is_rejected() -> None:
         _stop_ref({}, 0)
 
 
+@pytest.mark.requires_data
 def test_yaml_scope_matches_source_record() -> None:
     ref = next(r for r in references("france") if r.metric == "national_stop_count")
     record = json.loads(SOURCE.read_text(encoding="utf-8"))["measurement"]
