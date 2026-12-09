@@ -224,6 +224,188 @@ opex_growth_high_sensitivity:
     P24/P75 conflict 6 high sensitivity, cerema_guide_eval_socio_eco_tc_2021.pdf pp. 128–129.
     Observed real production cost growth 2002–2014 distinguished by whether the network had TCSP.
 
+bhns_census:
+  value:
+    routes:
+      '39589':
+      - RTM-103
+      - RTM-139
+      - RTM-53
+      '39597':
+      - BDE-80
+      - BDE-81
+      '39603':
+      - AIX-A
+      '67655':
+      - '2'
+      '76779':
+      - T1
+      '79220':
+      - G
+      - H
+      '79342':
+      - 0-70
+      - 0-73
+      '79374':
+      - '1'
+      - '2'
+      - '3'
+      - '4'
+      - '5'
+      '79420':
+      - A
+      - B
+      '79544':
+      - '49'
+      '79831':
+      - '02'
+      - 1A
+      - 1B
+      '80492':
+      - C4-1011
+      '80587':
+      - A
+      - B
+      '80590':
+      - '3'
+      '80611':
+      - T1a
+      - T1b
+      - T2
+      - T3
+      - T4
+      - T4a
+      - T4b
+      - T5
+      '80694':
+      - TTR:LINE:2
+      '80701':
+      - T1
+      - T2
+      '80705':
+      - N1
+      - N2
+      - N3
+      - N4
+      '80725':
+      - A
+      - B
+      '80921':
+      - IDFM:C00859
+      - IDFM:C01071
+      - IDFM:C01318
+      - IDFM:C01567
+      '81678':
+      - line:144
+      - line:145
+      - line:170
+      - line:171
+      - line:172
+      - line:174
+      - line:176
+      - line:187
+      - line:193
+      - line:209
+      '81943':
+      - C1
+      - C2
+      - C3
+      '81995':
+      - L1
+      - L2
+      - L3
+      - L4
+      - L5
+      - L6
+      - L7
+      - L8
+      '82093':
+      - '174'
+      - '175'
+      '82350':
+      - CA_LA_ROCHELLE:Line:1
+      - CA_LA_ROCHELLE:Line:2
+      - CA_LA_ROCHELLE:Line:3
+      - CA_LA_ROCHELLE:Line:4
+      '82664':
+      - '1'
+      '82911':
+      - T1
+      - T2
+      - T3
+      - T4
+      '83024':
+      - '901'
+      '83459':
+      - '1'
+      - '10'
+      - '14'
+      - '2'
+      - '3'
+      - '4'
+      - '5'
+      - '6'
+      - '7'
+      - '8'
+      '83465':
+      - B
+      - C
+      '83632':
+      - F-20487
+      '83643':
+      - '1'
+      - '2'
+      - '3'
+      - '4'
+      - '5'
+      - '6'
+      - '7'
+      '83710':
+      - '1'
+      - '2'
+      - '3'
+      - '4'
+      '83881':
+      - '75'
+      '84101':
+      - FR_NAOLIB:Line:4
+      - FR_NAOLIB:Line:5
+      - FR_NAOLIB:Line:C1
+      - FR_NAOLIB:Line:C2
+      - FR_NAOLIB:Line:C20
+      - FR_NAOLIB:Line:C3
+      - FR_NAOLIB:Line:C4
+      - FR_NAOLIB:Line:C6
+      - FR_NAOLIB:Line:C7
+      - FR_NAOLIB:Line:C9
+      '84115':
+      - C2
+      - C3
+      '84170':
+      - T3
+      '84182':
+      - TCAR:91
+      - TCAR:92
+      - TCAR:93
+      - TCAR:94
+      '84199':
+      - A
+      '84240':
+      - A-132
+  unit: GTFS route_ids per NAP resource
+  price_base: not monetary
+  source_title: Cerema, Panorama des BHNS en France (recensement national des lignes de bus à haut niveau
+    de service), édition octobre 2025 (grade A)
+  url: https://www.cerema.fr/fr/actualites/panorama-detaille-bus-haut-niveau-service-bhns-france
+  table_page: 'Sheet ''Lignes BHNS'', 107 line columns; local file data/raw/france/schemes/cerema-panorama-bhns-oct2025.xlsx
+    (sha256 bb599863f0388defcdde4fe897eb8557962fc41cb85bb573810213d4ecf525d5, the October 2025 edition;
+    the Sept 2024 copy, sha256 5a006fc5dee875069ae4bdb2ed3af0d6321bb1a807da5a8db87ac901bb17e611, is
+    not used). Line-to-route crosswalk data/raw/france/schemes/bhns_routes.csv (103
+    lines, 126 rows, 125 unique feed/route pairs: RTM-103 in feed 39589 serves census lines B3A and B3B) and bhns_unmatched.csv (Fort-de-France and Nouméa overseas; T Zen 2 not in service;
+    Gonesse line 20 closed 2023-07-31). The census is built from AOM and operator declarations and
+    may omit lines not declared as BHNS, so a bus route not in it is not thereby a standard bus:
+    without standard-bus evidence it stays unclassified.'
+
 opex_network_classification:
   value:
     "84101":
@@ -512,6 +694,19 @@ bus_factor:
   url: "https://data.ademe.fr/datasets/base-carboner"
   table_page: "ID 43739 diesel bus, passenger footprint reference. France appraisal uses a scoped vehicle-km factor."
 
+bus_vehicle_km_factor:
+  value: 1.22
+  unit: "kgCO2e/vehicle-km"
+  price_base: "not monetary"
+  source_title: "ADEME Base Carbone: diesel urban bus (ID 43739) at ADEME's own occupancy (grade C, derived: 0.122 x 10)"
+  url: "https://data.ademe.fr/datasets/base-carboner"
+  table_page: >-
+    ID 43739 Autobus Gazole 0.122 kgCO2e/passenger-km (modified 2025-04-24; GNV ID 28005 is also
+    0.122) x ADEME occupancy hypothesis "Taux de remplissage : 10 personnes" for urban buses
+    (Base Carbone documentation, transport routier, https://prod-basecarbonesolo.ademe-dri.fr/documentation/UPLOAD_DOC_FR/routier2.htm).
+    Undoes ADEME's own per-passenger division. Electric (ID 28003, 0.0217) gives 0.217 and is
+    not used: the factor covers diesel and GNV buses. Register: docs/plan/research/20261209-fr-g1.md.
+
 infrastructure_period:
   value: 50
   unit: years
@@ -528,6 +723,24 @@ public_funds_scarcity:
   url: https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf
   table_page: p. 130, PFRFP under binding budget constraints
 
+deadhead_share_range:
+  value: [0.084, 0.2277]
+  unit: share of total vehicle-km run deadhead (haut-le-pied)
+  price_base: not monetary
+  source_title: >-
+    Observed network deadhead shares, 2023 delegate and audit reports (no national ratio is
+    published; CRC Auvergne AUR201004 p. 51 notes the absence of a national reference)
+    (grade B, delegate and audit reports)
+  url: https://datasets.grandbesancon.fr/fichiers/delibs/grandBesancon/conseilCommunautaire/2024/20240926/0000ADE8.PDF
+  table_page: >-
+    Low: Ginko Grand Besançon 2023, 8.4% (p. 5/26). High: Cara'bus CARA Royan 2023, 22.77% of
+    total network km (racb_2023 table p. 16, https://www.agglo-royan.fr/documents/d/agglo/racb_2023).
+    Within range: Sète 2023 10.3% (p. 18/82), Baïa 2023 11% (pp. 8–9), Côte&Bus urban 2023 11.4%,
+    Valenciennes bus 2023 14.6%, Boulonnais 2022 17.6% (CRC HFR2024-020 p. 8). Used only as the
+    scope check for deadhead-inclusive outturn: scheduled km must lie between 77.23% and 91.6% of
+    inclusive km (1 minus the high and low shares), with no other tolerance. Never an output value.
+    Register: docs/plan/research/20261209-fr-g1.md.
+
 tad_cost_benchmark:
   value: [20, 44]
   unit: EUR/TAD trip
@@ -540,6 +753,114 @@ tad_cost_benchmark:
     Source not stored locally. The Cour des comptes PDF could not be
     downloaded from the build machine (bot wall or refused connection):
     https://www.ccomptes.fr/sites/default/files/2026-03/20260402-Bilan-de-la-LOM.pdf
+
+# FR-03 research pass 2 (docs/plan/research/20261209-fr-inputs-r2.md). Graded rows carry
+# their value; trail rows are null and table_page holds the reason and search trail.
+j2_fare_revenue_per_trip:
+  value: 0.522
+  unit: EUR per trip, provincial network average (not per scheme)
+  price_base: 2022, price base not confirmed against the report PDF
+  source_title: >-
+    Cour des comptes 2025, Contribution des usagers aux transports collectifs, dataset G7
+    (grade B until FR-03b confirms the price base and page in the report PDF)
+  url: https://www.ccomptes.fr/sites/default/files/2025-10/20250915-donnees-Contribution-usagers-transports-collectifs.zip
+  table_page: >-
+    G7.csv column "Recette par voy. Province", row ANNEE 22 (2022), 0.52245; ANNEE 19 (2019)
+    gives 0.523. These are ANNEE values, not file line numbers. Copy in
+    data/raw/france/schemes/j2/ccomptes_2025_G7.csv, sha in SOURCE.json. Check the price base
+    and report page against the PDF before use.
+
+ps2_evening_vehicle_km_method:
+  value: >-
+    For each trip with first departure at or after 19:00 on routes serving the selected IRIS,
+    sum the ordered shape projection trip length (Earth radius 6,371.0 km) per mode (bus, BHNS,
+    other) and annualise by the active service dates of the opening year. Commercial km only,
+    so no deadhead value is used.
+  unit: method (grade C), no number
+  price_base: not monetary
+  source_title: Derived from raw GTFS, project route-length rule (grade C)
+  url: https://transport.data.gouv.fr/
+  table_page: >-
+    docs/plan/countries/france.md section Route length. No published national method or rate
+    was found. Not yet computed by the code.
+
+ps3_tad_observations:
+  value:
+    dracenie_ted_petit_bus_stop_to_stop:
+      cost_eur_per_trip: 23.40
+      trips_per_year: 36750
+      year: 2021
+      grade_cost: C (860,000 EUR operating cost / 36,750 trips, p. 9)
+      grade_trips: B (AOM-reported, p. 9)
+    saint_pourcain_tlib_door_to_door:
+      cost_eur_per_trip_upper_bound: 13.48
+      trips_per_year_lower_bound: 6200
+      year: 2021
+      grade_cost: C (83,600 EUR / "more than 6,200" trips, p. 8, so an upper bound)
+      grade_trips: B (AOM-reported lower bound, p. 8)
+  unit: EUR per TAD trip (operating cost) and trips per year, per local service
+  price_base: 2021, as published
+  source_title: Cerema, fiche transport à la demande (2022)
+  url: https://www.cerema.fr/system/files/documents/2022/07/fiche_tad_vf_1.pdf
+  table_page: >-
+    pp. 8-9. Two local observations kept apart, never averaged; 2021 partly COVID-affected.
+    Copy in data/raw/france/schemes/ps3/cerema_fiche_tad_2022.pdf. No population served and no
+    incremental trips for a new scheme are published, so no per-capita rate is derived.
+
+j2_bus_capex:
+  value: null
+  unit: EUR per bus
+  price_base: not available
+  source_title: Search trail, no unit purchase price found (FR-03 pass 2)
+  url: https://ted.europa.eu/en/notice/787184-2023/pdf
+  table_page: >-
+    Null: no cited unit price. Searched TED 787184-2023 (UGAP total only), UGAP lot 5, BOAMP
+    24-98784, 25-37459 and 25-117064 (ceilings), Mulhouse M2A 2024-11-25 (mixed batch),
+    Tisséo D.2024.02.07.5.1, CEE TRA-EQ-128. Next: UGAP price schedule or an AOM award price.
+
+j2_residual_value:
+  value: null
+  unit: share of capex or EUR
+  price_base: not available
+  source_title: Search trail, no cited residual-value rule for buses (FR-03 pass 2)
+  url: https://www.ecologie.gouv.fr/sites/default/files/documents/TRA-EQ-128%20vA68-3%20%C3%A0%20compter%20du%2028-05-2025.pdf
+  table_page: >-
+    Null: a 20-year life is cited (CEE TRA-EQ-128 vA68-3) but no residual rule. Searched Cerema
+    guide 2021 pp. 123-130, France Stratégie 2023, Cour des comptes TCU 2025; DGITM référentiel
+    not reached. No straight-line rule without a cited method.
+
+ps4_opex_change_after_retender:
+  value: null
+  unit: percent change in operating cost or contribution
+  price_base: not available
+  source_title: Search trail, no before-and-after cost figure (FR-03 pass 2)
+  url: https://www.utpf-mobilites.fr/system/files/2026-05/utpf_etude_concurrence_2025.pdf
+  table_page: >-
+    Null: UTPF competition study 2024-2025 pp. 1-25 (market structure only), IGF IDFM 2023
+    p. 18, Sénat report 633, CRC Occitanie OCR2023-06, Autorité de la concurrence 2020, Sénat
+    question 2026-05-07, Niort DSP (confounded). Next: AOM delegate-choice reports and CRC.
+
+opex_rate_route_type_2:
+  value: null
+  unit: EUR per train-km
+  price_base: not available
+  source_title: Search trail, no dated official TER rate (FR-03 pass 2)
+  url: https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf
+  table_page: >-
+    Null: Cerema guide 2021 p. 127 prices bus, BHNS, tram and metro only. Searched Cerema bus
+    fiche 2022, ART bilan ferroviaire 2023-2024, Cour des comptes TER reports, an undated
+    Cerema deck and IFRAP. A bus rate must not price a rail route.
+
+opex_rate_route_type_200:
+  value: null
+  unit: EUR per vehicle-km
+  price_base: not available
+  source_title: Search trail, no official coach operating rate (FR-03 pass 2)
+  url: https://www.ort.bourgogne-franche-comte.developpement-durable.gouv.fr/IMG/pdf/cnr_-_les_couts_du_trv_-_bilan_2024_et_perspectives_2025.pdf
+  table_page: >-
+    Null: CNR Coûts du TRV 2024 pp. 1-8 (indices only), Cerema bus fiche, ART coach report 2025
+    (revenue), Banque des Territoires (user cost), Guadeloupe ORT (overseas), Cerema guide 2021.
+    Next: regional coach DSP awards and the DGITM référentiel.
 
 scheme_cost_evidence:
   value:

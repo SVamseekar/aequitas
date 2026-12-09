@@ -6,7 +6,9 @@ import argparse
 import csv
 import hashlib
 import json
+import re
 import shutil
+import unicodedata
 from collections.abc import Sequence
 from dataclasses import dataclass
 from io import BytesIO
@@ -51,7 +53,7 @@ from aequitas.core.gtfs_calendar import (
     read_frequencies,
 )
 from aequitas.core.gtfs_tables import CLOCK_PATTERN, FeedTables, feed_tables
-from aequitas.france import network, policy
+from aequitas.france import network, policy, utpf
 from aequitas.france.constants import FR_MODES
 from aequitas.france.demographics import iris_snapshot_sha256
 from aequitas.france.download import pinned_iris_polygons
@@ -163,9 +165,14 @@ OUTTURN_REASON = (
     "for the same operating scope of each contributing AOM, aligned with the reference timetable."
 )
 UNSCOPED_ROUTE = "No reviewed regular urban bus route-to-AOM match."
+# Central demand: UTPF Chiffres clés 2023 (decision 2026-12-09). TCU 2016 is sensitivity only.
+UTPF_CENTRAL = "UTPF Chiffres clés 2023"
+UTPF_YEAR = 2023
+UTPF_SOURCE_FILE = f"utpf/{utpf.PDF_NAME}"
+TCU_2016_SOURCE = "open-data-tcu-dataenq.csv"
 ScreenKey = tuple[str, str, str, str]
 # Bump for method changes outside the fingerprinted source files and profile.
-APPRAISAL_METHOD_VERSION = "2"
+APPRAISAL_METHOD_VERSION = "3"
 
 
 def price_year() -> int:
@@ -1175,8 +1182,18 @@ def calibrate_outturn(
     for field in columns:
         values = pd.to_numeric(official[field], errors="coerce").astype(float)
         official[field] = values.where(np.isfinite(values) & values.ge(0))
+    # A source row whose figures cannot be used (shared AOM, N.S., unprinted
+    # value) stays as provenance with its reason and no values.
+    if "outturn_reason" in official:
+        official["outturn_reason"] = official["outturn_reason"].replace("", None)
+        official.loc[official["outturn_reason"].notna(), columns] = np.nan
     timed = supply.dropna(subset=["aom_id"]).groupby("aom_id")["scheduled_km"].sum(min_count=1)
     report = official.join(timed, how="outer")
+    withheld = (
+        report["outturn_reason"].notna()
+        if "outturn_reason" in report
+        else pd.Series(False, index=report.index)
+    )
     if "scope" in report:
         scope = report["scope"].where(report["scope"].notna() & report["scope"].ne(""))
         scope = scope.fillna(OUTTURN_SCOPE)
@@ -1185,10 +1202,13 @@ def calibrate_outturn(
     compatible = scope.eq(OUTTURN_SCOPE)
     mixed = scope.isin(MIXED_OUTTURN_SCOPES)
     historical_bus = scope.eq(BUS_DEADHEAD_SCOPE)
-    scope_reason = report.get("scope_reason", pd.Series(None, index=report.index, dtype=object))
-    scope_reason = scope_reason.replace("", None).fillna(MIXED_OUTTURN_REASON)
+    source_reason = report.get(
+        "scope_reason", pd.Series(None, index=report.index, dtype=object)
+    ).replace("", None)
+    scope_reason = source_reason.fillna(MIXED_OUTTURN_REASON)
     if mode == "all":
-        scope_reason = scope.map({
+        # The all-mode reason leads; the source's own per-network reason follows.
+        network_reason = scope.map({
             NETWORK_DEADHEAD_SCOPE: (
                 "Network mileage includes deadheading and needs a scope-matched commercial split."
             ),
@@ -1196,39 +1216,75 @@ def calibrate_outturn(
                 "Published network context needs reviewed matching routes and evidence that "
                 "boardings and commercial vehicle-km cover the same fixed-route services."
             ),
-        }).fillna(scope_reason)
+        })
+        scope_reason = pd.Series([
+            (f"{lead} {own}" if isinstance(own, str) else lead) if isinstance(lead, str) else rest
+            for lead, own, rest in zip(network_reason, source_reason, scope_reason, strict=True)
+        ], index=report.index, dtype=object)
     km = report["vehicle_km"].where(report["vehicle_km"].gt(0) & compatible)
-    report["coverage_ratio"] = report["scheduled_km"] / km
-    report["raw_implied_boardings"] = report["scheduled_km"] * report["boardings"] / km
-    report["boardings_per_vehicle_km"] = report["boardings"] / km
-    eligible = report["coverage_ratio"].between(MIN_COVERAGE, MAX_COVERAGE)
+    # Bus-only outturn whose vehicle-km include deadhead (the official TCU
+    # definition) calibrates boardings only, as England allocates BUS01 by
+    # measured mileage shares. Its km serve the scope check alone: scheduled km
+    # must equal commercial km = inclusive km x (1 - deadhead share) for a share in
+    # the cited range. No other tolerance is applied, because none is cited.
+    inclusive_km = report["vehicle_km"].where(
+        report["vehicle_km"].gt(0) & historical_bus & (mode == "bus")
+    )
+    inclusive = inclusive_km.notna()
+    low_share, high_share = parameters("france")["deadhead_share_range"].value
+    commercial_ratio = report["scheduled_km"] / km
+    inclusive_ratio = report["scheduled_km"] / inclusive_km
+    report["coverage_ratio"] = commercial_ratio.where(~inclusive, inclusive_ratio)
+    report["raw_implied_boardings"] = (report["scheduled_km"] * report["boardings"] / km).where(
+        ~inclusive, report["boardings"]
+    )
+    report["boardings_per_vehicle_km"] = (report["boardings"] / km).where(
+        ~inclusive, report["boardings"] / report["scheduled_km"]
+    )
+    report["rate_basis"] = np.where(
+        inclusive, "boardings per scheduled vehicle-km",
+        np.where(km.notna(), "boardings per commercial vehicle-km", None),
+    )
+    eligible = commercial_ratio.between(MIN_COVERAGE, MAX_COVERAGE) | (
+        inclusive & inclusive_ratio.between(1 - high_share, 1 - low_share)
+    )
     untraced = (
         supply.groupby("aom_id")["untraced_run_share"].sum().reindex(report.index).fillna(0).gt(0)
         if "untraced_run_share" in supply
         else pd.Series(False, index=report.index)
     )
     eligible &= ~untraced
-    factor = (km / report["scheduled_km"]).where(eligible & report["boardings"].notna())
+    factor = (km / report["scheduled_km"]).where(~inclusive, 1.0).where(
+        eligible & report["boardings"].notna()
+    )
     report["calibration_factor"] = factor
     report["calibration_reason"] = np.select(
         [
+            withheld,
             mixed & report["vehicle_km"].notna(),
-            historical_bus & report["vehicle_km"].notna(),
-            ~compatible & report["vehicle_km"].notna(),
-            km.isna(),
+            historical_bus & report["vehicle_km"].notna() & ~inclusive,
+            ~compatible & ~inclusive & report["vehicle_km"].notna(),
+            km.isna() & ~inclusive,
             report["scheduled_km"].isna(),
             untraced,
             ~eligible,
             report["boardings"].isna(),
         ],
         [
+            report.get("outturn_reason", pd.Series(None, index=report.index, dtype=object)),
             scope_reason,
             DEADHEAD_REASON,
             "Unrecognised outturn scope. Needs bus-only boardings and bus-km.",
             "No reviewed commercial bus-km outturn.",
             "No observed scheduled bus-km.",
             "Some scheduled bus runs have no route geometry.",
-            "Scheduled-to-outturn bus-km ratio is outside 75–125%.",
+            np.where(
+                inclusive,
+                f"Scheduled-to-outturn bus-km ratio is outside {1 - high_share:.1%}–"
+                f"{1 - low_share:.1%}, the cited deadhead share range "
+                f"({low_share:.1%}–{high_share:.1%}).",
+                "Scheduled-to-outturn bus-km ratio is outside 75–125%.",
+            ),
             "No reviewed annual bus boarding outturn.",
         ],
         default=None,
@@ -1260,6 +1316,7 @@ def outturn_provenance(validation: pd.DataFrame) -> dict[str, dict]:
             "method": text(record.get("method")),
             "scope": scope,
             "includes_deadhead": DEADHEAD_BY_SCOPE.get(scope),
+            "rate_basis": text(record.get("rate_basis")),
             "url": text(record.get("source_url")),
             "calibration_reason": text(record.get("calibration_reason")),
         }
@@ -1389,14 +1446,217 @@ def read_outturn(directory: Path, processed: Path) -> tuple[pd.DataFrame, pd.Dat
         official = official.assign(year=pd.to_numeric(official["year"], errors="raise").astype(int))
         if official.duplicated(["aom_id", "year"]).any():
             raise ValueError("Outturn must have one row per AOM and year")
-        official = official.sort_values("year").drop_duplicates("aom_id", keep="last")
+        # Newest row per AOM, kept apart for TCU 2016 (the sensitivity) and the
+        # other sources, so a newer AOM report never hides the TCU row.
+        official = official.assign(_tcu=official["source_file"].eq(TCU_2016_SOURCE))
+        official = (
+            official.sort_values("year", kind="stable")
+            .drop_duplicates(["aom_id", "_tcu"], keep="last")
+            .drop(columns="_tcu")
+        )
     if routes.duplicated(["feed", "route_id"]).any():
         raise ValueError("Each GTFS bus route can belong to only one reporting AOM")
     return official, routes
 
 
+def read_utpf_source(raw: Path) -> tuple[pd.DataFrame, str]:
+    """UTPF 2023 networks plus the PDF URL, after checking the derived CSV hash."""
+    folder = raw / utpf.UTPF_SUBDIR
+    receipt = json.loads((folder / "SOURCE.json").read_text())
+    expected = receipt["derived"][utpf.NETWORKS_CSV]["sha256"]
+    if _sha256(folder / utpf.NETWORKS_CSV) != expected:
+        raise ValueError(f"{utpf.NETWORKS_CSV} does not match its SOURCE.json hash")
+    return utpf.load_utpf(raw), receipt["url"]
+
+
+BHNS_ROUTES_CSV = "bhns_routes.csv"
+BHNS_ROUTE_FIELDS = ("agglomeration", "census_line", "feed", "route_id")
+
+
+def read_bhns_routes(schemes: Path) -> pd.DataFrame:
+    """Cerema BHNS census line-to-route crosswalk (``schemes/bhns_routes.csv``)."""
+    path = schemes / BHNS_ROUTES_CSV
+    routes = pd.read_csv(path, dtype=str, keep_default_na=False)
+    if not set(BHNS_ROUTE_FIELDS) <= set(routes):
+        raise ValueError(f"{BHNS_ROUTES_CSV} lacks fields {list(BHNS_ROUTE_FIELDS)}")
+    return routes
+
+
+def _place_key(name: str) -> str:
+    """Accent-free words; UTPF's 'Rochelle (La)' and 's/' read as 'la rochelle', 'sur'."""
+    name = re.sub(r"^(.*?)\s*\((\w+)\)$", r"\2 \1", name.strip())
+    name = re.sub(r"\bs/", "sur ", name)
+    ascii_name = unicodedata.normalize("NFKD", name).encode("ascii", "ignore").decode()
+    return " ".join(re.findall(r"[a-z0-9]+", ascii_name.casefold()))
+
+
+def _census_lines(networks: pd.DataFrame, bhns_routes: pd.DataFrame) -> dict[str, list[str]]:
+    """Cerema census BHNS lines per UTPF network, matched by place name.
+
+    A census agglomeration such as 'Antibes / Sophia Antipolis' matches a network
+    whose name or AOM name contains any of its places as whole words.
+    """
+    places: dict[str, set[str]] = {}
+    for agglomeration, line in zip(
+        bhns_routes["agglomeration"], bhns_routes["census_line"], strict=True
+    ):
+        for place in re.split(r"\s+[/-]\s+", agglomeration):
+            if key := _place_key(place):
+                places.setdefault(key, set()).add(line)
+    found = {}
+    for name, aom_name in zip(
+        networks["network"], networks.get("aom_name", pd.Series("", index=networks.index)),
+        strict=True,
+    ):
+        aom_key = _place_key(aom_name) if isinstance(aom_name, str) else ""
+        text = f" {_place_key(name)} | {aom_key} "
+        lines = sorted(
+            {line for key, group in places.items() if f" {key} " in text for line in group}
+        )
+        if lines:
+            found[name] = lines
+    return found
+
+
+def _utpf_rows(
+    networks: pd.DataFrame, source_url: str, census: dict[str, list[str]],
+) -> pd.DataFrame:
+    """One outturn row per AOM SIREN; withheld values carry ``outturn_reason``."""
+    rows = []
+    for aom_id, group in networks.groupby("aom_siren", sort=True):
+        first = group.iloc[0]
+        page = f"pp. {first['page']}"
+        reason, scope, scope_reason = None, BUS_DEADHEAD_SCOPE, None
+        census_lines = census.get(first["network"], [])
+        if len(group) > 1:
+            names = "; ".join(group["network"])
+            reason = (
+                f"UTPF 2023 prints several networks for this AOM ({names}). Network totals are "
+                "not summed or split without a reviewed route scope for each."
+            )
+        elif bool(first["not_in_panel"]):
+            reason = (
+                f"UTPF 2023 marks network {first['network']} N.S. (not retained for ratios, "
+                f"data may be biased), {page}."
+            )
+        elif pd.isna(first["trips_k"]) or pd.isna(first["km_produced_k"]):
+            reason = f"UTPF 2023 network {first['network']}: {first['value_reason']}"
+        elif not bool(first["bus_only"]):
+            scope = NETWORK_DEADHEAD_SCOPE
+            scope_reason = (
+                f"UTPF 2023 prints the TCSP icon for network {first['network']} (the icon, not "
+                "a mode census), so network totals may include non-bus or BHNS modes. The "
+                "publication gives no bus split, so boardings are not apportioned. "
+                "Needs a cited bus split (operator report or CRC)."
+            )
+        elif census_lines:
+            # Bus-only needs both: no UTPF TCSP icon and no Cerema census BHNS line.
+            scope = NETWORK_DEADHEAD_SCOPE
+            scope_reason = (
+                f"UTPF 2023 prints no TCSP icon for network {first['network']}, but the "
+                f"Cerema BHNS census lists {'; '.join(census_lines)} there ({BHNS_ROUTES_CSV}). "
+                "Network totals mix standard bus and BHNS, so boardings are not apportioned. "
+                "Needs a cited standard-bus split (operator report or CRC)."
+            )
+        rows.append({
+            "aom_id": aom_id,
+            "year": UTPF_YEAR,
+            "boardings": None if reason else float(first["trips_k"]) * 1000,
+            "vehicle_km": None if reason else float(first["km_produced_k"]) * 1000,
+            "source_file": UTPF_SOURCE_FILE,
+            "page": page,
+            "scope": scope,
+            "scope_reason": scope_reason,
+            "outturn_reason": reason,
+            "method": f"UTPF Chiffres clés 2023, network {'; '.join(group['network'])}",
+            "source_url": source_url,
+        })
+    return pd.DataFrame(rows)
+
+
+def central_outturn(
+    networks: pd.DataFrame, local: pd.DataFrame, source_url: str, *, bhns_routes: pd.DataFrame,
+) -> tuple[pd.DataFrame, pd.DataFrame, list[dict]]:
+    """Central outturn per AOM (UTPF 2023), the TCU 2016 sensitivity rows, and unmatched networks.
+
+    Per AOM: a usable bus-only UTPF row first (no TCSP icon and no Cerema census
+    BHNS line); else a cited bus split from an AOM report; else the UTPF row with
+    its reason; else the AOM report row. TCU 2016 never enters central demand.
+    """
+    is_tcu = local["source_file"].eq(TCU_2016_SOURCE)
+    tcu = local.loc[is_tcu]
+    reports = local.loc[~is_tcu]
+    # An AOM with a report row but no TCU row: the code does not check the AOM
+    # against the TCU 2016 list, so "not reported" is not claimed either.
+    report_only = reports.loc[~reports["aom_id"].isin(tcu["aom_id"]), ["aom_id"]]
+    if not report_only.empty:
+        tcu = pd.concat([tcu, report_only.drop_duplicates().assign(
+            source_file=TCU_2016_SOURCE,
+            scope=BUS_DEADHEAD_SCOPE,
+            outturn_reason=(
+                "No Cerema TCU 2016 row loaded for this AOM; its loaded outturn is an AOM "
+                "report. Whether the AOM is in TCU 2016 is not checked. Needs the TCU 2016 "
+                "row exported beside the report, or a check against the TCU 2016 list."
+            ),
+        )], ignore_index=True)
+    matched = networks.loc[networks["aom_siren"].notna()]
+    unmatched = [
+        {"network": row["network"], "aom_reason": row["aom_reason"], "page": f"pp. {row['page']}"}
+        for _, row in networks.loc[networks["aom_siren"].isna()].iterrows()
+    ]
+    census = _census_lines(matched, bhns_routes)
+    survey = _utpf_rows(matched, source_url, census) if len(matched) else pd.DataFrame()
+    if survey.empty:
+        survey = pd.DataFrame(columns=["aom_id", "scope", "outturn_reason"])
+    usable = survey["scope"].eq(BUS_DEADHEAD_SCOPE) & survey["outturn_reason"].isna()
+    # As in calibrate_outturn, a report row without a scope is commercial bus.
+    report_scope = reports.get("scope", pd.Series(None, index=reports.index, dtype=object))
+    split = report_scope.replace("", None).fillna(OUTTURN_SCOPE).eq(OUTTURN_SCOPE)
+    ranked = pd.concat([
+        survey.loc[usable].assign(_rank=0),
+        reports.loc[split].assign(_rank=1),
+        survey.loc[~usable].assign(_rank=2),
+        reports.loc[~split].assign(_rank=3),
+    ], ignore_index=True)
+    central = (
+        ranked.sort_values(["aom_id", "_rank"], kind="stable")
+        .drop_duplicates("aom_id")
+        .drop(columns="_rank")
+        .reset_index(drop=True)
+    )
+    return central, tcu.reset_index(drop=True), unmatched
+
+
+def add_tcu_2016_sensitivity(
+    report: pd.DataFrame, supply: pd.DataFrame, tcu: pd.DataFrame, *, mode: str = "bus",
+) -> pd.DataFrame:
+    """Add ``tcu_2016_*`` columns: the same calibration run on Cerema TCU 2016 alone."""
+    _, sensitivity = calibrate_outturn(supply, tcu, mode=mode)
+    columns = ["year", "boardings", "vehicle_km", "scope", "raw_implied_boardings",
+               "calibration_factor", "calibration_reason"]
+    sensitivity = sensitivity.reindex(columns=["aom_id", *columns]).rename(
+        columns={c: f"tcu_2016_{c}" for c in columns}
+    )
+    absent = ~sensitivity["aom_id"].isin(tcu["aom_id"])
+    sensitivity.loc[absent, "tcu_2016_calibration_reason"] = "AOM not reported in Cerema TCU 2016."
+    out = report.merge(sensitivity, on="aom_id", how="left", validate="one_to_one")
+    out["tcu_2016_calibration_reason"] = out["tcu_2016_calibration_reason"].where(
+        out["tcu_2016_calibration_reason"].notna() | out["tcu_2016_calibration_factor"].notna(),
+        "AOM not reported in Cerema TCU 2016.",
+    )
+    return out
+
+
 def _complete_sum(values: pd.Series) -> float | None:
     return float(values.sum()) if len(values) and values.notna().all() else None
+
+
+BHNS_CENSUS_GAPS = (
+    "The Cerema BHNS census is built from AOM and operator declarations and may omit "
+    "lines that were not declared as BHNS "
+    "(https://www.cerema.fr/fr/actualites/panorama-detaille-bus-haut-niveau-service-bhns-france), "
+    "so absence from it does not make a line a standard bus."
+)
 
 
 def _cost_mode(route_type: int) -> str:
@@ -1420,17 +1680,23 @@ def _classify_cost_routes(routes: pd.DataFrame, feed: str) -> pd.DataFrame:
     named_agency = agencies.ne("") & agencies.eq(network.get("agency_id"))
     short_names = routes.get("route_short_name", pd.Series("", index=routes.index))
     bus = modes.eq("unclassified bus")
+    census = parameters("france")["bhns_census"].value["routes"].get(feed, [])
     standard = descriptions.isin({"bus standard", "autobus standard"}) | (
         named_agency & short_names.isin(network.get("standard_bus_short_names", []))
     )
     bhns = descriptions.isin({"bhns", "bus à haut niveau de service", "busway"}) | (
         named_agency & routes["route_id"].isin(network.get("bhns_route_ids", []))
-    )
+    ) | routes["route_id"].isin(census)
+    # The Cerema census is self-declared and may omit lines (BHNS_CENSUS_GAPS), so
+    # a bus route outside it without standard-bus evidence stays unclassified.
     modes = modes.mask(bus & standard, "bus").mask(bus & bhns, "bhns")
     uses_tcsp = modes.isin({"bhns", "tram", "metro"})
-    network_type = pd.Series("unknown", index=routes.index).mask(
-        named_agency, network.get("network_type", "unknown")
-    )
+    # A network runs TCSP when any route of the same operator in the feed does.
+    # No such route does not prove the opposite, so that network stays unknown.
+    operator = agencies.where(agencies.ne(""), "")
+    with_tcsp = uses_tcsp.groupby(operator).transform("any")
+    network_type = pd.Series(np.where(with_tcsp, "with_tcsp", "unknown"), index=routes.index)
+    network_type = network_type.mask(named_agency, network.get("network_type", "unknown"))
     network_type = network_type.mask(uses_tcsp, "with_tcsp")
     return pd.DataFrame({
         "cost_mode": modes.to_numpy(), "network_type": network_type.to_numpy(),
@@ -1446,7 +1712,9 @@ def operating_cost_band(
     growth = profile["opex_tcsp_growth" if network_type == "with_tcsp" else "opex_growth"]
     observed = profile["opex_growth_high_sensitivity"]
     if mode == "unclassified bus":
-        reason = "Needs an official line classification as standard bus or BHNS."
+        reason = (
+            f"Needs an official line classification as standard bus or BHNS. {BHNS_CENSUS_GAPS}"
+        )
     elif mode == "unclassified service":
         reason = "Needs an official operating mode for this service."
     else:
@@ -1757,6 +2025,15 @@ def ademe_carbon_evidence(raw: Path) -> dict | None:
         "url": source["url"],
         "factors": {key: factors[key] for key in ("43791", "43739", "27998", "27999", "28000")},
     }
+
+
+def fleet_bus_factor() -> FranceBusEmissionFactor:
+    """ADEME's diesel urban-bus factor per vehicle-km for the added fleet (DGITM IV.6 §2)."""
+    cited = parameters("france")["bus_vehicle_km_factor"]
+    return FranceBusEmissionFactor(
+        kg_co2e_per_vehicle_km=cited.value, source_title=cited.source_title,
+        url=cited.url, table_page=cited.table_page,
+    )
 
 
 def scheduled_frequency_penalty(headway_min: pd.Series) -> pd.Series:
@@ -2381,6 +2658,7 @@ def section_rows(
                 year,
                 mode=mode,
                 modal_supply=modal_supply,
+                bus_factor=fleet_bus_factor() if mode == "bus" else None,
             )
             carbon = carbon_screen(
                 mode, year, gross_tonnes=screen["gross_bus_tonnes"],
@@ -2799,6 +3077,8 @@ def _build_mode(
     routes: pd.DataFrame,
     studies: dict[SchemeKey, Scheme],
     *,
+    tcu_2016: pd.DataFrame,
+    utpf_unmatched: list[dict],
     mode: str,
     year: int,
     scratch: Path,
@@ -2833,6 +3113,7 @@ def _build_mode(
     # The reviewed route crosswalk attaches bus outturn only to its own routes.
     # Network totals remain in the validation report with scope/coverage reasons.
     allocated, validation = calibrate_outturn(supply, outturn, mode=mode)
+    validation = add_tcu_2016_sensitivity(validation, supply, tcu_2016, mode=mode)
     mapped = allocated.dropna(subset=["iris_code"])
     measures = mapped.groupby("iris_code")[MILEAGE_COLUMNS].sum(min_count=1)
     # Missing authority evidence on a positive-distance contribution makes the
@@ -2924,6 +3205,9 @@ def _build_mode(
         **coverage,
         "service_sha256": scheme_service_sha256(area_data),
         "outturn_scope": OUTTURN_SCOPE,
+        "outturn_central": UTPF_CENTRAL,
+        "outturn_sensitivity": "Cerema TCU 2016",
+        "utpf_networks_without_aom": utpf_unmatched,
         "outturn_rows": len(outturn),
         "calibrated_aoms": calibrated_aoms,
         "aom_coverage_band": [MIN_COVERAGE, MAX_COVERAGE],
@@ -2941,6 +3225,9 @@ def _build_mode(
                 sources / "SOURCES.txt",
                 processed / "aom_outturn.csv",
                 processed / "bus_route_scope.csv",
+                raw / utpf.UTPF_SUBDIR / utpf.NETWORKS_CSV,
+                raw / utpf.UTPF_SUBDIR / utpf.CROSSWALK_CSV,
+                sources / BHNS_ROUTES_CSV,
             )
             if p.exists()
         } | {areas_path.name: area_sha256},
@@ -2961,7 +3248,11 @@ def build(
     selection = selection if selection is not None else select_nap_feeds(raw / "nap_gtfs")
     reference_date = selection.require_weekday()
     week = sample_week(reference_date)
-    outturn, routes = read_outturn(raw / "schemes", processed)
+    local, routes = read_outturn(raw / "schemes", processed)
+    networks, utpf_url = read_utpf_source(raw)
+    outturn, tcu_2016, utpf_unmatched = central_outturn(
+        networks, local, utpf_url, bhns_routes=read_bhns_routes(raw / "schemes"),
+    )
     # Stops are placed on the pinned IGN CONTOURS-IRIS edition, the IRIS grid of RP 2023.
     polygons = pinned_iris_polygons(raw)
     locator = IrisLocator.load(raw / "fr1_iris_polygons_2154.parquet")
@@ -2985,7 +3276,8 @@ def build(
     for mode in FR_MODES:
         with TemporaryDirectory(dir=scratch) as directory:
             frame, mode_metadata[mode] = _build_mode(
-                raw, processed, locator, outturn, routes, studies, mode=mode, year=year,
+                raw, processed, locator, outturn, routes, studies, tcu_2016=tcu_2016,
+                utpf_unmatched=utpf_unmatched, mode=mode, year=year,
                 scratch=Path(directory), selection=selection, week=week,
                 reference_day=pd.Timestamp(reference_date).dayofweek, ademe=ademe,
                 area_data=area_data[mode], area_sha256=area_sha256[mode],
@@ -3020,6 +3312,10 @@ def build(
         "boardings",
         "boardings_per_vehicle_km",
         "raw_implied_boardings",
+        "tcu_2016_boardings",
+        "tcu_2016_vehicle_km",
+        "tcu_2016_raw_implied_boardings",
+        "tcu_2016_calibration_factor",
     ]
     for column in numeric:
         combined[column] = pd.to_numeric(combined[column], errors="raise").astype(float)

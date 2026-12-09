@@ -13,6 +13,7 @@ from conftest import pin_iris_polygons
 
 from aequitas.analytics.appraisal import parameters
 from aequitas.france.schemes import (
+    BUS_DEADHEAD_SCOPE,
     SCHEME_METADATA,
     IrisLocator,
     appraisal_method_sha256,
@@ -316,12 +317,18 @@ def test_real_entry_point_conserves_mileage_and_writes_null_section_reasons(
         ),
     }
     all_areas.to_parquet(processed / "iris_table_all.parquet")
+    _write_utpf_fixture(raw)
     scratch = tmp_path / "scratch"
     scratch.mkdir()
     output = tmp_path / "schemes.parquet"
     build(raw, processed, output, year=2027, scratch=scratch)
     metadata = json.loads(pq.read_metadata(output).metadata[b"aequitas_france_schemes"])
     assert metadata["reference_date"] == "2026-12-02"
+    for mode in ("bus", "all"):
+        assert metadata["mode_coverage"][mode]["outturn_central"] == "UTPF Chiffres clés 2023"
+        assert metadata["mode_coverage"][mode]["utpf_networks_without_aom"] == [
+            {"network": "Nowhere", "aom_reason": "fixture crosswalk reason", "page": "pp. 40-41"}
+        ]
     rows = pd.read_parquet(output)
     assert set(rows.loc[rows["record_type"].eq("section"), "mode"]) == {"bus", "all"}
     assert set(metadata["service_sha256_by_mode"]) == {"bus", "all"}
@@ -341,7 +348,6 @@ def test_real_entry_point_conserves_mileage_and_writes_null_section_reasons(
     assert rows.loc[rows["record_type"].eq("section"), "price_year"].eq(2022).all()
 
     source_dir = raw / "schemes"
-    source_dir.mkdir()
     source = source_dir / "official.csv"
     source.write_text("fixture")
     (source_dir / "SOURCES.txt").write_text(
@@ -391,6 +397,30 @@ def test_real_entry_point_conserves_mileage_and_writes_null_section_reasons(
         stat = rows.loc[scoped, "stats_json"].iloc[0]
         assert rejected in json.loads(stat)["aom_outturn"]
 
+
+def _write_utpf_fixture(raw: Path) -> None:
+    from aequitas.france import utpf
+
+    folder = raw / utpf.UTPF_SUBDIR
+    folder.mkdir(parents=True)
+    networks = folder / utpf.NETWORKS_CSV
+    networks.write_text(
+        ",".join(utpf.NETWORK_COLUMNS) + "\n"
+        "Elsewhere,3,10,100,200,5,10,50,bus_only,false,false,true,40-41,\n"
+        "Nowhere,3,10,100,200,5,10,50,bus_only,false,false,true,40-41,\n"
+    )
+    (folder / utpf.CROSSWALK_CSV).write_text(
+        ",".join(utpf.CROSSWALK_COLUMNS) + "\n"
+        "Elsewhere,555555555,CA Elsewhere,principal_commune,,\n"
+        "Nowhere,,,unmatched,fixture crosswalk reason,\n"
+    )
+    (folder / "SOURCE.json").write_text(json.dumps({
+        "url": "https://example.test/utpf.pdf",
+        "derived": {utpf.NETWORKS_CSV: {
+            "sha256": hashlib.sha256(networks.read_bytes()).hexdigest(),
+        }},
+    }))
+    (raw / "schemes" / "bhns_routes.csv").write_text(BHNS_HEADER)
 
 
 def test_feed_without_calendar_is_null_and_listed(tmp_path: Path) -> None:
@@ -873,11 +903,17 @@ def test_gtfs_frequency_effect_uses_boardable_same_service_intervals(tmp_path: P
     )
 
 
-def test_deadhead_inclusive_outturn_cannot_pass_commercial_coverage() -> None:
+def test_deadhead_inclusive_bus_outturn_calibrates_boardings_by_scheduled_share() -> None:
     from aequitas.france.schemes import outturn_provenance
     from scripts.fr_aom_outturn import TCU_BUS_SCOPE
 
-    supply = pd.DataFrame({"aom_id": ["a", "b"], "scheduled_km": [100.0, 50.0]})
+    supply = pd.DataFrame(
+        {
+            "aom_id": ["a", "a", "b"],
+            "iris_code": ["1", "2", "3"],
+            "scheduled_km": [60.0, 40.0, 50.0],
+        }
+    )
     source = pd.DataFrame(
         {
             "aom_id": ["a", "b"],
@@ -892,15 +928,50 @@ def test_deadhead_inclusive_outturn_cannot_pass_commercial_coverage() -> None:
     )
     allocated, report = calibrate_outturn(supply, source)
     rows = report.set_index("aom_id")
-    assert rows["coverage_ratio"].isna().all()
-    assert allocated["baseline_boardings"].isna().all()
-    assert rows["calibration_reason"].str.contains("deadhead").all()
+    # a: 100/110 lies inside 1 - 0.2277 .. 1 - 0.084, the cited deadhead share range.
+    assert rows.loc["a", "coverage_ratio"] == pytest.approx(100 / 110)
+    assert allocated["calibrated_km"].iloc[:2].tolist() == pytest.approx([60, 40])
+    assert allocated["baseline_boardings"].iloc[:2].tolist() == pytest.approx([132, 88])
+    assert rows.loc["a", "rate_basis"] == "boardings per scheduled vehicle-km"
+    assert pd.isna(rows.loc["a", "calibration_reason"])
+    # b: 50/100 is below 1 - 0.2277, so no boardings are allocated.
+    assert pd.isna(allocated["baseline_boardings"].iloc[2])
+    assert "deadhead share range" in rows.loc["b", "calibration_reason"]
     provenance = outturn_provenance(report)["a"]
     assert provenance["year"] == 2016
     assert provenance["scope"] == TCU_BUS_SCOPE
     assert provenance["includes_deadhead"] is True
-    assert "commercial" in provenance["calibration_reason"]
+    assert provenance["rate_basis"] == "boardings per scheduled vehicle-km"
     json.dumps(outturn_provenance(report), allow_nan=False)
+    # All-mode supply cannot take a bus-only boarding total.
+    _, all_modes = calibrate_outturn(supply, source, mode="all")
+    assert all_modes["calibration_factor"].isna().all()
+    assert all_modes.set_index("aom_id")["calibration_reason"].str.contains("deadhead").all()
+
+
+@pytest.mark.parametrize(("scheduled", "calibrated"), [
+    (95.0, False),  # inside the old uncited 0.75/1.25 widening, outside 1 - share
+    (70.0, False),
+    (80.0, True),
+    (91.0, True),
+])
+def test_deadhead_scope_band_is_the_cited_deadhead_range_alone(
+    scheduled: float, calibrated: bool,
+) -> None:
+    supply = pd.DataFrame({"aom_id": ["a"], "iris_code": ["1"], "scheduled_km": [scheduled]})
+    source = pd.DataFrame({
+        "aom_id": ["a"], "year": [2023], "vehicle_km": [100.0], "boardings": [200.0],
+        "scope": [BUS_DEADHEAD_SCOPE],
+    })
+    _, report = calibrate_outturn(supply, source)
+    row = report.set_index("aom_id").loc["a"]
+    assert pd.notna(row["calibration_factor"]) is calibrated
+    if not calibrated:
+        low, high = parameters("france")["deadhead_share_range"].value
+        assert "deadhead share range" in row["calibration_reason"]
+        assert "75" not in row["calibration_reason"]
+        assert f"{1 - high:.1%}" in row["calibration_reason"]
+        assert f"{1 - low:.1%}" in row["calibration_reason"]
 
 
 def test_multimodal_outturn_without_bus_split_is_excluded_with_reason() -> None:
@@ -1353,8 +1424,31 @@ def test_naolib_busways_and_unclassified_bus_have_distinct_cost_evidence(tmp_pat
             f"{trip},1,x,07:00:00\n{trip},2,y,07:30:00\n" for trip in ("t4", "t5", "ts", "tu")
         ))
     trips, _ = read_feed(path, sample_week("2026-12-02"), mode="all")
+    # Cerema's BHNS census is self-declared and may omit lines, so a bus route
+    # with no standard-bus evidence stays unclassified.
     assert trips["cost_mode"].tolist() == ["bhns", "bhns", "bus", "unclassified bus"]
     assert trips["network_type"].tolist() == ["with_tcsp"] * 4
+
+
+def test_cerema_census_classifies_bhns_and_leaves_other_bus_unclassified() -> None:
+    from aequitas.france.schemes import _classify_cost_routes, operating_cost_band
+
+    routes = pd.DataFrame({
+        "route_id": ["line:172", "line:1", "other", "std"],
+        "agency_id": ["tisseo", "tisseo", "rural", "rural"],
+        "route_type": ["3", "3", "3", "3"],
+        "route_desc": ["", "", "", "Bus standard"],
+    })
+    out = _classify_cost_routes(routes, "81678")
+    assert out["cost_mode"].tolist() == ["bhns", "unclassified bus", "unclassified bus", "bus"]
+    # Tisséo runs a census BHNS, so its other buses sit in a TCSP network. Absence
+    # from the census does not prove a network has no TCSP.
+    assert out["network_type"].tolist() == ["with_tcsp", "with_tcsp", "unknown", "unknown"]
+    band = operating_cost_band(10, 2027, "unclassified bus")
+    assert band["opex_low_eur"] is None
+    reason = band["unavailable"]["opex_low_eur"]
+    assert "standard bus or BHNS" in reason
+    assert "may omit" in reason and "cerema.fr" in reason
 
 
 def test_cerema_growth_follows_network_type_for_same_standard_bus() -> None:
@@ -1566,3 +1660,373 @@ def test_scheme_route_fallback_checks_network_fingerprint_and_generation(tmp_pat
     assert valid["nap"].loc["r", "length_km"] == 4
     geometry.assign(length_km=100).to_parquet(paths["route_geometries"])
     assert read_route_lengths(tmp_path / "france", "all", "current") == {}
+
+
+TCU_FILE = "open-data-tcu-dataenq.csv"
+BHNS_HEADER = (
+    "census_col,agglomeration,census_line,feed,route_id,route_short_name,route_long_name,"
+    "evidence\n"
+)
+NO_BHNS = pd.DataFrame(columns=["agglomeration", "census_line", "feed", "route_id"])
+
+
+def _other_network() -> pd.DataFrame:
+    return _utpf({"network": "Other", "aom_siren": "999999999", "trips_k": 1,
+                  "km_produced_k": 1})
+
+
+def _bhns(*rows: tuple[str, str]) -> pd.DataFrame:
+    return pd.DataFrame(
+        [{"agglomeration": a, "census_line": line, "feed": "1", "route_id": line}
+         for a, line in rows]
+    )
+
+
+def _utpf(*rows: dict) -> pd.DataFrame:
+    """Networks shaped like ``load_utpf`` output."""
+    base = {
+        "aom_siren": pd.NA, "aom_reason": pd.NA, "modes": "bus_only", "not_in_panel": False,
+        "page": "38-39", "value_reason": pd.NA, "utpf_class": 3,
+    }
+    frame = pd.DataFrame([{**base, **row} for row in rows])
+    for col in ("trips_k", "km_produced_k"):
+        frame[col] = pd.to_numeric(frame[col]).astype("Float64")
+    frame["bus_only"] = frame["modes"].eq("bus_only")
+    return frame
+
+
+def _local_outturn(*rows: dict) -> pd.DataFrame:
+    columns = ["aom_id", "year", "boardings", "vehicle_km", "source_file", "page", "scope",
+               "method", "source_url"]
+    return pd.DataFrame(list(rows), columns=columns)
+
+
+def _utpf_case() -> tuple[pd.DataFrame, pd.DataFrame]:
+    utpf = _utpf(
+        {"network": "Bus Town", "aom_siren": "111111111", "trips_k": 0.22, "km_produced_k": 0.11},
+        {"network": "Nowhere", "aom_reason": "crosswalk reason X", "trips_k": 5,
+         "km_produced_k": 5},
+        {"network": "Shared One", "aom_siren": "222222222", "trips_k": 1, "km_produced_k": 1},
+        {"network": "Shared Two", "aom_siren": "222222222", "trips_k": 1, "km_produced_k": 1},
+        {"network": "Italic", "aom_siren": "333333333", "trips_k": 1, "km_produced_k": 1,
+         "not_in_panel": True},
+        {"network": "Blank", "aom_siren": "444444444", "trips_k": None, "km_produced_k": 1,
+         "value_reason": "trips_k: printed 'ns' on p.40-41"},
+    )
+    local = _local_outturn(
+        {"aom_id": "111111111", "year": 2016, "boardings": 999.0, "vehicle_km": 120.0,
+         "source_file": TCU_FILE, "page": "enq_id=33", "scope": BUS_DEADHEAD_SCOPE,
+         "method": "TCU", "source_url": "https://example.test/tcu.csv"},
+    )
+    return utpf, local
+
+
+def test_calibrate_uses_utpf_2023_central() -> None:
+    from aequitas.france.schemes import central_outturn, outturn_provenance
+
+    utpf, local = _utpf_case()
+    central, tcu, unmatched = central_outturn(
+        utpf, local, "https://example.test/utpf.pdf", bhns_routes=NO_BHNS,
+    )
+    rows = central.set_index("aom_id")
+    town = rows.loc["111111111"]
+    assert town["year"] == 2023
+    assert (town["boardings"], town["vehicle_km"]) == pytest.approx((220.0, 110.0))
+    assert town["scope"] == BUS_DEADHEAD_SCOPE
+    assert town["source_file"].endswith("utpf2025_chiffres_cles_2023.pdf")
+    assert town["page"] == "pp. 38-39"
+    assert town["source_url"] == "https://example.test/utpf.pdf"
+    # TCU 2016 never enters central demand.
+    assert TCU_FILE not in set(central["source_file"])
+    assert tcu["aom_id"].tolist() == ["111111111"]
+    # No SIREN: listed with its crosswalk reason, never dropped silently.
+    assert unmatched == [{"network": "Nowhere", "aom_reason": "crosswalk reason X",
+                          "page": "pp. 38-39"}]
+
+    supply = pd.DataFrame({
+        "aom_id": ["111111111", "111111111", "222222222", "333333333", "444444444"],
+        "iris_code": ["1", "2", "3", "4", "5"],
+        "scheduled_km": [60.0, 40.0, 50.0, 50.0, 50.0],
+    })
+    allocated, report = calibrate_outturn(supply, central)
+    # Bus-only, deadhead-inclusive km: boardings follow the scheduled share; the
+    # deadhead band only gates the 100/110 scope check.
+    assert allocated["baseline_boardings"].iloc[:2].tolist() == pytest.approx([132, 88])
+    assert allocated["calibrated_km"].iloc[:2].tolist() == pytest.approx([60, 40])
+    assert allocated["baseline_boardings"].iloc[2:].isna().all()
+    by_aom = report.set_index("aom_id")
+    assert pd.isna(by_aom.loc["111111111", "calibration_reason"])
+    assert "Shared One" in by_aom.loc["222222222", "calibration_reason"]
+    assert "Shared Two" in by_aom.loc["222222222", "calibration_reason"]
+    assert "N.S." in by_aom.loc["333333333", "calibration_reason"]
+    assert "printed 'ns'" in by_aom.loc["444444444", "calibration_reason"]
+    # Depth: every uncalibrated AOM carries a field-level reason.
+    assert report.loc[report["calibration_factor"].isna(), "calibration_reason"].notna().all()
+    provenance = outturn_provenance(report)
+    assert provenance["111111111"]["year"] == 2023
+    assert provenance["111111111"]["includes_deadhead"] is True
+    json.dumps(provenance, allow_nan=False)
+
+
+def test_multimodal_without_split_null_with_reason() -> None:
+    from aequitas.france.schemes import OUTTURN_SCOPE, central_outturn
+
+    utpf = _utpf(
+        {"network": "Tram City", "aom_siren": "555555555", "trips_k": 10, "km_produced_k": 1,
+         "modes": "tcsp"},
+        {"network": "Split City", "aom_siren": "666666666", "trips_k": 10, "km_produced_k": 1,
+         "modes": "tcsp"},
+    )
+    local = _local_outturn(
+        {"aom_id": "666666666", "year": 2024, "boardings": 300.0, "vehicle_km": 100.0,
+         "source_file": "aom_reports/split.pdf", "page": "p. 4", "scope": OUTTURN_SCOPE,
+         "method": "operator report", "source_url": "https://example.test/split.pdf"},
+    )
+    central, _, _ = central_outturn(
+        utpf, local, "https://example.test/utpf.pdf", bhns_routes=NO_BHNS,
+    )
+    supply = pd.DataFrame({
+        "aom_id": ["555555555", "555555555", "666666666"],
+        "iris_code": ["1", "2", "3"],
+        "scheduled_km": [60.0, 40.0, 100.0],
+    })
+    allocated, report = calibrate_outturn(supply, central)
+    rows = report.set_index("aom_id")
+    # All-mode keeps the per-network UTPF reason after the network deadhead reason.
+    _, all_modes = calibrate_outturn(supply, central, mode="all")
+    all_reason = all_modes.set_index("aom_id").loc["555555555", "calibration_reason"]
+    assert "deadhead" in all_reason
+    assert "Tram City" in all_reason
+    assert "Needs a cited bus split" in all_reason
+    # The reason mirrors the printed TCSP icon; it claims no mode list.
+    tram_reason = central.set_index("aom_id").loc["555555555", "scope_reason"]
+    assert "TCSP icon" in tram_reason
+    assert "tram, metro or BHNS" not in tram_reason
+    # No bus split: nothing is apportioned, the reason says why.
+    assert allocated.loc[allocated["aom_id"].eq("555555555"), "baseline_boardings"].isna().all()
+    assert pd.isna(rows.loc["555555555", "calibration_factor"])
+    assert pd.isna(rows.loc["555555555", "coverage_ratio"])
+    assert "bus split" in rows.loc["555555555", "calibration_reason"]
+    assert "Tram City" in rows.loc["555555555", "calibration_reason"]
+    # A cited bus split (operator report) replaces the multimodal UTPF total.
+    assert rows.loc["666666666", "scope"] == OUTTURN_SCOPE
+    assert rows.loc["666666666", "year"] == 2024
+    split = allocated.loc[allocated["aom_id"].eq("666666666"), "baseline_boardings"]
+    assert split.item() == pytest.approx(300.0)
+
+
+def test_tcu_2016_sensitivity_column() -> None:
+    from aequitas.france.schemes import add_tcu_2016_sensitivity, central_outturn
+
+    utpf, local = _utpf_case()
+    central, tcu, _ = central_outturn(
+        utpf, local, "https://example.test/utpf.pdf", bhns_routes=NO_BHNS,
+    )
+    supply = pd.DataFrame({
+        "aom_id": ["111111111", "111111111", "222222222"],
+        "iris_code": ["1", "2", "3"],
+        "scheduled_km": [60.0, 40.0, 50.0],
+    })
+    allocated, report = calibrate_outturn(supply, central)
+    before = report.copy()
+    report = add_tcu_2016_sensitivity(report, supply, tcu)
+    rows = report.set_index("aom_id")
+    town = rows.loc["111111111"]
+    assert town["tcu_2016_year"] == 2016
+    assert town["tcu_2016_boardings"] == pytest.approx(999.0)
+    assert town["tcu_2016_raw_implied_boardings"] == pytest.approx(999.0)
+    assert pd.isna(town["tcu_2016_calibration_reason"])
+    # The sensitivity never moves the central calibration.
+    pd.testing.assert_frame_equal(report[before.columns], before)
+    assert allocated["baseline_boardings"].iloc[:2].tolist() == pytest.approx([132, 88])
+    # An AOM missing from TCU 2016 has a null sensitivity with a reason.
+    shared = rows.loc["222222222"]
+    assert pd.isna(shared["tcu_2016_raw_implied_boardings"])
+    assert "TCU 2016" in shared["tcu_2016_calibration_reason"]
+    missing = report["tcu_2016_raw_implied_boardings"].isna()
+    assert report.loc[missing, "tcu_2016_calibration_reason"].notna().all()
+
+
+def _receipts(directory: Path, *names: str) -> None:
+    lines = []
+    for name in names:
+        path = directory / name
+        path.write_text(f"fixture {name}")
+        lines.append(
+            f"2026-12-04T12:00:00Z {hashlib.sha256(path.read_bytes()).hexdigest()} "
+            f"{path.stat().st_size} {name} https://example.test/{name}\n"
+        )
+    (directory / "SOURCES.txt").write_text("".join(lines))
+
+
+def test_tcu_2016_row_behind_a_newer_aom_report_reaches_the_sensitivity(tmp_path: Path) -> None:
+    from aequitas.france.schemes import add_tcu_2016_sensitivity, central_outturn, read_outturn
+
+    raw, processed = tmp_path / "raw", tmp_path / "processed"
+    raw.mkdir()
+    processed.mkdir()
+    _receipts(raw, TCU_FILE, "report.pdf")
+    (processed / "aom_outturn.csv").write_text(
+        "aom,year,voyages,veh_km,source_file,page,scope\n"
+        f"200054807,2016,999,110,{TCU_FILE},enq_id=33,{BUS_DEADHEAD_SCOPE}\n"
+        "200054807,2024,300,100,report.pdf,p. 14,urban_regular_bus_commercial\n"
+    )
+    local, _ = read_outturn(raw, processed)
+    central, tcu, _ = central_outturn(
+        _other_network(), local, "https://example.test/utpf.pdf", bhns_routes=NO_BHNS,
+    )
+    assert central.set_index("aom_id").loc["200054807", "year"] == 2024
+    assert tcu.set_index("aom_id").loc["200054807", "year"] == 2016
+    supply = pd.DataFrame({"aom_id": ["200054807"], "iris_code": ["1"], "scheduled_km": [100.0]})
+    _, report = calibrate_outturn(supply, central)
+    row = add_tcu_2016_sensitivity(report, supply, tcu).set_index("aom_id").loc["200054807"]
+    assert row["tcu_2016_boardings"] == pytest.approx(999.0)
+    assert row["tcu_2016_calibration_reason"] != "AOM not reported in Cerema TCU 2016."
+
+
+def test_tcu_2016_reason_is_true_when_upstream_kept_only_the_aom_report() -> None:
+    from aequitas.france.schemes import OUTTURN_SCOPE, add_tcu_2016_sensitivity, central_outturn
+
+    local = _local_outturn(
+        {"aom_id": "200054807", "year": 2024, "boardings": 300.0, "vehicle_km": 100.0,
+         "source_file": "report.pdf", "page": "p. 14", "scope": OUTTURN_SCOPE,
+         "method": "AOM report", "source_url": "https://example.test/report.pdf"},
+        {"aom_id": "111111111", "year": 2016, "boardings": 99.0, "vehicle_km": 110.0,
+         "source_file": TCU_FILE, "page": "enq_id=33", "scope": BUS_DEADHEAD_SCOPE,
+         "method": "TCU", "source_url": "https://example.test/tcu.csv"},
+    )
+    central, tcu, _ = central_outturn(
+        _other_network(), local, "https://example.test/utpf.pdf", bhns_routes=NO_BHNS,
+    )
+    supply = pd.DataFrame({
+        "aom_id": ["200054807", "111111111", "222222222"], "iris_code": ["1", "2", "3"],
+        "scheduled_km": [100.0, 100.0, 100.0],
+    })
+    _, report = calibrate_outturn(supply, central)
+    rows = add_tcu_2016_sensitivity(report, supply, tcu).set_index("aom_id")
+    reported = rows.loc["200054807"]
+    assert pd.isna(reported["tcu_2016_boardings"])
+    # TCU 2016 membership is not checked: claim neither "not reported" nor "dropped".
+    reason = reported["tcu_2016_calibration_reason"]
+    assert reason != "AOM not reported in Cerema TCU 2016."
+    assert "not checked" in reason and "dropped" not in reason
+    # An AOM with no row of any kind is still "not reported".
+    assert rows.loc["222222222", "tcu_2016_calibration_reason"] == (
+        "AOM not reported in Cerema TCU 2016."
+    )
+
+
+def test_tcu_2016_reason_for_report_only_aom_holds_once_tcu_report_pairs_exist() -> None:
+    from aequitas.france.schemes import OUTTURN_SCOPE, add_tcu_2016_sensitivity, central_outturn
+
+    report_row = {"year": 2024, "boardings": 300.0, "vehicle_km": 100.0,
+                  "source_file": "report.pdf", "page": "p. 14", "scope": OUTTURN_SCOPE,
+                  "method": "AOM report", "source_url": "https://example.test/report.pdf"}
+    local = _local_outturn(
+        {"aom_id": "200054807", **report_row},
+        {"aom_id": "111111111", **report_row},
+        {"aom_id": "111111111", "year": 2016, "boardings": 99.0, "vehicle_km": 110.0,
+         "source_file": TCU_FILE, "page": "enq_id=33", "scope": BUS_DEADHEAD_SCOPE,
+         "method": "TCU", "source_url": "https://example.test/tcu.csv"},
+    )
+    central, tcu, _ = central_outturn(
+        _other_network(), local, "https://example.test/utpf.pdf", bhns_routes=NO_BHNS,
+    )
+    supply = pd.DataFrame({
+        "aom_id": ["200054807", "111111111"], "iris_code": ["1", "2"],
+        "scheduled_km": [100.0, 100.0],
+    })
+    _, report = calibrate_outturn(supply, central)
+    rows = add_tcu_2016_sensitivity(report, supply, tcu).set_index("aom_id")
+    assert rows.loc["111111111", "tcu_2016_boardings"] == pytest.approx(99.0)
+    assert pd.isna(rows.loc["200054807", "tcu_2016_boardings"])
+    reason = rows.loc["200054807", "tcu_2016_calibration_reason"]
+    assert reason != "AOM not reported in Cerema TCU 2016."
+    assert "not checked" in reason
+
+
+def test_usable_bus_only_utpf_row_outranks_a_commercial_aom_report() -> None:
+    from aequitas.france.schemes import OUTTURN_SCOPE, central_outturn
+
+    utpf = _utpf({"network": "Bus Town", "aom_siren": "111111111", "trips_k": 0.22,
+                  "km_produced_k": 0.11})
+    local = _local_outturn(
+        {"aom_id": "111111111", "year": 2024, "boardings": 300.0, "vehicle_km": 100.0,
+         "source_file": "report.pdf", "page": "p. 4", "scope": OUTTURN_SCOPE,
+         "method": "AOM report", "source_url": "https://example.test/report.pdf"},
+    )
+    central, _, _ = central_outturn(
+        utpf, local, "https://example.test/utpf.pdf", bhns_routes=NO_BHNS,
+    )
+    row = central.set_index("aom_id").loc["111111111"]
+    assert row["year"] == 2023
+    assert row["scope"] == BUS_DEADHEAD_SCOPE
+    assert row["boardings"] == pytest.approx(220.0)
+
+
+@pytest.mark.parametrize(("network", "agglomeration"), [
+    ("Metz", "Metz"),
+    ("Rochelle (La)", "La Rochelle"),
+    ("Chalon s/Saône", "Chalon-sur-Saône"),
+    ("Antibes", "Antibes / Sophia Antipolis"),
+    ("Clermont-Ferrand", "Clermont Ferrand"),
+])
+def test_bus_only_needs_no_tcsp_icon_and_no_census_bhns_line(
+    network: str, agglomeration: str,
+) -> None:
+    from aequitas.france.schemes import NETWORK_DEADHEAD_SCOPE, central_outturn
+
+    utpf = _utpf(
+        {"network": network, "aom_siren": "777777777", "trips_k": 1, "km_produced_k": 1},
+        {"network": "Plain Town", "aom_siren": "888888888", "trips_k": 1, "km_produced_k": 1},
+    )
+    central, _, _ = central_outturn(
+        utpf, _local_outturn(), "https://example.test/utpf.pdf",
+        bhns_routes=_bhns((agglomeration, "Line X"), ("Elsewhere", "Line Y")),
+    )
+    rows = central.set_index("aom_id")
+    census = rows.loc["777777777"]
+    assert census["scope"] == NETWORK_DEADHEAD_SCOPE
+    assert "Line X" in census["scope_reason"]
+    assert "bhns_routes.csv" in census["scope_reason"]
+    assert rows.loc["888888888", "scope"] == BUS_DEADHEAD_SCOPE
+    assert pd.isna(rows.loc["888888888", "scope_reason"])
+
+
+def test_build_reads_the_bhns_census_crosswalk(tmp_path: Path) -> None:
+    from aequitas.france.schemes import read_bhns_routes
+
+    folder = tmp_path / "schemes"
+    folder.mkdir()
+    (folder / "bhns_routes.csv").write_text(
+        BHNS_HEADER + "4,Metz,Mettis A,1,A,A,Long,evidence\n"
+    )
+    routes = read_bhns_routes(folder)
+    assert routes[["agglomeration", "census_line"]].values.tolist() == [["Metz", "Mettis A"]]
+    (folder / "bhns_routes.csv").write_text("agglomeration\nMetz\n")
+    with pytest.raises(ValueError, match="bhns_routes.csv"):
+        read_bhns_routes(folder)
+
+
+@pytest.mark.parametrize("mode", ["bus", "all"])
+def test_build_passes_bus_factor(monkeypatch: pytest.MonkeyPatch, mode: str) -> None:
+    from aequitas.france import schemes
+
+    seen: list[object] = []
+    original = schemes.frequency_screen
+
+    def spy(*args: object, **kwargs: object) -> dict:
+        seen.append(kwargs.get("bus_factor"))
+        return original(*args, **kwargs)
+
+    monkeypatch.setattr(schemes, "frequency_screen", spy)
+    schemes.section_rows(_scheme_areas(), 2027, mode=mode)
+    assert seen
+    if mode == "all":
+        assert all(factor is None for factor in seen)
+        return
+    cited = parameters("france")["bus_vehicle_km_factor"]
+    for factor in seen:
+        assert factor is not None
+        assert factor.kg_co2e_per_vehicle_km == cited.value
+        assert factor.url == cited.url
