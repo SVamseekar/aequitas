@@ -218,6 +218,19 @@ def test_missing_urban_coverage_and_access_have_field_reasons() -> None:
     assert travel["mean"] is None and travel["unavailable"]["mean"] == access["reach_reason"]
 
 
+def test_urban_rural_gap_uses_england_grouped_bar_and_relative_gap() -> None:
+    for section in ("a6_urban_rural_gap", "f5_rural_penalty"):
+        row = _row(_base(), section)
+        chart, stats = row["chart_data"], row["stats"]
+        assert chart["type"] == "grouped_bar"
+        assert [s["name"] for s in chart["series"]] == ["Urban", "Rural"]
+        assert all(len(s["values"]) == len(chart["categories"]) for s in chart["series"])
+        urban, rural = stats["urban_value"], stats["rural_value"]
+        assert stats["gap_pct"] == pytest.approx((urban - rural) / urban * 100)
+    gap = _row(_base().assign(urban_rural="rural"), "a6_urban_rural_gap")["stats"]
+    assert gap["gap_pct"] is None and gap["unavailable"]["gap_pct"] == gap["reason"]
+
+
 def test_unavailable_models_use_the_model_reason_for_null_fields() -> None:
     for row in precompute_france(_base(), EXTRAS):
         if row["region"] == "all" and row["urban_rural"] == "all":

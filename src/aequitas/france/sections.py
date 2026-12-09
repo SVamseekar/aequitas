@@ -575,6 +575,8 @@ def _coverage_comparison(areas: pd.DataFrame) -> tuple[dict, list[dict]]:
         "n_urban": both["urban"]["n_lsoas"],
         "n_rural": both["rural"]["n_lsoas"],
         "gap_pp": urban - rural if urban is not None and rural is not None else None,
+        # England's relative gap (urban_rural_gap.py): (urban - rural) / urban x 100.
+        "gap_pct": (urban - rural) / urban * 100 if urban and rural is not None else None,
         "unit": "% of population within 400 m",
         "insufficient_data": urban is None or rural is None,
     }, paired
@@ -689,13 +691,19 @@ def _area_sections(
         else _unavailable("Stop proximity observations are unavailable.", **desert_stats)
     )
     gap, paired = _coverage_comparison(region_df)
+    # England's shape (chart_dispatch): one category per région, Urban and Rural series.
     gap_chart = {
-        "type": "scatter_regression",
+        "type": "grouped_bar",
         "title": TITLES["a6_urban_rural_gap"],
-        "x_label": "Urban population within 400 m (%)",
-        "y_label": "Rural population within 400 m (%)",
-        "data": paired,
+        "y_label": "Population within 400 m (%)",
+        "categories": [row["id"] for row in paired],
+        "series": [
+            {"name": "Urban", "values": [row["x"] for row in paired]},
+            {"name": "Rural", "values": [row["y"] for row in paired]},
+        ],
     }
+    if not paired:
+        gap_chart["empty_reason"] = "No région has both urban and rural observed proximity."
     gap_reason = "Both urban and rural population with observed stop proximity are required."
     gap_narrative = (
         f"Urban coverage is {gap['urban_value']:.1f}% "
@@ -706,6 +714,10 @@ def _area_sections(
     gap.update(reason=gap_reason if gap["gap_pp"] is None else None, penalty_pp=gap["gap_pp"])
     for area_type in ("urban", "rural"):
         _add_null_reasons(gap[area_type], f"No observed stop proximity for {area_type} IRIS.")
+    if gap["gap_pct"] is None and gap["gap_pp"] is not None:
+        gap.setdefault("unavailable", {})["gap_pct"] = (
+            "Urban coverage is 0%, so a relative gap is undefined."
+        )
     out = {
         "a3_walking_distance": coverage,
         "a5_service_deserts": deserts,
