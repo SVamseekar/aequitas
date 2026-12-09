@@ -26,6 +26,7 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
+from aequitas.core.gtfs_calendar import DAY_TYPES as CALENDAR_DAY_TYPES
 from aequitas.core.gtfs_calendar import (
     NATIONAL_REFERENCE_DATES,
     REFERENCE_DATE_REASONS,
@@ -68,6 +69,7 @@ _FINGERPRINT_COLUMNS = ("route_type", "first_lat", "first_lon", "last_lat", "las
 # Per feed and day type: the feed's own date when it is not the national one (per-feed date map
 # for reach.py, which must apply the same rule).
 FALLBACK_FEEDS = "gtfs_fallback_feeds"
+EXPIRED_WEEKDAY_REASON = "calendar_ends_before_shared_reference_weekday"
 # Arrondissements are not in the INSEE density grid: the parent commune's level applies.
 ARRONDISSEMENT_PARENT = {
     **{f"751{n:02d}": "75056" for n in range(1, 21)},
@@ -306,6 +308,36 @@ def supply_reference_dates(
     return dates
 
 
+def _calendar_service_ids(feed: ZipFile) -> pd.Series:
+    names = {Path(n).name.lower(): n for n in feed.namelist()}
+    ids: list[pd.Series] = []
+    for table in _CALENDAR_COLUMNS:
+        if table in names:
+            with feed.open(names[table]) as fh:
+                ids.append(pd.read_csv(
+                    fh, dtype=str, keep_default_na=False, encoding="utf-8-sig",
+                    usecols=["service_id"],
+                )["service_id"])
+    return pd.concat(ids).drop_duplicates() if ids else pd.Series(dtype=str)
+
+
+def expired_weekday_date(feed: ZipFile, trips: pd.DataFrame, weekday: str) -> str | None:
+    """Last active weekday-type date of a feed whose calendar ends before the national weekday.
+
+    The whole calendar (every service, every mode) must end before ``weekday``: a feed that
+    still runs then, even only another mode, is not expired and keeps a real zero. The date
+    is the latest of this mode's own active weekday-type dates; no date is invented.
+    """
+    services = _calendar_service_ids(feed)
+    every_service = pd.DataFrame({"trip_id": services, "service_id": services})
+    active = eligible_trip_counts(feed, every_service, country="france")
+    if active.empty or active.index.max() >= pd.Timestamp(weekday):
+        return None
+    counts = eligible_trip_counts(feed, trips, country="france")
+    same_type = counts.loc[counts.index.dayofweek.isin(CALENDAR_DAY_TYPES["weekday"])]
+    return same_type.index.max().date().isoformat() if not same_type.empty else None
+
+
 def supply_trip_flags(
     feed: ZipFile, trips: pd.DataFrame, overrides: Mapping[str, str],
     national_dates: Mapping[str, str | None] | None,
@@ -314,8 +346,21 @@ def supply_trip_flags(
         feed, trips, country="france", reference_dates=overrides, national_dates=national_dates,
     )
     weekday = national_dates.get("weekday") if national_dates else None
-    dates = flags.attrs[REFERENCE_DATES][Path(feed.filename).name]
-    if weekday and dates["weekday"] != weekday:
+    name = Path(feed.filename).name
+    dates = flags.attrs[REFERENCE_DATES][name]
+    expired = (
+        expired_weekday_date(feed, trips, weekday)
+        if weekday and dates["weekday"] != weekday and "weekday" not in overrides else None
+    )
+    if expired is not None:
+        # Expired before the national weekday: count its last same-type date, flagged
+        # as a fallback (``fallback_dates``) like a feed's own Sunday. Never zero service.
+        flags = load_trip_flags(
+            feed, trips, country="france", reference_dates={**overrides, "weekday": expired},
+            national_dates={**national_dates, "weekday": None} if national_dates else None,
+        )
+        flags.attrs[REFERENCE_DATE_REASONS][name]["weekday"] = EXPIRED_WEEKDAY_REASON
+    elif weekday and dates["weekday"] != weekday:
         # This mode may have no service that day even though the feed qualified on all modes.
         flags["weekday"] = False
         dates["weekday"] = weekday
@@ -731,8 +776,10 @@ def collapse_cross_feed_stops(
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """One stop where several feeds publish the same point (identical to 1 m), as England dedups by id.
 
-    The first feed (sorted prefix) owns a coordinate; copies from other feeds are
-    folded into its id and their service counts summed. Same-feed stops are never merged.
+    The narrower feed owns a coordinate, the same priority as ``deduplicate_trips``: the feed
+    with the fewest stops in ``stops``, then the sorted-first prefix. A local AOM feed thus
+    keeps its ids against a regional aggregate. Copies from other feeds are folded into the
+    owner's id and their service counts summed. Same-feed stops are never merged.
     Only stops that also carry the same non-empty ``stop_name`` fold: two publishers
     naming the same point alike are one stop; unnamed or differently named stops stay apart.
     In all-mode, an existing bus owner keeps the point so the bus catchment is preserved.
@@ -742,12 +789,14 @@ def collapse_cross_feed_stops(
         return stops, svc, report
     name = stops["stop_name"].fillna("").map(_clean_stop_name)
     named = name.ne("")
+    feeds = stops["stop_id"].str.split(":", n=1).str[0]
     work = stops.loc[named].assign(
-        _feed=stops.loc[named, "stop_id"].str.split(":", n=1).str[0],
+        _feed=feeds[named],
+        _size=feeds[named].map(feeds.value_counts()),
         _lat=stops.loc[named, "stop_lat"].round(5), _lon=stops.loc[named, "stop_lon"].round(5),
         _name=name[named],
     )
-    order = ["_lat", "_lon", "_name", "_feed", "stop_id"]
+    order = ["_lat", "_lon", "_name", "_size", "_feed", "stop_id"]
     if len(bus_stop_ids):
         work["_other"] = ~work["stop_id"].isin(bus_stop_ids)
         order.insert(3, "_other")

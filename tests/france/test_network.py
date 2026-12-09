@@ -1259,6 +1259,22 @@ def test_fallback_feed_is_not_deduplicated_against_the_national_date():
     assert rep["weekday"]["trips_after"] == 2  # b runs on another date: a different day, not a copy
 
 
+def test_scan_counts_expired_feed_on_its_last_weekday(tmp_path: Path) -> None:
+    # Calendar ends Thursday 2026-12-03 (PAN 82704), before the national weekday 2026-12-08.
+    zp = _mini_feed(
+        tmp_path / "82704.zip", dates={"WD": ["20261201", "20261203"]}, routes={"bus": "3"},
+        trips=[("t", "bus", "WD")],
+    )
+    national = {**NATIONAL, "weekday": "2026-12-08"}
+    out = nw.scan_feed(zp, national, None, mode="bus")
+    assert out["status"] == "ok"
+    assert out["trips"]["weekday"].tolist() == [True]
+    assert out["meta"][pr.REFERENCE_DATES]["82704.zip"]["weekday"] == "2026-12-03"
+    reason = out["meta"][pr.REFERENCE_DATE_REASONS]["82704.zip"]["weekday"]
+    assert reason == pr.EXPIRED_WEEKDAY_REASON
+    assert pr.off_date_feeds(out["meta"][pr.REFERENCE_DATES], national)["weekday"] == {"82704"}
+
+
 def test_trip_with_one_cell_origin_and_destination_is_never_matched():
     trips = pd.DataFrame([_trip("a", 480, last_lat=48.8), _trip("b", 480, last_lat=48.8)])
     trips["last_lon"] = 2.3
@@ -1395,10 +1411,12 @@ def test_gtfs_weekday_bus_replay_matches_all_mode_bus_slice(
     )
     bus = pr.attach_service_flags(areas, bus_service, bus_stops)
     all_modes = pr.attach_service_flags(areas, all_service, all_stops)
-    assert bus.weekday_trips.tolist() == [0, 2]
-    assert all_modes.weekday_trips.tolist() == [0, 3]
-    assert bus_stops["stop_id"].tolist() == all_stops["stop_id"].tolist() == [
-        "aggregate:A", "aggregate:B", "aggregate:C",
+    # The narrower local feed (2 bus stops against 3) owns the shared points (FR-06c), so A sits
+    # at local's coordinate, 399.6 m from "inside", and the aggregate's copy of "same" counts there.
+    assert bus.weekday_trips.tolist() == [1, 2]
+    assert all_modes.weekday_trips.tolist() == [2, 3]
+    assert sorted(bus_stops["stop_id"]) == sorted(all_stops["stop_id"]) == [
+        "aggregate:C", "local:A", "local:B",
     ]
     pr.verify_weekday_bus_subset({"bus": bus, "all": all_modes})
 
