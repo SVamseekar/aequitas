@@ -1,6 +1,7 @@
 """Expose verification alongside the existing pipeline commands."""
 
 import json
+from datetime import UTC, datetime
 from pathlib import Path
 from tempfile import NamedTemporaryFile
 
@@ -8,7 +9,7 @@ import click
 import duckdb
 
 from aequitas.pipeline.cli import main
-from aequitas.verify import warehouse
+from aequitas.verify import depth, warehouse
 from aequitas.verify.compare import VERIFIED_NULL
 from aequitas.verify.golden import snapshot
 from aequitas.verify.registry import Number
@@ -40,10 +41,62 @@ def _fmt(value: Number) -> str:
     return "null" if value is None else format(value, ".10g")
 
 
+def _depth(country: str, root: Path, json_path: Path | None) -> None:
+    """England depth contract check; exits 1 on any FAIL or a bad rulings file, and
+    depth.EXIT_AWAITING_RULING (3) on a REASONED-NULL awaiting ruling."""
+    contract = depth.load_contract()
+    try:
+        rulings = depth.load_rulings(root, country, contract)
+    except ValueError as exc:
+        raise click.ClickException(str(exc)) from exc
+    try:
+        with warehouse.open_warehouse(root, country) as db:
+            report = depth.check_depth(db, country, contract)
+    except (duckdb.Error, OSError) as exc:
+        report = depth.failed_report(country, contract, str(exc).splitlines()[0])
+    depth.apply_rulings(report, rulings, root)
+    report["generated_at"] = datetime.now(UTC).isoformat()
+    destination = root / "docs/verify/reports" / (
+        f"{country}-depth-{report['generated_at'][:10]}.json"
+    )
+    if json_path is not None and json_path.resolve() != destination.resolve():
+        _json(json_path, report, root)
+    _json(destination, report, root)
+    width = max(len("Section"), *(len(r["section_id"]) for r in report["sections"]))
+    click.echo(f"{'Section':<{width}} {'Status':<13} {'Nulls':>5}  Detail")
+    for row in report["sections"]:
+        problems = row["problems"]
+        detail = f"{problems[0]} (+{len(problems) - 1} more)" if len(problems) > 1 else (
+            problems[0] if problems else row.get("ruling", "")
+        )
+        click.echo(
+            f"{row['section_id']:<{width}} {row['status']:<13} {row['reasoned_nulls']:>5}  "
+            f"{detail}".rstrip()
+        )
+    counts = report["summary"]
+    click.echo(
+        f"depth  {counts[depth.PASS]} PASS / {counts[depth.REASONED_NULL]} REASONED-NULL / "
+        f"{counts[depth.FAIL]} FAIL; reasoned nulls {report['reasoned_nulls']}"
+    )
+    click.echo(f"Report  {destination.relative_to(root)}")
+    if counts[depth.FAIL]:
+        raise click.exceptions.Exit(1)
+    if report["awaiting_ruling"]:
+        click.echo(
+            f"awaiting ruling  {', '.join(report['awaiting_ruling'])} "
+            f"(add to {depth.rulings_path(root, country).relative_to(root)}; "
+            f"format in {depth.RULINGS_DIR / 'README.md'})"
+        )
+        raise click.exceptions.Exit(depth.EXIT_AWAITING_RULING)
+
+
 @main.command("verify")
 @click.argument("country", type=click.Choice(warehouse.COUNTRIES))
 @click.option(
-    "--method", type=click.Choice(("a", "b", "c", "d", "all")), default="all", show_default=True
+    "--method",
+    type=click.Choice(("a", "b", "c", "d", "all", "depth")),
+    default="all",
+    show_default=True,
 )
 @click.option("--json", "json_path", type=click.Path(dir_okay=False, path_type=Path))
 @click.option("--update-golden", is_flag=True, help="Explicitly replace the regression baseline.")
@@ -65,6 +118,11 @@ def verify_command(
 ) -> None:
     """Verify national metrics via independent SQL, official data, hand audits and snapshots."""
     root = root.resolve()
+    if method == "depth":
+        if update_golden or generate_samples:
+            raise click.UsageError("--method depth only checks section_results")
+        _depth(country, root, json_path)
+        return
     if update_golden or generate_samples:
         if json_path is not None:
             raise click.UsageError("--json applies to a verification run")

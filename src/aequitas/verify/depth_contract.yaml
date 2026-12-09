@@ -1,0 +1,202 @@
+# England depth contract (docs/plan/specs/depth-contract.md). Binding for all 4 countries.
+#
+# One entry per SECTION_REGISTRY section. Each entry lists:
+#   stats:  required stats fields. A dotted name is a nested field (scenario.bcr).
+#           One name per field for every country; no per-country overrides.
+#   chart:  required chart_data type (= SECTION_REGISTRY chart_type) and keys.
+#   scopes: regions x area_types x modes. "country" = "all" plus every region below.
+#
+# Field names come from England's target depth: docs/parity/EN_build_plan.md (17 gaps closed),
+# the spec examples, and the shared narrative templates and chart components that read them.
+# A country may fill a field from a different source; it may not have fewer fields,
+# scopes or chart keys.
+#
+# Null rule: a field may be null only with a field-level reason, either
+# <block>.unavailable.<field> or <block>.<field>_reason. A chart may lack its keys only
+# with a non-empty empty_reason.
+
+countries:
+  england:
+    regions: [E12000001, E12000002, E12000003, E12000004, E12000005, E12000006,
+              E12000007, E12000008, E12000009]
+    terms: [LSOA, IMD, BODS, NaPTAN, MHCLG, ITL1, TfL, WebTAG, "£"]
+  ireland:
+    regions: [carlow, cavan, clare, cork, donegal, dublin, galway, kerry, kildare, kilkenny,
+              laois, leitrim, limerick, longford, louth, mayo, meath, monaghan, offaly,
+              roscommon, sligo, tipperary, waterford, westmeath, wexford, wicklow]
+    terms: [Pobal, HP Deprivation, Pobal HP, TFI, Transport for Ireland, NTA, CSO, "€"]
+  netherlands:
+    regions: [drenthe, flevoland, friesland, gelderland, groningen, limburg, noord-brabant,
+              noord-holland, overijssel, utrecht, zeeland, zuid-holland]
+    terms: [WW share, Huur share, Buiten Europa, Restore OV frequency, Personenauto,
+            "NL sections:", stedelijkheid, buitenlandse herkomst, SES-WOA, SES WOA, CBS,
+            buurt, OVapi, NDOV, "€"]
+  france:
+    regions: [auvergne-rhone-alpes, bourgogne-franche-comte, bretagne, centre-val-de-loire,
+              corse, grand-est, hauts-de-france, ile-de-france, normandie, nouvelle-aquitaine,
+              occitanie, pays-de-la-loire, provence-alpes-cote-dazur]
+    terms: [IRIS, INSEE, FDep, FEDI, AOM, transport.data.gouv, Filosofi, UTPF, "€"]
+
+scope_grid: &full
+  regions: country
+  area_types: [all, urban, rural]
+  modes: [bus, all]
+
+# Shared field sets (YAML anchors keep one name per field across sections).
+x-ranking: &ranking [best, worst, national_avg, unit, higher_is_better]
+x-correlation: &correlation [r, p_value, n_observations, direction, strength, x_label, y_label]
+x-equity: &equity [gini, palma, concentration_index, lorenz, n_lsoas]
+x-ml: &ml [r2, top_feature, top_importance, n_features, n_lsoas]
+x-clusters: &clusters [n_clusters, clusters]
+x-distribution: &distribution [median, p10, p90, cv, n_routes, n_outliers, unit]
+x-urban-rural: &urban_rural [urban_value, rural_value, gap_pct, n_urban, n_rural, unit]
+x-concentration: &concentration [hhi, top_operator, top_operator_share]
+x-scenario: &scenario
+  - scenario.name
+  - scenario.population_affected
+  - scenario.estimated_annual_cost_m
+  - scenario.annual_time_benefit
+  - scenario.co2_value
+  - scenario.bcr
+  - appraisal.time_benefit
+  - appraisal.vot
+  - appraisal.operating_cost
+  - appraisal.carbon_benefit
+  - appraisal.pv_benefits
+  - appraisal.pv_costs
+  - appraisal.npv
+  - appraisal.bcr
+  - appraisal.price_year
+  - appraisal.currency
+
+x-bar: &bar {type: horizontal_bar, keys: [type, title, data]}
+x-grouped: &grouped {type: grouped_bar, keys: [type, title, data]}
+x-stacked: &stacked {type: stacked_bar, keys: [type, title, data]}
+x-scatter: &scatter {type: scatter_regression, keys: [type, title, data, r, p_value, x_label, y_label]}
+x-scatter-clusters: &scatter_clusters {type: scatter_clusters, keys: [type, title, data, clusters]}
+x-lorenz: &lorenz {type: lorenz_curve, keys: [type, title, curve_points]}
+x-shap: &shap {type: shap_bar, keys: [type, title, features]}
+x-kpi: &kpi {type: kpi_tiles, keys: [type, title, tiles]}
+x-gauge: &gauge {type: gauge, keys: [type, title, value, bands]}
+x-box: &box {type: box_violin, keys: [type, title, groups]}
+x-choropleth: &choropleth {type: choropleth, keys: [type, title, data, metric]}
+x-table: &table {type: table, keys: [type, title, data]}
+
+sections:
+  # A: coverage and accessibility
+  a1_route_density: {stats: *ranking, chart: *bar, scopes: *full}
+  a2_stop_density: {stats: *ranking, chart: *bar, scopes: *full}
+  a3_walking_distance:
+    stats: [pct_covered, pop_zero_access, n_zero_access, pct_zero_access, n_lsoas, worst_region]
+    chart: *stacked
+    scopes: *full
+  a4_coverage_equity: {stats: *equity, chart: *lorenz, scopes: *full}
+  a5_service_deserts:
+    stats: [n_desert_lsoas, pop_affected, mean_imd_score, national_mean_imd, largest_region,
+            largest_region_count, n_lsoas]
+    chart: *choropleth
+    scopes: *full
+  a6_urban_rural_gap: {stats: *urban_rural, chart: *grouped, scopes: *full}
+  a7_investment_gap:
+    stats: [n_below, pct_below, mean_gap, total_annual_cost_m, target, unit, n_lsoas]
+    chart: *bar
+    scopes: *full
+  a8_coverage_prediction: {stats: *ml, chart: *shap, scopes: *full}
+  # B: service quality
+  b1_frequency: {stats: *ranking, chart: *bar, scopes: *full}
+  b2_operating_hours:
+    stats: [median_first_service, median_last_service, n_evening_isolated, pct_evening_isolated]
+    chart: *grouped
+    scopes: *full
+  b3_weekend_penalty:
+    stats: [saturday_pct_drop, sunday_pct_drop, n_sunday_desert, pct_sunday_desert]
+    chart: *grouped
+    scopes: *full
+  b4_route_frequency:
+    stats: [top_routes, bottom_routes, n_routes, unit]
+    chart: *bar
+    scopes: *full
+  b5_frequency_deprivation: {stats: *correlation, chart: *scatter, scopes: *full}
+  # C: route characteristics
+  c1_route_length: {stats: *distribution, chart: *box, scopes: *full}
+  c2_stops_per_route: {stats: *distribution, chart: *box, scopes: *full}
+  c3_operator_hhi: {stats: *concentration, chart: *bar, scopes: *full}
+  c4_urban_rural_routes:
+    stats: [n_urban, n_rural, n_mixed, n_cross_la, pct_cross_la]
+    chart: *stacked
+    scopes: *full
+  c5_length_vs_frequency: {stats: *correlation, chart: *scatter, scopes: *full}
+  c6_route_archetypes: {stats: *clusters, chart: *scatter_clusters, scopes: *full}
+  c7_network_topology:
+    stats: [mean_length, median_length, n_cross_la, pct_cross_la, densest_corridor,
+            densest_count]
+    chart: *bar
+    scopes: *full
+  # D: socio-economic correlations
+  d1_coverage_deprivation: {stats: *correlation, chart: *scatter, scopes: *full}
+  d2_coverage_unemployment: {stats: *correlation, chart: *scatter, scopes: *full}
+  d3_coverage_car: {stats: *correlation, chart: *scatter, scopes: *full}
+  d4_coverage_elderly: {stats: *correlation, chart: *scatter, scopes: *full}
+  d5_coverage_income: {stats: *correlation, chart: *scatter, scopes: *full}
+  d6_transport_poverty: {stats: *clusters, chart: *scatter_clusters, scopes: *full}
+  d7_deprivation_urban_rural:
+    stats: [best_cell, worst_cell, x_dimension, y_dimension, metric_name]
+    chart: *bar
+    scopes: *full
+  d8_feature_importance: {stats: *ml, chart: *shap, scopes: *full}
+  d9a_health_access: {stats: *correlation, chart: *scatter, scopes: *full}
+  d9b_employment_access: {stats: *correlation, chart: *scatter, scopes: *full}
+  d9c_crime_access: {stats: *correlation, chart: *scatter, scopes: *full}
+  d9d_environment_access: {stats: *correlation, chart: *scatter, scopes: *full}
+  d9e_barriers_access: {stats: *correlation, chart: *scatter, scopes: *full}
+  # F: equity and social inclusion
+  f1_gini: {stats: *equity, chart: *lorenz, scopes: *full}
+  f2_disparity_ratio:
+    stats: [ratio, most_deprived_value, least_deprived_value, bottom_20_pct, unit]
+    chart: *bar
+    scopes: *full
+  f3_ethnic_access: {stats: *correlation, chart: *scatter, scopes: *full}
+  f5_rural_penalty: {stats: *urban_rural, chart: *grouped, scopes: *full}
+  f6_equitable_regions: {stats: *ranking, chart: *bar, scopes: *full}
+  # G: ML insights
+  g1_route_clusters: {stats: *clusters, chart: *scatter_clusters, scopes: *full}
+  g2_anomalies:
+    stats: [n_anomalies, pct_anomalies, n_inefficiency, n_policy_failure, n_positive]
+    chart: *scatter_clusters
+    scopes: *full
+  g3_coverage_model:
+    stats: [r2, n_features, n_lsoas, y_true, y_pred]
+    chart: *scatter
+    scopes: *full
+  g4_shap: {stats: *ml, chart: *shap, scopes: *full}
+  g5_scenario_model: {stats: *scenario, chart: *kpi, scopes: *full}
+  # J: economic impact and BCR
+  j1_economic_value:
+    stats: [annual_benefit, n_trips, vot, hours_saved_per_trip, price_year, currency]
+    chart: *kpi
+    scopes: *full
+  j2_bcr:
+    stats: [bcr, npv, pv_benefits, pv_costs, vfm_band, appraisal_years, price_year, currency]
+    chart: *gauge
+    scopes: *full
+  j3_carbon:
+    stats: [co2_saving_tonnes, carbon_price, co2_value_k, car_vehicle_km_avoided, price_year]
+    chart: *bar
+    scopes: *full
+  j4_investment_priority: {stats: *ranking, chart: *bar, scopes: *full}
+  # BSA: Bus Services Act 2025
+  bsa1_franchising_readiness: {stats: *ranking, chart: *bar, scopes: *full}
+  bsa2_operator_concentration: {stats: *concentration, chart: *gauge, scopes: *full}
+  bsa3_tier_distribution:
+    stats: [n_tier1, n_tier2, n_tier3, n_total, top_lad, top_score]
+    chart: *grouped
+    scopes: *full
+  # PS: policy scenario modelling
+  ps1_freq_restoration: {stats: *scenario, chart: *kpi, scopes: *full}
+  ps2_evening_extension: {stats: *scenario, chart: *kpi, scopes: *full}
+  ps3_drt_rural: {stats: *scenario, chart: *kpi, scopes: *full}
+  ps4_franchise: {stats: *scenario, chart: *kpi, scopes: *full}
+  ps5_scenario_comparison:
+    stats: [scenarios, lowest_cost_per_person_scenario, currency]
+    chart: *table
+    scopes: *full
