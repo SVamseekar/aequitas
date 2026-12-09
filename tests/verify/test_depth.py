@@ -59,7 +59,8 @@ def test_one_field_name_for_all_countries(contract: Contract) -> None:
     raw = depth.read_contract_yaml()
     for sid, entry in raw["sections"].items():
         assert not set(entry) & set(COUNTRIES), sid
-        assert set(entry) == {"stats", "chart", "scopes"}, sid
+        assert {"stats", "chart", "scopes"} <= set(entry) <= {"stats", "chart", "scopes", "region"}
+        assert not set(entry.get("region") or {}) & set(COUNTRIES), sid
     for entry in contract.sections.values():
         for field in entry.stats:
             assert not field.endswith(("_eur", "_gbp")), field
@@ -354,11 +355,12 @@ def _warehouse(root: Path, contract: Contract, *, drop: str | None = None) -> No
     for sid, entry in contract.sections.items():
         if sid == drop:
             continue
-        stats: dict = {}
-        for field in entry.stats:
-            stats = _merge(stats, _value(field))
-        chart = {key: 1 for key in entry.chart.keys} | {"type": entry.chart.type}
         for mode, region, area in contract.scopes_for(sid, "france"):
+            shape = entry.shape(region)
+            stats: dict = {}
+            for field in shape.stats:
+                stats = _merge(stats, _value(field))
+            chart = {key: 1 for key in shape.chart.keys} | {"type": shape.chart.type}
             rows.append(
                 (region, area, sid, mode, json.dumps(stats), json.dumps(chart), "IRIS text.")
             )
@@ -694,3 +696,141 @@ def test_cli_missing_warehouse_fails(tmp_path: Path) -> None:
     result = _run(tmp_path)
     assert result.exit_code == 1, result.output
     assert "55 FAIL" in result.output
+
+
+# --- PAR-02: scope-dependent shapes from England's design --------------------
+
+RANKING = (
+    "a1_route_density",
+    "a2_stop_density",
+    "b1_frequency",
+    "f6_equitable_regions",
+    "j4_investment_priority",
+    "bsa1_franchising_readiness",
+)
+SINGLE_REGION = {
+    "region_name",
+    "value",
+    "national_avg",
+    "vs_national_pct",
+    "unit",
+    "higher_is_better",
+}
+# Fields England's builders compute at region == "all" only (evidence in the spec).
+NATIONAL_ONLY = {
+    **{sid: {"best", "worst"} for sid in RANKING},
+    "a3_walking_distance": {"worst_region"},
+    "a5_service_deserts": {"largest_region", "largest_region_count"},
+    "c7_network_topology": {"densest_corridor", "densest_count"},
+}
+REGION_KPI = {*RANKING, "c3_operator_hhi", "c7_network_topology", "j3_carbon"}
+
+
+def test_ranking_sections_use_the_single_region_shape(contract: Contract) -> None:
+    for sid in RANKING:
+        national, region = contract.sections[sid].shape("all"), contract.sections[sid].shape("x")
+        assert {"best", "worst"} <= set(national.stats), sid
+        assert national.chart.type == "horizontal_bar", sid
+        assert set(region.stats) == SINGLE_REGION, sid
+        assert region.chart.type == "kpi_tiles" and "tiles" in region.chart.keys, sid
+
+
+def test_region_scope_drops_only_englands_national_only_fields(contract: Contract) -> None:
+    for sid, entry in contract.sections.items():
+        dropped = set(entry.shape("all").stats) - set(entry.shape("x").stats)
+        assert dropped == NATIONAL_ONLY.get(sid, set()), sid
+
+
+def test_region_chart_type_follows_england(contract: Contract) -> None:
+    for sid, entry in contract.sections.items():
+        expected = "kpi_tiles" if sid in REGION_KPI else entry.chart.type
+        assert entry.shape("x").chart.type == expected, sid
+        assert entry.shape("all").chart == entry.chart, sid
+
+
+def test_chart_keys_match_englands_chart_builders(contract: Contract) -> None:
+    for sid, entry in contract.sections.items():
+        for region in ("all", "x"):
+            chart = entry.shape(region).chart
+            if chart.type in {"grouped_bar", "stacked_bar"}:
+                assert {"categories", "series"} <= set(chart.keys), sid
+                assert "data" not in chart.keys, sid
+            if chart.type == "gauge":
+                assert {"bands", "markers"} <= set(chart.keys), sid
+                assert "value" not in chart.keys, sid
+
+
+OVERRIDE_YAML = """
+countries:
+  france:
+    regions: [bretagne]
+    terms: [IRIS]
+sections:
+  r1:
+    stats: [best, worst, unit]
+    chart: {type: horizontal_bar, keys: [type, data]}
+    scopes: {regions: country, area_types: [all], modes: [bus]}
+    region:
+      stats: [region_name, value, unit]
+      chart: {type: kpi_tiles, keys: [type, tiles]}
+"""
+NATIONAL = {
+    "stats": {"best": 1, "worst": 2, "unit": "u"},
+    "chart": {"type": "horizontal_bar", "data": [1]},
+}
+REGIONAL = {
+    "stats": {"region_name": "B", "value": 1, "unit": "u"},
+    "chart": {"type": "kpi_tiles", "tiles": [1]},
+}
+
+
+@pytest.fixture
+def override(tmp_path: Path) -> Contract:
+    path = tmp_path / "contract.yaml"
+    path.write_text(OVERRIDE_YAML)
+    return load_contract(path, validate_registry=False)
+
+
+def _r1(all_row: dict, region_row: dict) -> duckdb.DuckDBPyConnection:
+    return _db(
+        [
+            {"region": "all", "section_id": "r1", **all_row},
+            {"region": "bretagne", "section_id": "r1", **region_row},
+        ]
+    )
+
+
+def test_region_override_passes_with_each_scopes_shape(override: Contract) -> None:
+    report = check_depth(_r1(NATIONAL, REGIONAL), "france", override)
+    assert _status(report, "r1") == PASS, _row(report, "r1")["problems"]
+
+
+def test_region_row_in_national_shape_fails(override: Contract) -> None:
+    problems = _row(check_depth(_r1(NATIONAL, NATIONAL), "france", override), "r1")["problems"]
+    assert "bus/bretagne/all: region_name missing" in problems
+    assert any("bus/bretagne/all: chart type 'horizontal_bar'" in p for p in problems)
+    assert not any(p.startswith("bus/all/") for p in problems)
+
+
+def test_national_row_in_region_shape_fails(override: Contract) -> None:
+    problems = _row(check_depth(_r1(REGIONAL, REGIONAL), "france", override), "r1")["problems"]
+    assert "bus/all/all: best missing" in problems
+    assert not any(p.startswith("bus/bretagne/") for p in problems)
+
+
+def test_region_override_inherits_what_it_does_not_set(tmp_path: Path) -> None:
+    path = tmp_path / "contract.yaml"
+    path.write_text(
+        OVERRIDE_YAML.replace("      chart: {type: kpi_tiles, keys: [type, tiles]}\n", "")
+    )
+    entry = load_contract(path, validate_registry=False).sections["r1"]
+    assert entry.shape("bretagne").chart == entry.chart
+    assert entry.shape("bretagne").stats == ("region_name", "value", "unit")
+
+
+def test_empty_region_override_is_rejected(tmp_path: Path) -> None:
+    path = tmp_path / "contract.yaml"
+    head = OVERRIDE_YAML.split("    region:")[0]
+    path.write_text(head + "    region: {}\n")
+    with pytest.raises(ValueError):
+        load_contract(path, validate_registry=False)

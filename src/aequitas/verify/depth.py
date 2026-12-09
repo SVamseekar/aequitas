@@ -26,7 +26,7 @@ from typing import Any, Literal
 
 import duckdb
 import yaml
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 from aequitas.intelligence.section_registry import SECTION_REGISTRY
 
@@ -49,11 +49,46 @@ class Scopes(BaseModel):
     modes: tuple[str, ...] = Field(min_length=1)
 
 
+class Shape(BaseModel):
+    """The stats fields and chart one scope must carry."""
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    stats: tuple[str, ...] = Field(min_length=1)
+    chart: Chart
+
+
+class RegionOverride(BaseModel):
+    """England's single-region shape, where it differs from the region == "all" shape.
+
+    Unset parts inherit from the section. It must set at least one part.
+    """
+
+    model_config = ConfigDict(extra="forbid", frozen=True)
+    stats: tuple[str, ...] | None = Field(default=None, min_length=1)
+    chart: Chart | None = None
+
+    @model_validator(mode="after")
+    def _not_empty(self) -> "RegionOverride":
+        if self.stats is None and self.chart is None:
+            raise ValueError("region override sets neither stats nor chart")
+        return self
+
+
 class SectionContract(BaseModel):
+    """`stats` and `chart` are the region == "all" shape; `region` overrides every other region."""
+
     model_config = ConfigDict(extra="forbid", frozen=True)
     stats: tuple[str, ...] = Field(min_length=1)
     chart: Chart
     scopes: Scopes
+    region: RegionOverride | None = None
+
+    def shape(self, region: str) -> Shape:
+        override = self.region if region != "all" else None
+        return Shape(
+            stats=override.stats if override and override.stats else self.stats,
+            chart=override.chart if override and override.chart else self.chart,
+        )
 
 
 class CountryContract(BaseModel):
@@ -240,7 +275,7 @@ CHART_NULL = "chart_data"  # the null path for chart_data carrying an empty_reas
 
 
 def _check_row(
-    contract: Contract, country: str, entry: SectionContract, row: Row
+    contract: Contract, country: str, entry: Shape, row: Row
 ) -> tuple[list[str], set[str]]:
     """Problems, and the reasoned-null paths in this row (a null parent block counts once)."""
     stats, chart, narrative = row
@@ -337,7 +372,7 @@ def check_depth(
             if len(found_rows) > 1:
                 problems.append(f"{label}: {len(found_rows)} duplicate rows")
                 continue
-            found, paths = _check_row(contract, country, entry, found_rows[0])
+            found, paths = _check_row(contract, country, entry.shape(region), found_rows[0])
             problems += [f"{label}: {p}" for p in found]
             nulls += len(paths)
             null_fields |= paths

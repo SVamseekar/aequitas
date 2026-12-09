@@ -5,6 +5,8 @@
 #           One name per field for every country; no per-country overrides.
 #   chart:  required chart_data type (= SECTION_REGISTRY chart_type) and keys.
 #   scopes: regions x area_types x modes. "country" = "all" plus every region below.
+#   region: optional {stats, chart} for every region except "all", where England's
+#           single-region design differs (evidence per section in the spec).
 #
 # Field names come from England's target depth: docs/parity/EN_build_plan.md (17 gaps closed),
 # the spec examples, and the shared narrative templates and chart components that read them.
@@ -44,6 +46,8 @@ scope_grid: &full
 
 # Shared field sets (YAML anchors keep one name per field across sections).
 x-ranking: &ranking [best, worst, national_avg, unit, higher_is_better]
+x-single-region: &single_region
+  [region_name, value, national_avg, vs_national_pct, unit, higher_is_better]
 x-correlation: &correlation [r, p_value, n_observations, direction, strength, x_label, y_label]
 x-equity: &equity [gini, palma, concentration_index, lorenz, n_lsoas]
 x-ml: &ml [r2, top_feature, top_importance, n_features, n_lsoas]
@@ -69,33 +73,40 @@ x-scenario: &scenario
   - appraisal.price_year
   - appraisal.currency
 
+# Chart keys are the keys England's chart builders write (intelligence/chart_data_builder.py).
 x-bar: &bar {type: horizontal_bar, keys: [type, title, data]}
-x-grouped: &grouped {type: grouped_bar, keys: [type, title, data]}
-x-stacked: &stacked {type: stacked_bar, keys: [type, title, data]}
+x-grouped: &grouped {type: grouped_bar, keys: [type, title, categories, series]}
+x-stacked: &stacked {type: stacked_bar, keys: [type, title, categories, series]}
 x-scatter: &scatter {type: scatter_regression, keys: [type, title, data, r, p_value, x_label, y_label]}
 x-scatter-clusters: &scatter_clusters {type: scatter_clusters, keys: [type, title, data, clusters]}
 x-lorenz: &lorenz {type: lorenz_curve, keys: [type, title, curve_points]}
 x-shap: &shap {type: shap_bar, keys: [type, title, features]}
 x-kpi: &kpi {type: kpi_tiles, keys: [type, title, tiles]}
-x-gauge: &gauge {type: gauge, keys: [type, title, value, bands]}
+x-gauge: &gauge {type: gauge, keys: [type, title, bands, markers]}
 x-box: &box {type: box_violin, keys: [type, title, groups]}
 x-choropleth: &choropleth {type: choropleth, keys: [type, title, data, metric]}
 x-table: &table {type: table, keys: [type, title, data]}
 
+# Region overrides: England's single-region shape (spec lists the evidence per section).
+x-region-ranking: &region_ranking {stats: *single_region, chart: *kpi}
+x-region-kpi: &region_kpi {chart: *kpi}
+
 sections:
   # A: coverage and accessibility
-  a1_route_density: {stats: *ranking, chart: *bar, scopes: *full}
-  a2_stop_density: {stats: *ranking, chart: *bar, scopes: *full}
+  a1_route_density: {stats: *ranking, chart: *bar, scopes: *full, region: *region_ranking}
+  a2_stop_density: {stats: *ranking, chart: *bar, scopes: *full, region: *region_ranking}
   a3_walking_distance:
     stats: [pct_covered, pop_zero_access, n_zero_access, pct_zero_access, n_lsoas, worst_region]
     chart: *stacked
     scopes: *full
+    region: {stats: [pct_covered, pop_zero_access, n_zero_access, pct_zero_access, n_lsoas]}
   a4_coverage_equity: {stats: *equity, chart: *lorenz, scopes: *full}
   a5_service_deserts:
     stats: [n_desert_lsoas, pop_affected, mean_imd_score, national_mean_imd, largest_region,
             largest_region_count, n_lsoas]
     chart: *choropleth
     scopes: *full
+    region: {stats: [n_desert_lsoas, pop_affected, mean_imd_score, national_mean_imd, n_lsoas]}
   a6_urban_rural_gap: {stats: *urban_rural, chart: *grouped, scopes: *full}
   a7_investment_gap:
     stats: [n_below, pct_below, mean_gap, total_annual_cost_m, target, unit, n_lsoas]
@@ -103,7 +114,7 @@ sections:
     scopes: *full
   a8_coverage_prediction: {stats: *ml, chart: *shap, scopes: *full}
   # B: service quality
-  b1_frequency: {stats: *ranking, chart: *bar, scopes: *full}
+  b1_frequency: {stats: *ranking, chart: *bar, scopes: *full, region: *region_ranking}
   b2_operating_hours:
     stats: [median_first_service, median_last_service, n_evening_isolated, pct_evening_isolated]
     chart: *grouped
@@ -120,7 +131,7 @@ sections:
   # C: route characteristics
   c1_route_length: {stats: *distribution, chart: *box, scopes: *full}
   c2_stops_per_route: {stats: *distribution, chart: *box, scopes: *full}
-  c3_operator_hhi: {stats: *concentration, chart: *bar, scopes: *full}
+  c3_operator_hhi: {stats: *concentration, chart: *bar, scopes: *full, region: *region_kpi}
   c4_urban_rural_routes:
     stats: [n_urban, n_rural, n_mixed, n_cross_la, pct_cross_la]
     chart: *stacked
@@ -132,6 +143,9 @@ sections:
             densest_count]
     chart: *bar
     scopes: *full
+    region:
+      stats: [mean_length, median_length, n_cross_la, pct_cross_la]
+      chart: *kpi
   # D: socio-economic correlations
   d1_coverage_deprivation: {stats: *correlation, chart: *scatter, scopes: *full}
   d2_coverage_unemployment: {stats: *correlation, chart: *scatter, scopes: *full}
@@ -157,7 +171,7 @@ sections:
     scopes: *full
   f3_ethnic_access: {stats: *correlation, chart: *scatter, scopes: *full}
   f5_rural_penalty: {stats: *urban_rural, chart: *grouped, scopes: *full}
-  f6_equitable_regions: {stats: *ranking, chart: *bar, scopes: *full}
+  f6_equitable_regions: {stats: *ranking, chart: *bar, scopes: *full, region: *region_ranking}
   # G: ML insights
   g1_route_clusters: {stats: *clusters, chart: *scatter_clusters, scopes: *full}
   g2_anomalies:
@@ -183,9 +197,11 @@ sections:
     stats: [co2_saving_tonnes, carbon_price, co2_value_k, car_vehicle_km_avoided, price_year]
     chart: *bar
     scopes: *full
-  j4_investment_priority: {stats: *ranking, chart: *bar, scopes: *full}
+    region: *region_kpi
+  j4_investment_priority: {stats: *ranking, chart: *bar, scopes: *full, region: *region_ranking}
   # BSA: Bus Services Act 2025
-  bsa1_franchising_readiness: {stats: *ranking, chart: *bar, scopes: *full}
+  bsa1_franchising_readiness:
+    {stats: *ranking, chart: *bar, scopes: *full, region: *region_ranking}
   bsa2_operator_concentration: {stats: *concentration, chart: *gauge, scopes: *full}
   bsa3_tier_distribution:
     stats: [n_tier1, n_tier2, n_tier3, n_total, top_lad, top_score]
