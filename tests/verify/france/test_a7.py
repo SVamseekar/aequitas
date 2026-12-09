@@ -1,5 +1,6 @@
 """France A7 raw GTFS retention and independent pricing."""
 
+from datetime import date
 from math import radians
 from pathlib import Path
 from zipfile import ZipFile
@@ -11,7 +12,7 @@ import pytest
 from pyproj import Transformer
 
 from aequitas.verify.compare import SectionObservation, compare_section
-from aequitas.verify.france import a7, a7_geometry, policy
+from aequitas.verify.france import a7, a7_geometry, null_reasons, policy
 from aequitas.verify.france.a7_geometry import PROJECT, Shape, _legs, trace_km
 from aequitas.verify.france.area import _gtfs
 from aequitas.verify.second import SecondEvidence
@@ -109,6 +110,11 @@ def test_a7_allocates_and_prices_raw_tcsp_and_retains_missing_distance(
             unclassified = policy._a7(
                 scoped.iloc[[1]], 1.0, {**p, "opex_network_classification": {}}
             )
+            unlisted = policy._a7(
+                scoped.iloc[[1]],
+                1.0,
+                {**p, "opex_network_classification": {}, "bhns_census": {"routes": {}}},
+            )
             satisfied = policy._a7(scoped.assign(trips_per_capita=1.0), 1.0, p)
         assert db.sql("""
             SELECT iris_code, boardable_stops
@@ -126,9 +132,19 @@ def test_a7_allocates_and_prices_raw_tcsp_and_retains_missing_distance(
         missing = result["costs_by_mode"]["bus"]
         assert missing["traced_vehicle_km"] is None and missing["covered_opex_low_eur"] is None
         assert "GTFS route length" in missing["unavailable"]["traced_vehicle_km"]
-        unpriced = unclassified["costs_by_mode"]["unclassified bus"]
-        assert unpriced["covered_vehicle_km"] is None
-        assert "france.yaml:177,227" in unpriced["unavailable"]["covered_vehicle_km"]
+        # Without the reviewed Naolib list, the Cerema census still makes Busway 4 a BHNS.
+        assert "unclassified bus" not in unclassified["costs_by_mode"]
+        assert unclassified["costs_by_mode"]["bhns"]["covered_vehicle_km"] == pytest.approx(km)
+        # Outside the reviewed list and the census, a bus has no Cerema rate: null with reason.
+        bus = unlisted["costs_by_mode"]["unclassified bus"]
+        assert bus["traced_vehicle_km"] == pytest.approx(km)
+        assert bus["covered_vehicle_km"] is None and bus["covered_opex_low_eur"] is None
+        rate_reason = (
+            "No Cerema operating-cost rate for unclassified bus (france.yaml:177,227)."
+        )
+        assert bus["unavailable"]["covered_opex_low_eur"] == rate_reason
+        assert unlisted["covered_opex_low_eur"] is None
+        assert rate_reason in unlisted["unavailable"]["covered_opex_low_eur"]
         assert result["covered_opex_low_eur"] == pytest.approx(km * 4.5 * cpi)
         assert result["covered_opex_high_eur"] == pytest.approx(km * 6 * cpi)
         assert result["additional_vehicle_km"] is None and result["opex_low_eur"] is None
@@ -248,3 +264,144 @@ def test_shape_detour_needs_consistent_anchors_and_a_scheduled_interval() -> Non
     trace = shape.trace(calls, np.array([0.0, 4.0]), direct)
     assert trace is not None
     assert trace_km(trace, np.array([0, 300]), np.array([0, 300]), direct, 3) is None
+
+
+def test_census_proves_bhns_but_not_standard_bus_or_network_type() -> None:
+    # The census match is incomplete (bhns_unmatched.csv), so a bus outside it is
+    # not proven standard; and no cited source decides an unlisted operator's network.
+    p = {"opex_network_classification": {}, "bhns_census": {"routes": {"81678": ["line:172"]}}}
+    assert a7._cost_class("81678.zip", "line:172", 3, "tisseo", "L8", None, p) == (
+        "bhns", "with_tcsp"
+    )
+    assert a7._cost_class("81678.zip", "line:1", 3, "tisseo", "1", None, p) == (
+        "unclassified bus", "unknown"
+    )
+    assert a7._cost_class("81678.zip", "x", 3, "rural", "9", "Bus standard", p) == (
+        "bus", "unknown"
+    )
+
+
+# --------------------------------------------------------------------------- UTPF raw GTFS km
+
+YEAR_2023 = (date(2023, 1, 1), date(2023, 12, 31))
+CALENDAR = "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date"
+TIMES = "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+TWO_TRIPS = (
+    TIMES + "T1,08:00:00,08:00:00,S1,1\nT1,08:15:00,08:15:00,S2,2\n"
+    "T2,08:00:00,08:00:00,S1,1\nT2,08:15:00,08:15:00,S2,2\n"
+)
+
+
+def _bus_feed(path: Path, **members: str) -> Path:
+    """One bus route, one two-stop trip, every Monday of 2023. ``members`` replace files;
+    an empty string drops the file."""
+    files = {
+        "routes.txt": "route_id,route_type\nR1,3\n",
+        "stops.txt": "stop_id,stop_lat,stop_lon\nS1,49.0,2.0\nS2,49.0,2.1\n",
+        "trips.txt": "route_id,service_id,trip_id\nR1,MON,T1\n",
+        "stop_times.txt": TIMES + "T1,08:00:00,08:00:00,S1,1\nT1,08:15:00,08:15:00,S2,2\n",
+        "calendar.txt": CALENDAR + "\nMON,1,0,0,0,0,0,0,20230101,20231231\n",
+    } | members
+    with ZipFile(path, "w") as z:
+        for name, text in files.items():
+            if text:
+                z.writestr(name, text)
+    return path
+
+
+def test_baseline_bus_feed_is_traced(tmp_path: Path) -> None:
+    km, reason = a7.annual_scheduled_bus_km([_bus_feed(tmp_path / "f.zip")], YEAR_2023)
+    assert reason is None and km is not None and km > 0
+
+
+@pytest.mark.parametrize(
+    ("calendar", "trips"),
+    [
+        pytest.param(
+            # Main timetable ends in June; a school bus line is declared for all of 2023.
+            "MON,1,0,0,0,0,0,0,20230101,20230630\nSCH,0,0,1,0,0,0,0,20230101,20231231\n",
+            "route_id,service_id,trip_id\nR1,MON,T1\nR1,SCH,T2\n",
+            id="one-service-ends-early",
+        ),
+        pytest.param(
+            # A service with no active weekday and no added date covers nothing.
+            "MON,1,0,0,0,0,0,0,20230101,20230630\nIDLE,0,0,0,0,0,0,0,20230101,20231231\n",
+            "route_id,service_id,trip_id\nR1,MON,T1\nR1,IDLE,T2\n",
+            id="no-weekday-service-covers-nothing",
+        ),
+        pytest.param(
+            # Same, as a second calendar row of the one service.
+            "MON,1,0,0,0,0,0,0,20230101,20230630\nMON,0,0,0,0,0,0,0,20230701,20231231\n",
+            "route_id,service_id,trip_id\nR1,MON,T1\n",
+            id="no-weekday-row-covers-nothing",
+        ),
+    ],
+)
+def test_coverage_is_judged_per_bus_service(tmp_path: Path, calendar: str, trips: str) -> None:
+    feed = _bus_feed(
+        tmp_path / "f.zip",
+        **{"calendar.txt": CALENDAR + "\n" + calendar, "trips.txt": trips,
+           "stop_times.txt": TWO_TRIPS},
+    )
+    assert a7.annual_scheduled_bus_km([feed], YEAR_2023) == (
+        None, null_reasons.UTPF_GTFS_WINDOW
+    )
+
+
+def test_service_covered_by_added_dates_counts(tmp_path: Path) -> None:
+    feed = _bus_feed(
+        tmp_path / "f.zip",
+        **{
+            "calendar.txt": "",
+            "calendar_dates.txt": "service_id,date,exception_type\n"
+            "MON,20230101,1\nMON,20230601,1\nMON,20231231,1\n",
+        },
+    )
+    km, reason = a7.annual_scheduled_bus_km([feed], YEAR_2023)
+    assert reason is None and km is not None and km > 0
+
+
+@pytest.mark.parametrize("member", ["routes.txt", "trips.txt"])
+def test_feed_without_routes_or_trips_is_null_not_dropped(tmp_path: Path, member: str) -> None:
+    good = _bus_feed(tmp_path / "good.zip")
+    broken = _bus_feed(tmp_path / "broken.zip", **{member: ""})
+    assert a7.annual_scheduled_bus_km([good, broken], YEAR_2023) == (
+        None, null_reasons.UTPF_GTFS_UNTRACED
+    )
+
+
+@pytest.mark.parametrize(
+    "members",
+    [
+        pytest.param(
+            {"stops.txt": "stop_id,stop_lat,stop_lon\nS1,49.0,2.0\nS2,,2.1\n"},
+            id="blank-stop-lat",
+        ),
+        pytest.param(
+            {
+                "trips.txt": "route_id,service_id,trip_id,shape_id\nR1,MON,T1,SH\n",
+                "shapes.txt": "shape_id,shape_pt_sequence,shape_pt_lat,shape_pt_lon\n"
+                "SH,1,49.0,2.0\nSH,2,,2.1\n",
+            },
+            id="blank-shape-lat",
+        ),
+        pytest.param(
+            {"frequencies.txt": "trip_id,start_time,end_time,headway_secs\nT1,,09:00:00,600\n"},
+            id="blank-start-time",
+        ),
+        pytest.param(
+            {
+                "frequencies.txt": "trip_id,start_time,end_time,headway_secs\n"
+                "T1,09:00:00,08:00:00,600\n"
+            },
+            id="reversed-frequency-window",
+        ),
+    ],
+)
+def test_blank_or_reversed_gtfs_values_are_null_not_crash(
+    tmp_path: Path, members: dict[str, str]
+) -> None:
+    feed = _bus_feed(tmp_path / "f.zip", **members)
+    assert a7.annual_scheduled_bus_km([feed], YEAR_2023) == (
+        None, null_reasons.UTPF_GTFS_UNTRACED
+    )

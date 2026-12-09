@@ -18,6 +18,10 @@ Inputs, all read here with this module's own code:
   against the SHA-256 in its ``latest.json`` receipt.
 * The Cerema Base nationale des AOM (``RT_2026_AOM`` and
   ``RT_2026_composition_communale`` sheets of ``base-rt-2026.ods``).
+* The UTPF *Chiffres clés 2023* per-network CSV and its network -> AOM
+  crosswalk (``load_utpf``, a data loader) plus raw GTFS feeds, for the
+  per-AOM calibration rate ``utpf_calibration``. Cerema TCU 2016 is a
+  sensitivity column only.
 * A-AREA's ``area_service`` table (population, F-EDI decile, weekday and
   evening calls, 400 m cover) and A-CORR's ``corr_census`` elderly cells.
   Plugins run in module-name order, so both exist before this module runs.
@@ -38,7 +42,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping
+from collections.abc import Callable, Iterable, Mapping, Sequence
 from datetime import date
 from math import isfinite
 from pathlib import Path
@@ -614,7 +618,8 @@ def _parameters(path: Path) -> dict[str, Any]:
         "fuel_duty_2018", "fuel_duty_2023_2024", "vat_rates", "electricity_vat",
         "discount_dgitm_sensitivity", "elasticity_fr_sensitivity",
         "opex_growth_high_sensitivity", "opex_network_classification",
-        "opex_tcu_2019", "opex_tcu_2022",
+        "opex_tcu_2019", "opex_tcu_2022", "bhns_census", "deadhead_share_range",
+        "bus_vehicle_km_factor",
     )  # fmt: skip
     if missing := [key for key in required if key not in values]:
         raise ValueError(f"{path.name}: missing parameters {', '.join(missing)}")
@@ -2823,3 +2828,96 @@ def prepare(db: duckdb.DuckDBPyConnection, root: Path, evidence: SecondEvidence)
               AND area.mode = policy.mode AND area.region = policy.region
               AND area.urban_rural = policy.urban_rural
         """)
+
+
+# --------------------------------------------------------------------------- UTPF calibration
+
+UTPF_SOURCE = "UTPF 2023"
+CALIBRATION_COLUMNS = (
+    "aom_siren", "networks", "trips", "km_produced", "scheduled_commercial_km",
+    "implied_deadhead_share", "rate", "rate_reason", "rate_source",
+    "tcu_2016_rate", "tcu_2016_rate_reason",
+)  # fmt: skip
+
+
+def _scheduled_km(
+    source: float | Sequence[Path] | None, window: tuple[date, date],
+) -> tuple[float | None, str | None]:
+    from aequitas.verify.france.a7 import annual_scheduled_bus_km
+
+    if source is None:
+        return None, null_reasons.UTPF_GTFS_UNMAPPED
+    if isinstance(source, int | float):
+        return float(source), None
+    return annual_scheduled_bus_km(list(source), window)
+
+
+def _central_rate(
+    group: pd.DataFrame,
+    source: float | Sequence[Path] | None,
+    window: tuple[date, date],
+    deadhead_range: tuple[float, float],
+) -> dict[str, Any]:
+    """UTPF 2023 trips / scheduled commercial km for one AOM, or null with a reason.
+
+    The deadhead range only decides whether GTFS km and UTPF km produced are the
+    same service; no deadhead share enters the rate.
+    """
+    out: dict[str, Any] = dict.fromkeys(CALIBRATION_COLUMNS[2:])
+    if not group["bus_only"].all():
+        return out | {"rate_reason": null_reasons.UTPF_MULTIMODAL}
+    if group[["trips_k", "km_produced_k"]].isna().any().any():
+        return out | {"rate_reason": null_reasons.UTPF_VALUE_MISSING}
+    trips = float(group["trips_k"].sum()) * 1000
+    produced = float(group["km_produced_k"].sum()) * 1000
+    if produced <= 0:
+        return out | {"rate_reason": null_reasons.UTPF_VALUE_MISSING}
+    out.update(trips=trips, km_produced=produced)
+    km, reason = _scheduled_km(source, window)
+    if km is None:
+        return out | {"rate_reason": reason}
+    share = 1 - km / produced
+    out.update(scheduled_commercial_km=km, implied_deadhead_share=share)
+    low, high = deadhead_range
+    if not low <= share <= high:
+        return out | {"rate_reason": null_reasons.UTPF_DEADHEAD_SCOPE}
+    return out | {"rate": trips / km, "rate_source": UTPF_SOURCE}
+
+
+def utpf_calibration(
+    utpf: pd.DataFrame,
+    scheduled: Mapping[str, float | Sequence[Path]],
+    window: tuple[date, date],
+    deadhead_range: tuple[float, float],
+    tcu_2016: Mapping[str, tuple[float, float]] | None = None,
+) -> pd.DataFrame:
+    """Per-AOM calibration rate = UTPF 2023 trips / scheduled commercial bus km.
+
+    ``utpf`` is ``load_utpf`` output. ``scheduled`` maps an AOM SIREN to raw GTFS
+    feeds (summed over ``window``) or to a km figure already measured from them.
+    ``deadhead_range`` is france.yaml ``deadhead_share_range``. ``tcu_2016`` maps
+    a SIREN to Cerema TCU 2016 (trips, vehicle-km): a sensitivity column only.
+    One row per AOM; a network without a SIREN keeps its own null row.
+    """
+    tcu = tcu_2016 or {}
+    rows: list[dict[str, Any]] = []
+    for network in utpf.loc[utpf["aom_siren"].isna(), "network"]:
+        rows.append(dict.fromkeys(CALIBRATION_COLUMNS) | {
+            "networks": network,
+            "rate_reason": null_reasons.UTPF_NO_SIREN,
+            "tcu_2016_rate_reason": null_reasons.UTPF_TCU_MISSING,
+        })
+    for siren, group in utpf.dropna(subset=["aom_siren"]).groupby("aom_siren", sort=True):
+        row = {"aom_siren": siren, "networks": " | ".join(sorted(group["network"]))}
+        row |= _central_rate(group, scheduled.get(siren), window, deadhead_range)
+        trips, km = tcu.get(siren, (None, None))
+        if trips is not None and km:
+            row |= {"tcu_2016_rate": trips / km, "tcu_2016_rate_reason": None}
+        else:
+            row |= {"tcu_2016_rate": None, "tcu_2016_rate_reason": null_reasons.UTPF_TCU_MISSING}
+        rows.append(row)
+    table = pd.DataFrame(rows, columns=list(CALIBRATION_COLUMNS))
+    for col in CALIBRATION_COLUMNS[2:]:
+        if not col.endswith(("_reason", "_source")):
+            table[col] = pd.to_numeric(table[col]).astype("Float64")
+    return table

@@ -18,6 +18,27 @@ from collections.abc import Iterable, Mapping
 from pathlib import Path
 from typing import Any
 
+# Field-level reasons of the verifier's own UTPF 2023 per-AOM calibration
+# (policy.utpf_calibration). Written by the verifier; production text is never read.
+UTPF_NO_SIREN = "UTPF 2023 network has no single AOM SIREN in network_aom.csv."
+UTPF_MULTIMODAL = (
+    "UTPF 2023 prints the TCSP icon (tram, metro or BHNS) for a network of this AOM and no "
+    "cited bus split exists; boardings are not apportioned."
+)
+UTPF_VALUE_MISSING = "UTPF 2023 prints no usable trips or km produced for a network of this AOM."
+UTPF_GTFS_UNMAPPED = "No raw GTFS feed is mapped to this AOM."
+UTPF_GTFS_WINDOW = "Raw GTFS calendar does not cover the whole annual window."
+UTPF_GTFS_NO_BUS = "Raw GTFS has no scheduled bus km in the annual window."
+UTPF_GTFS_UNTRACED = (
+    "Raw GTFS has a scheduled bus trip with no measurable length or run count (stop missing "
+    "from stops.txt, no stop_times, or a non-positive frequencies.txt headway)."
+)
+UTPF_DEADHEAD_SCOPE = (
+    "Implied deadhead share (1 - scheduled commercial km / UTPF km produced) is outside the "
+    "cited deadhead share range."
+)
+UTPF_TCU_MISSING = "No Cerema TCU 2016 trips and vehicle-km for this AOM (sensitivity only)."
+
 OUTTURN = Path("data/processed/france/aom_outturn.csv")
 COMMERCIAL_SCOPE = "urban_regular_bus_commercial"
 
@@ -28,6 +49,7 @@ MIXED_TOTAL = (
     "services) and the source publishes no bus split."
 )
 SCOPE_SENTENCES = {
+    # Only what the register row states; the verifier computes no scheduled-to-outturn ratio.
     "historical_bus_km_including_deadhead": ("Reported bus-km include deadheading.",),
     "historical_operator_network_including_deadhead": (
         "Network mileage includes deadheading and needs a scope-matched commercial split.",
@@ -99,6 +121,10 @@ COHORT = (
 )
 FLEET_BUS = "Needs a cited emissions factor per vehicle-km for the added bus fleet."
 FLEET_ALL = "Needs reviewed emissions covering the added service mix."
+# With the cited fleet factor, net bus tonnes wait only on avoided car vehicle-km.
+CAR_DIVERSION = (
+    "Needs scope-matched published car-diversion evidence for the added service and cohort."
+)
 # Accounts of the reviewed PS1 appraisal feeding J2.
 ACCOUNTS_ALL = (
     "Needs reviewed capital, residual value, operating costs, fares, taxes and complete "
@@ -194,7 +220,7 @@ def pending_claims(
             return (LINE_CLASS, HEADWAY_ALL, *route_type_sentences(p))
         return COST_BY_SCENARIO.get(scenario or "", ())
     if scenario == "ps1" and field in {"net_tonnes_saved", "carbon_benefit", "j3_emissions"}:
-        return (FLEET_BUS, *COHORT) if bus else (FLEET_ALL,)
+        return (FLEET_BUS, CAR_DIVERSION, *COHORT) if bus else (FLEET_ALL,)
     if scenario == "ps1" and field in ACCOUNT_FIELDS:
         return (ACCOUNTS_BUS,) if bus else (ACCOUNTS_ALL,)
     return ()

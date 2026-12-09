@@ -4,10 +4,11 @@ from __future__ import annotations
 
 import shutil
 from collections import Counter, defaultdict
-from collections.abc import Iterator
+from collections.abc import Iterator, Sequence
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from datetime import date, datetime, timedelta
 from functools import lru_cache
 from math import isfinite
 from pathlib import Path
@@ -279,6 +280,29 @@ def _measure(db: duckdb.DuckDBPyConnection) -> None:
         db.unregister("a7_variant_measurements")
 
 
+BHNS_LABELS = {"bhns", "bus à haut niveau de service", "busway"}
+TRAM_TYPES = {0, 900, 901, 902, 903, 906}
+METRO_TYPES = {1, 401, 402}
+
+
+def _is_bus_type(route_type: int) -> bool:
+    return route_type in {3, 11} or 700 <= route_type <= 799
+
+
+def _is_bhns(
+    feed: str, route_id: str, agency: str | None, description: str | None, p: dict[str, Any],
+) -> bool:
+    # france.yaml bhns_census (Cerema national BHNS census) and reviewed agency lists.
+    stem = feed.removesuffix(".zip")
+    classification = p["opex_network_classification"].get(stem, {})
+    named_agency = bool(agency) and agency == classification.get("agency_id")
+    return (
+        (description or "").strip().casefold() in BHNS_LABELS
+        or (named_agency and route_id in classification.get("bhns_route_ids", ()))
+        or route_id in p.get("bhns_census", {}).get("routes", {}).get(stem, ())
+    )
+
+
 def _cost_class(
     feed: str,
     route_id: str,
@@ -288,24 +312,24 @@ def _cost_class(
     description: str | None,
     p: dict[str, Any],
 ) -> tuple[str, str]:
-    # france.yaml:227, reviewed agency and line lists. Descriptions are raw NAP fields.
+    # france.yaml:227 reviewed agency and line lists plus the Cerema BHNS census.
+    # Descriptions are raw NAP fields. The census match is incomplete
+    # (bhns_unmatched.csv), so a bus outside it is not proven standard.
     classification = p["opex_network_classification"].get(feed.removesuffix(".zip"), {})
     named_agency = bool(agency) and agency == classification.get("agency_id")
     network = classification.get("network_type", "unknown") if named_agency else "unknown"
-    if route_type in {3, 11} or 700 <= route_type <= 799:
-        label = (description or "").strip().casefold()
-        if label in {"bhns", "bus à haut niveau de service", "busway"} or (
-            named_agency and route_id in classification.get("bhns_route_ids", ())
-        ):
+    if _is_bus_type(route_type):
+        if _is_bhns(feed, route_id, agency, description, p):
             return "bhns", "with_tcsp"
+        label = (description or "").strip().casefold()
         if label in {"bus standard", "autobus standard"} or (
             named_agency and short_name in classification.get("standard_bus_short_names", ())
         ):
             return "bus", network
         return "unclassified bus", network
-    if route_type in {0, 900, 901, 902, 903, 906}:
+    if route_type in TRAM_TYPES:
         return "tram", "with_tcsp"
-    if route_type in {1, 401, 402}:
+    if route_type in METRO_TYPES:
         return "metro", "with_tcsp"
     return f"GTFS route type {route_type}", network
 
@@ -459,3 +483,182 @@ def price_gap(
     reasons["additional_vehicle_km"] = " ".join(gaps_in_coverage) or covered_reason
     reasons["covered_additional_vehicle_km"] = covered_reason
     return values, reasons
+
+
+# --------------------------------------------------------------------------- UTPF calibration km
+
+WEEKDAYS = ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday")
+
+
+def _gtfs_table(z: ZipFile, name: str) -> pd.DataFrame | None:
+    member = next((n for n in z.namelist() if n.rsplit("/", 1)[-1] == name), None)
+    if member is None:
+        return None
+    with z.open(member) as f:
+        frame = pd.read_csv(f, dtype=str, keep_default_na=False, encoding="utf-8-sig")
+    frame.columns = [c.strip() for c in frame.columns]
+    return frame
+
+
+def _gtfs_seconds(text: pd.Series) -> pd.Series:
+    """Seconds after midnight; NaN for a blank or malformed GTFS time."""
+    parts = text.str.extract(r"^\s*(\d+):(\d{2}):(\d{2})\s*$").apply(
+        pd.to_numeric, errors="coerce"
+    )
+    return parts[0] * 3600 + parts[1] * 60 + parts[2]
+
+
+def _gtfs_date(text: str) -> date:
+    return datetime.strptime(text.strip(), "%Y%m%d").date()
+
+
+def _polyline_km(lat: np.ndarray, lon: np.ndarray) -> float:
+    x, y = PROJECT.transform(lon, lat)
+    return float(np.hypot(np.diff(x), np.diff(y)).sum() / 1000)
+
+
+def _service_days(
+    z: ZipFile, window: tuple[date, date],
+) -> tuple[dict[str, int], dict[str, list[date]]]:
+    """Active days per service_id inside ``window``, and the dates each service declares.
+
+    Declared dates are the start and end dates of calendar.txt rows with at least
+    one active weekday, and added calendar_dates. A row with no active weekday and
+    a removed date declare no service.
+    """
+    start, end = window
+    active: dict[str, set[date]] = defaultdict(set)
+    declared: dict[str, list[date]] = defaultdict(list)
+    calendar = _gtfs_table(z, "calendar.txt")
+    for row in [] if calendar is None else calendar.to_dict("records"):
+        lo, hi = _gtfs_date(row["start_date"]), _gtfs_date(row["end_date"])
+        runs = {i for i, day in enumerate(WEEKDAYS) if row[day].strip() == "1"}
+        if runs:
+            declared[row["service_id"]] += [lo, hi]
+        day = max(lo, start)
+        while day <= min(hi, end):
+            if day.weekday() in runs:
+                active[row["service_id"]].add(day)
+            day += timedelta(days=1)
+    exceptions = _gtfs_table(z, "calendar_dates.txt")
+    for row in [] if exceptions is None else exceptions.to_dict("records"):
+        day = _gtfs_date(row["date"])
+        added = row["exception_type"].strip() == "1"
+        if added:
+            declared[row["service_id"]].append(day)
+        if not start <= day <= end:
+            continue
+        if added:
+            active[row["service_id"]].add(day)
+        else:
+            active[row["service_id"]].discard(day)
+    return {sid: len(days) for sid, days in active.items()}, declared
+
+
+def _trip_runs(z: ZipFile, trip_ids: pd.Index) -> pd.Series:
+    """Daily runs per trip: 1, or the headway count from frequencies.txt.
+
+    GTFS requires a positive headway_secs; any other value, a blank or malformed
+    time, or a window that does not end after it starts leaves the trip's runs NaN.
+    """
+    runs = pd.Series(1.0, index=trip_ids)
+    freq = _gtfs_table(z, "frequencies.txt")
+    if freq is not None and len(freq):
+        span = _gtfs_seconds(freq["end_time"]) - _gtfs_seconds(freq["start_time"])
+        headway = pd.to_numeric(freq["headway_secs"], errors="coerce")
+        counts = np.ceil(span.where(span > 0) / headway.where(headway > 0))
+        # One invalid headway voids the trip's whole count, not just its own window.
+        by_trip = counts.fillna(np.inf).groupby(freq["trip_id"]).sum().replace(np.inf, np.nan)
+        shared = runs.index.intersection(by_trip.index)
+        runs.loc[shared] = by_trip.loc[shared]
+    return runs
+
+
+def _legs_by(frame: pd.DataFrame, key: str, lat: str, lon: str) -> dict[str, float]:
+    """Polyline km per key; NaN when fewer than two points, or any point has a missing,
+    blank or malformed coordinate or sequence number."""
+    frame = frame.assign(
+        **{col: pd.to_numeric(frame[col], errors="coerce") for col in (lat, lon, "seq")}
+    )
+    return {
+        k: _polyline_km(g[lat].to_numpy(), g[lon].to_numpy())
+        if len(g) > 1 and not g[[lat, lon, "seq"]].isna().any().any() else np.nan
+        for k, g in frame.sort_values([key, "seq"]).groupby(key, sort=False)
+    }
+
+
+def _feed_bus_km(path: Path, window: tuple[date, date]) -> tuple[float, str | None]:
+    """Scheduled bus km in ``window`` for one feed, and a null reason if it is incomplete.
+
+    A trip's km is its shape length in Lambert-93, else its straight stop-to-stop
+    legs. GTFS lists revenue trips only, so this is commercial km with no deadhead.
+    Coverage is judged per bus service: the feed covers ``window`` only if every
+    service of its bus trips declares dates from its start to its end. A feed
+    without routes.txt or trips.txt cannot be traced, so it nulls the total.
+    """
+    from aequitas.verify.france import null_reasons
+
+    start, end = window
+    with ZipFile(path) as z:
+        days, declared = _service_days(z, window)
+        routes, trips = _gtfs_table(z, "routes.txt"), _gtfs_table(z, "trips.txt")
+        if routes is None or trips is None:
+            return 0.0, null_reasons.UTPF_GTFS_UNTRACED
+        bus = set(routes.loc[routes["route_type"].astype(int).map(_is_bus_type), "route_id"])
+        trips = trips[trips["route_id"].isin(bus)]
+        spans = [declared.get(sid, ()) for sid in trips["service_id"].unique()]
+        covered = bool(spans) and all(
+            bool(dates) and min(dates) <= start and max(dates) >= end for dates in spans
+        )
+        window_reason = None if covered else null_reasons.UTPF_GTFS_WINDOW
+        trips = trips.assign(days=trips["service_id"].map(days).fillna(0).astype(int))
+        trips = trips[trips["days"] > 0].set_index("trip_id")
+        if trips.empty:
+            return 0.0, window_reason
+        km = pd.Series(np.nan, index=trips.index)
+        shaped = pd.Series(False, index=trips.index)
+        shapes = _gtfs_table(z, "shapes.txt")
+        if shapes is not None and "shape_id" in trips.columns:
+            shapes = shapes.assign(seq=shapes["shape_pt_sequence"])
+            shape_km = _legs_by(shapes, "shape_id", "shape_pt_lat", "shape_pt_lon")
+            km = trips["shape_id"].map(shape_km).astype(float)
+            # A listed but unusable shape stays NaN: straight stop legs would be shorter.
+            shaped = trips["shape_id"].isin(shape_km.keys())
+        missing = km.index[km.isna() & ~shaped]
+        if len(missing):
+            stops, times = _gtfs_table(z, "stops.txt"), _gtfs_table(z, "stop_times.txt")
+            leg_km: dict[str, float] = {}
+            if stops is not None and times is not None:
+                times = times[times["trip_id"].isin(set(missing))].merge(
+                    stops[["stop_id", "stop_lat", "stop_lon"]], on="stop_id", how="left"
+                )
+                times = times.assign(seq=times["stop_sequence"])
+                leg_km = _legs_by(times, "trip_id", "stop_lat", "stop_lon")
+            km.loc[missing] = [leg_km.get(t, np.nan) for t in missing]
+        vehicle_km = km * trips["days"] * _trip_runs(z, trips.index)
+    if vehicle_km.isna().any():
+        return 0.0, null_reasons.UTPF_GTFS_UNTRACED
+    return float(vehicle_km.sum()), window_reason
+
+
+def annual_scheduled_bus_km(
+    feeds: Sequence[Path], window: tuple[date, date],
+) -> tuple[float | None, str | None]:
+    """Scheduled commercial bus km over ``window`` from raw GTFS, or None with a reason."""
+    from aequitas.verify.france import null_reasons
+
+    if not feeds:
+        return None, null_reasons.UTPF_GTFS_UNMAPPED
+    total, reasons = 0.0, set()
+    for feed in feeds:
+        km, reason = _feed_bus_km(feed, window)
+        total += km
+        reasons.add(reason)
+    # An untraced trip outranks a zero total: the zero may be the missing trip itself.
+    if null_reasons.UTPF_GTFS_UNTRACED in reasons:
+        return None, null_reasons.UTPF_GTFS_UNTRACED
+    if total <= 0:
+        return None, null_reasons.UTPF_GTFS_NO_BUS
+    if null_reasons.UTPF_GTFS_WINDOW in reasons:
+        return None, null_reasons.UTPF_GTFS_WINDOW
+    return total, None
