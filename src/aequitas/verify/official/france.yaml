@@ -49,9 +49,86 @@
   year: 2021
   local_evidence: data/raw/france/EDI2021_IRIS_FM.xlsx, nominal 1/10 among ranked areas
 - metric: national_stop_count
-  status: TODO
+  value: 8527
   tolerance: 0
   source_url: https://transport.data.gouv.fr/resources/81333
-  publication: "Point d’Accès National, Arrêts de transport en France, gtfs_stops_france_export_2026-01-13.csv (experimental)"
+  publication: >-
+    Grade C (derived from the export's rows; method in SOURCE.json). Point d'Accès National,
+    Arrêts de transport en France, gtfs_stops_france_export_2026-01-13.csv (experimental; latest
+    edition on 2026-12-09), licence lov2
   year: 2026
-  reason: Obtain the PAN stop export and its resource-level GTFS route types. Align feed vintages and count metropolitan bus stop IDs by resource, retaining the pack's feed-level ID scope.
+  local_evidence: >-
+    data/raw/france/verify/pan_stops/gtfs_stops_france_export_2026-01-13.csv (sha256 a87e71a2…6047,
+    fetched 2026-12-09; record and method in SOURCE.json, rerun with
+    `uv run python -m aequitas.verify.france.pan_stops`). Stop IDs and coordinates are the export's
+    own boarding rows inside the metropolitan frame. The 2026-12-02 harvest GTFS only sets the scope
+    (104 of 432 shared resources have the export's exact ID set;
+    63 of them run bus service on 2026-12-02) and the bus and date filter, so
+    this is grade C, not an independent official total: an error in a harvest stops.txt that the
+    export repeats is not caught here. Tolerance 0 because both sides are exact counts of distinct
+    IDs; no rounding or sampling is involved. The check counts the warehouse per resource in the
+    same frame and names the rule behind each difference before it reports FAIL.
+  by_resource:
+    8597: {export: 8, bus_any_service: 8, reference_date: 8}
+    11492: {export: 121, bus_any_service: 102, reference_date: 101}
+    12608: {export: 48, bus_any_service: 48, reference_date: 48}
+    25381: {export: 106, bus_any_service: 106, reference_date: 106}
+    34265: {export: 72, bus_any_service: 72, reference_date: 71}
+    52937: {export: 676, bus_any_service: 660, reference_date: 648}
+    78934: {export: 399, bus_any_service: 399, reference_date: 390}
+    79151: {export: 77, bus_any_service: 77, reference_date: 75}
+    79272: {export: 135, bus_any_service: 129, reference_date: 122}
+    79483: {export: 69, bus_any_service: 69, reference_date: 69}
+    79508: {export: 428, bus_any_service: 428, reference_date: 427}
+    79728: {export: 33, bus_any_service: 33, reference_date: 33}
+    79814: {export: 26, bus_any_service: 26, reference_date: 26}
+    79864: {export: 44, bus_any_service: 44, reference_date: 44}
+    79865: {export: 51, bus_any_service: 51, reference_date: 51}
+    80092: {export: 138, bus_any_service: 123, reference_date: 121}
+    80439: {export: 72, bus_any_service: 72, reference_date: 71}
+    80469: {export: 290, bus_any_service: 290, reference_date: 289}
+    80471: {export: 25, bus_any_service: 25, reference_date: 24}
+    81068: {export: 33, bus_any_service: 33, reference_date: 33}
+    81158: {export: 75, bus_any_service: 75, reference_date: 75}
+    81179: {export: 68, bus_any_service: 68, reference_date: 68}
+    81459: {export: 125, bus_any_service: 125, reference_date: 125}
+    81519: {export: 26, bus_any_service: 26, reference_date: 26}
+    81555: {export: 35, bus_any_service: 35, reference_date: 35}
+    81643: {export: 30, bus_any_service: 30, reference_date: 30}
+    81944: {export: 666, bus_any_service: 666, reference_date: 664}
+    82150: {export: 59, bus_any_service: 59, reference_date: 59}
+    82154: {export: 296, bus_any_service: 272, reference_date: 272}
+    82311: {export: 85, bus_any_service: 85, reference_date: 85}
+    82312: {export: 30, bus_any_service: 30, reference_date: 30}
+    82355: {export: 362, bus_any_service: 362, reference_date: 353}
+    82370: {export: 118, bus_any_service: 118, reference_date: 118}
+    82373: {export: 72, bus_any_service: 72, reference_date: 72}
+    82379: {export: 111, bus_any_service: 111, reference_date: 111}
+    82415: {export: 59, bus_any_service: 59, reference_date: 59}
+    82583: {export: 89, bus_any_service: 71, reference_date: 71}
+    82584: {export: 48, bus_any_service: 40, reference_date: 40}
+    82660: {export: 258, bus_any_service: 218, reference_date: 217}
+    82664: {export: 751, bus_any_service: 751, reference_date: 744}
+    82689: {export: 74, bus_any_service: 74, reference_date: 73}
+    82704: {export: 338, bus_any_service: 338, reference_date: 329}
+    82874: {export: 54, bus_any_service: 54, reference_date: 52}
+    83200: {export: 212, bus_any_service: 201, reference_date: 113}
+    83383: {export: 16, bus_any_service: 16, reference_date: 16}
+    83394: {export: 134, bus_any_service: 134, reference_date: 134}
+    83405: {export: 2, bus_any_service: 2, reference_date: 2}
+    83418: {export: 292, bus_any_service: 292, reference_date: 288}
+    83509: {export: 97, bus_any_service: 97, reference_date: 97}
+    83512: {export: 111, bus_any_service: 111, reference_date: 111}
+    83528: {export: 24, bus_any_service: 24, reference_date: 24}
+    83531: {export: 57, bus_any_service: 57, reference_date: 57}
+    83627: {export: 29, bus_any_service: 29, reference_date: 29}
+    83629: {export: 44, bus_any_service: 44, reference_date: 44}
+    83725: {export: 48, bus_any_service: 48, reference_date: 48}
+    83769: {export: 23, bus_any_service: 23, reference_date: 23}
+    83770: {export: 24, bus_any_service: 24, reference_date: 24}
+    83775: {export: 46, bus_any_service: 46, reference_date: 46}
+    83782: {export: 100, bus_any_service: 100, reference_date: 100}
+    83783: {export: 185, bus_any_service: 185, reference_date: 170}
+    83785: {export: 366, bus_any_service: 366, reference_date: 336}
+    83789: {export: 255, bus_any_service: 248, reference_date: 244}
+    83793: {export: 164, bus_any_service: 164, reference_date: 156}
