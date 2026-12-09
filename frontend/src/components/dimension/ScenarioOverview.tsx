@@ -115,8 +115,8 @@ export function ScenarioOverview({ section }: { section: SectionItem }) {
             { label: 'Passenger time benefit', field: target.has('annual_time_benefit', 'time_benefit_eur', 'time_benefit')
               ? target.read('annual_time_benefit', 'time_benefit_eur', 'time_benefit') : appraisal.read('time_benefit'),
               unit: currency && `${currency}/year` },
-            { label: 'Carbon benefit', field: target.has('co2_value_eur', 'carbon_benefit')
-              ? target.read('co2_value_eur', 'carbon_benefit') : appraisal.read('carbon_benefit'), unit: currency && `${currency}/year` },
+            { label: 'Carbon benefit', field: target.has('co2_value', 'carbon_benefit')
+              ? target.read('co2_value', 'carbon_benefit') : appraisal.read('carbon_benefit'), unit: currency && `${currency}/year` },
             { label: 'Benefit–cost ratio', field: target.has('bcr') ? target.read('bcr') : appraisal.read('bcr') },
           ]} />
           <EvidenceNotes fields={target.fields} legacy={target.record} />
@@ -126,7 +126,7 @@ export function ScenarioOverview({ section }: { section: SectionItem }) {
         </section>
         <details className="app-panel"><summary>Stored scenario inputs</summary>
           <EvidenceDetails metrics={topLevelMetrics(target, ['id', 'name', 'scope', 'who', 'population_affected', 'people',
-            'estimated_annual_cost_m', 'co2_saving_t_yr', 'annual_time_benefit', 'time_benefit_eur', 'co2_value_eur',
+            'estimated_annual_cost_m', 'co2_saving_t_yr', 'annual_time_benefit', 'time_benefit_eur', 'co2_value',
             'bcr', 'price_year', 'opening_year', 'confidence', 'reason'])} />
         </details>
       </aside>

@@ -334,7 +334,7 @@ def modal_shift_effects(
         new_trips        = population * baseline_trips_pc * elasticity * uplift
         modal_shift      = new_trips * modal_shift_fraction
         co2_t            = (modal_shift * car_g - new_trips * bus_g) * avg_trip_km / 1e6
-        co2_value_eur    = co2_t * Quinet value of carbon
+        co2_value    = co2_t * Quinet value of carbon
         time_benefit_eur = new_trips * avg_trip_duration_h * value_of_time
         annual_cost_eur  = new_trips * official cost per trip
     """
@@ -342,7 +342,7 @@ def modal_shift_effects(
         k: None
         for k in (
             "annual_additional_trips", "modal_shift_trips", "vkm_avoided", "co2_saved_tonnes",
-            "co2_value_eur", "time_benefit_eur", "annual_cost_eur",
+            "co2_value", "time_benefit_eur", "annual_cost_eur",
         )
     }
     why: dict[str, str] = {}
@@ -405,9 +405,9 @@ def modal_shift_effects(
         else lacking(vac_eur_per_tco2e=params.vac_eur_per_tco2e)
     )
     if r:
-        why["co2_value_eur"] = r
+        why["co2_value"] = r
     else:
-        out["co2_value_eur"] = co2 * params.vac_eur_per_tco2e
+        out["co2_value"] = co2 * params.vac_eur_per_tco2e
 
     why["time_benefit_eur"] = "A trip duration does not measure a travel-time saving."
 
@@ -595,7 +595,7 @@ def build_scenario(
         "estimated_annual_cost_m": None if cost_eur is None else cost_eur / 1e6,
         "price_year": params.cost_price_year if cost_eur is not None else None,
         "co2_saving_t_yr": effects["co2_saved_tonnes"],
-        "co2_value_eur": effects["co2_value_eur"],
+        "co2_value": effects["co2_value"],
         "time_benefit_eur": effects["time_benefit_eur"],
         "confidence": meta["confidence"],
         "currency": "EUR",
@@ -1327,7 +1327,7 @@ def build_policy_section_stats(
             unavailable["price_year"] = "No reviewed appraisal for this scenario and filter."
         for alias, source_field in (
             ("estimated_annual_cost_m", "operating_cost"), ("annual_time_benefit", "time_benefit"),
-            ("time_benefit_eur", "time_benefit"), ("co2_value_eur", "carbon_benefit"),
+            ("time_benefit_eur", "time_benefit"), ("co2_value", "carbon_benefit"),
             ("annual_additional_trips", "additional_trips"),
             ("co2_saving_t_yr", "net_tonnes_saved"),
         ):
@@ -1338,7 +1338,7 @@ def build_policy_section_stats(
             appraisal=result,
             time_benefit_eur=result["time_benefit"],
             price_year=result["price_year"] if sid in schemes else None,
-            co2_value_eur=result["carbon_benefit"],
+            co2_value=result["carbon_benefit"],
             unavailable=unavailable,
         )
     ps1 = build_ps_stats(scenarios["ps1"], params)

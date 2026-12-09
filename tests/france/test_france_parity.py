@@ -63,7 +63,7 @@ def _assert_money_reasons(stats: dict[str, dict]) -> None:
         block = stats[sid]["scenario"]
         check(block, (
             "estimated_annual_cost_m", "annual_time_benefit", "time_benefit_eur",
-            "co2_value_eur", "bcr",
+            "co2_value", "bcr",
         ), sid)
         appraisal(block["appraisal"], (), sid)
 

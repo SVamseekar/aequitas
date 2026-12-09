@@ -1338,13 +1338,13 @@ def _policy_sections(
             use_screen_reason=short_id == "ps1" and "price_year" in carbon_screen,
         )
         _screen_metric(
-            scenario, "co2_value_eur", carbon_screen, "annual_carbon_benefit_eur",
+            scenario, "co2_value", carbon_screen, "annual_carbon_benefit_eur",
             reviewed=reviewed, use_screen_reason=False,
         )
         unavailable = scenario["unavailable"]
         money_fields = (
             "estimated_annual_cost_m", "opex_low_eur", "opex_high_eur", "time_benefit_eur",
-            "co2_value_eur", "benchmark_low", "benchmark_high",
+            "co2_value", "benchmark_low", "benchmark_high",
         )
         if any(scenario.get(field) is not None for field in money_fields):
             scenario["price_year"] = scenario["price_year"] or screen.get("price_year")

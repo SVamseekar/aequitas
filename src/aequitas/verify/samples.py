@@ -492,7 +492,7 @@ AOM_SCHEME_TOLERANCES = {
     "pv_costs_eur": 0.01,
     "bcr": 1e-6,
     "co2_saving_tonnes": 1e-6,
-    "co2_value_eur": 0.01,
+    "co2_value": 0.01,
 }
 FRANCE_AOM_SELECTORS = {"200054807", "212902993", "241200187", "253100986", "287500078"}
 FRANCE_ROUTE_SELECTORS = {"cross-aom", "fewest-trips", "longest", "most-trips", "shortest"}

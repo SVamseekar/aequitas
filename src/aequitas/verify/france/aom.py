@@ -45,7 +45,7 @@ AOM_SECTION_FIELDS = {
     },
     "j3": {
         "co2_saving_tonnes": "net_tonnes_saved",
-        "co2_value_eur": "annual_carbon_benefit_eur",
+        "co2_value": "annual_carbon_benefit_eur",
     },
 }
 

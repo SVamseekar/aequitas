@@ -375,7 +375,7 @@ def test_headline_sections_reuse_the_ps1_appraisal(
     assert _payload(db, G5) == _payload(db, SCENARIO_SECTIONS["ps1"])
     scenario = _payload(db, SCENARIO_SECTIONS["ps1"])["scenario"]
     assert scenario["annual_time_benefit"] == pytest.approx(central["time_benefit"], rel=1e-12)
-    assert scenario["co2_value_eur"] == pytest.approx(central["carbon_benefit"], rel=1e-12)
+    assert scenario["co2_value"] == pytest.approx(central["carbon_benefit"], rel=1e-12)
 
 
 def test_price_year_conversion_and_cited_local_cost(
@@ -428,7 +428,7 @@ def test_missing_scheme_gives_null_money_with_reasons(
     for field in ("bcr", "pv_costs", "pv_benefits", "npv", "investment_m"):
         assert j2[field] is None and j2["unavailable"][field], field
     scenario = _payload(db, SCENARIO_SECTIONS["ps3"], region="corse")["scenario"]
-    for field in ("estimated_annual_cost_m", "annual_time_benefit", "co2_value_eur", "bcr"):
+    for field in ("estimated_annual_cost_m", "annual_time_benefit", "co2_value", "bcr"):
         assert scenario[field] is None and scenario["unavailable"][field], field
     a7 = _payload(db, "a7_investment_gap", region="corse")
     assert a7["total_annual_cost_m"] is None and a7["unavailable"]["total_annual_cost_m"]

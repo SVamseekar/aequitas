@@ -605,7 +605,7 @@ def _write_aom_worksheets(folder: Path, root: Path) -> None:
         "pv_costs_eur": None,
         "bcr": None,
         "co2_saving_tonnes": None,
-        "co2_value_eur": None,
+        "co2_value": None,
     }
     unavailable = {
         "time_benefit_eur": "No below-target IRIS.",
@@ -614,7 +614,7 @@ def _write_aom_worksheets(folder: Path, root: Path) -> None:
         "pv_costs_eur": "No capital or fare account.",
         "bcr": "Incomplete PV streams.",
         "co2_saving_tonnes": "No cited bus vehicle-km emission factor.",
-        "co2_value_eur": "Depends on net CO2 saving.",
+        "co2_value": "Depends on net CO2 saving.",
     }
     for i, aom_id in enumerate(AOM_SAMPLE_IDS):
         exp = dict(base_expected)
@@ -1389,7 +1389,7 @@ def test_france_aom_samples_load_and_compare(
     assert with_table["aom/212902993:vm_taux"] == "PASS"
     for field in (
         "time_benefit_eur", "covered_time_benefit_eur", "pv_benefits_eur", "pv_costs_eur",
-        "bcr", "co2_saving_tonnes", "co2_value_eur", "regional_covered_time_benefit_eur",
+        "bcr", "co2_saving_tonnes", "co2_value", "regional_covered_time_benefit_eur",
         "vot_dgitm_eur_per_h", "vot_igedd_eur_per_h", "carbon_price_eur_per_t",
         "published_carbon_price_eur_per_t", "worksheet_franchising_readiness",
         "published_franchising_readiness",
@@ -1517,7 +1517,7 @@ def test_france_aom_compares_idfm_regional_ps1(
     sample = load(france_raw_samples / "aom/287500078.md")
     results = {r.metric: r for r in _check_aom_sample(database, sample, tmp_path)}
     for field in (
-        "time_benefit_eur", "covered_time_benefit_eur", "co2_saving_tonnes", "co2_value_eur",
+        "time_benefit_eur", "covered_time_benefit_eur", "co2_saving_tonnes", "co2_value",
     ):
         check = results[f"aom/287500078:{field}"]
         assert check.status == status

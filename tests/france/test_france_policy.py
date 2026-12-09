@@ -146,7 +146,7 @@ def test_ps_scenarios_numbers():
     assert ps1["population_affected"] == 3800 and ps1["n_iris"] == 3
     assert ps1["annual_additional_trips"] == 38000
     assert ps1["co2_saving_t_yr"] == pytest.approx(-19)
-    assert ps1["co2_value_eur"] == pytest.approx(-4864.0)
+    assert ps1["co2_value"] == pytest.approx(-4864.0)
     assert ps1["time_benefit_eur"] is None  # trip duration is not a saving
     assert ps1["estimated_annual_cost_m"] == pytest.approx(0.114)
     assert sc["ps2"]["population_affected"] == 3000
@@ -162,7 +162,7 @@ def test_ps_null_propagation_without_inputs():
     sc = P.build_ps_scenarios(AREAS, AREAS, AOM, EMPTY_PARAMS, elderly_threshold=25.0)
     ps1 = sc["ps1"]
     assert ps1["population_affected"] == 3800  # people count needs no assumptions
-    for key in ("annual_additional_trips", "estimated_annual_cost_m", "co2_saving_t_yr", "co2_value_eur",
+    for key in ("annual_additional_trips", "estimated_annual_cost_m", "co2_saving_t_yr", "co2_value",
                 "time_benefit_eur"):
         assert ps1[key] is None, key
     assert "annual_additional_trips" in ps1["unavailable"]
@@ -180,7 +180,7 @@ def test_ps_partial_inputs_only_null_dependents():
     ps1 = P.build_ps_scenarios(AREAS, AREAS, AOM, p, elderly_threshold=25.0)["ps1"]
     assert ps1["annual_additional_trips"] == 38000
     assert ps1["estimated_annual_cost_m"] == pytest.approx(0.114)
-    assert ps1["co2_saving_t_yr"] is None and ps1["co2_value_eur"] is None
+    assert ps1["co2_saving_t_yr"] is None and ps1["co2_value"] is None
     assert "co2_saved_tonnes" in ps1["unavailable"]
 
 

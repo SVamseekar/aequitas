@@ -358,7 +358,7 @@ SCENARIO_FIELDS = (
     ("estimated_annual_cost_m", MONEY_M),
     ("annual_time_benefit", MONEY),
     ("co2_saving_t_yr", TONNES),
-    ("co2_value_eur", MONEY),
+    ("co2_value", MONEY),
     ("bcr", RATIO),
 )
 APPRAISAL_FIELDS = (
@@ -2292,7 +2292,7 @@ def _scenario(
         "annual_time_benefit": result["time_benefit"],
         "time_benefit_eur": result["time_benefit"],
         "co2_saving_t_yr": result["net_tonnes_saved"],
-        "co2_value_eur": result["carbon_benefit"],
+        "co2_value": result["carbon_benefit"],
         "bcr": result["bcr"],
         "unavailable": {},
     }
@@ -2305,7 +2305,7 @@ def _scenario(
         ("annual_time_benefit", "time_benefit"),
         ("time_benefit_eur", "time_benefit"),
         ("co2_saving_t_yr", "net_tonnes_saved"),
-        ("co2_value_eur", "carbon_benefit"),
+        ("co2_value", "carbon_benefit"),
         ("bcr", "bcr"),
     ):
         if scenario[alias] is None:

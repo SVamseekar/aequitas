@@ -1175,7 +1175,7 @@ def test_missing_scenario_effects_have_field_specific_reasons(
         "time_benefit_eur": "travel-time",
         "annual_time_benefit": "travel-time",
         "co2_saving_t_yr": "emissions",
-        "co2_value_eur": "carbon valuation",
+        "co2_value": "carbon valuation",
     }.items():
         assert ps4[field] is None
         assert cause in ps4["unavailable"][field]
@@ -1275,7 +1275,7 @@ def test_reviewed_yaml_supersedes_screens_without_an_embedded_appraisal(
     assert scenario["opex_high_eur"] is None
     assert "incremental service quantity" in scenario["unavailable"]["opex_low_eur"]
     assert scenario["co2_saving_t_yr"] == 2
-    assert scenario["co2_value_eur"] is not None
+    assert scenario["co2_value"] is not None
     assert scenario["price_year"] == 2022
     comparison = stats["ps5_scenario_comparison"]
     assert comparison["lowest_annual_cost_low_eur"] is None
