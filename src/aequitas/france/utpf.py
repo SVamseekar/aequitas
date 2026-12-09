@@ -53,6 +53,8 @@ UTPF_SUBDIR = Path("schemes") / "utpf"
 PDF_NAME = "utpf2025_chiffres_cles_2023.pdf"
 NETWORKS_CSV = "utpf_2023_networks.csv"
 CROSSWALK_CSV = "network_aom.csv"
+# INSEE COG 2026 commune events since 1943 (name changes, mergers); see cog/SOURCE.json.
+COG_EVENTS = Path("cog/v_mvt_commune_2026.csv")
 
 # (left data page, UTPF class). The right page is left + 1.
 DATA_SPREADS: tuple[tuple[int, int], ...] = (
@@ -132,19 +134,15 @@ UNMATCHED_REASONS: dict[str, str] = {
         "'Romans' is Romans-sur-Isère; the exact name 'Romans' hits only homonyms, in "
         "CC Haut Val de Sèvre (200041994) and under a regional AOM (200053767). Cerema "
         "2026 lists Valence and Romans-sur-Isère "
-        "under Valence-Romans déplacements (200024818); towns are not renamed by rule, so "
-        "not split and not assigned without a ruling."
+        "under Valence-Romans déplacements (200024818). The INSEE COG 2026 event list "
+        "(v_mvt_commune_2026.csv, since 1943) records no commune named 'Romans', so no "
+        "official rename links it to Romans-sur-Isère: not split and not assigned."
     ),
     "Berre (Etang de)": (
         "Names the Etang de Berre area, not a commune: p.28 prints 348k people on 906 km2, "
         "far above the commune Berre-l'Étang. Its towns sit in Métropole d'Aix-Marseille-"
         "Provence (200054807), which already holds Marseille, Aix-en-Provence and "
         "Fos-sur-Mer / Salon de Provence; the PDF does not list the area's communes."
-    ),
-    "Cherbourg": (
-        "The commune is now Cherbourg-en-Cotentin (2016 merger), principal commune of "
-        "CA du Cotentin (200067205) in Cerema 2026; communes are not renamed by rule, so "
-        "the match waits for a ruling."
     ),
     "Nancy Suburbain": (
         "Not a commune: a suburban network printed apart from 'Nancy' (p.24, Métropole du "
@@ -154,11 +152,6 @@ UNMATCHED_REASONS: dict[str, str] = {
     "Monaco": (
         "Principality of Monaco, outside France (p.38: 35k people, 2 km2). The Cerema 2026 "
         "base lists French AOMs and communes only; no French SIREN exists."
-    ),
-    "Saint-Dié": (
-        "The commune is Saint-Dié-des-Vosges, principal commune of CA de Saint-Dié-des-"
-        "Vosges (200071066) in Cerema 2026; the printed short name is not an exact match, "
-        "so the match waits for a ruling."
     ),
     "Saint-Jean-De-Luz / Urbain pays basque": (
         "'Saint-Jean-de-Luz' is a member of Syndicat des mobilités Pays Basque - Adour "
@@ -471,7 +464,48 @@ def norm_name(text: str) -> str:
     return re.sub(r"[^a-z0-9]+", "", s)
 
 
-def build_crosswalk(networks: list[str], aom: pd.DataFrame, members: pd.DataFrame) -> pd.DataFrame:
+def cog_current_names(path: Path) -> dict[str, tuple[str, str]]:
+    """Former commune name (``norm_name``) -> (INSEE code, current name), from the COG.
+
+    Each event row maps a name before the event to the commune after it. A former name
+    is followed by its code through later events of type COM until none is left, so a
+    chain of renames and mergers ends at today's commune. A former name held by more
+    than one code is dropped: the COG cannot say which town a printed name means.
+    """
+    events = pd.read_csv(path, dtype=str, keep_default_na=False)
+    events = events[events["TYPECOM_AV"].eq("COM") & events["TYPECOM_AP"].eq("COM")]
+    events = events.sort_values("DATE_EFF", kind="stable")
+    later: dict[str, list[tuple[str, str, str]]] = {}
+    for row in events.itertuples(index=False):
+        later.setdefault(row.COM_AV, []).append((row.DATE_EFF, row.COM_AP, row.LIBELLE_AP))
+    codes: dict[str, set[str]] = {}
+    first: dict[tuple[str, str], str] = {}
+    for row in events.itertuples(index=False):
+        key = norm_name(row.LIBELLE_AV)
+        codes.setdefault(key, set()).add(row.COM_AV)
+        first.setdefault((key, row.COM_AV), row.DATE_EFF)
+    out: dict[str, tuple[str, str]] = {}
+    for key, held in codes.items():
+        if len(held) != 1:
+            continue
+        code = next(iter(held))
+        date, name = first[(key, code)], ""
+        while True:
+            step = [e for e in later.get(code, []) if e[0] >= date and e[2] != name]
+            if not step:
+                break
+            date, code, name = step[0]
+        if name and norm_name(name) != key:
+            out[key] = (code, name)
+    return out
+
+
+def build_crosswalk(
+    networks: list[str],
+    aom: pd.DataFrame,
+    members: pd.DataFrame,
+    renamed: dict[str, tuple[str, str]] | None = None,
+) -> pd.DataFrame:
     """Network -> one local AOM SIREN, or NA with a reason. Never a guess.
 
     ``aom``: Cerema RT_2026_AOM sheet (aom_siren, aom_name, principal, legal_form).
@@ -482,6 +516,8 @@ def build_crosswalk(networks: list[str], aom: pd.DataFrame, members: pd.DataFram
     Member names are also checked against regional AOMs: a town found there too
     may be a homonym, so its local match needs another town of the network that
     has no regional hit. Names are compared exactly after ``norm_name``.
+    ``renamed`` (from :func:`cog_current_names`): a town matching no AOM by exact name
+    is retried once under its current INSEE COG name, and the method says so.
     """
     regional = aom["legal_form"].str.strip().eq("Région")
     local = aom[~regional].copy()
@@ -496,14 +532,14 @@ def build_crosswalk(networks: list[str], aom: pd.DataFrame, members: pd.DataFram
         towns = [t for t in re.split(r"\s+/\s+", net) if t.strip()]
         found: list[tuple[str, set[str], str]] = []
         for town in towns:
-            key = norm_name(town)
-            by_principal = set(local.loc[local["key"].eq(key), "aom_siren"])
-            if by_principal:
-                found.append((town, by_principal, "principal_commune"))
-            else:
-                found.append(
-                    (town, set(mem.loc[mem["key"].eq(key), "aom_siren"]), "member_commune")
-                )
+            hit = _town_sirens(norm_name(town), local, mem)
+            if not hit[0] and renamed and norm_name(town) in renamed:
+                code, current = renamed[norm_name(town)]
+                sirens_now, how = _town_sirens(norm_name(current), local, mem)
+                if sirens_now:
+                    hit = (sirens_now, f"cog_rename+{how}")
+                    town = f"{town} (COG {code} {current})"
+            found.append((town, *hit))
         locals_ = [s - regional_sirens for _, s, _ in found]
         sirens = set().union(*locals_)
         # A town also found under a regional AOM may be a homonym; the local match
@@ -551,7 +587,18 @@ def build_crosswalk(networks: list[str], aom: pd.DataFrame, members: pd.DataFram
     return out
 
 
-def crosswalk_from_cerema(ods_path: Path, networks: list[str]) -> pd.DataFrame:
+def _town_sirens(
+    key: str, local: pd.DataFrame, mem: pd.DataFrame
+) -> tuple[set[str], str]:
+    by_principal = set(local.loc[local["key"].eq(key), "aom_siren"])
+    if by_principal:
+        return by_principal, "principal_commune"
+    return set(mem.loc[mem["key"].eq(key), "aom_siren"]), "member_commune"
+
+
+def crosswalk_from_cerema(
+    ods_path: Path, networks: list[str], cog_path: Path | None = None
+) -> pd.DataFrame:
     """``build_crosswalk`` on the Cerema base ``cerema_aom_2026/base-rt-2026.ods``."""
     from aequitas.france.network import read_ods_sheet
 
@@ -574,7 +621,8 @@ def crosswalk_from_cerema(ods_path: Path, networks: list[str]) -> pd.DataFrame:
             "N° SIRENAOM": "aom_siren",
         },
     )
-    out = build_crosswalk(networks, aom, members)
+    renamed = cog_current_names(cog_path) if cog_path is not None else None
+    out = build_crosswalk(networks, aom, members, renamed)
     unmatched = out["aom_siren"].eq("")
     if set(out.loc[unmatched, "network"]) != set(UNMATCHED_REASONS):
         raise UtpfError(

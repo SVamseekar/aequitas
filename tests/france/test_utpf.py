@@ -21,6 +21,7 @@ from aequitas.france.utpf import (
     UtpfError,
     build_crosswalk,
     class_reconciliation,
+    cog_current_names,
     load_utpf,
     norm_name,
 )
@@ -442,6 +443,57 @@ def test_crosswalk_refuses_a_member_name_also_found_under_a_regional_aom() -> No
     assert "homonym" in xw.loc["Zeta", "aom_reason"]
     # "Alpha" pins CA Alpha on its own, so the regional homonym of "Zeta" does not block it.
     assert xw.loc["Alpha / Zeta", "aom_siren"] == "200000001"
+
+
+COG_HEADER = (
+    '"MOD","DATE_EFF","TYPECOM_AV","COM_AV","TNCC_AV","NCC_AV","NCCENR_AV","LIBELLE_AV",'
+    '"TYPECOM_AP","COM_AP","TNCC_AP","NCC_AP","NCCENR_AP","LIBELLE_AP"\n'
+)
+
+
+def _cog_row(mod: str, date: str, code: str, before: str, typ: str, after: str) -> str:
+    return f'"{mod}","{date}","COM","{code}","0","","{before}","{before}","{typ}","{code}","0","","{after}","{after}"\n'  # noqa: E501
+
+
+OCTEVILLE = "Cherbourg-Octeville"
+
+
+def test_cog_current_names_follow_the_code_to_today(tmp_path: Path) -> None:
+    # Cherbourg 50129 -> Cherbourg-Octeville (2000) -> Cherbourg-en-Cotentin (2016);
+    # the 2016 COMD row (delegated commune) is not the current commune.
+    path = tmp_path / "mvt.csv"
+    path.write_text(
+        COG_HEADER
+        + _cog_row("32", "2016-01-01", "50129", OCTEVILLE, "COMD", OCTEVILLE)
+        + _cog_row("32", "2016-01-01", "50129", OCTEVILLE, "COM", "Cherbourg-en-Cotentin")
+        + _cog_row("31", "2000-02-28", "50129", "Cherbourg", "COM", OCTEVILLE)
+        + _cog_row("10", "1999-12-29", "88413", "Saint-Dié", "COM", "Saint-Dié-des-Vosges"),
+        encoding="utf-8",
+    )
+    names = cog_current_names(path)
+    assert names[norm_name("Cherbourg")] == ("50129", "Cherbourg-en-Cotentin")
+    assert names[norm_name("Saint-Dié")] == ("88413", "Saint-Dié-des-Vosges")
+
+
+def test_cog_current_names_drop_a_name_held_by_two_codes(tmp_path: Path) -> None:
+    path = tmp_path / "mvt.csv"
+    path.write_text(
+        COG_HEADER
+        + _cog_row("10", "1990-01-01", "11111", "Omega", "COM", "Omega-Nord")
+        + _cog_row("10", "1991-01-01", "22222", "Omega", "COM", "Omega-Sud"),
+        encoding="utf-8",
+    )
+    assert norm_name("Omega") not in cog_current_names(path)
+
+
+def test_crosswalk_matches_a_renamed_town_through_the_cog() -> None:
+    aom, members = _aom()
+    renamed = {norm_name("Old Alpha"): ("99999", "Alpha")}
+    xw = build_crosswalk(["Old Alpha", "Omega"], aom, members, renamed).set_index("network")
+    assert xw.loc["Old Alpha", "aom_siren"] == "200000001"
+    assert xw.loc["Old Alpha", "match_method"] == "cog_rename+principal_commune"
+    # A name the COG does not know is still unmatched, with the reason unchanged.
+    assert "matches no principal or member commune" in xw.loc["Omega", "aom_reason"]
 
 
 def test_crosswalk_flags_networks_sharing_one_aom() -> None:
