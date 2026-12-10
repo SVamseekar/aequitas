@@ -26,7 +26,10 @@ from aequitas.france.schemes import CAR_DIVERSION_REASON
 from aequitas.intelligence import chart_data_builder as chart
 from aequitas.intelligence.chart_data_builder import build_kpi_tiles
 from aequitas.intelligence.section_registry import SECTION_REGISTRY
-from aequitas.warehouse.chart_dispatch import build_chart_data
+from aequitas.warehouse.chart_dispatch import (
+    _chart_kpi_tiles_from_single_region,
+    build_chart_data,
+)
 from aequitas.warehouse.precompute import SectionResult, _filter_routes_by_urban_rural, _Sources
 from aequitas.warehouse.stats_builders.correlation import (
     classify_correlation,
@@ -34,6 +37,7 @@ from aequitas.warehouse.stats_builders.correlation import (
 )
 from aequitas.warehouse.stats_builders.equity import build_deprivation_stats, build_equity_stats
 from aequitas.warehouse.stats_builders.market_concentration import build_market_concentration_stats
+from aequitas.warehouse.stats_builders.misc import _minutes_to_hhmm
 from aequitas.warehouse.stats_builders.ranking import build_ranking_stats
 
 SAME = "same"
@@ -188,6 +192,11 @@ _SATURDAY_UNAVAILABLE = (
 _WEEKEND_COUNTS_UNAVAILABLE = (
     "Weekday and Sunday departure counts are both needed and are not observed for this filter."
 )
+_SATURDAY_COUNTS_UNAVAILABLE = (
+    "Weekday and Saturday departure counts are both needed and are not observed for this filter."
+)
+_SPAN_COLUMNS = ("first_departure_min", "last_departure_min")
+_FIRST_LAST_COUNTS_UNAVAILABLE = "No IRIS in this filter has an observed departure time."
 
 
 def _paired_departures(areas: pd.DataFrame) -> pd.DataFrame:
@@ -198,15 +207,70 @@ def _paired_departures(areas: pd.DataFrame) -> pd.DataFrame:
     return areas[cols].astype("Float64").dropna()
 
 
+def _day_drop(areas: pd.DataFrame, day_col: str) -> float | None:
+    """1 - day / weekday departures over IRIS with both counts observed (NULL = unknown)."""
+    paired = areas[["weekday_trips", day_col]].astype("Float64").dropna()
+    weekday, day = float(paired["weekday_trips"].sum()), float(paired[day_col].sum())
+    return (1 - day / weekday) * 100 if weekday else None
+
+
 def _weekend_drop(areas: pd.DataFrame) -> dict:
-    """England's weekend penalty (misc._build_weekend_penalty): 1 - Sunday / weekday departures."""
+    """England's weekend penalty (misc._build_weekend_penalty): 1 - Sunday / weekday departures.
+
+    Saturday uses the same formula when process.py supplies saturday_trips.
+    """
     paired = _paired_departures(areas)
     weekday, sunday = float(paired["weekday_trips"].sum()), float(paired["sunday_trips"].sum())
     drop = (1 - sunday / weekday) * 100 if weekday else None
-    unavailable = {"saturday_pct_drop": _SATURDAY_UNAVAILABLE}
+    has_saturday = "saturday_trips" in areas
+    saturday = _day_drop(areas, "saturday_trips") if has_saturday else None
+    unavailable = {}
+    if saturday is None:
+        unavailable["saturday_pct_drop"] = (
+            _SATURDAY_COUNTS_UNAVAILABLE if has_saturday else _SATURDAY_UNAVAILABLE
+        )
     if drop is None:
         unavailable["sunday_pct_drop"] = _WEEKEND_COUNTS_UNAVAILABLE
-    return {"saturday_pct_drop": None, "sunday_pct_drop": drop, "unavailable": unavailable}
+    return {"saturday_pct_drop": saturday, "sunday_pct_drop": drop, "unavailable": unavailable}
+
+
+def _service_span(areas: pd.DataFrame) -> dict:
+    """England's b2 (misc._build_operating_hours): median IRIS first and last departure."""
+    fields = ("median_first_service", "median_last_service")
+    if not set(_SPAN_COLUMNS) <= set(areas.columns):
+        reasons = dict.fromkeys(fields, _FIRST_LAST_UNAVAILABLE)
+        return {**dict.fromkeys(fields), "unavailable": reasons}
+    out: dict[str, Any] = {"unavailable": {}}
+    for field, col in zip(fields, _SPAN_COLUMNS, strict=True):
+        out[field] = _minutes_to_hhmm(areas[col].astype("Float64").median())
+        if out[field] is None:
+            out["unavailable"][field] = _FIRST_LAST_COUNTS_UNAVAILABLE
+    return out
+
+
+def _span_chart(local: list[tuple[str, pd.DataFrame]], title: str) -> dict:
+    """England's b2 chart (chart_dispatch._build_operating_hours): median minutes per région."""
+    if not all(set(_SPAN_COLUMNS) <= set(group.columns) for _, group in local):
+        return {**chart.build_grouped_bar([], [], title), "empty_reason": _FIRST_LAST_UNAVAILABLE}
+    medians = [
+        (slug, group[list(_SPAN_COLUMNS)].astype("Float64").median()) for slug, group in local
+    ]
+    rows = [(slug, m) for slug, m in medians if not m.isna().all()]
+    names = ("First service (min)", "Last service (min)")
+    out = chart.build_grouped_bar(
+        categories=[_reg_name(slug) for slug, _ in rows],
+        series=[
+            {
+                "name": name,
+                "values": [None if pd.isna(m[col]) else round(float(m[col]), 1) for _, m in rows],
+            }
+            for name, col in zip(names, _SPAN_COLUMNS, strict=True)
+        ],
+        title=title,
+    )
+    if not rows:
+        out["empty_reason"] = _FIRST_LAST_COUNTS_UNAVAILABLE
+    return out
 
 
 def _weekend_chart(local: list[tuple[str, pd.DataFrame]], title: str) -> dict:
@@ -269,6 +333,12 @@ def _ranking_chart(
     if note:
         out["note"] = note
     return out
+
+
+def _single_region_tiles(sid: str, stats: dict) -> dict:
+    """England's region-scope ranking chart (chart_dispatch._chart_kpi_tiles_from_single_region)."""
+    tiles = _chart_kpi_tiles_from_single_region(sid, stats)
+    return {**tiles, "title": TITLES[sid]} if tiles else {}
 
 
 def _filter_label(region: str, urban_rural: str, mode: str) -> str:
@@ -355,6 +425,18 @@ def _carbon_exhibit(
         "net_tonnes_saved_low", "net_tonnes_saved_high",
         "net_carbon_value_low_eur", "net_carbon_value_high_eur",
     )
+    if scheme is not None:
+        # England's j3 (economic.build_j3_stats): the appraisal's removed car vehicle-km.
+        annual = scheme.forecasts.get(scheme.opening_year, scheme.annual)
+        stats["car_vehicle_km_avoided"] = None if annual is None else annual.removed_car_km
+        if stats["car_vehicle_km_avoided"] is None:
+            stats.setdefault("unavailable", {})["car_vehicle_km_avoided"] = (
+                "The reviewed appraisal reports no removed car vehicle-km for its opening year."
+            )
+    else:
+        # The screen publishes a car-diversion range; the field takes its low end.
+        _screen_metric(stats, "car_vehicle_km_avoided", screen, "avoided_car_km_low")
+        _screen_metric(stats, "car_vehicle_km_avoided_high", screen, "avoided_car_km_high")
     if scheme is None:
         _screen_metric(stats, "co2_saving_tonnes", screen)
         _screen_metric(stats, "co2_value_k", screen, "annual_carbon_benefit_eur", divisor=1000)
@@ -723,17 +805,30 @@ def _area_sections(
     }
     for row in desert_chart["data"]:
         _add_null_reasons(row, "No observed stop proximity for this région.")
+    # England's a5 (misc._build_service_deserts): mean deprivation score of desert areas and
+    # of the whole filter, here the F-EDI 2021 score of IRIS beyond 400 m.
+    scores = pd.to_numeric(areas["fedi_score"], errors="coerce")
+    observed = areas["within_400m"].notna() & areas["population"].notna()
+    in_desert = observed & ~areas["within_400m"].astype("boolean").fillna(True)
+    desert_score, scope_score = _number(scores.loc[in_desert].mean()), _number(scores.mean())
     desert_stats = {
         "pop_affected": away,
         "n_desert_lsoas": proximity["n_zero_access"],
         "n_lsoas": len(areas),
+        "mean_imd_score": None if desert_score is None else round(desert_score, 1),
+        "national_mean_imd": None if scope_score is None else round(scope_score, 1),
         "largest_region": top_region,
         "largest_region_count": top_count,
     }
+    desert_reasons: dict[str, str] = {}
     if top_reason:
-        desert_stats["unavailable"] = dict.fromkeys(
-            ("largest_region", "largest_region_count"), top_reason
-        )
+        desert_reasons.update(dict.fromkeys(("largest_region", "largest_region_count"), top_reason))
+    if desert_score is None:
+        desert_reasons["mean_imd_score"] = top_reason or "No IRIS beyond 400 m has an F-EDI score."
+    if scope_score is None:
+        desert_reasons["national_mean_imd"] = "No IRIS in this filter has an F-EDI score."
+    if desert_reasons:
+        desert_stats["unavailable"] = desert_reasons
     deserts = (
         _payload(
             desert_stats,
@@ -843,14 +938,8 @@ def _area_sections(
         for row in stats["by_région"]:
             _add_null_reasons(row, reason)
         if sid == "b2_operating_hours":
-            stats.update(median_first_service=None, median_last_service=None)
-            stats["unavailable"] = dict.fromkeys(
-                ("median_first_service", "median_last_service"), _FIRST_LAST_UNAVAILABLE
-            )
-            display = {
-                **chart.build_grouped_bar([], [], TITLES[sid]),
-                "empty_reason": _FIRST_LAST_UNAVAILABLE,
-            }
+            stats.update(_service_span(areas))
+            display = _span_chart(local, TITLES[sid])
         else:
             stats.update(pct_sunday_desert=pct, n_sunday_desert=count)
             stats.update(_weekend_drop(areas))
@@ -983,7 +1072,7 @@ def _correlation_sections(areas: pd.DataFrame, region: str, ur: str, extras: dic
                 f"{stats['x_label']} and {stats['y_label']} need at least three matched, "
                 "varying observations."
             )
-            out[sid] = _unavailable(reason, **stats)
+            out[sid] = _unavailable(reason, **{"direction": None, "strength": None, **stats})
         else:
             display_r = _france_display_r(stats)
             out[sid] = _payload(
@@ -1008,6 +1097,7 @@ def _equity_sections(areas: pd.DataFrame, shared_chart: Callable[[str, dict], di
                 else {
                     "gini": None,
                     **build_deprivation_stats(areas, "imd_decile"),
+                    "lorenz": None,
                 }
             )
             out[sid] = _unavailable(
@@ -1048,6 +1138,13 @@ def _equity_sections(areas: pd.DataFrame, shared_chart: Callable[[str, dict], di
                 )
                 if stats[key] is None
             }
+            # England draws the Lorenz curve in chart_data; stats carry the same points.
+            stats["lorenz"] = plot.get("curve_points") or None
+            if stats["lorenz"] is None:
+                stats["unavailable"]["lorenz"] = (
+                    "The Lorenz curve needs observed service and population in at least two "
+                    "F-EDI deciles."
+                )
         out[sid] = _payload(stats, plot, finding)
     return out
 
@@ -1543,6 +1640,8 @@ def _policy_sections(
             )
         else:
             exhibit = policy_chart(sid, st)
+            if sid == "bsa1_franchising_readiness" and region != "all":
+                exhibit = _single_region_tiles(sid, st) or exhibit
             scenario = st.get("scenario")
             if scenario:
                 pop = scenario["population_affected"]

@@ -209,7 +209,9 @@ def test_unavailable_features_do_not_fall_back_to_zero_or_a_dummy_target(
     iris, routes = france_inputs
     result = build_section_results(iris.drop(columns="trips_per_capita"), routes.iloc[:0])
     assert len(result) == 8
-    assert all(payload["chart_data"] == {} for payload in result.values())
+    for payload in result.values():
+        chart = payload["chart_data"]
+        assert chart == {} or (chart["empty_reason"] and not chart.get("data"))
     assert all(payload["stats"]["insufficient_data"] for payload in result.values())
     assert result["a8_coverage_prediction"]["stats"]["rf_r2_test"] is None
     assert result["g2_anomalies"]["stats"]["n_anomalies"] is None

@@ -124,6 +124,20 @@ def _unavailable(reason: str, **stats: object) -> SectionPayload:
     }
 
 
+def _unclustered(section: str, reason: str, **stats: object) -> SectionPayload:
+    """England's scatter_clusters keys with an empty_reason, and a reason for the empty list."""
+    payload = _unavailable(reason, **stats, clusters=[])
+    payload["stats"]["unavailable"] = {"clusters": reason}
+    payload["chart_data"] = {
+        "type": "scatter_clusters",
+        "title": SECTION_REGISTRY[section].title,
+        "data": [],
+        "clusters": [],
+        "empty_reason": reason,
+    }
+    return payload
+
+
 def _model_sections(areas: pd.DataFrame, random_state: int) -> dict[str, SectionPayload]:
     eligible, features = _eligible_iris_coverage(areas)
     n = len(eligible)
@@ -351,9 +365,9 @@ def _route_sections(routes: pd.DataFrame) -> dict[str, SectionPayload]:
     n = len(rows)
     if n < _MIN_CLUSTER_SIZE:
         return {
-            section: _unavailable(
-                f"HDBSCAN needs at least {_MIN_CLUSTER_SIZE} complete routes.",
-                n_routes=n, n_clusters=None, n_noise=None, clusters=[],
+            section: _unclustered(
+                section, f"HDBSCAN needs at least {_MIN_CLUSTER_SIZE} complete routes.",
+                n_routes=n, n_clusters=None, n_noise=None,
             )
             for section in _ROUTE_SECTIONS
         }
@@ -370,9 +384,9 @@ def _route_sections(routes: pd.DataFrame) -> dict[str, SectionPayload]:
         # The shared summary names the authority boundary column cross_la_int.
         stats = build_ml_clusters_stats(section, rows.assign(cross_la_int=rows["cross_aom_int"]))
         if not stats:
-            results[section] = _unavailable(
-                "HDBSCAN marked all eligible routes as noise.",
-                n_routes=n, n_clusters=0, n_noise=n, clusters=[],
+            results[section] = _unclustered(
+                section, "HDBSCAN marked all eligible routes as noise.",
+                n_routes=n, n_clusters=0, n_noise=n,
             )
             continue
         stats.update(n_routes=n, n_noise=n - len(clustered), n_clustered=len(clustered))
@@ -453,6 +467,7 @@ def _anomalies(areas: pd.DataFrame, random_state: int) -> SectionPayload:
         return _unavailable(
             f"Anomaly detection needs more than {_LOF_NEIGHBORS} complete IRIS.",
             n_iris=n, n_anomalies=None, n_if_only=None, n_lof_only=None, n_either=None,
+            n_positive=None, n_inefficiency=None, n_policy_failure=None,
         )
     # The shared classifier expects these aliases. Its deprivation deciles come only from France.
     detected = detect_anomalies(
@@ -470,6 +485,8 @@ def _anomalies(areas: pd.DataFrame, random_state: int) -> SectionPayload:
         cluster=np.select([both, iso_only, lof_only], [1, 2, 3], default=0)
     )
     labels = {0: "Neither method", 1: "Both methods", 2: "Isolation Forest only", 3: "LOF only"}
+    # England's counts (misc._build_anomalies) cover every IRIS either method flags.
+    types = detected["anomaly_type"].value_counts()
     return {
         "stats": {
             "n_iris": n,
@@ -480,6 +497,9 @@ def _anomalies(areas: pd.DataFrame, random_state: int) -> SectionPayload:
             "n_lof_only": int(lof_only.sum()),
             "n_either": int(flagged.sum()),
             "type_counts": detected.loc[both, "anomaly_type"].value_counts().to_dict(),
+            "n_positive": int(types.get("positive_deprived_well_served", 0)),
+            "n_inefficiency": int(types.get("inefficiency_affluent_poor_served", 0)),
+            "n_policy_failure": int(types.get("policy_failure_elderly_no_service", 0)),
         },
         "chart_data": _cluster_scatter(
             _ANOMALY_SECTION, chart_rows, labels, ("fedi_score", "sqi", "iris_code"),
