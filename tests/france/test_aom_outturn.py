@@ -1,4 +1,6 @@
 import csv
+import hashlib
+import json
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -8,6 +10,7 @@ import pytest
 from aequitas.france.schemes import OUTTURN_SCOPE, read_outturn
 from scripts.fr_aom_outturn import (
     LINK_FIELDS,
+    NAP_API,
     NETWORK_SCOPE,
     OUTTURN_FIELDS,
     TCU_BUS_SCOPE,
@@ -15,6 +18,7 @@ from scripts.fr_aom_outturn import (
     TCU_NETWORK_SCOPE,
     feed_links,
     latest_outturn,
+    load_datasets,
     numbers,
     route_inventory,
     tcu_outturn,
@@ -82,7 +86,14 @@ def test_tcu_joins_the_official_lookups_and_keeps_latest_complete_pair(tmp_path:
             ],
         }
     )
-    bus, mixed, missing, absent, school = tcu_outturn(tmp_path, communes)
+    bus, mixed, missing, absent, school, shared = tcu_outturn(tmp_path, communes)
+    # Two networks map to one AOM: their scopes may overlap, so the AOM keeps a
+    # withheld TCU row with the reason instead of reading as "not reported".
+    assert shared["aom"] == "345678901" and shared["year"] == 2016
+    assert shared["voyages"] is None and shared["veh_km"] is None
+    assert "2 Cerema TCU 2016 operator pairs" in shared["outturn_reason"]
+    assert "res_id=13" in shared["page"] and "res_id=14" in shared["page"]
+    assert all(not row["outturn_reason"] for row in (bus, mixed, missing, absent, school))
     assert bus["aom"] == "123456789" and bus["year"] == 2016
     assert bus["voyages"] == 9_000 and bus["veh_km"] == 6000
     assert bus["scope"] == TCU_BUS_SCOPE and "fusion successor=21" in bus["page"]
@@ -105,6 +116,11 @@ def test_latest_outturn_keeps_newest_tcu_and_newest_report_per_aom() -> None:
     assert latest_outturn([new, tcu17, old, tcu16]) == [tcu17, new]
     with pytest.raises(ValueError, match="same AOM and year"):
         latest_outturn([old, dict(old)])
+    # A newer withheld TCU row never hides an older TCU pair with values.
+    tcu16 |= {"voyages": 1.0, "outturn_reason": ""}
+    tcu17 |= {"voyages": None, "outturn_reason": "Shared AOM."}
+    assert latest_outturn([tcu17, tcu16, new]) == [tcu16, new]
+    assert latest_outturn([tcu17, new]) == [tcu17, new]
 
 
 def _dataset(
@@ -151,6 +167,28 @@ def test_feed_links_use_only_sole_owner_urban_datasets_and_give_reasons() -> Non
     assert "40" in reasons["444444444"] and "not in the selected" in reasons["444444444"]
     assert "school" in reasons["555555555"]
     assert all(set(r) == set(LINK_FIELDS) for r in rows)
+
+
+def test_unlinked_reason_cites_the_feed_selection_and_nap_validity() -> None:
+    # Montargis shape (dataset 83326): sole owner and urban, but the shared
+    # calendar selection drops the feed, so no supply backs a link.
+    dataset = _dataset("amelys", ["444444444"], [(40, "GTFS")], ["urban"])
+    dataset["resources"][0]["metadata"] = {"start_date": "2026-07-06", "end_date": "2026-12-20"}
+    excluded = {"40": "inactive_on_shared_reference_weekday (2026-12-08)"}
+    (row,) = feed_links([dataset], {"444444444": "Montargis"}, set(), {}, excluded)
+    assert row["status"] == "unlinked"
+    assert "inactive_on_shared_reference_weekday (2026-12-08)" in row["reason"]
+    assert "2026-07-06 to 2026-12-20" in row["reason"]
+
+
+def test_load_datasets_records_file_provenance(tmp_path: Path) -> None:
+    path = tmp_path / "datasets_20261210.json"
+    path.write_text(json.dumps([_dataset("own", ["111111111"], [(10, "GTFS")], ["urban"])]))
+    datasets, provenance = load_datasets(path)
+    assert datasets[0]["id"] == "own"
+    assert provenance["api_url"] == NAP_API
+    assert provenance["api_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+    assert provenance["fetched_at"].endswith("Z")
 
 
 def test_feed_links_reject_a_feed_owned_by_two_aoms() -> None:
@@ -243,6 +281,7 @@ def test_outturn_csv_preserves_comma_bearing_provenance_and_rejects_shifted_fiel
                 locator,
                 TCU_BUS_SCOPE,
                 "TCU operator CSV and Cerema commune register",
+                "",
                 "",
             ),
             strict=True,

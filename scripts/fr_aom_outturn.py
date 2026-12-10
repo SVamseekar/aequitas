@@ -7,6 +7,7 @@ import csv
 import hashlib
 import json
 import re
+from collections.abc import Mapping
 from datetime import UTC, datetime
 from math import isclose
 from pathlib import Path
@@ -18,6 +19,7 @@ import pandas as pd
 from loguru import logger
 
 from aequitas.analytics.appraisal import parameters
+from aequitas.france.feed_selection import select_nap_feeds
 from aequitas.france.gtfs_repair import carpool_routes
 from aequitas.france.network import AOM_SHEET, load_commune_aom
 from aequitas.france.process import ARRONDISSEMENT_PARENT, route_types_for, select_feed_zips
@@ -35,8 +37,11 @@ from aequitas.france.schemes import (
 )
 
 TCU_DATA = "open-data-tcu-dataenq.csv"
+# ``outturn_reason`` withholds a row's figures (calibrate_outturn nulls them and
+# keeps the row as provenance with that reason).
 OUTTURN_FIELDS = [
     "aom", "year", "voyages", "veh_km", "source_file", "page", "scope", "method", "scope_reason",
+    "outturn_reason",
 ]
 # The scheme builder calibrates bus-only scopes and excludes mixed totals,
 # so the scope names are shared with it.
@@ -127,6 +132,7 @@ def report_outturn(directory: Path) -> list[dict]:
                         page,
                         scope,
                         method,
+                        "",
                         "",
                     ),
                     strict=True,
@@ -286,9 +292,16 @@ def tcu_outturn(directory: Path, communes: pd.DataFrame) -> list[dict]:
         communes[["com", "aom_id"]], on="com", validate="many_to_one"
     )
     # Several operators or predecessor networks may map to the same current
-    # AOM. Their survey scopes can overlap. Keep only unambiguous pairs.
-    rows = rows[~rows.duplicated(["aom_id", "year"], keep=False)]
-    logger.info("TCU exports {} unambiguous current-AOM historical pairs", len(rows))
+    # AOM. Their survey scopes can overlap. Keep only unambiguous pairs; an
+    # ambiguous AOM-year keeps one withheld row, so it never reads as unreported.
+    ambiguous = rows.duplicated(["aom_id", "year"], keep=False)
+    shared = rows[ambiguous]
+    rows = rows[~ambiguous]
+    logger.info(
+        "TCU exports {} unambiguous current-AOM historical pairs, {} withheld shared AOM-years",
+        len(rows),
+        shared[["aom_id", "year"]].drop_duplicates().shape[0],
+    )
     result = []
     for row in rows.itertuples(index=False):
         reason = (
@@ -338,17 +351,44 @@ def tcu_outturn(directory: Path, communes: pd.DataFrame) -> list[dict]:
             "scope": TCU_BUS_SCOPE if reason is None else TCU_NETWORK_SCOPE,
             "method": method,
             "scope_reason": reason or "",
+            "outturn_reason": "",
+        })
+    for (aom, year), group in shared.groupby(["aom_id", "year"], sort=True):
+        pairs = "; ".join(
+            f"enq_id={row.enq_id}, pm_id={row.pm_id}, res_id={row.res_id} ({row.res_nom}), "
+            f"principal INSEE={row.com}"
+            for row in group.sort_values(["res_id", "pm_id"]).itertuples(index=False)
+        )
+        result.append({
+            "aom": aom,
+            "year": int(year),
+            "voyages": None,
+            "veh_km": None,
+            "source_file": TCU_DATA,
+            "page": f"{pairs}; vars={','.join(TCU_VARS)}; base-rt-2026.ods {AOM_SHEET}",
+            "scope": TCU_NETWORK_SCOPE,
+            "method": "TCU operator CSV and Cerema commune register",
+            "scope_reason": "",
+            "outturn_reason": (
+                f"{len(group)} Cerema TCU {int(year)} operator pairs map to this AOM through "
+                "their networks' principal communes. Their survey scopes may overlap, so no "
+                "single pair or sum is the AOM total."
+            ),
         })
     return result
 
 
 def latest_outturn(rows: list[dict]) -> list[dict]:
-    """Newest TCU row and newest other-source row per AOM, so TCU stays as sensitivity."""
+    """Newest TCU row and newest other-source row per AOM, so TCU stays as sensitivity.
+
+    A withheld row (``outturn_reason``) is kept only when the AOM has no row with values
+    from the same source family.
+    """
     keys = {(r["aom"], r["year"]) for r in rows}
     if len(keys) != len(rows):
         raise ValueError("More than one outturn for the same AOM and year")
     latest = {}
-    for row in sorted(rows, key=lambda r: r["year"]):
+    for row in sorted(rows, key=lambda r: (not r.get("outturn_reason"), r["year"])):
         latest[(row["aom"], row["source_file"] == TCU_DATA)] = row
     return sorted(latest.values(), key=lambda r: (r["aom"], r["year"]))
 
@@ -380,15 +420,33 @@ def fetch_datasets(url: str = NAP_API) -> tuple[list[dict], dict[str, str]]:
     return json.loads(body), provenance
 
 
+def load_datasets(path: Path) -> tuple[list[dict], dict[str, str]]:
+    """A saved copy of the NAP dataset list; the file's write time stands as its fetch time."""
+    body = path.read_bytes()
+    fetched = datetime.fromtimestamp(path.stat().st_mtime, UTC)
+    provenance = {
+        "api_url": NAP_API,
+        "api_sha256": hashlib.sha256(body).hexdigest(),
+        "fetched_at": fetched.strftime("%Y-%m-%dT%H:%M:%SZ"),
+    }
+    logger.info("Read {} ({} bytes, sha256 {})", path, len(body), provenance["api_sha256"])
+    return json.loads(body), provenance
+
+
 def feed_links(
-    datasets: list[dict], aoms: dict[str, str], feeds: set[str], provenance: dict[str, str]
+    datasets: list[dict],
+    aoms: dict[str, str],
+    feeds: set[str],
+    provenance: dict[str, str],
+    excluded: Mapping[str, str] | None = None,
 ) -> list[dict]:
     """Link each AOM to the selected GTFS feeds of NAP datasets it alone legally owns.
 
     A link needs the dataset's ``legal_owners`` to list exactly one SIREN, the AOM's,
     and the NAP ``sub_types`` to include "urban". Multi-owner aggregates, school-only
     or other datasets and feeds outside the selection never link. Names and places
-    are not read. An AOM without a link gets one row with the search in its reason.
+    are not read. An AOM without a link gets one row with the search in its reason;
+    ``excluded`` (feed -> shared feed-selection reason) says why a feed is not selected.
     """
     found: dict[str, list[tuple[dict, list[str | None]]]] = {aom: [] for aom in aoms}
     for dataset in datasets:
@@ -432,13 +490,16 @@ def feed_links(
             "aom_id": aom,
             "network": aoms[aom],
             "status": "unlinked",
-            "reason": _unlinked_reason(aom, found[aom], provenance),
+            "reason": _unlinked_reason(aom, found[aom], provenance, excluded or {}),
         })
     return rows
 
 
 def _unlinked_reason(
-    aom: str, found: list[tuple[dict, list[str | None]]], provenance: dict[str, str]
+    aom: str,
+    found: list[tuple[dict, list[str | None]]],
+    provenance: dict[str, str],
+    excluded: Mapping[str, str],
 ) -> str:
     searched = (
         f"Searched legal_owners SIREN {aom} in {provenance.get('api_url', 'the NAP API')} "
@@ -449,7 +510,7 @@ def _unlinked_reason(
     notes = []
     for dataset, owners in found:
         gtfs = [
-            str(r.get("id")) for r in dataset.get("resources") or []
+            r for r in dataset.get("resources") or []
             if str(r.get("format", "")).upper() == "GTFS"
         ]
         label = f"{dataset.get('page_url') or dataset.get('id')}"
@@ -461,8 +522,24 @@ def _unlinked_reason(
         elif not gtfs:
             notes.append(f"{label} has no GTFS resource")
         else:
-            notes.append(f"{label} GTFS {', '.join(gtfs)} not in the selected NAP feeds")
+            feeds = ", ".join(_unselected_feed(resource, excluded) for resource in gtfs)
+            notes.append(f"{label} GTFS {feeds} not in the selected NAP feeds")
     return f"No sole-owner urban GTFS feed in the selection: {'; '.join(notes)}. {searched}"
+
+
+def _unselected_feed(resource: dict, excluded: Mapping[str, str]) -> str:
+    """Feed id with the selection's reason and the NAP metadata validity, when known."""
+    feed = str(resource.get("id"))
+    notes = []
+    if feed in excluded:
+        notes.append(f"shared feed selection: {excluded[feed]}")
+    metadata = resource.get("metadata") or {}
+    if metadata.get("start_date") or metadata.get("end_date"):
+        notes.append(
+            f"NAP metadata validity {metadata.get('start_date') or 'unknown'} to "
+            f"{metadata.get('end_date') or 'unknown'}"
+        )
+    return f"{feed} ({'; '.join(notes)})" if notes else feed
 
 
 def read_links(path: Path) -> dict[str, tuple[str, str]]:
@@ -619,6 +696,11 @@ def main() -> None:
         action="store_true",
         help=f"Refresh {LINKS_CSV} from the transport.data.gouv.fr dataset API",
     )
+    parser.add_argument(
+        "--datasets",
+        type=Path,
+        help=f"Refresh {LINKS_CSV} from a saved copy of the dataset API response",
+    )
     args = parser.parse_args()
     directory = args.raw / "schemes"
     receipts = source_receipts(directory)
@@ -638,25 +720,34 @@ def main() -> None:
     if not args.outturn_only:
         feeds_dir = args.raw / "nap_gtfs"
         links_path = args.processed / LINKS_CSV
-        if args.fetch_links:
+        if args.fetch_links or args.datasets:
             networks, _ = read_utpf_source(args.raw)
             aoms = calibratable_aoms(networks)
-            datasets, provenance = fetch_datasets()
-            selected = {path.stem for path in select_feed_zips(feeds_dir)}
-            link_rows = feed_links(datasets, aoms, selected, provenance)
+            datasets, provenance = (
+                load_datasets(args.datasets) if args.datasets else fetch_datasets()
+            )
+            selection = select_nap_feeds(feeds_dir)
+            selected = {path.stem for path in selection.paths}
+            excluded = {
+                Path(name).stem: f"{record['reason']} ({selection.weekday})"
+                for name, record in selection.records.items()
+                if Path(name).stem not in selected and record.get("reason")
+            }
+            link_rows = feed_links(datasets, aoms, selected, provenance, excluded)
             write_csv(links_path, LINK_FIELDS, link_rows)
             linked = {row["aom_id"] for row in link_rows if row["status"] == "linked"}
             logger.info("Linked {} of {} calibratable UTPF AOMs to feeds", len(linked), len(aoms))
         routes = route_inventory(feeds_dir, read_links(links_path))
         write_csv(args.processed / "bus_route_scope.csv", ROUTE_FIELDS, routes)
         logger.info("Inventoried {} bus routes", len(routes))
-    fresh = sum(row["year"] > 2017 for row in outturn)
-    historical = len(outturn) - fresh
+    pairs = [row for row in outturn if not row["outturn_reason"]]
+    fresh = sum(row["year"] > 2017 for row in pairs)
+    historical = len(pairs) - fresh
     logger.info(
         "AOMs with the latest official pair: {} fresh, {} historical, {} without a pair",
         fresh,
         historical,
-        communes["aom_id"].nunique() - len(outturn),
+        communes["aom_id"].nunique() - len({row["aom"] for row in pairs}),
     )
 
 
