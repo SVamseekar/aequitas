@@ -22,10 +22,13 @@ import pandas as pd
 import shapely
 from pyproj import Transformer
 
-from aequitas.france.constants import IRIS_POLYGONS_FILE, IRIS_POLYGONS_RECEIPT
-from aequitas.france.download import pinned_iris_polygons
 from aequitas.verify.compare import ChartDataMetric
 from aequitas.verify.france import carpool
+from aequitas.verify.france.pins import (
+    IRIS_POLYGONS_FILE,
+    IRIS_POLYGONS_RECEIPT,
+    check_iris_polygons,
+)
 from aequitas.verify.registry import FRANCE_SCOPES, CompareKind, SectionMetric
 
 if TYPE_CHECKING:
@@ -171,7 +174,7 @@ def _input(root: Path, path: Path, evidence: SecondEvidence) -> Path:
 def _pinned_polygon_input(root: Path, raw: Path, evidence: SecondEvidence) -> Path:
     polygons = _input(root, raw / IRIS_POLYGONS_FILE, evidence)
     _input(root, raw / IRIS_POLYGONS_RECEIPT, evidence)
-    pinned_iris_polygons(raw)
+    check_iris_polygons(raw)
     return polygons
 
 

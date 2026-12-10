@@ -15,14 +15,14 @@ import pytest
 from pyproj import Transformer
 from shapely.geometry import box
 
-from aequitas.france.constants import (
+from aequitas.verify.compare import SectionObservation, compare_section, query_section
+from aequitas.verify.france.pins import (
     IGN_IRIS_ARCHIVE_SHA256,
     IGN_IRIS_ARCHIVE_URL,
     IGN_IRIS_EDITION,
     IRIS_POLYGONS_FILE,
     IRIS_POLYGONS_RECEIPT,
 )
-from aequitas.verify.compare import SectionObservation, compare_section, query_section
 from aequitas.verify.registry import SectionMetric, section_metrics
 from aequitas.verify.second import SecondEvidence
 from aequitas.verify.second import prepare as prepare_reference

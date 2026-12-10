@@ -15,10 +15,10 @@ from pyproj import Transformer
 from shapely.geometry import box
 from test_area import _pin_polygons, _workbook
 
-from aequitas.france.constants import IRIS_POLYGONS_FILE, IRIS_POLYGONS_RECEIPT
 from aequitas.france.network import topology_stats
 from aequitas.verify import compare, registry
 from aequitas.verify.france import a7_geometry, routes
+from aequitas.verify.france.pins import IRIS_POLYGONS_FILE, IRIS_POLYGONS_RECEIPT
 from aequitas.verify.second import SecondEvidence
 from aequitas.verify.second import prepare as prepare_reference
 
