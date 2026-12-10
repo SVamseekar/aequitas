@@ -25,6 +25,7 @@ from pyproj import Transformer
 from aequitas.france.constants import IRIS_POLYGONS_FILE, IRIS_POLYGONS_RECEIPT
 from aequitas.france.download import pinned_iris_polygons
 from aequitas.verify.compare import ChartDataMetric
+from aequitas.verify.france import carpool
 from aequitas.verify.registry import FRANCE_SCOPES, CompareKind, SectionMetric
 
 if TYPE_CHECKING:
@@ -583,6 +584,13 @@ def _extract_archive(
             else:
                 alias = "exceptions" if table == "calendar_dates" else table
                 _csv_view(db, scratch, table, f"feed_{alias}", france=True)
+        # Carpool routes (carpool.py) get a NULL route_type, so route_modes drops them.
+        carpool.register(db, archive)
+        db.execute("CREATE OR REPLACE TEMP TABLE area_raw_routes AS SELECT * FROM feed_routes")
+        db.execute(
+            "CREATE OR REPLACE TEMP VIEW feed_routes AS "
+            + carpool.without_carpool_sql("SELECT * FROM area_raw_routes")
+        )
 
 
 def _repaired_calendar(db: duckdb.DuckDBPyConnection) -> None:

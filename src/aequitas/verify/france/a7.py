@@ -19,6 +19,7 @@ import numpy as np
 import pandas as pd
 
 from aequitas.verify.france.a7_geometry import PROJECT, Shape, _legs, trace_km
+from aequitas.verify.france.carpool import carpool_routes_in_archive
 
 if TYPE_CHECKING:
     import duckdb
@@ -605,6 +606,7 @@ def _feed_bus_km(path: Path, window: tuple[date, date]) -> tuple[float, str | No
         if routes is None or trips is None:
             return 0.0, null_reasons.UTPF_GTFS_UNTRACED
         bus = set(routes.loc[routes["route_type"].astype(int).map(_is_bus_type), "route_id"])
+        bus -= carpool_routes_in_archive(z)
         trips = trips[trips["route_id"].isin(bus)]
         spans = [declared.get(sid, ()) for sid in trips["service_id"].unique()]
         covered = bool(spans) and all(

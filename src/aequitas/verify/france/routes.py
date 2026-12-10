@@ -16,6 +16,7 @@ import pandas as pd
 import shapely
 
 from aequitas.verify.compare import ChartDataMetric
+from aequitas.verify.france import carpool
 from aequitas.verify.france.a7_geometry import OVERRUN_KM, Shape, _legs, trace_km
 from aequitas.verify.france.area import (
     ALL_TYPES,
@@ -161,6 +162,10 @@ def _feed_members(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> N
                         "row_number() OVER ()::VARCHAR AS stop_sequence",
                     )
                 query = relation.project(f"{selected}, row_number() OVER () AS row_id").sql_query()
+            if member == "routes":
+                # Carpool routes (carpool.py) get a NULL route_type, outside every mode.
+                carpool.register(db, archive)
+                query = carpool.without_carpool_sql(query)
             db.execute(f"CREATE OR REPLACE TEMP VIEW route_raw_{member} AS {query}")
 
 

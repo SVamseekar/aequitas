@@ -24,6 +24,8 @@ import duckdb
 from loguru import logger
 from pydantic import BaseModel, Field, model_validator
 
+from aequitas.verify.france.carpool import carpool_routes_in_archive
+
 # GTFS route_type 3 bus and 11 trolleybus; 700-799 are the extended bus types
 # (https://developers.google.com/transit/gtfs/reference/extended-route-types).
 BUS_ROUTE_TYPES = frozenset({3, 11, *range(700, 800)})
@@ -133,7 +135,9 @@ def measure_feed(zf: zipfile.ZipFile, export_stops: dict[str, Coords]) -> StopEx
     }
     if board != export_stops.keys():
         return None
-    routes = {r["route_id"] for r in _rows(zf, "routes.txt") if _bus_route(r.get("route_type", ""))}
+    routes = {
+        r["route_id"] for r in _rows(zf, "routes.txt") if _bus_route(r.get("route_type", ""))
+    } - carpool_routes_in_archive(zf)
     active = active_services(zf)
     bus_trips: dict[str, bool] = {
         t["trip_id"]: t.get("service_id", "") in active
