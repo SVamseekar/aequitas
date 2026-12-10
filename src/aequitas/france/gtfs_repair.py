@@ -17,6 +17,12 @@ import pandas as pd
 
 from aequitas.core.gtfs_calendar import WEEKDAYS
 from aequitas.core.gtfs_tables import FeedTables, feed_tables
+from aequitas.france.constants import (
+    CARPOOL_AGENCY_PATTERN,
+    CARPOOL_REASON,
+    CARPOOL_ROUTE_DESC_PATTERN,
+    CARPOOL_ROUTE_TYPE,
+)
 
 type Audit = dict[str, dict[str, int | str | list[str] | list[list[str]]]]
 
@@ -38,6 +44,28 @@ STOP_TIME_SERVICE_FIELDS = {
     "end_pickup_drop_off_window", "pickup_booking_rule_id", "drop_off_booking_rule_id",
 }
 FLEX_WINDOW_FIELDS = {"start_pickup_drop_off_window", "end_pickup_drop_off_window"}
+
+
+def carpool_routes(routes: pd.DataFrame, agency: pd.DataFrame) -> pd.Series:
+    """Evidence field (``route_desc`` or ``agency_name``) per carpool route, indexed as ``routes``.
+
+    Non-carpool routes are absent. Route and stop names are never evidence (see constants).
+    """
+    blank = pd.Series("", index=routes.index, dtype=str)
+    desc = routes.get("route_desc", blank).fillna("")
+    names = blank
+    if "agency_name" in agency and not agency.empty:
+        if len(agency) == 1:
+            names = pd.Series(str(agency["agency_name"].iloc[0]), index=routes.index)
+        elif "agency_id" in agency and "agency_id" in routes:
+            lookup = agency.drop_duplicates("agency_id").set_index("agency_id")["agency_name"]
+            names = routes["agency_id"].map(lookup).fillna("")
+    by_desc = desc.str.contains(CARPOOL_ROUTE_DESC_PATTERN, case=False, regex=True)
+    by_agency = names.astype(str).str.contains(CARPOOL_AGENCY_PATTERN, case=False, regex=True)
+    evidence = pd.Series(pd.NA, index=routes.index, dtype="string")
+    evidence[by_agency] = "agency_name"
+    evidence[by_desc] = "route_desc"
+    return evidence.dropna().astype(str)
 
 
 @contextmanager
@@ -316,6 +344,33 @@ class ScheduleFeed(ZipFile):
         if repeated:
             audit["identical_calendar_rows"] = repeated
 
+    def _reclassify_carpool(self, audit: Audit) -> None:
+        """Give carpool routes ``CARPOOL_ROUTE_TYPE`` so no France mode counts them (FR-07b)."""
+        name = "routes.txt"
+        if name not in self.members:
+            return
+        routes = self.table(name)
+        if not {"route_id", "route_type"} <= set(routes.columns):
+            return
+        agency = self.table("agency.txt") if "agency.txt" in self.members else pd.DataFrame()
+        evidence = carpool_routes(routes, agency)
+        if evidence.empty:
+            return
+        routes = routes.copy()
+        published = routes.loc[evidence.index, "route_type"]
+        routes.loc[evidence.index, "route_type"] = str(CARPOOL_ROUTE_TYPE)
+        self._repaired[self.members[name]] = routes
+        audit["carpool_routes"] = {
+            name: len(evidence),
+            "reason": CARPOOL_REASON,
+            "routes": [
+                [str(route_id), str(route_type), field]
+                for route_id, route_type, field in zip(
+                    routes.loc[evidence.index, "route_id"], published, evidence, strict=True,
+                )
+            ],
+        }
+
     def repair(
         self,
         audit: Audit | None = None,
@@ -325,6 +380,7 @@ class ScheduleFeed(ZipFile):
         """Prepare a consistent read view and optionally count each affected source row."""
         report: Audit = audit if audit is not None else {}
         self._repair_agency(report, agency_url)
+        self._reclassify_carpool(report)
         self._repair_calendars(report)
 
         trips_name = "trips.txt"

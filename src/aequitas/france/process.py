@@ -46,6 +46,8 @@ from aequitas.core.gtfs_tables import FeedTables
 from aequitas.france.constants import (
     ALL_PT_ROUTE_TYPES,
     BUS_ROUTE_TYPES,
+    CARPOOL_REASON,
+    CARPOOL_ROUTE_TYPE,
     EVENING_START_MIN,
     IRIS_TABLE_FILE,
     LAMBERT93,
@@ -54,7 +56,7 @@ from aequitas.france.constants import (
 )
 from aequitas.france.destinations import atomic_parquet
 from aequitas.france.feed_selection import FeedSelection, select_nap_feeds
-from aequitas.france.gtfs_repair import ScheduleFeed, scheduled_stop_times
+from aequitas.france.gtfs_repair import ScheduleFeed, carpool_routes, scheduled_stop_times
 from aequitas.france.nap_harvest import MANIFEST_NAME as MANIFEST_NAME
 from aequitas.france.nap_harvest import sha256_file
 
@@ -183,6 +185,43 @@ def route_types_for(mode: str) -> frozenset[int]:
     return frozenset(BUS_ROUTE_TYPES if mode == "bus" else ALL_PT_ROUTE_TYPES)
 
 
+CARPOOL_TRIPS_REASON = (
+    "no_carpool_mode: France counts bus and all public transport only; a carpool line's "
+    "published departures are offers to match private drivers, not vehicle trips"
+)
+CARPOOL_TABLE_COLUMNS = (
+    "feed", "route_id", "published_route_type", "evidence_field", "mode", "reason",
+    "feed_reason", "weekday_trips", "weekday_trips_reason",
+)
+
+
+def carpool_route_table(records: Mapping[str, Mapping]) -> pd.DataFrame:
+    """One row per carpool route excluded from bus and all-mode counts (FR-07b).
+
+    Built from the feed selection records (``FeedSelection.records``): each feed's repair audit
+    lists its carpool routes with the published route_type and the evidence field. The carpool
+    mode's own trips per day are null with a reason, because no France mode carries them.
+    """
+    rows = []
+    for name, record in sorted(records.items()):
+        audit = (record.get("repairs") or {}).get("carpool_routes")
+        if not audit:
+            continue
+        for route_id, route_type, field in audit["routes"]:
+            rows.append({
+                "feed": Path(name).stem, "route_id": route_id, "published_route_type": route_type,
+                "evidence_field": field, "mode": "carpool", "reason": CARPOOL_REASON,
+                "feed_reason": record.get("reason"), "weekday_trips": None,
+                "weekday_trips_reason": CARPOOL_TRIPS_REASON,
+            })
+    out = pd.DataFrame(rows, columns=list(CARPOOL_TABLE_COLUMNS))
+    out["weekday_trips"] = out["weekday_trips"].astype("Int64")
+    return out
+
+
+_CARPOOL_ROUTE_FIELDS = {"route_id", "route_type", "route_desc", "agency_id"}
+
+
 def _nap_reference_counts(zip_path: Path, mode: str = "all") -> pd.Series:
     """Calendar totals by mode for weekend date selection, without reading stop times."""
     try:
@@ -191,8 +230,19 @@ def _nap_reference_counts(zip_path: Path, mode: str = "all") -> pd.Series:
             if {"stops.txt", "routes.txt", "trips.txt", "stop_times.txt"}.issubset(names):
                 with zf.open(names["routes.txt"]) as fh:
                     routes = pd.read_csv(
-                        fh, dtype=str, keep_default_na=False, usecols=["route_id", "route_type"],
+                        fh, dtype=str, keep_default_na=False,
+                        usecols=lambda c: c in _CARPOOL_ROUTE_FIELDS,
                     )
+                agency = pd.DataFrame()
+                if "agency.txt" in names:
+                    with zf.open(names["agency.txt"]) as fh:
+                        agency = pd.read_csv(
+                            fh, dtype=str, keep_default_na=False, encoding="utf-8-sig",
+                            usecols=lambda c: c in {"agency_id", "agency_name"},
+                        )
+                # Same carpool rule as the repaired read view (FR-07b).
+                carpool = carpool_routes(routes, agency).index
+                routes.loc[carpool, "route_type"] = str(CARPOOL_ROUTE_TYPE)
                 route_types = pd.to_numeric(routes["route_type"], errors="coerce")
                 pt_routes = routes.loc[
                     route_types.isin(route_types_for(mode)) & routes["route_id"].ne(""), "route_id",
@@ -1018,6 +1068,8 @@ def _harvest_nap_feeds(
         "n_fallback_feeds": len(fallbacks),
         "n_undated_feeds": sum(1 for _s, _v, m in harvested if m.get("undated")),
         "feed_selection": selection.catalogue_provenance,
+        "carpool_routes": carpool_route_table(selection.records).astype(object)
+        .where(lambda f: f.notna(), None).to_dict("records"),
     }
     logger.info("NAP merge {}: {} stops, {} service rows, {} feeds", mode, len(stops), len(svc), len(zips))
     return stops, svc, extras

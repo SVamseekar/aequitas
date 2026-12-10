@@ -27,6 +27,8 @@ from aequitas.france.nap_harvest import MANIFEST_NAME
 
 CATALOGUE_NAME = "nap_gtfs_catalog.json"
 MODIFIED_COPIES = {"84305", "84306", "81943"}  # IDFM and TCL publisher copies
+# Every route is carpool (repair audit ``carpool_routes``): no public transport left.
+CARPOOL_ONLY_REASON = "carpool_routes_only"
 GTFS_REQUIRED = {"routes.txt", "trips.txt", "stops.txt", "stop_times.txt"}
 CALENDAR_TABLES = {"calendar.txt", "calendar_dates.txt"}
 TIMETABLE_TABLES = GTFS_REQUIRED | CALENDAR_TABLES | {
@@ -264,6 +266,10 @@ def _select(
                     continue
                 feed.repair(repairs, agency_url=catalogue_agency_url(detail))
                 trips = services(feed)
+                if trips.empty and "carpool_routes" in repairs:
+                    row["reason"] = CARPOOL_ONLY_REASON
+                    row["repairs"] = repairs
+                    continue
                 stops = keyed(
                     feed.table("stops.txt")[["stop_lat", "stop_lon", "stop_id"]],
                     "stop_id",

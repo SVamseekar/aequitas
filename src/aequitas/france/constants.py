@@ -136,6 +136,21 @@ ALL_PT_ROUTE_TYPES = frozenset(
     }
 )
 
+# Carpool (covoiturage) lines published as GTFS routes (FR-07b).
+# Evidence: docs/plan/research/20261210-fr-carpool.md.
+# GTFS has no carpool route_type: publishers use 3 (bus) or a private code (1550). A route is
+# carpool when its route_desc says "ligne de covoiturage" or its agency_name names covoiturage.
+# Stop and route names are not evidence: "Agen - Carpooling Stop" is a BlaBlaCar Bus coach stop.
+# The read overlay gives these routes CARPOOL_ROUTE_TYPE, a project code outside every France
+# mode set, so they leave bus and all-mode trips, stops and routes like any excluded type.
+CARPOOL_ROUTE_TYPE = -1
+CARPOOL_ROUTE_DESC_PATTERN = r"\blignes? de covoiturage\b"
+CARPOOL_AGENCY_PATTERN = r"\bcovoit"
+CARPOOL_REASON = (
+    "carpool_line_not_public_transport: drivers are private car users matched on demand, "
+    "so published departures are not scheduled vehicle trips"
+)
+
 LAMBERT93 = "EPSG:2154"
 
 # Mainland départements 01–95 (Corsica 2A/2B). 20 unused (became 2A/2B).
