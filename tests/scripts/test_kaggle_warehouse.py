@@ -133,12 +133,16 @@ def _write_snapshot_artifacts(data: Path) -> None:
 
 
 @pytest.mark.parametrize("mode", ["bus", "all"])
-def test_warehouse_bundle_rejects_stale_scheme_input(warehouse_data: Path, mode: str) -> None:
+def test_warehouse_bundle_stages_a_stale_scheme_service_pin_for_the_kernel(
+    warehouse_data: Path, mode: str, capsys: pytest.CaptureFixture[str],
+) -> None:
+    # FR-09a: the kernel rebuilds a screen whose only staleness is its service pin.
     processed = warehouse_data / "processed/france"
     service = processed / f"iris_table_{mode}.parquet"
     pd.read_parquet(service).assign(trips_per_capita=0.1).to_parquet(service)
-    with pytest.raises(ValueError, match="Stale France scheme service snapshot"):
-        build_bundle.warehouse_inputs(warehouse_data)
+    inputs = build_bundle.warehouse_inputs(warehouse_data)
+    assert "schemes.parquet" in inputs
+    assert "Stale France scheme service snapshot" in capsys.readouterr().err
 
 
 def test_warehouse_bundle_rejects_stale_scheme_appraisal_method(warehouse_data: Path) -> None:

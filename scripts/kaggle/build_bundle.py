@@ -33,6 +33,7 @@ from aequitas.france.environment_download import (
     COMMUNE_AREAS_FILENAME,
 )
 from aequitas.france.feed_selection import CATALOGUE_NAME, MANIFEST_NAME, select_nap_feeds
+from aequitas.france.pipeline import STALE_SCHEME_SERVICE
 from aequitas.france.process import verify_weekday_bus_subset
 from aequitas.france.schemes import BHNS_ROUTES_CSV, LINKS_CSV, verify_scheme_snapshot
 
@@ -268,7 +269,14 @@ def warehouse_inputs(data: Path, *, allow_missing_schemes: bool = False) -> dict
             mode: pd.read_parquet(inputs[f"iris_table_{mode}.parquet"]) for mode in FR_MODES
         }
         verify_weekday_bus_subset(areas_by_mode)
-        verify_scheme_snapshot(schemes, areas_by_mode=areas_by_mode, selection=selection)
+        try:
+            verify_scheme_snapshot(schemes, areas_by_mode=areas_by_mode, selection=selection)
+        except ValueError as exc:
+            # Only a stale service pin is staged: the kernel rebuilds that case (FR-09a).
+            # Any other staleness (appraisal method, missing screens) still stops here.
+            if not str(exc).startswith(STALE_SCHEME_SERVICE):
+                raise
+            print(f"{exc} The kernel rebuilds it from its own service tables.", file=sys.stderr)
     if "iris_2sfca.parquet" in inputs:
         if BUS_SERVICE_FILE not in inputs:
             add(processed / BUS_SERVICE_FILE)
