@@ -274,13 +274,23 @@ def _span_chart(local: list[tuple[str, pd.DataFrame]], title: str) -> dict:
 
 
 def _weekend_chart(local: list[tuple[str, pd.DataFrame]], title: str) -> dict:
-    """England's b3 chart: mean weekday and Sunday departures per région."""
-    means = [(slug, _paired_departures(group).mean()) for slug, group in local]
-    rows = [(slug, m) for slug, m in means if not m.isna().any()]
+    """England's b3 chart (chart_dispatch._build_weekend_penalty): each column's own mean."""
+    cols = ["weekday_trips", "sunday_trips"]
+    means = [
+        (slug, group[cols].astype("Float64").mean())
+        for slug, group in local
+        if set(cols) <= set(group.columns)
+    ]
+    rows = [(slug, m) for slug, m in means if not m.isna().all()]
+    if not any(pd.notna(m["sunday_trips"]) for _, m in rows):
+        rows = []  # England: no Sunday reference date means no chart, not zeros.
     out = chart.build_grouped_bar(
         categories=[_reg_name(slug) for slug, _ in rows],
         series=[
-            {"name": name, "values": [round(float(m[col]), 1) for _, m in rows]}
+            {
+                "name": name,
+                "values": [None if pd.isna(m[col]) else round(float(m[col]), 1) for _, m in rows],
+            }
             for name, col in (
                 ("Weekday departures", "weekday_trips"), ("Sunday departures", "sunday_trips"),
             )
@@ -992,7 +1002,7 @@ def _area_sections(
     def _cell(idx: tuple) -> dict:
         decile, area_type = idx
         value = round(float(sqi.loc[idx]), 1)
-        return {"label": f"Decile {int(decile)}, {area_type}", "value": value}
+        return {"label": f"Decile {int(decile)}, {str(area_type).capitalize()}", "value": value}
 
     if sqi.empty:
         stats["unavailable"] = dict.fromkeys(
@@ -1000,7 +1010,8 @@ def _area_sections(
         )
     else:
         stats.update(best_cell=_cell(sqi.idxmax()), worst_cell=_cell(sqi.idxmin()))
-    by_decile = sqi.unstack()
+    # England (chart_dispatch._build_heatmap) draws the gap from the whole région (region_df).
+    by_decile = region_df.groupby(["fedi_decile", "urban_rural"])["sqi"].mean().dropna().unstack()
     gap = (
         (by_decile["urban"] - by_decile["rural"]).dropna().sort_index()
         if {"urban", "rural"} <= set(by_decile.columns)
@@ -1107,10 +1118,20 @@ def _equity_sections(areas: pd.DataFrame, shared_chart: Callable[[str, dict], di
         stats.update(index="F-EDI 2021", n_IRIS=len(areas))
         plot = shared_chart(sid, stats)
         if sid == "f2_disparity_ratio":
+            # Population-weighted, as f1 Palma: tiny IRIS must not inflate decile means.
+            obs = areas.loc[
+                areas["trips_per_capita"].notna() & areas["population"].gt(0),
+                ["imd_decile", "trips_per_capita", "population"],
+            ]
+            weighted = (
+                (obs["trips_per_capita"] * obs["population"]).groupby(obs["imd_decile"]).sum()
+                / obs.groupby("imd_decile")["population"].sum()
+            )
             stats["by_decile"] = [
                 {"decile": int(d), "trips_per_capita": float(value)}
-                for d, value in areas.groupby("imd_decile")["trips_per_capita"].mean().items()
+                for d, value in weighted.items()
             ]
+            stats["by_decile_weighting"] = "population-weighted mean of IRIS trips per capita"
             finding = (
                 "Weekday departures per person across F-EDI deciles in "
                 f"{len(areas):,} observed IRIS."
@@ -1158,14 +1179,28 @@ def _access_summary(section: dict, areas: pd.DataFrame, reach: pd.DataFrame, sou
     stats["n_sfca_iris"] = len(sfca)
     stats["access_source"] = source
     stats["reach"] = {}
+    population = areas.drop_duplicates("iris_code").set_index("iris_code")["population"]
+
+    def _band(rows: pd.DataFrame, col: str) -> dict:
+        if col not in rows:
+            return {"mean": None, "mean_unweighted": None, "n_observed": 0}
+        values = rows[col].astype("Float64")
+        weights = rows["iris_code"].map(population).astype("Float64")
+        ok = values.notna() & weights.gt(0).fillna(False)
+        total = float(weights[ok].sum())
+        weighted = float((values[ok] * weights[ok]).sum()) / total if total else None
+        return {
+            "mean": _number(weighted),
+            "mean_unweighted": _number(values.mean()),
+            "n_observed": int(values.count()),
+        }
+
     for kind in ("jobs", "gp", "school", "hospital", "supermarket"):
         rows = scope.loc[scope["dest_type"].eq(kind)] if not scope.empty else scope
-        stats["reach"][kind] = {
-            col: {"mean": _number(rows[col].mean()), "n_observed": int(rows[col].count())}
-            if col in rows
-            else {"mean": None, "n_observed": 0}
-            for col in ("t_15", "t_30", "t_45")
-        }
+        stats["reach"][kind] = {col: _band(rows, col) for col in ("t_15", "t_30", "t_45")}
+    stats["reach_weighting"] = (
+        "mean is population-weighted across IRIS; mean_unweighted is the plain IRIS mean"
+    )
     stats["reach_reason"] = (
         None
         if not scope.empty and scope["t_45"].notna().any()
@@ -1729,9 +1764,9 @@ def _missing_scope_sections(areas: pd.DataFrame, reason: str) -> dict:
     stats.update({sid: {"rf_r2_test": None, "r2": None} for sid in _COVERAGE_SECTIONS})
     stats.update(a4_coverage_equity={"gini": None},
                  f1_gini=dict.fromkeys(("gini", "palma", "concentration_index")))
+    stats["d7_deprivation_urban_rural"]["coverage_by_cell"]["unavailable"] = {"values": reason}
     sections = {sid: _unavailable(reason, **stats.get(sid, {})) for sid in SECTION_REGISTRY}
     sections.update({sid: _unavailable_route(sid, reason) for sid in _ROUTE_FIELDS})
-    stats["d7_deprivation_urban_rural"]["coverage_by_cell"]["unavailable"] = {"values": reason}
     return sections
 
 

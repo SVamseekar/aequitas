@@ -361,7 +361,7 @@ export const SECTION_TITLES: Record<string, string> = {
   a4_coverage_equity: "Equity of coverage within regions",
   a5_service_deserts: "Service deserts",
   a6_urban_rural_gap: "Urban vs rural coverage gap",
-  a7_investment_gap: "Investment to reach national average",
+  a7_investment_gap: "Investment to reach national median",
   a8_coverage_prediction: "Coverage prediction from demographics",
   b1_frequency: "Average frequency by region",
   b2_operating_hours: "Operating hours",

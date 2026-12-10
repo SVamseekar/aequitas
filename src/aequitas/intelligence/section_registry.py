@@ -32,7 +32,7 @@ SECTION_REGISTRY: dict[str, SectionDef] = {
     "a4_coverage_equity": SectionDef("equity.j2", "lorenz_curve", "A", "Equity of coverage within regions"),
     "a5_service_deserts": SectionDef("desert_spotlight.j2", "choropleth", "A", "Service deserts"),
     "a6_urban_rural_gap": SectionDef("urban_rural_gap.j2", "grouped_bar", "A", "Urban vs rural coverage gap"),
-    "a7_investment_gap": SectionDef("gap_to_target.j2", "horizontal_bar", "A", "Investment to reach national average"),
+    "a7_investment_gap": SectionDef("gap_to_target.j2", "horizontal_bar", "A", "Investment to reach national median"),
     "a8_coverage_prediction": SectionDef("ml_prediction.j2", "shap_bar", "A", "Coverage prediction from demographics"),
     # Category B: Service Quality
     "b1_frequency": SectionDef("ranking.j2", "horizontal_bar", "B", "Average frequency by region"),

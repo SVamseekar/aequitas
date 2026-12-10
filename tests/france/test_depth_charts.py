@@ -24,10 +24,102 @@ def test_d7_is_england_gap_bar_with_cells_and_keeps_coverage_matrix() -> None:
     assert stats["x_dimension"] == "F-EDI decile"
     assert stats["y_dimension"] == "INSEE density (urban/rural)"
     assert stats["metric_name"] == "service quality index"
-    assert stats["best_cell"] == {"label": "Decile 9, rural", "value": 90.0}
-    assert stats["worst_cell"] == {"label": "Decile 1, urban", "value": 10.0}
+    assert stats["best_cell"] == {"label": "Decile 9, Rural", "value": 90.0}
+    assert stats["worst_cell"] == {"label": "Decile 1, Urban", "value": 10.0}
     matrix = stats["coverage_by_cell"]
     assert matrix["x_labels"] == ["Urbain", "Rural"] and len(matrix["values"]) == 10
+
+
+def _row_at(areas: pd.DataFrame, section: str, urban_rural: str) -> dict:
+    rows = precompute_france(areas, EXTRAS)
+    return next(
+        r for r in rows
+        if r["section_id"] == section and r["region"] == "all" and r["urban_rural"] == urban_rural
+    )
+
+
+@pytest.mark.parametrize("urban_rural", ["urban", "rural"])
+def test_d7_gap_bar_uses_whole_region_not_area_type_filter(urban_rural: str) -> None:
+    # England (chart_dispatch._build_heatmap) draws the gap from region_df, unfiltered by type.
+    chart = _row_at(_areas(),"d7_deprivation_urban_rural", urban_rural)["chart_data"]
+    assert chart["data"] == [{"label": "Decile 2", "value": pytest.approx(-60.0)}]
+
+
+def test_missing_scope_d7_matrix_carries_scope_reason() -> None:
+    from aequitas.france.sections import _missing_scope_sections
+
+    sections = _missing_scope_sections(_base().iloc[0:0], "No IRIS input for X.")
+    matrix = sections["d7_deprivation_urban_rural"]["stats"]["coverage_by_cell"]
+    assert matrix["unavailable"] == {"values": "No IRIS input for X."}
+
+
+def test_b3_chart_means_each_column_over_its_own_observed_iris() -> None:
+    # England means weekday and Sunday separately; a NULL Sunday does not drop the weekday.
+    areas = _areas()
+    areas["sunday_trips"] = pd.array([5, None, 0, 15, None, 20], dtype="Int64")
+    chart = _row(areas, "b3_weekend_penalty")["chart_data"]
+    weekday, sunday = (s["values"] for s in chart["series"])
+    assert weekday == [50.0, 70.0, 20.0]  # Bretagne (20+80)/2, Normandie (90+50)/2, Occitanie
+    assert sunday == [5.0, 20.0, 7.5]
+
+
+def test_f2_by_decile_is_population_weighted() -> None:
+    areas = _base()
+    areas.loc[areas["iris_code"].eq("i3"), "fedi_decile"] = 2  # decile 2: i1 (pop 400), i3 (500)
+    areas.loc[areas["iris_code"].eq("i3"), "trips_per_capita"] = 1.0
+    stats = _row(areas, "f2_disparity_ratio")["stats"]
+    d2 = next(d for d in stats["by_decile"] if d["decile"] == 2)
+    assert d2["trips_per_capita"] == pytest.approx((0.2 * 400 + 1.0 * 500) / 900)
+
+
+def test_access_reach_mean_is_population_weighted_with_unweighted_kept() -> None:
+    reach = pd.DataFrame(
+        {
+            "iris_code": ["i1", "i2"],
+            "dest_type": ["gp", "gp"],
+            "t_15": [10.0, 40.0],
+            "t_30": [20.0, 80.0],
+            "t_45": [30.0, 120.0],
+        }
+    )
+    stats = _row_with(_base(), "a3_walking_distance", reach=reach)["stats"]
+    band = stats["reach"]["gp"]["t_15"]
+    assert band["mean"] == pytest.approx((10 * 400 + 40 * 300) / 700)
+    assert band["mean_unweighted"] == pytest.approx(25.0)
+    assert band["n_observed"] == 2
+    assert "population-weighted" in stats["reach_weighting"]
+
+
+def _row_with(areas: pd.DataFrame, section: str, **extras: object) -> dict:
+    rows = precompute_france(areas, {**EXTRAS, **extras})
+    return next(
+        r for r in rows
+        if r["section_id"] == section and r["region"] == "all" and r["urban_rural"] == "all"
+    )
+
+
+@pytest.mark.parametrize(
+    ("r", "strength", "says"),
+    [
+        (0.95, "very strong", "very strong positive correlation (|r| ≥ 0.9)"),
+        (0.75, "strong", "strong positive correlation (0.7 ≤ |r| < 0.9)"),
+        (0.6, "moderate", "moderate positive correlation (0.5 ≤ |r| < 0.7)"),
+        (0.4, "weak", "weak positive correlation (0.3 ≤ |r| < 0.5)"),
+        (0.2, "negligible", "negligible positive correlation (|r| < 0.3)"),
+    ],
+)
+def test_correlation_band_text_matches_calculator_bands(r: float, strength: str, says: str) -> None:
+    from aequitas.intelligence.calculators import _STRENGTH_THRESHOLDS
+    from aequitas.intelligence.engine import InsightEngine
+
+    assert next(label for cut, label in _STRENGTH_THRESHOLDS if r >= cut) == strength
+    stats = {
+        "r": r, "p_value": 0.0001, "n": 500, "n_observations": 500, "strength": strength,
+        "direction": "positive", "x_label": "X", "y_label": "Y",
+    }
+    text = InsightEngine().generate("b5_frequency_deprivation", stats=stats)["narrative"]
+    assert says in text
+    assert "|r| > 0.5" not in text
 
 
 def test_d7_without_paired_deciles_or_sqi_gives_reasons() -> None:
