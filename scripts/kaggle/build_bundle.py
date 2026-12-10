@@ -14,9 +14,10 @@ from tempfile import TemporaryDirectory
 from typing import BinaryIO
 
 import pandas as pd
+import pyarrow.parquet as pq
 
 from aequitas.core.datastore import data_dir
-from aequitas.france import reach
+from aequitas.france import reach, utpf
 from aequitas.france.constants import (
     COG_GEOGRAPHY_YEAR,
     FR_MODES,
@@ -33,7 +34,7 @@ from aequitas.france.environment_download import (
 )
 from aequitas.france.feed_selection import CATALOGUE_NAME, MANIFEST_NAME, select_nap_feeds
 from aequitas.france.process import verify_weekday_bus_subset
-from aequitas.france.schemes import verify_scheme_snapshot
+from aequitas.france.schemes import BHNS_ROUTES_CSV, LINKS_CSV, verify_scheme_snapshot
 
 ROOT = Path(__file__).resolve().parents[2]
 if not __package__:
@@ -128,6 +129,59 @@ def archive_code(
         if archive.wait():
             raise subprocess.CalledProcessError(archive.returncode, command)
     return size, digest.hexdigest()
+
+
+SCHEME_REBUILD_WHEN = "stale scheme service snapshot"
+# schemes.build() inputs that the warehouse does not stage itself, under data/<path>.
+SCHEME_REBUILD_REQUIRED = (
+    "raw/france/schemes/SOURCES.txt",
+    f"raw/france/schemes/{BHNS_ROUTES_CSV}",
+    f"raw/france/{utpf.UTPF_SUBDIR}/SOURCE.json",
+    f"raw/france/{utpf.UTPF_SUBDIR}/{utpf.NETWORKS_CSV}",
+    f"raw/france/{utpf.UTPF_SUBDIR}/{utpf.CROSSWALK_CSV}",
+    f"processed/france/{LINKS_CSV}",
+)
+SCHEME_REBUILD_OPTIONAL = (
+    "processed/france/aom_outturn.csv",
+    "processed/france/bus_route_scope.csv",
+    "raw/france/cerema_aom_2026/base-rt-2026.ods",
+)
+
+
+def scheme_opening_year(schemes: Path) -> int:
+    """The single opening year the staged scheme screen was built for."""
+    years = pq.read_table(schemes, columns=["opening_year"]).column("opening_year")
+    found = {int(year) for year in years.drop_null().to_pylist()}
+    if len(found) != 1:
+        raise ValueError(f"Expected one opening year in {schemes}; found {sorted(found)}")
+    return found.pop()
+
+
+def scheme_rebuild_inputs(data: Path) -> dict[str, Path]:
+    """Files schemes.build() reads beyond the warehouse inputs, by staged name."""
+    paths = [data / relative for relative in SCHEME_REBUILD_REQUIRED]
+    paths += [
+        data / relative for relative in SCHEME_REBUILD_OPTIONAL if (data / relative).is_file()
+    ]
+    # read_outturn() checks each cited source file against its receipt.
+    outturn = data / "processed/france/aom_outturn.csv"
+    if outturn.is_file():
+        cited = pd.read_csv(outturn, dtype=str, keep_default_na=False, encoding="utf-8-sig")
+        sources = data / "raw/france/schemes"
+        for name in sorted(set(cited["source_file"])):
+            path = sources / name
+            if not path.resolve().is_relative_to(sources.resolve()):
+                raise ValueError(f"Outturn source outside {sources}: {name}")
+            paths.append(path)
+    inputs = {}
+    for path in paths:
+        relative = path.relative_to(data)
+        if relative.parts[:3] == ("raw", "france", "schemes"):
+            name = "-".join(("schemes", *relative.parts[3:]))
+        else:
+            name = path.name
+        inputs[name] = path
+    return inputs
 
 
 def warehouse_inputs(data: Path, *, allow_missing_schemes: bool = False) -> dict[str, Path]:
@@ -225,6 +279,12 @@ def warehouse_inputs(data: Path, *, allow_missing_schemes: bool = False) -> dict
     for name in (CATALOGUE_NAME, MANIFEST_NAME):
         if (raw / name).is_file():
             add(raw / name)
+    if schemes.name in inputs:
+        # The kernel rebuilds schemes.parquet when its own service tables differ (FR-09a).
+        scheme_opening_year(schemes)
+        for name, path in scheme_rebuild_inputs(data).items():
+            if inputs.get(name) != path:  # the Cerema ODS may already be the AOM input
+                add(path, name=name)
     # Some dated candidates contribute to the weekday vote before being rejected.
     feeds = {path.name for path in selection.paths}
     feeds.update(
@@ -259,7 +319,14 @@ def build_warehouse_bundle(
                    for name, path in sorted(inputs.items())},
         "datasets": sorted(set(shared.values())),
     }
-    if "schemes.parquet" not in inputs:
+    if "schemes.parquet" in inputs:
+        # Kernel plan: after it rebuilds service, a stale scheme pin triggers schemes.build().
+        spec["scheme_rebuild"] = {
+            "when": SCHEME_REBUILD_WHEN,
+            "opening_year": scheme_opening_year(inputs["schemes.parquet"]),
+            "inputs": sorted(scheme_rebuild_inputs(data)),
+        }
+    else:
         reason = "scheme screen not built"
         spec["scheme_screen_unavailable_reason"] = reason
         print(f"France warehouse staging without schemes.parquet ({reason}).", file=sys.stderr)

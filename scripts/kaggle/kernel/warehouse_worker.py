@@ -13,8 +13,12 @@ from types import ModuleType, TracebackType
 WAREHOUSE_NAME = "aequitas_france.duckdb"
 
 
-def build_warehouse(out: Path, revision: str) -> None:
-    """Run in the locked project venv. Use HEAD's pipeline and renderer unchanged."""
+def build_warehouse(out: Path, revision: str, scheme_opening_year: int | None = None) -> None:
+    """Run in the locked project venv. Use HEAD's pipeline and renderer unchanged.
+
+    ``scheme_opening_year`` lets the pack rebuild a scheme screen whose service pin
+    differs from this run's service (FR-09a); the pin check still runs after it.
+    """
     from aequitas.core import timing
     from aequitas.core.config import PipelineConfig
     from aequitas.core.datastore import data_dir
@@ -74,7 +78,9 @@ def build_warehouse(out: Path, revision: str) -> None:
         stack.callback(setattr, warehouse, "ProcessPoolExecutor", warehouse.ProcessPoolExecutor)
         warehouse.ProcessPoolExecutor = TimedSectionPool
         with timing.StageTimer(country, "france_pack"):
-            pipeline.run_france_pack(cfg, skip_download=True, dest=dest)
+            pipeline.run_france_pack(
+                cfg, skip_download=True, dest=dest, scheme_opening_year=scheme_opening_year,
+            )
         with timing.StageTimer(country, "france_bands_export"):
             (data_dir() / WAREHOUSE_NAME).symlink_to(dest)
             bands = write_france_bands(cfg)
@@ -84,4 +90,5 @@ def build_warehouse(out: Path, revision: str) -> None:
 
 
 if __name__ == "__main__":
-    build_warehouse(Path(sys.argv[1]), sys.argv[2])
+    year = sys.argv[3] if len(sys.argv) > 3 else ""
+    build_warehouse(Path(sys.argv[1]), sys.argv[2], int(year) if year else None)

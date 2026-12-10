@@ -69,8 +69,36 @@ def warehouse_data(tmp_path: Path) -> Path:
         (regional / "reach_france.parquet").write_text(region)
     for name in ("reach_france.parquet", "bus_appraisals.yaml"):
         (processed / name).write_text(name)
+    _write_scheme_sources(tmp_path)
     _write_snapshot_artifacts(tmp_path)
     return tmp_path
+
+
+# Inputs of schemes.build beyond the warehouse inputs, by staged name and data path.
+SCHEME_SOURCES = {
+    "schemes-SOURCES.txt": "raw/france/schemes/SOURCES.txt",
+    "schemes-bhns_routes.csv": "raw/france/schemes/bhns_routes.csv",
+    "schemes-utpf-SOURCE.json": "raw/france/schemes/utpf/SOURCE.json",
+    "schemes-utpf-utpf_2023_networks.csv": "raw/france/schemes/utpf/utpf_2023_networks.csv",
+    "schemes-utpf-network_aom.csv": "raw/france/schemes/utpf/network_aom.csv",
+    "schemes-aom_reports-report.pdf": "raw/france/schemes/aom_reports/report.pdf",
+    "schemes-open-data-tcu-dataenq.csv": "raw/france/schemes/open-data-tcu-dataenq.csv",
+    "aom_outturn.csv": "processed/france/aom_outturn.csv",
+    "bus_route_scope.csv": "processed/france/bus_route_scope.csv",
+    "aom_feed_links.csv": "processed/france/aom_feed_links.csv",
+}
+
+
+def _write_scheme_sources(data: Path) -> None:
+    for relative in SCHEME_SOURCES.values():
+        path = data / relative
+        path.parent.mkdir(parents=True, exist_ok=True)
+        path.write_text(path.name)
+    (data / "processed/france/aom_outturn.csv").write_text(
+        "aom,year,voyages,veh_km,source_file,page\n"
+        "200000001,2024,1,1,aom_reports/report.pdf,p. 1\n"
+        "200000002,2016,1,1,open-data-tcu-dataenq.csv,row 2\n"
+    )
 
 
 def _write_snapshot_artifacts(data: Path) -> None:
@@ -93,9 +121,10 @@ def _write_snapshot_artifacts(data: Path) -> None:
         "service_snapshot": service_snapshot,
     }
     table = pa.Table.from_pylist([
-        {"record_type": "section", "mode": mode, "section_id": section,
-         "region": "all", "urban_rural": "all"}
-        for mode in ("bus", "all") for section in schemes.SCHEME_SECTIONS
+        *({"record_type": "section", "mode": mode, "section_id": section,
+           "region": "all", "urban_rural": "all", "opening_year": 2027}
+          for mode in ("bus", "all") for section in schemes.SCHEME_SECTIONS),
+        {"record_type": "aom_validation", "mode": "bus", "opening_year": 2027},
     ])
     pq.write_table(
         table.replace_schema_metadata({schemes.SCHEME_METADATA: json.dumps(metadata).encode()}),
@@ -276,6 +305,158 @@ def test_warehouse_requires_schemes_unless_cli_explicitly_allows_missing(
     spec = json.loads((stage / run_reach.WAREHOUSE_FILE).read_text())
     assert spec["scheme_screen_unavailable_reason"] == "scheme screen not built"
     assert "schemes.parquet" not in spec["inputs"]
+
+
+def test_warehouse_plan_rebuilds_stale_schemes_in_kernel_from_staged_inputs(
+    warehouse_data: Path,
+) -> None:
+    stage = warehouse_data / "stage"
+    build_bundle.build_warehouse_bundle(build_bundle.ROOT, warehouse_data, stage)
+    spec = json.loads((stage / run_reach.WAREHOUSE_FILE).read_text())
+    plan = spec["scheme_rebuild"]
+    assert plan["when"] == "stale scheme service snapshot"
+    assert plan["opening_year"] == 2027
+    assert set(plan["inputs"]) == set(SCHEME_SOURCES)
+    for name, relative in SCHEME_SOURCES.items():
+        assert spec["inputs"][name]["path"] == relative
+    _, _, links = run_reach.verify_warehouse(stage, stage.parent)
+    for relative in SCHEME_SOURCES.values():
+        assert links[Path(relative)].resolve() == warehouse_data / relative
+
+
+def test_warehouse_plan_stages_cerema_ods_beside_its_archive(warehouse_data: Path) -> None:
+    ods = warehouse_data / "raw/france/cerema_aom_2026/base-rt-2026.ods"
+    ods.parent.mkdir()
+    ods.write_text("ods")
+    inputs = build_bundle.warehouse_inputs(warehouse_data)
+    assert inputs["cerema_aom_2026.bin"] == warehouse_data / "raw/france/cerema_aom_2026.bin"
+    assert inputs["base-rt-2026.ods"] == ods
+
+
+@pytest.mark.parametrize("relative", [
+    "raw/france/schemes/bhns_routes.csv",
+    "raw/france/schemes/utpf/network_aom.csv",
+    "raw/france/schemes/aom_reports/report.pdf",
+    "processed/france/aom_feed_links.csv",
+])
+def test_warehouse_plan_requires_scheme_rebuild_inputs(warehouse_data: Path, relative: str) -> None:
+    (warehouse_data / relative).unlink()
+    with pytest.raises(FileNotFoundError, match=Path(relative).name):
+        build_bundle.warehouse_inputs(warehouse_data)
+
+
+def test_warehouse_plan_requires_one_scheme_opening_year(warehouse_data: Path) -> None:
+    path = warehouse_data / "processed/france/schemes.parquet"
+    table = pq.read_table(path)
+    years = pa.array([2027] * (len(table) - 1) + [2030], pa.int64())
+    table = table.set_column(table.schema.get_field_index("opening_year"), "opening_year", years)
+    pq.write_table(table, path)
+    with pytest.raises(ValueError, match="one opening year"):
+        build_bundle.warehouse_inputs(warehouse_data)
+
+
+def _rebuild_case(data: Path) -> tuple[pipeline.PipelineConfig, dict, dict, object]:
+    """New in-kernel service (weekday trips changed) against the staged schemes pins."""
+    processed = data / "processed/france"
+    areas_by_mode = {
+        mode: pd.read_parquet(processed / f"iris_table_{mode}.parquet").assign(
+            weekday_trips=5.0, population=100, fedi_decile=1, region="corse", name="IRIS",
+        )
+        for mode in ("bus", "all")
+    }
+    stale = pd.DataFrame({"route_id": ["kept:R"]})
+    networks = {mode: network.NetworkTables(stale, stale, stale, {}) for mode in areas_by_mode}
+    cfg = pipeline.PipelineConfig(raw_dir=data / "raw", processed_dir=data / "processed")
+    return cfg, areas_by_mode, networks, select_nap_feeds(data / "raw/france/nap_gtfs")
+
+
+def _guarded_load(directory: Path, *, areas_by_mode: dict, selection: object) -> dict:
+    schemes.verify_scheme_snapshot(
+        directory / "france/schemes.parquet", areas_by_mode=areas_by_mode, selection=selection,
+    )
+    return {"screens": "checked"}
+
+
+def test_pipeline_rebuilds_stale_schemes_from_new_service_then_rechecks(
+    warehouse_data: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    processed = warehouse_data / "processed/france"
+    # Kaggle mounts are read-only: the staged tables are symlinks to files nobody may change.
+    mount = warehouse_data / "mount"
+    mount.mkdir()
+    for name in ("iris_table_bus.parquet", "iris_table_all.parquet", "schemes.parquet"):
+        (processed / name).replace(mount / name)
+        (processed / name).symlink_to(mount / name)
+    originals = {name: run_reach.sha256(mount / name) for name in os.listdir(mount)}
+    cfg, areas_by_mode, networks, selection = _rebuild_case(warehouse_data)
+    calls = []
+
+    def fake_build(raw: Path, processed_dir: Path, output: Path, *, year: int, scratch: Path,
+                   selection: object = None) -> None:
+        calls.append(year)
+        assert (raw, processed_dir, output) == (
+            warehouse_data / "raw/france", processed, processed / "schemes.parquet",
+        )
+        assert selection is None and scratch.is_dir()
+        for mode, areas in areas_by_mode.items():
+            written = pd.read_parquet(processed / f"iris_table_{mode}.parquet")
+            assert written["weekday_trips"].tolist() == areas["weekday_trips"].tolist()
+            tables = network.read_route_tables(processed.parent, mode, "route-key")
+            assert tables is not None and tables.route_geometries["route_id"].tolist() == ["kept:R"]
+            assert areas.attrs["route_fallback"] == {"fingerprint": "route-key", "inputs": {"x": 1}}
+        assert not output.exists() and not output.is_symlink()  # read-only link removed first
+        _write_snapshot_artifacts(warehouse_data)
+
+    monkeypatch.setattr(pipeline, "load_france_scheme_data", _guarded_load)
+    monkeypatch.setattr(pipeline, "build_schemes", fake_build)
+    kwargs = dict(route_fingerprint="route-key", fallback_inputs={"x": 1}, persisted=False)
+    with pytest.raises(ValueError, match="Stale France scheme service snapshot"):
+        pipeline._load_scheme_data(
+            cfg, areas_by_mode, networks, selection, rebuild_year=None, **kwargs,
+        )
+    assert calls == []
+    result = pipeline._load_scheme_data(
+        cfg, areas_by_mode, networks, selection, rebuild_year=2027, **kwargs,
+    )
+    assert result == {"screens": "checked"} and calls == [2027]
+    assert originals == {name: run_reach.sha256(mount / name) for name in originals}
+    assert not (processed / "schemes.parquet").is_symlink()
+
+
+def test_pipeline_keeps_scheme_guard_when_the_rebuild_misses_the_service(
+    warehouse_data: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    cfg, areas_by_mode, networks, selection = _rebuild_case(warehouse_data)
+    monkeypatch.setattr(pipeline, "load_france_scheme_data", _guarded_load)
+    monkeypatch.setattr(pipeline, "build_schemes", lambda *_, **__: None)
+    with pytest.raises(ValueError, match="Stale France scheme service snapshot"):
+        pipeline._load_scheme_data(
+            cfg, areas_by_mode, networks, selection, rebuild_year=2027,
+            route_fingerprint="route-key", fallback_inputs={}, persisted=True,
+        )
+
+
+def test_pipeline_rebuilds_schemes_only_for_a_stale_service(
+    warehouse_data: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    path = warehouse_data / "processed/france/schemes.parquet"
+    table = pq.read_table(path)
+    schema_metadata = dict(table.schema.metadata or {})
+    metadata = json.loads(schema_metadata[schemes.SCHEME_METADATA])
+    metadata["appraisal_method_sha256"] = "0" * 64
+    schema_metadata[schemes.SCHEME_METADATA] = json.dumps(metadata).encode()
+    pq.write_table(table.replace_schema_metadata(schema_metadata), path)
+    cfg, areas_by_mode, networks, selection = _rebuild_case(warehouse_data)
+
+    def never(*_: object, **__: object) -> None:
+        raise AssertionError("schemes rebuilt for a stale appraisal method")
+
+    monkeypatch.setattr(pipeline, "build_schemes", never)
+    with pytest.raises(ValueError, match="Stale France scheme appraisal method"):
+        pipeline._load_scheme_data(
+            cfg, areas_by_mode, networks, selection, rebuild_year=2027,
+            route_fingerprint="route-key", fallback_inputs={}, persisted=True,
+        )
 
 
 def _write_bus_feed(
@@ -516,7 +697,10 @@ def test_warehouse_worker_instrumentation_targets_exist(
         warehouse_worker.build_warehouse(tmp_path, "test-revision")
 
 
-def test_warehouse_worker_exports_pipeline_stages_and_bands(warehouse_data: Path) -> None:
+@pytest.mark.parametrize("rebuilt", [False, True])
+def test_warehouse_worker_exports_pipeline_stages_and_bands(
+    warehouse_data: Path, rebuilt: bool,
+) -> None:
     mounts = warehouse_data / "mounts"
     stage = mounts / "bundle"
     build_bundle.build_warehouse_bundle(build_bundle.ROOT, warehouse_data, stage)
@@ -543,8 +727,15 @@ from multiprocessing import get_context
 from aequitas.france import pipeline, warehouse
 from fixture_section import precompute
 
-def fixture_build(cfg, *, skip_download, dest):
+def fixture_build(cfg, *, skip_download, dest, scheme_opening_year):
     assert skip_download and (cfg.raw_dir / "france/nap_gtfs/kept.zip").is_symlink()
+    assert scheme_opening_year == 2027
+    if REBUILT:
+        for name in ("schemes.parquet", "iris_table_bus.parquet", "iris_table_all.parquet",
+                     "route_tables_bus.key.json"):
+            path = cfg.processed_dir / "france" / name
+            path.unlink(missing_ok=True)
+            path.write_text("rebuilt " + name)
     pipeline._load_access(cfg.processed_dir / "absent")
     pipeline.load_france_scheme_data(cfg.processed_dir / "absent")
     with warehouse.ProcessPoolExecutor(max_workers=1, mp_context=get_context("spawn")) as pool:
@@ -556,7 +747,8 @@ def fixture_build(cfg, *, skip_download, dest):
 pipeline.run_france_pack = fixture_build
 """
     worker = namespace["WAREHOUSE_WORKER"].replace(
-        'if __name__ == "__main__":', fixture + '\nif __name__ == "__main__":',
+        'if __name__ == "__main__":',
+        f"REBUILT = {rebuilt}\n" + fixture + '\nif __name__ == "__main__":',
     )
     out = warehouse_data / "out"
     out.mkdir()
@@ -572,6 +764,16 @@ pipeline.run_france_pack = fixture_build
     assert (out / run_reach.WAREHOUSE_NAME).stat().st_size > 0
     bands = pd.read_parquet(out / "iris_access_bands.parquet")
     assert bands.to_dict("records") == [{"lsoa": "IRIS"}]
+    # Rebuilt scheme inputs come back for the Mac to install; staged copies never do.
+    exported = out / run_reach.REBUILT_DIR
+    if rebuilt:
+        assert {path.name: path.read_text() for path in exported.iterdir()} == {
+            name: "rebuilt " + name
+            for name in ("schemes.parquet", "iris_table_bus.parquet", "iris_table_all.parquet",
+                         "route_tables_bus.key.json")
+        }
+    else:
+        assert not exported.exists()
 
 
 def test_warehouse_bundle_rejects_all_mode_missing_bus_departures(warehouse_data: Path) -> None:

@@ -45,6 +45,10 @@ EXCEL_PINS = (
     "7a91720bc756843502c3b7504c77b8fe44217c85c537d85037f0f536151b2caa"
 )
 WAREHOUSE_NAME = "aequitas_france.duckdb"
+# Scheme screen and the service and route tables it was rebuilt from, for the Mac to install.
+REBUILT_DIR = "rebuilt-processed-france"
+REBUILT_REQUIRED = ("schemes.parquet", "iris_table_bus.parquet", "iris_table_all.parquet")
+REBUILT_OPTIONAL = ("route_*.parquet", "route_tables_*.key.json", "gtfs_reference_dates_*.json")
 
 def java_max_memory(meminfo: str = "/proc/meminfo") -> str:
     """75% of the machine's RAM for R5, so it fits whatever Kaggle grants (16 or 30 GB)."""
@@ -390,11 +394,31 @@ def verify_warehouse(bundle: Path, inputs: Path) -> tuple[Path, str, dict[Path, 
     return code, revision, links
 
 
+def export_rebuilt_schemes(processed: Path, destination: Path) -> None:
+    """Copy the in-kernel scheme rebuild and its inputs. Staged files stay links."""
+    schemes = processed / "schemes.parquet"
+    if not schemes.is_file() or schemes.is_symlink():
+        return
+    files = [processed / name for name in REBUILT_REQUIRED]
+    missing = [path.name for path in files if not path.is_file() or path.is_symlink()]
+    if missing:
+        raise FileNotFoundError(f"Rebuilt schemes.parquet lacks its rebuilt inputs: {missing}")
+    for pattern in REBUILT_OPTIONAL:
+        files += sorted(path for path in processed.glob(pattern) if not path.is_symlink())
+    destination.mkdir()
+    for path in files:
+        shutil.copy2(path, destination / path.name)
+    print(f"Rebuilt scheme screen exported to {destination}", flush=True)
+
+
 def run_warehouse(out: Path, deadline: float) -> None:
     if WAREHOUSE_WORKER is None:
         raise ValueError("Prepare a warehouse kernel before running it")
     bundle = find_bundle(INPUT, BUNDLE_MANIFEST_SHA256, spec=WAREHOUSE_FILE)
     code, revision, links = verify_warehouse(bundle, INPUT)
+    # verify_warehouse checked WAREHOUSE.json against the pinned manifest.
+    plan = json.loads((bundle / WAREHOUSE_FILE).read_text()).get("scheme_rebuild")
+    opening_year = "" if plan is None else str(int(plan["opening_year"]))
     with TemporaryDirectory(prefix=".warehouse-", dir=WORKING) as temp:
         work = Path(temp)
         data = work / "data"
@@ -405,13 +429,14 @@ def run_warehouse(out: Path, deadline: float) -> None:
         env = dict(os.environ, OMP_NUM_THREADS="1", OPENBLAS_NUM_THREADS="1", MKL_NUM_THREADS="1")
         project, python = install_runtime(work, code, env, warehouse=True)
         env.update(AEQUITAS_DATA_DIR=str(data), PYTHONPATH=str(project / "src"))
-        command = [str(python), "-u", "-c", WAREHOUSE_WORKER, str(out), revision]
+        command = [str(python), "-u", "-c", WAREHOUSE_WORKER, str(out), revision, opening_year]
         try:
             subprocess.run(command, cwd=project, env=env, check=True,
                            timeout=max(0, deadline - time.monotonic()))
         finally:
             for report in (data / "logs/timings").glob("france-*.json"):
                 report.replace(out / "timings.json")
+        export_rebuilt_schemes(data / "processed/france", out / REBUILT_DIR)
         for name in (WAREHOUSE_NAME, "iris_access_bands.parquet", "timings.json"):
             if not (out / name).is_file():
                 raise FileNotFoundError(f"Warehouse build did not write {name}")

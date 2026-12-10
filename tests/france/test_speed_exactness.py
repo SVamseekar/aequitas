@@ -315,7 +315,8 @@ def test_pack_writes_section_child_stage_timings(
     monkeypatch.setenv("AEQUITAS_DATA_DIR", str(tmp_path))
     areas = _section_areas()
 
-    def build(_cfg: PipelineConfig, dest: Path) -> Path:
+    def build(_cfg: PipelineConfig, dest: Path, *, scheme_opening_year: int | None) -> Path:
+        assert scheme_opening_year is None  # only the Kaggle kernel rebuilds schemes
         return warehouse.build_france_warehouse({"bus": areas}, dest)
 
     monkeypatch.setattr(pipeline, "_rebuild_from_processed", build)
@@ -350,7 +351,11 @@ def test_rebuild_passes_cpu_count_and_uses_a_persistent_cache(
     modern_input.touch()
     calls = []
 
-    def build(_cfg: PipelineConfig, dest: Path, *, workers: int, cache_dir: Path) -> Path:
+    def build(
+        _cfg: PipelineConfig, dest: Path, *, workers: int, cache_dir: Path,
+        scheme_opening_year: int | None,
+    ) -> Path:
+        assert scheme_opening_year is None
         calls.append((workers, cache_dir))
         return dest
 

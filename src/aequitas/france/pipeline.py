@@ -31,6 +31,7 @@ from aequitas.france.constants import (
     IGN_IRIS_EDITION,
     IGN_IRIS_PRODUCT,
     IRIS_POLYGONS_FILE,
+    IRIS_TABLE_FILE,
     REGION_NAME_BY_SLUG,
     REGION_SLUG_BY_CODE,
     iris_text,
@@ -85,11 +86,14 @@ from aequitas.france.process import (
     write_processed,
 )
 from aequitas.france.reach import load_national_reach, regional_reach_paths, verify_sfca_snapshot
+from aequitas.france.schemes import build as build_schemes
 from aequitas.france.schemes import load_france_scheme_data, route_fallback_inputs
 from aequitas.france.sections import _flag_counts, _pct
 from aequitas.france.warehouse import build_france_warehouse, france_warehouse_path
 
 _C = "france"
+# Prefix of the schemes.py guard error that an in-kernel scheme rebuild may answer.
+STALE_SCHEME_SERVICE = "Stale France scheme service snapshot"
 _LEGACY_SMALL_AREAS = (
     f"IGN {IGN_IRIS_PRODUCT} {IGN_IRIS_EDITION} IRIS codes matched to INSEE RP 2023"
 )
@@ -525,6 +529,68 @@ def _read_service(path: Path) -> tuple[pd.DataFrame, pd.DataFrame] | None:
     )
 
 
+def _load_scheme_data(
+    cfg: PipelineConfig,
+    areas_by_mode: dict[str, pd.DataFrame],
+    network_by_mode: dict[str, NetworkTables],
+    selection: FeedSelection,
+    *,
+    rebuild_year: int | None,
+    persisted: bool,
+    route_fingerprint: str,
+    fallback_inputs: dict,
+) -> dict:
+    """Load the scheme screen; with ``rebuild_year``, rebuild it once if its service pin is stale.
+
+    The Kaggle warehouse kernel rebuilds service from GTFS, so a scheme screen staged
+    from an older service snapshot fails the guard. The rebuild runs schemes.build()
+    on this run's service and route tables, then the same guard checks the new pins.
+    """
+    try:
+        return load_france_scheme_data(
+            cfg.processed_dir, areas_by_mode=areas_by_mode, selection=selection,
+        )
+    except ValueError as exc:
+        if rebuild_year is None or not str(exc).startswith(STALE_SCHEME_SERVICE):
+            raise
+        logger.warning(
+            "{} Rebuilding it for opening year {} from this run's service tables.",
+            exc, rebuild_year,
+        )
+    processed = cfg.processed_dir / "france"
+    if not persisted:
+        # schemes.build() reads the service and route tables from disk. Staged
+        # inputs are links to read-only files: replace the link, never its target.
+        for mode, built in areas_by_mode.items():
+            for name in (
+                f"iris_table_{mode}.parquet", f"gtfs_reference_dates_{mode}.json",
+                IRIS_TABLE_FILE, "iris_centroids.parquet",
+            ):
+                if (processed / name).is_symlink():
+                    (processed / name).unlink()
+            built.attrs["route_fallback"] = {
+                "fingerprint": route_fingerprint, "inputs": fallback_inputs,
+            }
+            write_processed(built, cfg.processed_dir, mode=mode)
+            write_route_tables(
+                network_by_mode[mode], cfg.processed_dir, mode=mode, fingerprint=route_fingerprint,
+            )
+    if (processed / "schemes.parquet").is_symlink():
+        # The staged screen links to a read-only file; the rebuild writes a new one in place.
+        (processed / "schemes.parquet").unlink()
+    with (
+        StageTimer(_C, "fr6_scheme_rebuild"),
+        TemporaryDirectory(prefix="france-schemes-", dir=processed) as scratch,
+    ):
+        build_schemes(
+            cfg.raw_dir / "france", processed, processed / "schemes.parquet",
+            year=rebuild_year, scratch=Path(scratch),
+        )
+    return load_france_scheme_data(
+        cfg.processed_dir, areas_by_mode=areas_by_mode, selection=selection,
+    )
+
+
 def _build_pack(
     cfg: PipelineConfig,
     dest: Path,
@@ -532,6 +598,7 @@ def _build_pack(
     refresh: bool = False,
     cache_dir: Path,
     workers: int = 1,
+    scheme_opening_year: int | None = None,
 ) -> Path:
     """Assemble a pack while the caller holds the NAP build lock."""
     processed = cfg.processed_dir / "france"
@@ -630,8 +697,10 @@ def _build_pack(
         raise RuntimeError(f"France warehouse is not IRIS-scale (n={n_iris})")
     if not sfca.empty or access_source.get("2sfca"):
         verify_sfca_snapshot(sfca, default_areas, snapshot.selection)
-    scheme_data = load_france_scheme_data(
-        cfg.processed_dir, areas_by_mode=areas_by_mode, selection=snapshot.selection,
+    scheme_data = _load_scheme_data(
+        cfg, areas_by_mode, {mode: extras["network"] for mode, extras in extras_by_mode.items()},
+        snapshot.selection, rebuild_year=scheme_opening_year, persisted=refresh,
+        route_fingerprint=route_fingerprint, fallback_inputs=fallback_inputs,
     )
     # Audit of carpool routes left out of every mode; written even when no feed has one.
     carpool = carpool_route_table(snapshot.selection.records)
@@ -672,8 +741,13 @@ def _rebuild_from_processed(
     *,
     cache_dir: Path | None = None,
     workers: int | None = None,
+    scheme_opening_year: int | None = None,
 ) -> Path:
-    """Build from local snapshots, leaving processed routing and service inputs in place."""
+    """Build from local snapshots, leaving processed routing and service inputs in place.
+
+    ``scheme_opening_year`` lets a stale scheme screen be rebuilt (Kaggle kernel only);
+    that rebuild writes the service and route tables it is built from.
+    """
     raw = cfg.raw_dir / "france"
     if not (raw / IRIS_POLYGONS_FILE).is_file():
         local_catalogue = (raw / "nap_gtfs").exists() or (raw / MANIFEST_NAME).exists()
@@ -688,6 +762,7 @@ def _rebuild_from_processed(
         dest,
         cache_dir=cache_dir,
         workers=workers if workers is not None else (os.cpu_count() or 1),
+        scheme_opening_year=scheme_opening_year,
     )
 
 
@@ -696,6 +771,7 @@ def run_france_pack(
     *,
     skip_download: bool = False,
     dest: Path | None = None,
+    scheme_opening_year: int | None = None,
 ) -> Path:
     cfg = cfg or PipelineConfig()
     dest = dest or france_warehouse_path(cfg.project_root)
@@ -703,7 +779,7 @@ def run_france_pack(
     with nap_build_lock(cache_dir), run_timings(_C) as timings:
         _clean_stale_feed_snapshots(cfg.raw_dir / "france")
         if skip_download:
-            result = _rebuild_from_processed(cfg, dest)
+            result = _rebuild_from_processed(cfg, dest, scheme_opening_year=scheme_opening_year)
         else:
             with StageTimer(_C, "download"):
                 download_fr1_sources(cfg.raw_dir, refresh_grid=False)
@@ -725,6 +801,7 @@ def run_france_pack(
                 refresh=True,
                 cache_dir=cache_dir,
                 workers=os.cpu_count() or 1,
+                scheme_opening_year=scheme_opening_year,
             )
         try:
             atomic_json(timings.to_dict(), dest.with_name("timings.json"))
