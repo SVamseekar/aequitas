@@ -75,6 +75,7 @@ from aequitas.france.policy import PolicyParameters
 from aequitas.france.policy_sources import download_cerema_aom
 from aequitas.france.process import (
     build_fr_areas,
+    carpool_route_table,
     fedi_decile_from_score,
     feed_sha256,
     mark_cache_used,
@@ -632,8 +633,10 @@ def _build_pack(
     scheme_data = load_france_scheme_data(
         cfg.processed_dir, areas_by_mode=areas_by_mode, selection=snapshot.selection,
     )
+    # Audit of carpool routes left out of every mode; written even when no feed has one.
+    carpool = carpool_route_table(snapshot.selection.records)
     for extras in extras_by_mode.values():
-        extras.update(scheme_data)
+        extras.update(scheme_data, carpool_routes=carpool)
     _attach_environment_sources(cfg.raw_dir, areas_by_mode, extras_by_mode)
     n_with = int(default_areas["fedi_score"].notna().sum())
     vintages = {

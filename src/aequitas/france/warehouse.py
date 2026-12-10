@@ -27,8 +27,14 @@ from aequitas.core.datastore import data_dir
 from aequitas.core.timing import _peak_rss_mb, record_stage
 from aequitas.france.bands import france_service_bands
 from aequitas.france.constants import DENSITY_NOTE, FR_EVENING_NOTE, FR_MODES, FR_REGIONS
-from aequitas.france.process import apply_warehouse_aliases
+from aequitas.france.process import CARPOOL_TABLE_COLUMNS, apply_warehouse_aliases
 from aequitas.france.sections import catalogue_counts, precompute_france
+
+# process.carpool_route_table columns, typed so the table exists even with no carpool feed.
+CARPOOL_ROUTE_TYPES = {
+    column: "BIGINT" if column == "weekday_trips" else "VARCHAR"
+    for column in CARPOOL_TABLE_COLUMNS
+}
 
 
 def _clean(obj: object) -> object:
@@ -113,6 +119,17 @@ def _load_frame(conn: duckdb.DuckDBPyConnection, prefix: str, frame: pd.DataFram
     with NamedTemporaryFile(suffix=".parquet") as source:
         frame.to_parquet(source.name, index=False)
         conn.execute(f"{prefix} SELECT * FROM read_parquet(?)", [source.name])
+
+
+def _write_carpool_routes(conn: duckdb.DuckDBPyConnection, frame: pd.DataFrame) -> None:
+    """Carpool routes left out of every mode (FR-07b audit), one typed table, rows or none."""
+    columns = ", ".join(f"{name} {kind}" for name, kind in CARPOOL_ROUTE_TYPES.items())
+    conn.execute(f"CREATE TABLE carpool_routes ({columns})")
+    if not frame.empty:
+        _load_frame(
+            conn, "INSERT INTO carpool_routes BY NAME",
+            frame.reindex(columns=list(CARPOOL_ROUTE_TYPES)),
+        )
 
 
 def _write_mode_tables(
@@ -362,6 +379,8 @@ def build_france_warehouse(
                 frame = default_extras.get(extra)
                 if frame is not None:
                     _write_frame(conn, name, frame)
+            if (carpool := default_extras.get("carpool_routes")) is not None:
+                _write_carpool_routes(conn, carpool)
             if "sfca_score_norm" in default_areas:
                 _write_frame(
                     conn,

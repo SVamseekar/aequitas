@@ -7,6 +7,7 @@ import json
 from pathlib import Path
 from zipfile import ZipFile
 
+import duckdb
 import pandas as pd
 
 from aequitas.france import process as pr
@@ -19,6 +20,7 @@ from aequitas.france.constants import (
 from aequitas.france.feed_selection import CARPOOL_ONLY_REASON, select_nap_feeds
 from aequitas.france.gtfs_repair import Audit, ScheduleFeed, carpool_routes
 from aequitas.france.network import _scan_feed
+from aequitas.france.warehouse import build_france_warehouse
 
 WEEKDAY = "2026-12-08"
 CALENDAR = (
@@ -205,3 +207,69 @@ def test_carpool_only_feed_is_excluded_with_reason_and_listed(tmp_path: Path) ->
     assert table["weekday_trips"].isna().all()
     assert table["weekday_trips_reason"].eq(pr.CARPOOL_TRIPS_REASON).all()
     assert table["reason"].eq(CARPOOL_REASON).all()
+
+
+# FR-07d: the carpool audit table is saved to the France warehouse.
+CARPOOL_SCHEMA = {
+    "feed": "VARCHAR", "route_id": "VARCHAR", "published_route_type": "VARCHAR",
+    "evidence_field": "VARCHAR", "mode": "VARCHAR", "reason": "VARCHAR",
+    "feed_reason": "VARCHAR", "weekday_trips": "BIGINT", "weekday_trips_reason": "VARCHAR",
+}
+BUS_ONLY_ROUTES = "route_id,agency_id,route_short_name,route_long_name,route_type\nbus1,BUS,1,G,3\n"
+
+
+def _carpool_table_in_warehouse(tmp_path: Path, table: pd.DataFrame) -> tuple[dict, list]:
+    areas = pd.DataFrame({
+        "iris_code": [f"{i:09d}" for i in range(20)], "region": "bretagne",
+        "urban_rural": ["urban", "rural"] * 10, "population": 100, "lat": 48.0, "lon": -1.0,
+        "name": "Test IRIS", "fedi_score": range(20),
+        "fedi_decile": [i % 10 + 1 for i in range(20)],
+        "trips_per_capita": [i / 10 for i in range(20)], "within_400m": True,
+        "evening_isolated": False,
+    })
+    path = build_france_warehouse(
+        {"bus": areas}, tmp_path / "fr.duckdb", extras_by_mode={"bus": {"carpool_routes": table}},
+    )
+    with duckdb.connect(str(path), read_only=True) as db:
+        schema = dict(db.execute(
+            "SELECT column_name, data_type FROM information_schema.columns "
+            "WHERE table_name = 'carpool_routes' ORDER BY ordinal_position"
+        ).fetchall())
+        rows = db.execute(
+            "SELECT feed, route_id, published_route_type, evidence_field, mode, weekday_trips, "
+            "weekday_trips_reason FROM carpool_routes ORDER BY feed, route_id"
+        ).fetchall()
+    return schema, rows
+
+
+def test_carpool_routes_table_is_written_to_warehouse(tmp_path: Path) -> None:
+    folder = tmp_path / "nap_gtfs"
+    folder.mkdir()
+    _grenoble(folder / "81617.zip")
+    _mixed(folder / "83634.zip")
+    table = pr.carpool_route_table(select_nap_feeds(folder).records)
+
+    schema, rows = _carpool_table_in_warehouse(tmp_path, table)
+
+    assert schema == CARPOOL_SCHEMA
+    assert rows == [
+        ("81617", "18", "3", "agency_name", "carpool", None, pr.CARPOOL_TRIPS_REASON),
+        ("83634", "ECOV:36", "3", "route_desc", "carpool", None, pr.CARPOOL_TRIPS_REASON),
+    ]
+
+
+def test_carpool_routes_table_exists_empty_and_typed_without_carpool(tmp_path: Path) -> None:
+    folder = tmp_path / "nap_gtfs"
+    folder.mkdir()
+    _zip(
+        folder / "1.zip", agency=MIXED_AGENCY, routes=BUS_ONLY_ROUTES,
+        trips="route_id,service_id,trip_id\nbus1,s,b1\n", stops=STOPS,
+        stop_times=MIXED_TIMES, calendar=CALENDAR,
+    )
+    table = pr.carpool_route_table(select_nap_feeds(folder).records)
+    assert table.empty
+
+    schema, rows = _carpool_table_in_warehouse(tmp_path, table)
+
+    assert schema == CARPOOL_SCHEMA
+    assert rows == []

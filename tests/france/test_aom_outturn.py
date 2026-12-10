@@ -204,6 +204,29 @@ def test_route_inventory_enumerates_only_bus_routes_with_trips(tmp_path: Path) -
     assert all(r["scope"] == "unscoped" and r["scope_reason"] for r in rows[1:])
 
 
+def test_route_inventory_excludes_carpool_routes_by_the_shared_rule(tmp_path: Path) -> None:
+    # Grand Reims shape (PAN 83634): carpool lines published as bus route_type 3 (FR-07d).
+    with ZipFile(tmp_path / "81678.zip", "w") as feed:
+        feed.writestr(
+            "agency.txt",
+            "agency_id,agency_name\nBUS,Tisséo\nECOV,Grand Reims Mobilités Covoit\n",
+        )
+        feed.writestr(
+            "routes.txt",
+            "route_id,agency_id,route_type,route_short_name,route_desc\n"
+            "r,BUS,3,L1,\nc,ECOV,3,Nord,\nd,BUS,3,Sud,Ligne de covoiturage sans réservation.\n",
+        )
+        feed.writestr("trips.txt", "route_id,service_id,trip_id\nr,s,a\nc,s,b\nd,s,c\n")
+        feed.writestr("calendar_dates.txt", "service_id,date,exception_type\ns,20261208,1\n")
+        feed.writestr("stops.txt", "stop_id,stop_lat,stop_lon\nx,43.60,1.44\n")
+        feed.writestr(
+            "stop_times.txt", "trip_id,stop_id,departure_time\n"
+            + "".join(f"{trip},x,08:00:00\n" for trip in "abc"),
+        )
+    rows = route_inventory(tmp_path)
+    assert [r["route_id"] for r in rows] == ["r"]
+
+
 def test_outturn_csv_preserves_comma_bearing_provenance_and_rejects_shifted_fields(
     tmp_path: Path,
 ) -> None:

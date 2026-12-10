@@ -18,6 +18,7 @@ import pandas as pd
 from loguru import logger
 
 from aequitas.analytics.appraisal import parameters
+from aequitas.france.gtfs_repair import carpool_routes
 from aequitas.france.network import AOM_SHEET, load_commune_aom
 from aequitas.france.process import ARRONDISSEMENT_PARENT, route_types_for, select_feed_zips
 from aequitas.france.schemes import (
@@ -528,9 +529,16 @@ def route_inventory(
                 continue
             routes = pd.read_csv(feed.open(members["routes.txt"]), dtype=str, keep_default_na=False)
             trips = pd.read_csv(feed.open(members["trips.txt"]), usecols=["route_id"], dtype=str)
+            agency = (
+                pd.read_csv(feed.open(members["agency.txt"]), dtype=str, keep_default_na=False)
+                if "agency.txt" in members else pd.DataFrame()
+            )
+        # Carpool lines published as bus are not bus (FR-07b shared rule).
+        carpool = routes.index.isin(carpool_routes(routes, agency).index)
         bus = routes[
             pd.to_numeric(routes["route_type"], errors="coerce").isin(route_types_for("bus"))
             & routes["route_id"].isin(trips["route_id"])
+            & ~carpool
         ]
         ambiguous = set(routes.loc[routes["route_id"].duplicated(keep=False), "route_id"])
         digest = ""
