@@ -630,7 +630,8 @@ def _feed_bus_km(path: Path, window: tuple[date, date]) -> tuple[float, str | No
         if len(missing):
             stops, times = _gtfs_table(z, "stops.txt"), _gtfs_table(z, "stop_times.txt")
             leg_km: dict[str, float] = {}
-            if stops is not None and times is not None:
+            # GTFS-Flex stop_times name zones, not stops: no leg, so the trip is untraced.
+            if stops is not None and times is not None and "stop_id" in times.columns:
                 times = times[times["trip_id"].isin(set(missing))].merge(
                     stops[["stop_id", "stop_lat", "stop_lon"]], on="stop_id", how="left"
                 )

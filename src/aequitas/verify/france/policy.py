@@ -2890,6 +2890,7 @@ def utpf_calibration(
     window: tuple[date, date],
     deadhead_range: tuple[float, float],
     tcu_2016: Mapping[str, tuple[float, float]] | None = None,
+    unmapped_reasons: Mapping[str, str] | None = None,
 ) -> pd.DataFrame:
     """Per-AOM calibration rate = UTPF 2023 trips / scheduled commercial bus km.
 
@@ -2897,9 +2898,12 @@ def utpf_calibration(
     feeds (summed over ``window``) or to a km figure already measured from them.
     ``deadhead_range`` is france.yaml ``deadhead_share_range``. ``tcu_2016`` maps
     a SIREN to Cerema TCU 2016 (trips, vehicle-km): a sensitivity column only.
+    ``unmapped_reasons`` (``feed_links.scheduled_feeds``) gives a SIREN missing
+    from ``scheduled`` a more specific reason than UTPF_GTFS_UNMAPPED.
     One row per AOM; a network without a SIREN keeps its own null row.
     """
     tcu = tcu_2016 or {}
+    unmapped = unmapped_reasons or {}
     rows: list[dict[str, Any]] = []
     for network in utpf.loc[utpf["aom_siren"].isna(), "network"]:
         rows.append(dict.fromkeys(CALIBRATION_COLUMNS) | {
@@ -2910,6 +2914,8 @@ def utpf_calibration(
     for siren, group in utpf.dropna(subset=["aom_siren"]).groupby("aom_siren", sort=True):
         row = {"aom_siren": siren, "networks": " | ".join(sorted(group["network"]))}
         row |= _central_rate(group, scheduled.get(siren), window, deadhead_range)
+        if siren not in scheduled and siren in unmapped and row["trips"] is not None:
+            row["rate_reason"] = unmapped[siren]
         trips, km = tcu.get(siren, (None, None))
         if trips is not None and km:
             row |= {"tcu_2016_rate": trips / km, "tcu_2016_rate_reason": None}

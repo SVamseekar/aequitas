@@ -39,6 +39,19 @@ UTPF_DEADHEAD_SCOPE = (
 )
 UTPF_TCU_MISSING = "No Cerema TCU 2016 trips and vehicle-km for this AOM (sensitivity only)."
 
+# Field-level reasons of the verifier's own AOM -> GTFS feed map (feed_links), built
+# from transport.data.gouv.fr dataset metadata. A dataset links its AOM only when it
+# is public transit, carries the "urban" sub-type and has exactly one legal owner.
+FEED_NOT_TRANSIT = "PAN dataset is not of type public-transit."
+FEED_NOT_URBAN = "PAN dataset does not carry the urban sub-type."
+FEED_NO_OWNER = "PAN dataset lists no legal owner with a SIREN."
+FEED_SHARED_OWNER = "PAN dataset lists more than one legal owner, so no single AOM owns it."
+FEED_NO_GTFS = "PAN dataset has no GTFS resource of its own."
+FEED_NOT_HARVESTED = (
+    "A GTFS resource linked to this AOM is not in the 2026-12-02 harvest, so its "
+    "scheduled km would be incomplete."
+)
+
 OUTTURN = Path("data/processed/france/aom_outturn.csv")
 COMMERCIAL_SCOPE = "urban_regular_bus_commercial"
 

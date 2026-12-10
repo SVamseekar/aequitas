@@ -1,0 +1,102 @@
+"""Verifier AOM SIREN -> raw GTFS feed map for the UTPF calibration (FR-04b).
+
+Built only from transport.data.gouv.fr (PAN) dataset metadata and the
+2026-12-02 harvest manifest. Rule: a dataset of type ``public-transit`` that
+carries the ``urban`` sub-type and lists exactly one legal owner with a SIREN
+links that owner to the dataset's own GTFS resources (community resources are
+excluded). Every other dataset stays unlinked with a field-level reason.
+
+The annual window is the GTFS current service year (DECISIONS 2026-12-09): the
+365 days starting on the harvest reference date.
+"""
+
+from __future__ import annotations
+
+import json
+from collections import defaultdict
+from collections.abc import Iterable, Mapping
+from datetime import date, timedelta
+from pathlib import Path
+from typing import Any
+
+from pydantic import BaseModel
+
+from aequitas.verify.france import null_reasons
+
+DATASETS = Path("data/raw/france/nap_api/datasets_20261210.json")
+MANIFEST = Path("data/raw/france/nap_gtfs_manifest.json")
+HARVEST = date(2026, 12, 2)  # pan_stops.REFERENCE_DATE: the manifest's harvest day
+SERVICE_YEAR = (HARVEST, HARVEST + timedelta(days=364))
+
+
+class DatasetLink(BaseModel):
+    dataset_id: str
+    page_url: str | None
+    aom_siren: str | None
+    resource_ids: tuple[int, ...]
+    reason: str | None
+
+
+def _own_gtfs(dataset: Mapping[str, Any]) -> tuple[int, ...]:
+    return tuple(sorted(
+        int(r["id"]) for r in dataset.get("resources") or []
+        if str(r.get("format", "")).upper() == "GTFS"
+        and not r.get("community_resource_publisher")
+    ))
+
+
+def classify(dataset: Mapping[str, Any]) -> DatasetLink:
+    """Link one PAN dataset to its sole AOM owner, or leave it unlinked with a reason."""
+    owners = [o for o in dataset.get("legal_owners") or [] if str(o.get("siren") or "").strip()]
+    resources = _own_gtfs(dataset)
+    reason = None
+    if dataset.get("type") != "public-transit":
+        reason = null_reasons.FEED_NOT_TRANSIT
+    elif "urban" not in (dataset.get("sub_types") or []):
+        reason = null_reasons.FEED_NOT_URBAN
+    elif len(dataset.get("legal_owners") or []) > 1:
+        reason = null_reasons.FEED_SHARED_OWNER
+    elif not owners:
+        reason = null_reasons.FEED_NO_OWNER
+    elif not resources:
+        reason = null_reasons.FEED_NO_GTFS
+    return DatasetLink(
+        dataset_id=str(dataset.get("id")),
+        page_url=dataset.get("page_url"),
+        aom_siren=None if reason else str(owners[0]["siren"]).strip(),
+        resource_ids=resources,
+        reason=reason,
+    )
+
+
+def aom_resources(datasets: Iterable[Mapping[str, Any]]) -> dict[str, tuple[int, ...]]:
+    """AOM SIREN -> GTFS resource ids of every dataset linked to it."""
+    out: dict[str, set[int]] = defaultdict(set)
+    for dataset in datasets:
+        link = classify(dataset)
+        if link.aom_siren:
+            out[link.aom_siren].update(link.resource_ids)
+    return {siren: tuple(sorted(ids)) for siren, ids in sorted(out.items())}
+
+
+def scheduled_feeds(root: Path) -> tuple[dict[str, list[Path]], dict[str, str]]:
+    """AOM SIREN -> harvested GTFS zips, and SIREN -> reason for AOMs left unresolved.
+
+    An AOM is resolved only if every linked resource is on disk; a partial list
+    would understate its scheduled km.
+    """
+    datasets = json.loads((root / DATASETS).read_text(encoding="utf-8"))
+    manifest = json.loads((root / MANIFEST).read_text(encoding="utf-8"))
+    local = {
+        int(f["resource_id"]): root / f["path"]
+        for f in manifest["feeds"]
+        if f.get("path") and (root / f["path"]).exists()
+    }
+    feeds: dict[str, list[Path]] = {}
+    reasons: dict[str, str] = {}
+    for siren, ids in aom_resources(datasets).items():
+        if all(rid in local for rid in ids):
+            feeds[siren] = [local[rid] for rid in ids]
+        else:
+            reasons[siren] = null_reasons.FEED_NOT_HARVESTED
+    return feeds, reasons
