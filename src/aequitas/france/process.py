@@ -10,7 +10,7 @@ from __future__ import annotations
 import math
 import os
 import platform
-from collections.abc import Collection, Iterator, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterator, Mapping, Sequence
 from concurrent.futures import ProcessPoolExecutor
 from contextlib import contextmanager
 from functools import cache
@@ -33,12 +33,13 @@ from aequitas.core.gtfs_calendar import (
     REFERENCE_DATES,
     _gtfs_seconds,
     choose_national_reference_dates,
-    count_stop_service,
     eligible_trip_counts,
     load_trip_flags,
     mask_unavailable_service,
+    read_frequencies,
     reference_date_overrides,
     reference_provenance,
+    stop_visit_store,
     unavailable_day_types,
 )
 from aequitas.core.gtfs_tables import FeedTables
@@ -59,7 +60,10 @@ from aequitas.france.nap_harvest import sha256_file
 
 WALK_M = 400.0
 DAY_TYPES = ("weekday", "saturday", "sunday")
-SERVICE_COLUMNS = ("weekday", "evening", "sunday", "weekday_fallback")
+SERVICE_COLUMNS = ("weekday", "evening", "sunday", "weekday_fallback", "saturday")
+# Earliest and latest weekday departure at a stop, minutes after midnight (GTFS times past 24:00
+# stay above 1440). England b2: first_service_min / last_service_min, min / max over stops.
+TIME_COLUMNS = ("first_dep_min", "last_dep_min")
 # Two trips are the same service when mode, origin cell, destination cell and first
 # departure minute agree. 3 decimals of lat/lon ≈ 110 m: coarse enough that two
 # publishers' stop coordinates for the same stop land in one cell, fine enough to
@@ -644,6 +648,58 @@ def _flex_boarding_stops(feed: ScheduleFeed, store: FeedTables, trip_ids: pd.Ind
     return fixed_stops - {""}
 
 
+def count_stop_service(zf: ZipFile, stop_times_name: str, flags: pd.DataFrame) -> pd.DataFrame:
+    """Per-stop weekday, weekday evening, Saturday and Sunday departures plus the weekday span.
+
+    One pass over stop_times. Weekday, evening and Sunday follow the shared
+    ``core.gtfs_calendar.count_stop_service`` rule exactly. A day type with no reference
+    date in this feed is NULL, as there with ``unavailable_as_null``; the span follows weekday.
+    """
+    frequencies = read_frequencies(zf)
+    dated = flags[list(DAY_TYPES)]
+    templates = dated.index[dated.any(axis=1)].intersection(pd.Index(list(frequencies)))
+    with stop_visit_store(
+        zf, stop_times_name, dated.index, frequencies, templates, chunk_size=400_000, max_rows=None,
+    ) as con:
+        con.register("day_flags", dated.rename_axis("trip_id").reset_index())
+        try:
+            result = con.execute("""
+                SELECT stop_id, count(*) FILTER (WHERE weekday) AS weekday,
+                       count(*) FILTER (WHERE weekday AND dep_min >= ?) AS evening,
+                       count(*) FILTER (WHERE sunday) AS sunday,
+                       count(*) FILTER (WHERE saturday) AS saturday,
+                       min(dep_min) FILTER (WHERE weekday) AS first_dep_min,
+                       max(dep_min) FILTER (WHERE weekday) AS last_dep_min
+                FROM stop_visits JOIN day_flags USING (trip_id)
+                GROUP BY stop_id
+            """, [EVENING_START_MIN]).fetchdf()
+        finally:
+            con.unregister("day_flags")
+    for col in TIME_COLUMNS:
+        result[col] = result[col].astype("Int64")
+    result.attrs.update(flags.attrs)
+    missing = unavailable_day_types(result)
+    follows = {"evening": "weekday", "first_dep_min": "weekday", "last_dep_min": "weekday"}
+    for col in ("weekday", "evening", "saturday", "sunday", *TIME_COLUMNS):
+        if follows.get(col, col) in missing:
+            result[col] = pd.array([pd.NA] * len(result), dtype="Int64")
+    return result
+
+
+def per_stop_service(svc: pd.DataFrame) -> pd.DataFrame:
+    """One row per stop: counts summed, the weekday span as earliest / latest departure.
+
+    ``min_count=1``: a stop with no known value for a day type stays NULL rather than becoming 0.
+    """
+    grouped = svc.groupby("stop_id")
+    out = grouped[[c for c in SERVICE_COLUMNS if c in svc]].sum(min_count=1)
+    if "first_dep_min" in svc:
+        out["first_dep_min"] = grouped["first_dep_min"].min()
+    if "last_dep_min" in svc:
+        out["last_dep_min"] = grouped["last_dep_min"].max()
+    return out.reset_index()
+
+
 def harvest_one_gtfs(
     zip_path: Path, prefix: str, *, mode: str,
     national_dates: Mapping[str, str | None] | None = None,
@@ -659,7 +715,7 @@ def harvest_one_gtfs(
     """
     allowed = BUS_ROUTE_TYPES if mode == "bus" else ALL_PT_ROUTE_TYPES
     empty_stops = pd.DataFrame(columns=["stop_id", "stop_lat", "stop_lon"])
-    empty_svc = pd.DataFrame(columns=["stop_id", "weekday", "evening", "sunday", "weekday_fallback"])
+    empty_svc = pd.DataFrame(columns=["stop_id", *SERVICE_COLUMNS, *TIME_COLUMNS])
     meta = {"agencies": [], "n_routes": 0, "prefix": prefix}
     overrides = reference_date_overrides(zip_path.name)
     try:
@@ -713,16 +769,17 @@ def harvest_one_gtfs(
                     flags.loc[flags.index.isin(weekday_bus_ids), "weekday"] = True
                 flex_trip_ids = flags.index[flags["weekday"]]
                 # A day type with no reference date is NULL, not 0 (callers decide per day type).
-                active_flags = flags.loc[flags["weekday"] | flags["sunday"]]
+                active_flags = flags.loc[flags["weekday"] | flags["saturday"] | flags["sunday"]]
                 with scheduled_stop_times(zf) as store:
                     svc = count_stop_service(
                         zf, names["stop_times.txt"], flags if undated else active_flags,
-                        evening_start=EVENING_START_MIN, unavailable_as_null=True,
                     )
                     weekday_stops = _flex_boarding_stops(zf, store, flex_trip_ids)
                 svc = svc.loc[svc["stop_id"].ne("")].copy()
                 weekday_stops.update(svc.loc[svc["weekday"].gt(0), "stop_id"])
-                eligible_stops = weekday_stops | set(svc.loc[svc["sunday"].gt(0), "stop_id"])
+                eligible_stops = weekday_stops | set(
+                    svc.loc[svc["saturday"].gt(0) | svc["sunday"].gt(0), "stop_id"]
+                )
                 fallback = fallback_dates(zip_path.name, svc.attrs, national_dates)
                 svc["weekday_fallback"] = (
                     svc["weekday"] if "weekday" in fallback else pd.Series(0, index=svc.index, dtype="Int64")
@@ -730,7 +787,7 @@ def harvest_one_gtfs(
                 if not undated:
                     # A dated feed with no date for a day type runs nothing that day: a real 0.
                     # An undated feed (no calendar) stays NULL and is not summed into 0 downstream.
-                    for col in ("weekday", "evening", "sunday"):
+                    for col in ("weekday", "evening", "saturday", "sunday"):
                         svc[col] = svc[col].fillna(0).astype("Int64")
                 else:
                     meta["undated"] = True
@@ -811,9 +868,7 @@ def collapse_cross_feed_stops(
     attrs = dict(svc.attrs)
     # .map, not .replace: replace with a six-figure dict is quadratic and never finished on the full set.
     svc = svc.assign(stop_id=svc["stop_id"].map(remap).fillna(svc["stop_id"]))
-    cols = [c for c in SERVICE_COLUMNS if c in svc]
-    # min_count=1: a stop with no known value for a day type stays NULL rather than becoming 0.
-    svc = svc.groupby("stop_id", as_index=False)[cols].sum(min_count=1)
+    svc = per_stop_service(svc)
     svc.attrs.update(attrs)
     kept = stops[~stops["stop_id"].isin(remap)].reset_index(drop=True)
     if "weekday_covered" in stops:
@@ -925,7 +980,7 @@ def _harvest_nap_feeds(
         columns=["stop_id", "stop_lat", "stop_lon"]
     )
     svc = pd.concat(svc_frames, ignore_index=True) if svc_frames else pd.DataFrame(
-        columns=["stop_id", *SERVICE_COLUMNS]
+        columns=["stop_id", *SERVICE_COLUMNS, *TIME_COLUMNS]
     )
     # Stop-level counts: a dated feed with no date for a day type runs nothing that day (real 0);
     # an undated feed (no calendar) is NULL, never 0. A day type NO feed has a date for is unknown, not 0:
@@ -936,7 +991,7 @@ def _harvest_nap_feeds(
     unavailable = unavailable_day_types(probe)
     # Counts stay nullable: a NULL is an undated feed (no calendar) or a day type no feed dates, and
     # it is never summed into 0 here. Dated feeds already hold a real 0 for a day they do not run.
-    for col in SERVICE_COLUMNS:
+    for col in (*SERVICE_COLUMNS, *TIME_COLUMNS):
         if col in svc:
             svc[col] = svc[col].astype("Int64")
     stop_report: dict = {}
@@ -1007,19 +1062,24 @@ def attach_service_flags(
     if stop_times is None or stop_times.empty or stops.empty:
         out["weekday_trips"] = 0
         out["evening_trips"] = 0
+        out["saturday_trips"] = 0
         out["sunday_trips"] = 0
+        _null_departure_span(out)
         out["evening_isolated"] = True
         out["sunday_desert"] = True
         out["no_service"] = True
         out["sqi"] = 0.0
         out["fallback_feed_share"] = np.nan
-        return mask_unavailable_service(out, unavailable_day_types(stop_times)) if stop_times is not None else out
+        if stop_times is None:
+            return out
+        return _mask_unavailable(out, unavailable_day_types(stop_times))
     st = stop_times.copy()
     st["stop_id"] = st["stop_id"].astype(str)
-    cols = [c for c in SERVICE_COLUMNS if c in st]
-    for c in cols:  # NULL = day unknown for that stop's feed (undated feed): kept, never turned into 0
-        st[c] = st[c].astype("Int64")
-    per_stop = st.groupby("stop_id", as_index=False)[cols].sum(min_count=1)
+    # NULL = unknown for that stop's feed: kept, never turned into 0.
+    for c in (*SERVICE_COLUMNS, *TIME_COLUMNS):
+        if c in st:
+            st[c] = st[c].astype("Int64")
+    per_stop = per_stop_service(st)
     if "weekday_fallback" not in per_stop:
         per_stop["weekday_fallback"] = 0
     stop_xy = stops[["stop_id", "stop_lat", "stop_lon"]].copy()
@@ -1029,7 +1089,9 @@ def attach_service_flags(
     if per_stop.empty:
         out["weekday_trips"] = 0
         out["evening_trips"] = 0
+        out["saturday_trips"] = 0
         out["sunday_trips"] = 0
+        _null_departure_span(out)
     else:
         sa_xy = _l93_xy(out["lat"].astype(float).to_numpy(), out["lon"].astype(float).to_numpy())
         st_xy = _l93_xy(per_stop["stop_lat"].astype(float).to_numpy(), per_stop["stop_lon"].astype(float).to_numpy())
@@ -1038,6 +1100,8 @@ def attach_service_flags(
         tree = cKDTree(st_xy)
         neigh = tree.query_ball_point(sa_xy, r=WALK_M)
         def _col(name: str) -> np.ndarray:
+            if name not in per_stop:  # input harvested before the column existed: unknown, not 0
+                return np.full(len(per_stop), np.nan)
             return per_stop[name].astype("Float64").to_numpy(dtype=float, na_value=np.nan)
 
         def _area_counts(values: np.ndarray) -> pd.Series:
@@ -1049,9 +1113,24 @@ def attach_service_flags(
                     res[i] = np.nan if np.isnan(v).all() else float(np.nansum(v))
             return pd.Series(res, index=out.index).astype("Int64")
 
+        def _area_extreme(values: np.ndarray, pick: Callable[[np.ndarray], float]) -> pd.Series:
+            """Earliest / latest departure over stops within 400 m; NULL if none near has one."""
+            res = np.full(len(neigh), np.nan)
+            for i, ix in enumerate(neigh):
+                if ix:
+                    v = values[ix]
+                    v = v[~np.isnan(v)]
+                    if v.size:
+                        res[i] = pick(v)
+            return pd.Series(res, index=out.index).astype("Int64")
+
         out["weekday_trips"] = _area_counts(_col("weekday"))
         out["evening_trips"] = _area_counts(_col("evening"))
+        out["saturday_trips"] = _area_counts(_col("saturday"))
         out["sunday_trips"] = _area_counts(_col("sunday"))
+        # England b2 (processing/service_quality.py): min of stop firsts, max of stop lasts.
+        out["first_departure_min"] = _area_extreme(_col("first_dep_min"), np.min)
+        out["last_departure_min"] = _area_extreme(_col("last_dep_min"), np.max)
         fb = _col("weekday_fallback")
         fallback_trips = np.array([float(np.nansum(fb[ix])) if ix else 0.0 for ix in neigh])
     # Int64 comparisons keep NULL: an unknown day is never "no service" / isolated / a desert.
@@ -1064,7 +1143,23 @@ def attach_service_flags(
     weekday = wk
     with np.errstate(invalid="ignore", divide="ignore"):
         out["fallback_feed_share"] = np.where(weekday > 0, fallback_trips / weekday, np.nan)
-    return mask_unavailable_service(out, unavailable_day_types(stop_times))
+    return _mask_unavailable(out, unavailable_day_types(stop_times))
+
+
+def _null_departure_span(out: pd.DataFrame) -> None:
+    """No stop with a departure: the span does not exist, so NULL, never 0."""
+    for col in ("first_departure_min", "last_departure_min"):
+        out[col] = pd.array([pd.NA] * len(out), dtype="Int64")
+
+
+def _mask_unavailable(out: pd.DataFrame, unavailable: set[str]) -> pd.DataFrame:
+    """Shared weekday / Sunday masking plus France's Saturday count and weekday span."""
+    out = mask_unavailable_service(out, unavailable)
+    if "weekday" in unavailable:
+        _null_departure_span(out)
+    if "saturday" in unavailable:
+        out["saturday_trips"] = pd.array([pd.NA] * len(out), dtype="Int64")
+    return out
 
 
 def verify_weekday_bus_subset(areas_by_mode: Mapping[str, pd.DataFrame]) -> None:
