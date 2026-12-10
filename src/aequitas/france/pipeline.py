@@ -19,7 +19,7 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
-from aequitas.analytics.score import compute_score
+from aequitas.analytics.score import clip01, compute_score
 from aequitas.core.config import PipelineConfig
 from aequitas.core.datastore import data_dir
 from aequitas.core.gtfs_calendar import NATIONAL_REFERENCE_DATES, reference_date_overrides
@@ -85,6 +85,7 @@ from aequitas.france.process import (
 )
 from aequitas.france.reach import load_national_reach, regional_reach_paths, verify_sfca_snapshot
 from aequitas.france.schemes import load_france_scheme_data, route_fallback_inputs
+from aequitas.france.sections import _flag_counts, _pct
 from aequitas.france.warehouse import build_france_warehouse, france_warehouse_path
 
 _C = "france"
@@ -105,11 +106,14 @@ def _score_terms(df: pd.DataFrame) -> dict:
 
     sqi = df["sqi"].mean()
     corr = df["fedi_score"].corr(df["stops_per_1k"]) if len(df) >= 3 else np.nan
+    # England's evening term: unweighted share of observed areas, as b2 feeds every scope.
+    isolated_pct = _pct(*_flag_counts(df, "evening_isolated"))
     return {
         "pop_within_400m": observed_population_share(df["within_400m"]),
-        "evening_served": observed_population_share(~df["evening_isolated"]),
+        "evening_served": None if isolated_pct is None else 1.0 - isolated_pct / 100.0,
         "weekday_frequency": float(sqi) / 100 if pd.notna(sqi) else None,
-        "deprivation_service": abs(float(corr)) if pd.notna(corr) else None,
+        # Shared score (analytics.score.terms_from_section_stats): the gap term is 1 - |r|.
+        "deprivation_service": 1.0 - clip01(abs(float(corr))) if pd.notna(corr) else None,
     }
 
 
