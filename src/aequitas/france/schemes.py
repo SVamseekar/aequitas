@@ -1440,8 +1440,11 @@ def source_receipts(directory: Path) -> dict[str, dict]:
 
 
 def verify_source(directory: Path, name: str, receipt: dict) -> None:
+    # The name must stay inside ``directory`` (relative, no ".."). Its target may be a staged
+    # link (Kaggle mounts inputs read-only); the size and SHA-256 receipt binds the bytes.
     path = directory / name
-    if not path.resolve().is_relative_to(directory.resolve()) or not receipt[
+    parts = Path(name).parts
+    if not parts or Path(name).is_absolute() or ".." in parts or not receipt[
         "source_url"
     ].startswith("https://"):
         raise ValueError(f"Invalid source reference: {name}")
