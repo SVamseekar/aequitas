@@ -63,13 +63,21 @@ def test_b3_chart_means_each_column_over_its_own_observed_iris() -> None:
     assert sunday == [5.0, 20.0, 7.5]
 
 
-def test_f2_by_decile_is_population_weighted() -> None:
+def test_f2_by_decile_plain_as_england_with_weighted_series_beside_it() -> None:
     areas = _base()
     areas.loc[areas["iris_code"].eq("i3"), "fedi_decile"] = 2  # decile 2: i1 (pop 400), i3 (500)
     areas.loc[areas["iris_code"].eq("i3"), "trips_per_capita"] = 1.0
     stats = _row(areas, "f2_disparity_ratio")["stats"]
     d2 = next(d for d in stats["by_decile"] if d["decile"] == 2)
-    assert d2["trips_per_capita"] == pytest.approx((0.2 * 400 + 1.0 * 500) / 900)
+    w2 = next(d for d in stats["by_decile_weighted"] if d["decile"] == 2)
+    assert d2["trips_per_capita"] == pytest.approx((0.2 + 1.0) / 2)
+    assert w2["trips_per_capita"] == pytest.approx((0.2 * 400 + 1.0 * 500) / 900)
+    plain = {d["decile"]: d["trips_per_capita"] for d in stats["by_decile"]}
+    assert stats["most_deprived_value"] == pytest.approx(plain[min(plain)])
+    assert stats["least_deprived_value"] == pytest.approx(plain[max(plain)])
+    weighted = {d["decile"]: d["trips_per_capita"] for d in stats["by_decile_weighted"]}
+    expected = weighted[max(weighted)] / weighted[min(weighted)]
+    assert stats["ratio_weighted"] == pytest.approx(expected)
 
 
 def test_access_reach_mean_is_population_weighted_with_unweighted_kept() -> None:

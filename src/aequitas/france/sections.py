@@ -1118,20 +1118,36 @@ def _equity_sections(areas: pd.DataFrame, shared_chart: Callable[[str, dict], di
         stats.update(index="F-EDI 2021", n_IRIS=len(areas))
         plot = shared_chart(sid, stats)
         if sid == "f2_disparity_ratio":
-            # Population-weighted, as f1 Palma: tiny IRIS must not inflate decile means.
+            # England's f2 (equity.py) uses plain IRIS means per decile; by_decile matches the
+            # ratio beside it. The population-weighted series (as f1 Palma) is added, so tiny
+            # IRIS cannot drive the reading.
             obs = areas.loc[
                 areas["trips_per_capita"].notna() & areas["population"].gt(0),
                 ["imd_decile", "trips_per_capita", "population"],
             ]
+            plain = obs.groupby("imd_decile")["trips_per_capita"].mean()
             weighted = (
                 (obs["trips_per_capita"] * obs["population"]).groupby(obs["imd_decile"]).sum()
                 / obs.groupby("imd_decile")["population"].sum()
             )
             stats["by_decile"] = [
+                {"decile": int(d), "trips_per_capita": float(value)} for d, value in plain.items()
+            ]
+            stats["by_decile_weighted"] = [
                 {"decile": int(d), "trips_per_capita": float(value)}
                 for d, value in weighted.items()
             ]
-            stats["by_decile_weighting"] = "population-weighted mean of IRIS trips per capita"
+            most_w = float(weighted.iloc[0]) if len(weighted) else None
+            least_w = float(weighted.iloc[-1]) if len(weighted) else None
+            stats["ratio_weighted"] = least_w / most_w if most_w else None
+            if stats["ratio_weighted"] is None:
+                stats.setdefault("unavailable", {})["ratio_weighted"] = (
+                    "The most-deprived decile has no weighted service, so the ratio is undefined."
+                )
+            stats["by_decile_weighting"] = (
+                "by_decile and ratio: plain mean of IRIS trips per capita (England); "
+                "by_decile_weighted and ratio_weighted: population-weighted mean"
+            )
             finding = (
                 "Weekday departures per person across F-EDI deciles in "
                 f"{len(areas):,} observed IRIS."

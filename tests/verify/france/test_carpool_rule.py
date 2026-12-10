@@ -150,3 +150,9 @@ def test_a7_bus_km_drops_carpool_trips(tmp_path: Path) -> None:
     assert km_bus > km_carpool > 0
     # Same 0.01 degree leg each; Lambert-93 scale differs slightly by latitude.
     assert km_carpool == pytest.approx(km_bus / 2, rel=1e-4)
+
+
+def test_rule_uses_word_boundaries_as_the_spec() -> None:
+    routes_rows = [{"route_id": "a", "route_desc": "Lignes de covoiturages partagés"}]
+    assert carpool.carpool_route_ids(routes_rows, [{"agency_name": "Réseau Bus"}]) == set()
+    assert carpool.carpool_route_ids([{"route_id": "e"}], [{"agency_name": "Ecovoit Bus"}]) == set()

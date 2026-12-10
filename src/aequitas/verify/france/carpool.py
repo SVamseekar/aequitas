@@ -19,8 +19,9 @@ from zipfile import ZipFile
 
 import duckdb
 
-DESCRIPTION = re.compile(r"lignes? de covoiturage", re.IGNORECASE)
-AGENCY = "covoit"
+# Word boundaries as in the spec (docs/plan/research/20261210-fr-carpool.md).
+DESCRIPTION = re.compile(r"\blignes? de covoiturage\b", re.IGNORECASE)
+AGENCY = re.compile(r"\bcovoit", re.IGNORECASE)
 TABLE = "verify_fr_carpool_routes"
 
 type Row = Mapping[str, str | None]
@@ -42,7 +43,7 @@ def carpool_route_ids(routes: Iterable[Row], agencies: Iterable[Row]) -> frozens
             continue
         agency = names.get(_text(route, "agency_id"), only)
         if DESCRIPTION.search(_text(route, "route_desc")) or (
-            agency is not None and AGENCY in agency.casefold()
+            agency is not None and AGENCY.search(agency) is not None
         ):
             carpool.add(route_id)
     return frozenset(carpool)
