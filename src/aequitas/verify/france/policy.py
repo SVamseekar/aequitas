@@ -620,7 +620,8 @@ def _parameters(path: Path) -> dict[str, Any]:
         "discount_dgitm_sensitivity", "elasticity_fr_sensitivity",
         "opex_growth_high_sensitivity", "opex_network_classification",
         "opex_tcu_2019", "opex_tcu_2022", "bhns_census", "deadhead_share_range",
-        "bus_vehicle_km_factor",
+        "bus_vehicle_km_factor", "bus_vehicle_km_factor_sensitivity",
+        "j2_fare_revenue_per_trip", "j2_bus_life_years", "period_by_asset",
     )  # fmt: skip
     if missing := [key for key in required if key not in values]:
         raise ValueError(f"{path.name}: missing parameters {', '.join(missing)}")
@@ -683,6 +684,72 @@ def _common_prices(scheme: dict[str, Any], p: dict[str, Any]) -> dict[str, Any]:
             y: convert_mapping(inputs, ANNUAL_MONEY) for y, inputs in scheme["forecasts"].items()
         },
     }
+
+
+BUS_FACTOR_KEYS = (
+    "fr_bus_emission_factor", "bus_kgco2e_per_vehicle_km", "fr_bus_kgco2e_per_vehicle_km",
+    "bus_energy_per_vehicle_km", "bus_energy_kgco2e_per_unit", "fr_bus_energy_per_vehicle_km",
+    "fr_bus_energy_kgco2e_per_unit", "fr_bus_energy_factors",
+)  # fmt: skip
+# Marks an annual mapping whose bus factor is the national thermal default.
+DEFAULT_BUS_FACTOR = "fr_default_bus_factor"
+
+
+def _money_inputs(scheme: dict[str, Any], p: dict[str, Any]) -> dict[str, Any]:
+    """Fill the FR-03c inputs (DECISIONS 2026-12-11) that a record does not cite itself.
+
+    ``scheme`` is already in the common price year. A cited local value always wins.
+
+    * ps1 (j2) only, not Île-de-France or interurban: Cour des comptes 2025
+      provincial fare revenue per trip, rebased with INSEE CPI.
+    * ps1 (j2) only: straight-line residual on the remaining asset life, France
+      Stratégie 2023 complément F. It enters ``pv_costs`` and never the public
+      funding account (DGITM VI.1). An unknown asset life leaves it null.
+    * Every thermal bus scheme: ADEME-derived kgCO2e per vehicle-km. The factor
+      does not cover electric buses.
+    """
+    out = dict(scheme)
+    asset = str(scheme.get("fr_asset_type") or "")
+    j2 = scheme["scenario"] == "ps1"
+    capital = scheme.get("capital_cost")
+    life = p["period_by_asset"].get(asset) or p["j2_bus_life_years"].get(asset)
+    if (
+        j2 and capital is not None and life and scheme.get("residual_value") is None
+        and "residual_value" not in _unavailable_money(scheme)
+    ):
+        out["residual_value"] = capital * max(0.0, 1 - _horizon(scheme, p) / life)
+
+    provincial = not (
+        scheme.get("ile_de_france")
+        or scheme.get("region") == "ile-de-france"
+        or scheme.get("fr_interurban_mode")
+    )
+    fare = (
+        _rebase(
+            p["j2_fare_revenue_per_trip"], p["bases"]["j2_fare_revenue_per_trip"],
+            scheme["price_year"], p["indices"],
+        )
+        if j2 and provincial else None
+    )
+    thermal = scheme.get("mode", "bus") == "bus" and not asset.startswith("electric")
+
+    def fill(inputs: dict[str, Any] | None) -> dict[str, Any] | None:
+        if inputs is None:
+            return None
+        filled = dict(inputs)
+        if (
+            fare is not None and filled.get("local_fare_per_trip") is None
+            and "local_fare_per_trip" not in _unavailable_money(filled)
+        ):
+            filled["local_fare_per_trip"] = fare
+        if thermal and all(filled.get(key) is None for key in BUS_FACTOR_KEYS):
+            filled["bus_kgco2e_per_vehicle_km"] = p["bus_vehicle_km_factor"]
+            filled[DEFAULT_BUS_FACTOR] = True
+        return filled
+
+    out["annual"] = fill(scheme.get("annual"))
+    out["forecasts"] = {year: fill(inputs) for year, inputs in scheme["forecasts"].items()}
+    return out
 
 
 def _elasticity_demand(
@@ -1726,7 +1793,7 @@ def appraise(
         cases = {case: _unavailable_case(NO_SCHEME) for case in CASES}
         named = _named_cases(None, p)
     else:
-        common = _common_prices(scheme, p)
+        common = _money_inputs(_common_prices(scheme, p), p)
         cases = {case: appraise_case(common, p, case) for case in CASES}
         named = _named_cases(common, p)
     results = [(result, True) for result in cases.values()]
@@ -1803,7 +1870,7 @@ def _carbon_stats(
 ) -> dict[str, Any]:
     """Opening-year displaced car trips, net tonnes (DGITM IV.6 §2) and Quinet value."""
     if scheme is not None:
-        scheme = _common_prices(scheme, p)
+        scheme = _money_inputs(_common_prices(scheme, p), p)
         year: int | None = _year_key(scheme["opening_year"])
         target: int | None = _year_key(p["price_year"])
     elif screen is not None:
@@ -1925,6 +1992,16 @@ def _carbon_stats(
     if trips is None:
         why["modal_shift_trips"] = "Needs evidence of displaced car passenger trips."
     stats["co2_saving_tonnes"] = tonnes
+    # Guide Information CO2 agglomeration-size factors in place of the thermal default.
+    # No published field for this range is declared in SECTION_METRICS.
+    default = bool(annual and annual.get(DEFAULT_BUS_FACTOR))
+    stats["bus_factor_sensitivity"] = {
+        size: _j3_emissions_balance(
+            scheme, {**annual, "bus_kgco2e_per_vehicle_km": factor},
+            appraisal.get("additional_trips"),
+        )[1] if default and annual is not None else None
+        for size, factor in p["bus_vehicle_km_factor_sensitivity"].items()
+    }
     if tonnes is None and reason is not None:
         why["co2_saving_tonnes"] = reason
     if tonnes is not None and price is not None:

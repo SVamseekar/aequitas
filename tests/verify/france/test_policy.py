@@ -1016,6 +1016,98 @@ def test_direct_fiscal_noise_and_named_checks(tmp_path: Path) -> None:
                 ).status == "FAIL", field
 
 
+def _cited() -> dict:
+    return policy._parameters(REPO / policy.PARAMETERS)
+
+
+# FR-03c inputs. A provincial ps1 record with no local fare, residual value or bus factor.
+BENCHMARKED = {
+    **{key: value for key, value in PS1.items() if key != "residual_value"},
+    "region": "bretagne", "fr_asset_type": "electric_new",
+    "annual": {
+        key: value for key, value in PS1["annual"].items()
+        if key not in {
+            "local_fare_per_trip", "bus_energy_per_vehicle_km", "bus_energy_kgco2e_per_unit",
+        }
+    },
+}  # fmt: skip
+FARE_2022, THERMAL_FACTOR = 0.522, 1.135
+# Fixture car-km: 380 added trips x 0.1 car share x 10 km / 1.25 occupancy.
+CAR_TONNES = 380 * 0.1 * 10 / 1.25 * CAR_OPERATING_FACTOR / 1000
+
+
+def test_provincial_fare_benchmark_is_cpi_rebased() -> None:
+    p = _cited()
+    assert policy.appraise(BENCHMARKED, p)["fare_revenue"] == pytest.approx(380 * FARE_2022)
+    later = policy.appraise(BENCHMARKED, {**p, "price_year": 2023})
+    assert later["fare_revenue"] == pytest.approx(380 * FARE_2022 * CPI[2023] / CPI[2022])
+    local = {**BENCHMARKED, "annual": {**BENCHMARKED["annual"], "local_fare_per_trip": 2.0}}
+    assert policy.appraise(local, p)["fare_revenue"] == pytest.approx(760.0)
+
+
+@pytest.mark.parametrize(
+    "excluded",
+    [
+        {"region": "ile-de-france"},
+        {"ile_de_france": True},
+        {"fr_interurban_mode": "coach"},
+        {"scenario": "ps2"},
+    ],
+)
+def test_fare_benchmark_excludes_idf_interurban_and_other_schemes(excluded: dict) -> None:
+    result = policy.appraise({**BENCHMARKED, **excluded}, _cited())
+    assert result["fare_revenue"] is None and result["unavailable"]["fare_revenue"]
+
+
+@pytest.mark.parametrize(("asset", "life"), [("electric_new", 20), ("diesel", 15), ("gnv", 15)])
+def test_straight_line_residual_is_socio_economic_only(asset: str, life: int) -> None:
+    p = _cited()
+    study = {**BENCHMARKED, "fr_asset_type": asset}
+    derived = policy.appraise(study, p)
+    none = policy.appraise({**study, "residual_value": 0.0}, p)
+    discounted = 1000.0 * (1 - 2 / life) / (1 + DISCOUNT) ** 2
+    for case in ("low", "high"):
+        got, base = derived["sensitivity"][case], none["sensitivity"][case]
+        assert got["pv_costs"] == pytest.approx(base["pv_costs"] - discounted)
+        assert got["pv_net_public_expenditure"] == base["pv_net_public_expenditure"]
+
+
+def test_residual_is_zero_past_the_life_and_null_without_an_asset_type() -> None:
+    p = _cited()
+    spent = {**BENCHMARKED, "years": 20}
+    low = policy.appraise(spent, p)["sensitivity"]["low"]
+    without = policy.appraise({**spent, "residual_value": 0.0}, p)["sensitivity"]["low"]
+    assert low["pv_costs"] == pytest.approx(without["pv_costs"])
+    unknown = {key: value for key, value in BENCHMARKED.items() if key != "fr_asset_type"}
+    low = policy.appraise(unknown, p)["sensitivity"]["low"]
+    assert low["pv_costs"] is None and low["unavailable"]["pv_costs"]
+
+
+def test_thermal_bus_factor_and_agglomeration_sensitivity() -> None:
+    p = _cited()
+    study = {**BENCHMARKED, "fr_asset_type": "diesel", "forecasts": {}}
+    result = policy.appraise(study, p)
+    assert result["net_tonnes_saved"] == pytest.approx(CAR_TONNES - 500 * THERMAL_FACTOR / 1000)
+    j3 = policy._carbon_stats(study, result, p)
+    assert j3["co2_saving_tonnes"] == pytest.approx(result["net_tonnes_saved"])
+    sensitivity = j3["bus_factor_sensitivity"]
+    for size, factor in (
+        ("over_250k", 1.599), ("from_100k_to_250k", 1.557), ("under_100k_or_interurban", 1.384),
+    ):
+        assert sensitivity[size] == pytest.approx(CAR_TONNES - 500 * factor / 1000)
+
+
+def test_thermal_bus_factor_never_covers_electric_or_cited_fleets() -> None:
+    p = _cited()
+    electric = policy.appraise(BENCHMARKED, p)
+    assert electric["net_tonnes_saved"] is None and electric["unavailable"]["net_tonnes_saved"]
+    study = {**BENCHMARKED, "fr_asset_type": "diesel"}
+    cited = {**study, "annual": {**study["annual"], "bus_kgco2e_per_vehicle_km": 2.0}}
+    result = policy.appraise(cited, p)
+    assert result["net_tonnes_saved"] == pytest.approx(CAR_TONNES - 1.0)
+    assert set(policy._carbon_stats(cited, result, p)["bus_factor_sensitivity"].values()) == {None}
+
+
 def test_verifier_carbon_plateau_and_valuation_year() -> None:
     p = policy._parameters(REPO / policy.PARAMETERS)
     for year in (2060, 2061, 2070):
@@ -1224,7 +1316,8 @@ def test_j3_emissions_balance_uses_vehicle_km_basis_per_dgitm_iv6() -> None:
     assert j3["co2_saving_tonnes"] == pytest.approx(0.0)
     assert j3["carbon_sensitivity"]["quinet_2019"]["co2_value_k"] == pytest.approx(0.0)
 
-    # Missing bus vehicle-km EF returns null + reason even when passenger-km fields exist.
+    # With no cited factor a thermal fleet takes the FR-03c 1.135 kgCO2e per vehicle-km. An
+    # electric fleet has none: null with a reason, even when passenger-km fields exist.
     pkm_only = {
         **study,
         "annual": {
@@ -1233,6 +1326,9 @@ def test_j3_emissions_balance_uses_vehicle_km_basis_per_dgitm_iv6() -> None:
             "displaced_car_occupancy": 1.25, "additional_vehicle_km": 10.0, "bus_trip_km": 5.0,
         },
     }
+    thermal = policy.appraise(pkm_only, p)
+    assert thermal["net_tonnes_saved"] == pytest.approx((40 * 0.2142 - 10 * 1.135) / 1000)
+    pkm_only = {**pkm_only, "fr_asset_type": "electric_new"}
     pkm_appraisal = policy.appraise(pkm_only, p)
     pkm_j3 = policy._carbon_stats(pkm_only, pkm_appraisal, p)
     assert pkm_appraisal["net_tonnes_saved"] is None
