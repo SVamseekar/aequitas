@@ -38,32 +38,35 @@ def test_warehouse_sections_preserves_keys_and_json_values(legacy: bool) -> None
         ]
 
 
-def test_d7_matrix_compares_chart_data_independently_of_stats() -> None:
+def test_d7_matrix_compares_stats_coverage_by_cell_not_chart() -> None:
+    # The matrix sits in stats.coverage_by_cell; chart_data has England's chart shape.
     metric = next(
         m
         for m in registry.section_metrics("france")
-        if m.key == "d7_deprivation_urban_rural:$.values"
+        if m.key == "d7_deprivation_urban_rural:$.coverage_by_cell.values"
     )
+    assert not isinstance(metric, compare.ChartDataMetric)
     scope = registry.Scope("bus", "corse", "rural")
     with duckdb.connect() as db:
         db.execute("""
             CREATE TABLE section_results (region VARCHAR, urban_rural VARCHAR,
                 section_id VARCHAR, stats JSON, chart_data JSON);
             INSERT INTO section_results VALUES ('corse', 'rural',
-                'd7_deprivation_urban_rural', '{"values":[[99,99]]}',
-                '{"values":[[null,0]],"unavailable":{"values":"No urban IRIS in decile 1"}}');
+                'd7_deprivation_urban_rural',
+                '{"coverage_by_cell":{"values":[[null,0]],
+                  "unavailable":{"values":"No urban IRIS in decile 1"}}}',
+                '{"type":"heatmap","title":"t","x_label":"x","y_label":"y","data":[]}');
         """)
         warehouse.prepare_sections(db)
         actual = warehouse.section_observation(db, metric, scope)
+        assert actual.present and actual.value == [[None, 0]]
         expected = compare.query_section(
             db,
-            """SELECT '{"values":[[null,0]],"unavailable":{"values":"Empty cell"}}'::JSON""",
+            """SELECT '{"coverage_by_cell":{"values":[[null,0]],
+                "unavailable":{"values":"Empty cell"}}}'::JSON""",
             metric,
         )
         assert compare.compare_section("a", metric, actual, expected).status == "PASS"
-
-        stats = registry.SectionMetric(metric.section_id, metric.json_path, "")
-        assert warehouse.section_observation(db, stats, scope).value == [[99, 99]]
 
 
 def test_chart_metric_is_missing_in_legacy_stats_only_warehouse() -> None:

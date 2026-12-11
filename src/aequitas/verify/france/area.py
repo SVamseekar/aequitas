@@ -22,7 +22,6 @@ import pandas as pd
 import shapely
 from pyproj import Transformer
 
-from aequitas.verify.compare import ChartDataMetric
 from aequitas.verify.france import carpool
 from aequitas.verify.france.pins import (
     IRIS_POLYGONS_FILE,
@@ -92,11 +91,8 @@ def _metric(
     field: str,
     tolerance: float = 0,
     kind: CompareKind = "scalar",
-    *,
-    chart_data: bool = False,
 ) -> SectionMetric:
-    metric_type = ChartDataMetric if chart_data else SectionMetric
-    return metric_type(
+    return SectionMetric(
         section,
         f"$.{field}",
         f"""SELECT stats FROM area_section_stats WHERE section_id = '{section}'
@@ -150,7 +146,7 @@ SECTION_METRICS = (
         for field in (f"pct_{stem}", f"n_{stem}", "n_observed")
     ),
     _metric("d7_deprivation_urban_rural", "n_with_fedi"),
-    _metric("d7_deprivation_urban_rural", "values", 1e-8, "matrix", chart_data=True),
+    _metric("d7_deprivation_urban_rural", "coverage_by_cell.values", 1e-8, "matrix"),
     _metric("f1_gini", "gini", _half(4)),
     _metric("f1_gini", "palma", _half(3)),
     _metric("f1_gini", "concentration_index", _half(4)),
@@ -592,7 +588,12 @@ def _extract_archive(
         db.execute("CREATE OR REPLACE TEMP TABLE area_raw_routes AS SELECT * FROM feed_routes")
         db.execute(
             "CREATE OR REPLACE TEMP VIEW feed_routes AS "
-            + carpool.without_carpool_sql("SELECT * FROM area_raw_routes")
+            # A route_id listed twice keeps its first row in file order (as routes.sql
+            # does), so the bus-trip join never picks a route_type by thread order.
+            + carpool.without_carpool_sql(
+                "SELECT * FROM area_raw_routes "
+                "QUALIFY row_number() OVER (PARTITION BY route_id ORDER BY rowid) = 1"
+            )
         )
 
 
@@ -811,7 +812,7 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
 
         CREATE OR REPLACE TEMP TABLE area_stop_rows AS
         WITH classified AS (
-            SELECT *,
+            SELECT *, rowid AS file_row,
                    start_pickup_drop_off_window IS NOT NULL
                        OR end_pickup_drop_off_window IS NOT NULL AS has_window,
                    gtfs_seconds(end_pickup_drop_off_window)
@@ -830,7 +831,7 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
                         THEN gtfs_clock_minute(coalesce(departure_time, arrival_time))
                    END AS fp_minute,
                    nullif(try_cast(stop_sequence AS DOUBLE), 'NaN'::DOUBLE) AS sequence,
-                   row_number() OVER () AS row_id,
+                   file_row AS row_id,  -- file order: ties never depend on threads
                    flex_pickup AND location_group_id IS NULL AS fixed_flex_pickup,
                    CASE WHEN flex_pickup AND stop_id IS NULL
                         THEN location_group_id END AS boarding_group
@@ -917,7 +918,8 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
                trim(regexp_replace(lower(strip_accents(n.stop_name)),
                     '[\\s\\p{{Z}}\\v\\x{{85}}\\x{{1C}}-\\x{{1F}}]+', ' ', 'g')) AS name
         FROM feed_stops s LEFT JOIN area_feed_stops_labels n USING (stop_id)
-        WHERE s.lat BETWEEN 41.30 AND 51.20 AND s.lon BETWEEN -5.20 AND 9.70;
+        WHERE s.lat BETWEEN 41.30 AND 51.20 AND s.lon BETWEEN -5.20 AND 9.70
+        ORDER BY s.stop_id, s.rowid;
     """)
     db.execute("""
         -- Keep coverage at trip grain so duplicate trips can be removed before

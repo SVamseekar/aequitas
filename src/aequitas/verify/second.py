@@ -61,7 +61,19 @@ class SecondEvidence:
 
 
 def _run(db: duckdb.DuckDBPyConnection, script: str) -> None:
-    db.execute((SQL / f"{script}.sql").read_text(encoding="utf-8"))
+    sql = (SQL / f"{script}.sql").read_text(encoding="utf-8")
+    if script != "calendar":
+        db.execute(sql)
+        return
+    # DuckDB 1.5.0 on several threads intermittently drops a share of the calendar
+    # join (France 80931 bus trips came out a quarter of the full count). The calendar
+    # is small per feed, so it runs on one thread.
+    (threads,) = db.execute("SELECT current_setting('threads')").fetchone()
+    db.execute("SET threads = 1")
+    try:
+        db.execute(sql)
+    finally:
+        db.execute(f"SET threads = {int(threads)}")
 
 
 def _feed_csv(
@@ -116,7 +128,8 @@ def _csv_view(
         query = relation.project(columns).sql_query()
         # Both count queries consume stop_times. Keep this independent reader's
         # projection in DuckDB so the second query need not parse the CSV again.
-        kind = "TABLE" if member == "stop_times" else "VIEW"
+        # stops is a table too: its rowid keeps file order for duplicate stop_id picks.
+        kind = "TABLE" if member in ("stop_times", "stops") else "VIEW"
         db.execute(f"CREATE OR REPLACE TEMP {kind} {alias} AS {query}")
     elif member in OPTIONAL_MEMBERS or member == "routes":
         columns = ", ".join(f"NULL::VARCHAR AS {name}" for name in columns.split(", "))
@@ -325,7 +338,7 @@ def _prepare_national(
         CREATE TEMP TABLE date_overrides (kind VARCHAR, day DATE);
         CREATE TEMP TABLE national_dates (kind VARCHAR, day DATE);
         CREATE TEMP TABLE excluded_holidays (day DATE);
-        CREATE TEMP VIEW feed_stops AS SELECT NULL::VARCHAR AS stop_id,
+        CREATE TEMP TABLE feed_stops AS SELECT NULL::VARCHAR AS stop_id,
             NULL::DOUBLE AS lat, NULL::DOUBLE AS lon WHERE false;
         CREATE TEMP MACRO is_public_holiday(d) AS d IN (SELECT day FROM excluded_holidays);
     """)

@@ -166,7 +166,8 @@ def _feed_members(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> N
                 # Carpool routes (carpool.py) get a NULL route_type, outside every mode.
                 carpool.register(db, archive)
                 query = carpool.without_carpool_sql(query)
-            db.execute(f"CREATE OR REPLACE TEMP VIEW route_raw_{member} AS {query}")
+            # A table, so row_id (file order) is fixed once and not re-drawn per read.
+            db.execute(f"CREATE OR REPLACE TEMP TABLE route_raw_{member} AS {query}")
 
 
 class _RouteShape(Shape):

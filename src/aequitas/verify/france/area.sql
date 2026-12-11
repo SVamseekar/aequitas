@@ -191,7 +191,13 @@ WITH sfca AS (
     GROUP BY mode, scope_region, scope_type
 ), reach AS (
     SELECT mode, scope_region AS region, scope_type AS urban_rural, dest_type,
-           avg(t_15) AS t15, avg(t_30) AS t30, avg(t_45) AS t45,
+           -- Population-weighted (RP 2023), over IRIS with a value and population > 0.
+           sum(t_15 * population) FILTER (WHERE t_15 IS NOT NULL AND population > 0)
+               / nullif(sum(population) FILTER (WHERE t_15 IS NOT NULL AND population > 0), 0) AS t15,
+           sum(t_30 * population) FILTER (WHERE t_30 IS NOT NULL AND population > 0)
+               / nullif(sum(population) FILTER (WHERE t_30 IS NOT NULL AND population > 0), 0) AS t30,
+           sum(t_45 * population) FILTER (WHERE t_45 IS NOT NULL AND population > 0)
+               / nullif(sum(population) FILTER (WHERE t_45 IS NOT NULL AND population > 0), 0) AS t45,
            count(t_15) AS n15, count(t_30) AS n30, count(t_45) AS n45
     FROM area_scope_members a JOIN area_reach r USING (iris_code)
     GROUP BY mode, scope_region, scope_type, dest_type
@@ -285,9 +291,10 @@ WITH basis AS (
                                                'No observed reference Sunday'),
                 'n_sunday_deserts', area_why(n_sunday_deserts, 'No observed reference Sunday')))),
         ('d7_deprivation_urban_rural', json_object(
-            'n_with_fedi', coalesce(b.n_with_fedi, 0), 'values', b.matrix,
-            'unavailable', json_object('values', area_why(b.matrix,
-                'A null cell has no observed IRIS for that decile and density class')))),
+            'n_with_fedi', coalesce(b.n_with_fedi, 0),
+            'coverage_by_cell', json_object('values', b.matrix,
+                'unavailable', json_object('values', area_why(b.matrix,
+                    'A null cell has no observed IRIS for that decile and density class'))))),
         ('f1_gini', json_object('gini', b.gini, 'palma', b.palma,
             'concentration_index', b.concentration_index, 'unavailable', json_object(
                 'gini', area_why(b.gini, 'Requires at least 30 observed IRIS and two F-EDI deciles'),

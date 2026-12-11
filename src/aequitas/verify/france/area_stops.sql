@@ -63,14 +63,17 @@ WITH date_status AS (
         first_value(s.stop_id) OVER copies AS owner_stop,
         first_value(s.x) OVER copies AS owner_x, first_value(s.y) OVER copies AS owner_y,
         first_value(s.lat) OVER copies AS owner_lat, first_value(s.lon) OVER copies AS owner_lon
-    FROM owner_candidates s
+    -- Spec: the narrower feed (fewest stops in this mode) owns a shared point.
+    FROM (SELECT *, count(*) OVER (PARTITION BY mode, feed) AS feed_size
+          FROM owner_candidates) s
     LEFT JOIN served b ON s.mode = 'all' AND b.mode = 'bus'
         AND b.feed = s.feed AND b.stop_id = s.stop_id
     -- Scale before ties-to-even rounding for the five-decimal coordinate cells.
     -- All-mode aliases can share the existing bus stop and its coordinates.
     WINDOW copies AS (
         PARTITION BY s.mode, round_even(s.lat * 100000, 0), round_even(s.lon * 100000, 0), s.name
-        ORDER BY b.stop_id IS NOT NULL DESC, regexp_replace(s.feed, '\.zip$', ''), s.stop_id
+        ORDER BY b.stop_id IS NOT NULL DESC, s.feed_size,
+            regexp_replace(s.feed, '\.zip$', ''), s.stop_id
     )
 ), canonical AS (
     SELECT o.mode, o.weekday_covered, o.weekday, o.evening, o.sunday,

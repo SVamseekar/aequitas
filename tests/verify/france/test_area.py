@@ -318,7 +318,7 @@ def test_equity_and_rankings(prepared: tuple[duckdb.DuckDBPyConnection, SecondEv
         "trips_per_capita": 0.03,
     }
     assert _metric(db, "d7_deprivation_urban_rural", "n_with_fedi").value == 60
-    matrix = _metric(db, "d7_deprivation_urban_rural", "values").value
+    matrix = _metric(db, "d7_deprivation_urban_rural", "coverage_by_cell.values").value
     assert len(matrix) == 10
     assert matrix[0] == [100, None]
     assert matrix[-1] == [None, 0]
@@ -341,7 +341,8 @@ def test_reach_means_and_stop_catchment_sfca(
     a3 = "a3_walking_distance"
     assert _metric(db, a3, "reach.gp.t_15.mean", "all").value == 1.5
     assert _metric(db, a3, "reach.gp.t_15.n_observed", "all").value == 2
-    assert _metric(db, a3, "reach.gp.t_30.mean", "all", "corse").value == 3
+    # Population-weighted: (2 x 100 + 4 x 200) / 300.
+    assert _metric(db, a3, "reach.gp.t_30.mean", "all", "corse").value == pytest.approx(10 / 3)
     assert _metric(db, a3, "sfca_score_norm", "all").value == pytest.approx(0.375)
     assert _metric(db, a3, "sfca_score_norm").value == pytest.approx(0.375)
 
@@ -415,7 +416,7 @@ def test_reasons_are_written_only_for_null_values(
         observation = _metric(db, section, field)
         assert observation.value is not None and observation.reason is None, (section, field)
     # Empty urban or rural cells are explained once for the whole matrix.
-    matrix = _metric(db, "d7_deprivation_urban_rural", "values")
+    matrix = _metric(db, "d7_deprivation_urban_rural", "coverage_by_cell.values")
     assert None in matrix.value[0] and matrix.reason
 
 
