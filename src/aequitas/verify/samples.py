@@ -20,6 +20,8 @@ import yaml
 from pydantic import BaseModel, Field, PositiveInt, PrivateAttr
 
 from aequitas.verify.compare import Check, close, number
+from aequitas.verify.france.commune_rates import FIELDS as ML_RATE_FIELDS
+from aequitas.verify.france.commune_rates import CommuneRates
 from aequitas.verify.registry import METRICS
 
 INPUTS = (
@@ -942,7 +944,44 @@ def _check_aom_sample(
     )
 
 
-def _check_raw_sample(db: duckdb.DuckDBPyConnection, sample: RawSample, root: Path) -> list[Check]:
+def _check_ml_rates(
+    db: duckdb.DuckDBPyConnection, sample: RawSample, rates: CommuneRates,
+) -> list[Check]:
+    """Compare the published IRIS row and the worksheet with the raw commune figure."""
+    columns = {
+        row[0] for row in db.execute("""
+            SELECT column_name FROM information_schema.columns
+            WHERE table_name = 'iris_service_by_mode'
+        """).fetchall()
+    }
+    tolerances = {column: tolerance for column, _, tolerance in FRANCE_IRIS_COLUMNS.values()}
+    checks = []
+    for field in ML_RATE_FIELDS:
+        metric = f"ml/{sample.sample_id}:{field}"
+        published, reason = rates.value(sample.row_key, field)
+        if published is not None and field not in columns:
+            published, reason = None, f"The published bus IRIS table has no {field} column."
+        if published is None:
+            checks.append(Check("c", metric, "UNVERIFIED", detail=reason))
+            continue
+        observed = number(db.execute(
+            f"SELECT {field} FROM iris_service_by_mode WHERE mode = 'bus' AND iris_code = ?",
+            [sample.row_key],
+        ).fetchone()[0])
+        recorded = number(sample.expected[field])
+        tolerance = tolerances[field]
+        hand_ok = close(recorded, published, tolerance)
+        detail = f"Raw file value. Reviewed by {sample.reviewed_by} on {sample.reviewed_on}"
+        if not hand_ok:
+            detail = f"Worksheet value {recorded} differs from the raw file. {detail}"
+        status = "PASS" if hand_ok and close(observed, published, tolerance) else "FAIL"
+        checks.append(Check("c", metric, status, observed, published, tolerance, detail))
+    return checks
+
+
+def _check_raw_sample(
+    db: duckdb.DuckDBPyConnection, sample: RawSample, root: Path, rates: CommuneRates,
+) -> list[Check]:
     row = db.execute("""
         SELECT json_extract_string(value, '$.bus.national_reference_dates.weekday')
         FROM metadata WHERE key = 'gtfs_service_sources'
@@ -982,8 +1021,14 @@ def _check_raw_sample(db: duckdb.DuckDBPyConnection, sample: RawSample, root: Pa
             winner = shortest[0] if shortest else "unavailable"
             raise ValueError(f"shortest published weekday bus route is {winner}")
     actual = dict(zip(fields, rows[0], strict=True))
-    return _compare_raw_fields(
-        sample, actual, tolerances, "No published row-level comparison in method c"
+    detail = "No published row-level comparison in method c"
+    if sample.kind != "ml":
+        return _compare_raw_fields(sample, actual, tolerances, detail)
+    others = sample.model_copy(update={"expected": {
+        key: value for key, value in sample.expected.items() if key not in ML_RATE_FIELDS
+    }})
+    return _compare_raw_fields(others, actual, tolerances, detail) + _check_ml_rates(
+        db, sample, rates
     )
 
 
@@ -1007,6 +1052,7 @@ def check_samples(
     digests: dict[Path, str | None] = {}
     verified_keys: set[tuple[Path, str]] = set()
     selector_count = 0
+    rates = CommuneRates(root)
     for path in paths:
         area = path.stem
         try:
@@ -1123,7 +1169,7 @@ def check_samples(
                     if sample.row_key in seen_rows:
                         raise ValueError(f"duplicate {kind} sample row key {sample.row_key!r}")
                     seen_rows.add(sample.row_key)
-                    checks.extend(_check_raw_sample(db, sample, root))
+                    checks.extend(_check_raw_sample(db, sample, root, rates))
                 except (OSError, ValueError, duckdb.Error, yaml.YAMLError) as exc:
                     checks.append(
                         Check("c", f"{kind}/{path.stem}", "FAIL", detail=str(exc).splitlines()[0])
