@@ -13,6 +13,7 @@ from aequitas.verify.france.pan_stops import (
     classify,
     feed_days,
     fingerprints,
+    fold_keys,
     kept_trips,
     measure,
     measure_feed,
@@ -299,11 +300,28 @@ def test_fingerprints_follow_spec_cells_and_skip_unmatched(tmp_path: Path) -> No
     with zipfile.ZipFile(_zip(tmp_path / "f.zip", tables)) as zf:
         got = fingerprints(zf, read_feed(zf, DAY))
     assert got == {
-        "T1": (3, 48.8, 2.3, 48.9, 2.4, 480),
+        # (route_type, origin cell, destination cell, first minute, last minute, stop count)
+        "T1": (3, 48.8, 2.3, 48.9, 2.4, 480, 490, 2),
         "T2": None,
         "T3": None,
-        "T4": (3, 48.8, 2.3, 48.9, 2.4, 1500),
+        "T4": (3, 48.8, 2.3, 48.9, 2.4, 1500, 1505, 2),
     }
+
+
+def test_fingerprint_cells_drop_float_noise_and_negative_zero(tmp_path: Path) -> None:
+    tables = {
+        "stops.txt": "stop_id,stop_lat,stop_lon\nA,48.0,5.7785000434\nB,48.9,-0.0001\n",
+        "routes.txt": "route_id,route_type\nR,3\n",
+        "trips.txt": "route_id,service_id,trip_id\nR,S,T1\n",
+        "calendar.txt": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,"
+        "start_date,end_date\nS,1,1,1,1,1,0,0,20260101,20261231\n",
+        "stop_times.txt": "trip_id,departure_time,stop_id,stop_sequence\n"
+        "T1,08:00:00,A,1\nT1,08:10:00,B,2\n",
+    }
+    with zipfile.ZipFile(_zip(tmp_path / "f.zip", tables)) as zf:
+        got = fingerprints(zf, read_feed(zf, DAY))["T1"]
+    assert got == (3, 48.0, 5.778, 48.9, 0.0, 480, 490, 2)
+    assert str(got[4]) == "0.0"  # not -0.0
 
 
 FALLBACK_FEED = {
@@ -346,4 +364,20 @@ def test_measure_feed_deduplicates_each_day_type(tmp_path: Path) -> None:
     assert everything == StopExpectation(export=3, bus_any_service=3, reference_date=3)
     assert saturday == StopExpectation(
         export=3, bus_any_service=3, reference_date=2, deduplicated=1,
+    )
+
+
+def test_fold_keys_need_a_name_and_round_to_one_metre(tmp_path: Path) -> None:
+    tables = {"stops.txt": "stop_id,stop_name,stop_lat,stop_lon,location_type\n"
+              "A, Gare ,48.8000001,2.3,0\nB,,48.8,2.3,0\nP,Gare,48.8,2.3,1\n"}
+    with zipfile.ZipFile(_zip(tmp_path / "f.zip", tables)) as zf:
+        assert fold_keys(zf) == {"A": (48.8, 2.3, "Gare")}
+
+
+def test_measure_feed_moves_folded_stops_out_of_the_count(tmp_path: Path) -> None:
+    export = {sid: (48.8, 2.3) for sid in "ABC"}
+    with zipfile.ZipFile(_zip(tmp_path / "f.zip", FALLBACK_FEED)) as zf:
+        got = measure_feed(zf, export, DAY, folded=frozenset({"A"}))
+    assert got == StopExpectation(
+        export=3, bus_any_service=3, reference_date=2, deduplicated=0, folded=1,
     )

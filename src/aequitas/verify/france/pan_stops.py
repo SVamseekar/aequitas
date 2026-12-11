@@ -31,7 +31,7 @@ import shutil
 import sys
 import zipfile
 from collections import defaultdict
-from collections.abc import Iterator, Mapping
+from collections.abc import Collection, Iterator, Mapping
 from dataclasses import dataclass
 from datetime import date, timedelta
 from pathlib import Path
@@ -53,6 +53,10 @@ MODIFIED_COPIES = frozenset({"84306"})
 # Spec cell: coordinates rounded to 3 decimals (about 110 m).
 CELL_PLACES = 3
 CELL = 10.0**-CELL_PLACES
+# Float noise is dropped at 6 decimals first (5.7785 and 5.7785000434 are one point).
+NOISE_PLACES = 6
+# Stop copies fold across feeds on the same point to 1 m (5 decimals) and the same name.
+FOLD_PLACES = 5
 
 EXPORT = Path("data/raw/france/verify/pan_stops/gtfs_stops_france_export_2026-01-13.csv")
 MANIFEST = Path("data/raw/france/nap_gtfs_manifest.json")
@@ -60,7 +64,7 @@ MANIFEST = Path("data/raw/france/nap_gtfs_manifest.json")
 REFRESH_LOG = Path("data/raw/france/nap_fr06d_refresh_log.json")
 
 type Coords = tuple[float | None, float | None]
-type Fingerprint = tuple[int, float, float, float, float, int]
+type Fingerprint = tuple[int, float, float, float, float, int, int, int]
 type BBox = tuple[float, float, float, float]
 
 
@@ -72,11 +76,16 @@ class StopExpectation(BaseModel, extra="forbid", frozen=True):
     reference_date: int = Field(ge=0)  # of those, on a kept bus trip on the reference day
     # Served on the reference day only by trips that de-duplication gives to an earlier feed.
     deduplicated: int = Field(default=0, ge=0)
+    # Served and kept, but a copy of an earlier-ranked feed's stop (same point, same name).
+    folded: int = Field(default=0, ge=0)
 
     @model_validator(mode="after")
     def nested(self) -> "StopExpectation":
-        if not self.reference_date + self.deduplicated <= self.bus_any_service <= self.export:
-            raise ValueError("expected reference_date + deduplicated <= bus_any_service <= export")
+        served = self.reference_date + self.deduplicated + self.folded
+        if not served <= self.bus_any_service <= self.export:
+            raise ValueError(
+                "expected reference_date + deduplicated + folded <= bus_any_service <= export"
+            )
         return self
 
 
@@ -278,6 +287,27 @@ def _boarding_stops(zf: zipfile.ZipFile) -> dict[str, Coords]:
     }
 
 
+def served_stops(zf: zipfile.ZipFile, trips: Collection[str]) -> set[str]:
+    """Stop IDs called at by ``trips`` (stop_times.txt)."""
+    wanted = set(trips)
+    return {
+        st["stop_id"] for st in _rows(zf, "stop_times.txt")
+        if st.get("trip_id") in wanted and st.get("stop_id")
+    }
+
+
+def fold_keys(zf: zipfile.ZipFile) -> dict[str, tuple[float, float, str]]:
+    """Boarding stop_id -> (lat, lon at 1 m, trimmed name); stops without a name never fold."""
+    out = {}
+    for row in _rows(zf, "stops.txt"):
+        if not row.get("stop_id") or (row.get("location_type") or "0") != "0":
+            continue
+        cell = _cell((_float(row.get("stop_lat")), _float(row.get("stop_lon"))), FOLD_PLACES)
+        if cell is not None and (name := (row.get("stop_name") or "").strip()):
+            out[row["stop_id"]] = (*cell, name)
+    return out
+
+
 def read_feed(zf: zipfile.ZipFile, day: str) -> Feed:
     trips = {tid: kind for tid, (runs, kind) in _bus_trips(zf, day).items() if runs}
     return Feed(trips=trips, stops=_boarding_stops(zf))
@@ -290,10 +320,21 @@ def _minute(text: str | None) -> int | None:
     return int(parts[0]) * 60 + int(parts[1])
 
 
-def _cell(coords: Coords | None) -> tuple[float, float] | None:
+def _scaled(value: float, places: int) -> float:
+    """Scale the binary float, then round half to even (5.7785 -> 5.778 at 3 places)."""
+    factor = 10**places
+    return round(value * factor) / factor
+
+
+def _round(value: float, places: int) -> float:
+    """Drop float noise at 6 places, then round to ``places``; -0.0 becomes 0.0."""
+    return _scaled(_scaled(value, NOISE_PLACES), places) + 0.0
+
+
+def _cell(coords: Coords | None, places: int = CELL_PLACES) -> tuple[float, float] | None:
     if coords is None or coords[0] is None or coords[1] is None:
         return None
-    return round(coords[0], CELL_PLACES), round(coords[1], CELL_PLACES)
+    return _round(coords[0], places), _round(coords[1], places)
 
 
 def fingerprints(zf: zipfile.ZipFile, feed: Feed) -> dict[str, Fingerprint | None]:
@@ -331,16 +372,20 @@ def fingerprints(zf: zipfile.ZipFile, feed: Feed) -> dict[str, Fingerprint | Non
                 ), ends AS (
                     SELECT tid, min(seq) AS lo, max(seq) AS hi
                     FROM st WHERE seq IS NOT NULL GROUP BY tid
+                ), sizes AS (
+                    SELECT tid, count(*) AS n FROM st GROUP BY tid
                 )
                 -- The first stop's own time: a blank there is not filled from a later stop.
                 SELECT tid, any_value(CASE WHEN seq = lo THEN sid END),
                        any_value(CASE WHEN seq = hi THEN sid END),
-                       any_value(CASE WHEN seq = lo THEN t END)
-                FROM st JOIN ends USING (tid) GROUP BY tid
+                       any_value(CASE WHEN seq = lo THEN t END),
+                       any_value(CASE WHEN seq = hi THEN t END),
+                       any_value(n)
+                FROM st JOIN ends USING (tid) JOIN sizes USING (tid) GROUP BY tid
                 """,
                 [str(path)],
             ).fetchall()
-    for trip_id, first, last, time in rows:
+    for trip_id, first, last, time, end_time, n_stops in rows:
         kind = feed.trips.get(trip_id)
         if kind is None or trip_id in frequency:
             continue
@@ -348,7 +393,10 @@ def fingerprints(zf: zipfile.ZipFile, feed: Feed) -> dict[str, Fingerprint | Non
         minute = _minute(time)
         if origin is None or destination is None or minute is None or origin == destination:
             continue
-        out[trip_id] = (kind, *origin, *destination, minute)
+        # Last-stop minute and stop count keep express and local apart; unknown is -1.
+        end = _minute(end_time)
+        out[trip_id] = (kind, *origin, *destination, minute, -1 if end is None else end,
+                        int(n_stops))
     return out
 
 
@@ -388,12 +436,14 @@ def measure_feed(
     export_stops: dict[str, Coords],
     day: str,
     kept: Mapping[str, frozenset[str]] | None = None,
+    folded: frozenset[str] = frozenset(),
 ) -> StopExpectation | None:
     """Counts for one feed, or None when its boarding stop IDs differ from the export's.
 
     Served = a bus calls on the feed's own weekday, Saturday or Sunday (``feed_days``),
     the three day types every section reads. ``kept`` maps a day type to that day's
-    de-duplicated trips; a day type absent from it keeps every active trip.
+    de-duplicated trips; a day type absent from it keeps every active trip. ``folded``
+    holds the stop IDs that are copies of an earlier-ranked feed's stop (``measure``).
     """
     if _boarding_stops(zf).keys() != export_stops.keys():
         return None
@@ -420,8 +470,9 @@ def measure_feed(
     return StopExpectation(
         export=len(metro),
         bus_any_service=len(metro & any_service),
-        reference_date=len(metro & on_kept),
+        reference_date=len(metro & (on_kept - folded)),
         deduplicated=len(metro & (on_date - on_kept)),
+        folded=len(metro & on_kept & folded),
     )
 
 
@@ -494,10 +545,30 @@ def measure(export_csv: Path, manifest: Path, root: Path, day: str) -> Measureme
             counts = {rid: len(active[rid][kind]) for rid in members}
             for rid, trips in kept_trips(group, counts).items():
                 kept[rid][kind] = trips
+    # Stop copies fold across feeds into the copy of the feed serving the fewest stops by
+    # bus that week, then the first resource id in text order: a local AOM feed keeps
+    # its IDs against a regional aggregate (FR-2 section 2).
+    # Only stops served by bus that week take part, on both sides.
+    served: dict[str, set[str]] = {}
+    for rid in prints:
+        with zipfile.ZipFile(paths[rid]) as zf:
+            served[rid] = served_stops(zf, feeds[rid].trips.keys())
+    rank = sorted(prints, key=lambda rid: (len(served[rid]), rid))
+    seen: set[tuple[float, float, str]] = set()
+    folded: dict[str, frozenset[str]] = {}
+    wanted = set(candidates)
+    for rid in rank:
+        with zipfile.ZipFile(paths[rid]) as zf:
+            keys = {sid: k for sid, k in fold_keys(zf).items() if sid in served[rid]}
+        if rid in wanted:
+            folded[rid] = frozenset(sid for sid, key in keys.items() if key in seen)
+        seen.update(keys.values())
     scope: dict[int, StopExpectation] = {}
     for rid in candidates:
         with zipfile.ZipFile(paths[rid]) as zf:
-            counts_ = measure_feed(zf, export[rid], day, kept.get(rid))
+            counts_ = measure_feed(
+                zf, export[rid], day, kept.get(rid), folded.get(rid, frozenset())
+            )
         if counts_ is not None and counts_.reference_date:
             scope[int(rid)] = counts_
     return Measurement(

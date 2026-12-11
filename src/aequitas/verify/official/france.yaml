@@ -49,7 +49,7 @@
   year: 2021
   local_evidence: data/raw/france/EDI2021_IRIS_FM.xlsx, nominal 1/10 among ranked areas
 - metric: national_stop_count
-  value: 8262
+  value: 8201
   tolerance: 0
   source_url: https://transport.data.gouv.fr/resources/81333
   publication: >-
@@ -66,8 +66,8 @@
     nap_fr06d_refresh_log.json, have the export's exact ID set; 62 of them serve a stop that week:
     the reference day, or the Saturday and Sunday before it, else the feed's own busiest
     non-holiday Saturday or Sunday),
-    the bus and date filter and the spec trip de-duplication per day type among feeds on the
-    same date (FR-2_evidence.md section 2), so
+    the bus and date filter, the spec trip de-duplication per day type among feeds on the
+    same date and the cross-feed stop fold (FR-2_evidence.md section 2), so
     this is grade C, not an independent official total: an error in a harvest stops.txt that the
     export repeats is not caught here. Tolerance 0 because both sides are exact counts of distinct
     IDs; no rounding or sampling is involved. The check counts the warehouse per resource in the
@@ -105,7 +105,7 @@
     82154: {export: 296, bus_any_service: 272, reference_date: 272}
     82311: {export: 85, bus_any_service: 85, reference_date: 85}
     82312: {export: 30, bus_any_service: 30, reference_date: 30}
-    82355: {export: 362, bus_any_service: 362, reference_date: 353}
+    82355: {export: 362, bus_any_service: 362, reference_date: 352, folded: 1}
     82370: {export: 118, bus_any_service: 118, reference_date: 118}
     82373: {export: 72, bus_any_service: 72, reference_date: 72}
     82379: {export: 111, bus_any_service: 111, reference_date: 111}
@@ -120,7 +120,7 @@
     83326: {export: 528, bus_any_service: 517, reference_date: 517}
     83383: {export: 16, bus_any_service: 16, reference_date: 16}
     83394: {export: 134, bus_any_service: 134, reference_date: 134}
-    83418: {export: 292, bus_any_service: 292, reference_date: 292}
+    83418: {export: 292, bus_any_service: 292, reference_date: 287, folded: 5}
     83509: {export: 97, bus_any_service: 97, reference_date: 97}
     83512: {export: 111, bus_any_service: 111, reference_date: 111}
     83528: {export: 24, bus_any_service: 24, reference_date: 24}
@@ -129,9 +129,9 @@
     83629: {export: 44, bus_any_service: 44, reference_date: 39, deduplicated: 5}
     83725: {export: 48, bus_any_service: 48, reference_date: 48}
     83769: {export: 23, bus_any_service: 23, reference_date: 23}
-    83770: {export: 24, bus_any_service: 24, reference_date: 24}
+    83770: {export: 24, bus_any_service: 24, reference_date: 22, folded: 2}
     83775: {export: 46, bus_any_service: 46, reference_date: 46}
     83782: {export: 100, bus_any_service: 100, reference_date: 100}
     83783: {export: 185, bus_any_service: 185, reference_date: 157}
-    83789: {export: 255, bus_any_service: 248, reference_date: 61, deduplicated: 186}
+    83789: {export: 255, bus_any_service: 248, reference_date: 8, deduplicated: 133, folded: 106}
     83793: {export: 164, bus_any_service: 164, reference_date: 164}

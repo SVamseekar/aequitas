@@ -11,9 +11,11 @@ CREATE OR REPLACE TEMP MACRO gtfs_clock_minute(t) AS
     + try_cast(regexp_extract(t, '^\s*\d+:(\d+)', 1) AS BIGINT);
 
 -- Pandas scales the binary float before ties-to-even rounding. DuckDB's
--- decimal-place rounding can send 48.6705 to a different cell.
+-- decimal-place rounding can send 48.6705 to a different cell. Float noise is
+-- dropped at 6 decimals first (5.7785000434 is 5.7785; FR-2 section 2), and
+-- + 0.0 turns -0.0 into 0.0.
 CREATE OR REPLACE TEMP MACRO gtfs_endpoint_cell(coord) AS
-    round_even(coord * 1000, 0) / 1000;
+    round_even((round_even(coord * 1000000, 0) / 1000000) * 1000, 0) / 1000 + 0.0;
 
 CREATE OR REPLACE TEMP TABLE frequency_windows AS
 WITH parsed AS (
