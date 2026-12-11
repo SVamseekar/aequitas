@@ -1791,6 +1791,97 @@ def _classify_cost_routes(routes: pd.DataFrame, feed: str) -> pd.DataFrame:
     }, index=routes["route_id"])
 
 
+def _local_rate_trail(mode: str) -> str | None:
+    """Rail and coach have local observations only, which price no wider scope."""
+    route_type = mode.removeprefix("GTFS route type ")
+    if not route_type.isdigit():
+        return None
+    code = int(route_type)
+    if code == 2 or 100 <= code < 200:
+        key, service, unit = "opex_rate_route_type_2", "rail", "train-km"
+    elif 200 <= code < 300:
+        key, service, unit = "opex_rate_route_type_200", "coach", "coach-km"
+    else:
+        return None
+    scopes = "; ".join(row["scope"] for row in parameters("france")[key].value["local"])
+    return (
+        f"No applicable operating-cost rate for {mode}: no national {service} value per {unit}. "
+        f"Published values are local ({scopes}) and no screened route is matched to them."
+    )
+
+
+def bus_factor_sensitivity(bus_km: float | None, reason: str) -> dict:
+    """Gross added-bus tonnes at the lowest and highest agglomeration-size factors."""
+    source = parameters("france")["bus_vehicle_km_factor_sensitivity"]
+    factors = source.value.values()
+    tonnes = {
+        "gross_bus_tonnes_low": None if bus_km is None else bus_km * min(factors) / 1000,
+        "gross_bus_tonnes_high": None if bus_km is None else bus_km * max(factors) / 1000,
+    }
+    return {
+        "kg_co2e_per_vehicle_km": source.value,
+        **tonnes,
+        "source": source.model_dump(exclude={"value"}),
+        "unavailable": dict.fromkeys(
+            (field for field, value in tonnes.items() if value is None), reason,
+        ),
+    }
+
+
+def j2_money_evidence(mode: str, region: str) -> dict:
+    """Cited per-bus capital, residual rule and fare benchmark. None of them is a scheme total."""
+    profile = parameters("france")
+    capex_source, fare_source = profile["j2_bus_capex"], profile["j2_fare_revenue_per_trip"]
+    residual = profile["j2_residual_value"]
+    unavailable = {}
+    capex = rule = fare = None
+    if mode == "bus":
+        lives = {
+            **profile["j2_bus_life_years"].value,
+            "electric": profile["period_by_asset"].value["electric_new"],
+        }
+        priced = {
+            motorisation: {
+                "motorisation": motorisation,
+                "eur_per_bus": rebase_euros(price, capex_source.price_base),
+                "published_eur_per_bus": price,
+                "asset_life_years": lives[motorisation],
+            }
+            for motorisation, price in capex_source.value.items()
+        }
+        capex = {
+            "central": priced.pop("electric"),
+            "sensitivity": priced,
+            "price_year": price_year(),
+            "published_price_base": capex_source.price_base,
+            "source": capex_source.model_dump(exclude={"value"}),
+        }
+        rule = {
+            "financial_residual_value_eur": residual.value["financial_eur"],
+            "socio_economic_method": residual.value["socio_economic"],
+            "source": residual.model_dump(exclude={"value"}),
+        }
+    else:
+        unavailable["capex_benchmark"] = unavailable["residual_value_rule"] = (
+            "The cited purchase prices and residual rule cover standard buses only."
+        )
+    if mode == "bus" and region != "ile-de-france":
+        fare = {
+            "eur_per_trip": rebase_euros(fare_source.value, fare_source.price_base),
+            "price_year": price_year(),
+            "source": fare_source.model_dump(exclude={"value"}),
+        }
+    else:
+        unavailable["fare_benchmark"] = (
+            "The fare benchmark covers provincial networks, not Île-de-France."
+            if mode == "bus" else "The fare benchmark is applied to the bus screen only."
+        )
+    return {
+        "capex_benchmark": capex, "residual_value_rule": rule, "fare_benchmark": fare,
+        "unavailable": unavailable,
+    }
+
+
 def operating_cost_band(
     km: float | None, year: int, mode: str = "bus", *, network_type: str = "without_tcsp",
 ) -> dict:
@@ -1805,6 +1896,8 @@ def operating_cost_band(
         )
     elif mode == "unclassified service":
         reason = "Needs an official operating mode for this service."
+    elif local := _local_rate_trail(mode):
+        reason = local
     else:
         reason = f"No applicable Cerema operating-cost rate for {mode}."
 
@@ -2769,6 +2862,13 @@ def section_rows(
             exhibit_outturn.update((item["aom_id"], item) for item in screen["aom_outturn"])
             exhibit_sources = [exhibit_outturn[aom] for aom in sorted(exhibit_outturn)]
             carbon["aom_outturn"] = exhibit_sources
+            carbon["bus_factor_sensitivity"] = bus_factor_sensitivity(
+                screen["added_bus_km"] if mode == "bus" else None,
+                carbon["unavailable"].get(
+                    "incremental_bus_vehicle_km",
+                    "The agglomeration factors cover the bus fleet only.",
+                ),
+            )
             if ademe is not None:
                 carbon["ademe_snapshot"] = ademe
             if (
@@ -2876,6 +2976,7 @@ def section_rows(
                     {
                         "aom_outturn": screen["aom_outturn"],
                         "unstored_sources": unstored_sources("carbon", "carbon_growth"),
+                        **j2_money_evidence(mode, region),
                     },
                 ),
                 "j3": (
@@ -3085,6 +3186,9 @@ def section_rows(
                             )
                             if factor is not None:
                                 stats["incremental_bus_factor"] = factor.model_dump()
+                            stats["bus_factor_sensitivity"] = bus_factor_sensitivity(
+                                km, stats["unavailable"]["incremental_bus_vehicle_km"],
+                            )
                 missing = {field: reason for field, amount in stats.items() if amount is None}
                 missing.update({
                     field: why for field, why in stats.get("unavailable", {}).items()

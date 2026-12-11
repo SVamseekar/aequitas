@@ -564,6 +564,20 @@ def _cost(s: Scheme, a: AnnualInputs, trips: float | None, year: int, p: dict, c
 def _fare(s: Scheme, a: AnnualInputs, p: dict, notes: set[str]) -> float | None:
     if a.local_fare_per_trip is not None:
         return a.local_fare_per_trip
+    if s.country == "france":
+        # A local fare that failed price conversion stays unknown. The benchmark
+        # is a provincial urban network average only.
+        if ("local_fare_per_trip" in a.fr_unavailable_money
+                or s.ile_de_france or s.fr_interurban_mode):
+            return None
+        notes.add(
+            "Cour des comptes 2022 provincial network average fare revenue per trip, "
+            "not a scheme fare"
+        )
+        return _rebase(
+            p["j2_fare_revenue_per_trip"], p["price_bases"]["j2_fare_revenue_per_trip"],
+            s.price_year, p,
+        )
     if s.country == "england":
         receipts = p["revenue_total"] * p["fare_share"] * p["tax_factor"]
         return _rebase(receipts, "2025/26", s.price_year, p)
@@ -961,10 +975,16 @@ def _case(s: Scheme, p: dict, case: str) -> dict:
             wider_pv += s.wider_benefit * factor
     pvb = sum(benefits) if len(benefits) == years else None
     pvc = None
-    if len(costs) == years + 1 and s.residual_value is not None:
+    residual = s.residual_value
+    if (residual is None and s.country == "france" and s.capital_cost is not None
+            and s.fr_asset_type is not None and "residual_value" not in s.fr_unavailable_money):
+        # Socio-economic account only: DGITM VI.1 counts none in the funding account.
+        residual = s.capital_cost * max(0, 1 - years / p["period_by_asset"][s.fr_asset_type])
+        notes.add("France Stratégie straight-line residual value on the remaining asset life")
+    if len(costs) == years + 1 and residual is not None:
         # France Stratégie (2023), complément F, eq. (2), p. 121:
         # the residual is valued at the terminal date of the projection.
-        pvc = sum(costs) - s.residual_value * factor
+        pvc = sum(costs) - residual * factor
     npv = None if pvb is None or pvc is None else pvb - pvc
     denominator = sum(funding) if s.country == "france" else pvc
     bcr = None
@@ -999,8 +1019,9 @@ def _case(s: Scheme, p: dict, case: str) -> dict:
     if (s.country == "france" and first["fare_revenue"] is None
             and "fare_revenue" not in first_unavailable):
         result["unavailable"]["fare_revenue"] = (
-            "Needs local fare receipts per journey. "
-            "France has no verified national bus fare benchmark."
+            "Needs local fare receipts per journey. The Cour des comptes fare benchmark "
+            "covers provincial urban networks only."
+            if s.ile_de_france or s.fr_interurban_mode else REASONS["fare_revenue"]
         )
     if missing_tax_years and pvc is None:
         year, reason = missing_tax_years[0]

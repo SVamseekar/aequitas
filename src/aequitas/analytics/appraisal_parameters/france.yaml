@@ -695,17 +695,28 @@ bus_factor:
   table_page: "ID 43739 diesel bus, passenger footprint reference. France appraisal uses a scoped vehicle-km factor."
 
 bus_vehicle_km_factor:
-  value: 1.22
+  value: 1.135
   unit: "kgCO2e/vehicle-km"
   price_base: "not monetary"
-  source_title: "ADEME Base Carbone: diesel urban bus (ID 43739) at ADEME's own occupancy (grade C, derived: 0.122 x 10)"
+  source_title: "ADEME Base Carbone: diesel urban bus (ID 43739) at ADEME's own occupancy, without manufacture (grade C, derived: (0.0262 + 0.0873) x 10)"
   url: "https://data.ademe.fr/datasets/base-carboner"
   table_page: >-
-    ID 43739 Autobus Gazole 0.122 kgCO2e/passenger-km (modified 2025-04-24; GNV ID 28005 is also
-    0.122) x ADEME occupancy hypothesis "Taux de remplissage : 10 personnes" for urban buses
+    ID 43739 Autobus Gazole, Amont 0.0262 and Combustion 0.0873 kgCO2e/passenger-km (modified
+    2025-04-24) x ADEME occupancy hypothesis "Taux de remplissage : 10 personnes" for urban buses
     (Base Carbone documentation, transport routier, https://prod-basecarbonesolo.ademe-dri.fr/documentation/UPLOAD_DOC_FR/routier2.htm).
-    Undoes ADEME's own per-passenger division. Electric (ID 28003, 0.0217) gives 0.217 and is
-    not used: the factor covers diesel and GNV buses. Register: docs/plan/research/20261209-fr-g1.md.
+    Undoes ADEME's own per-passenger division. Fabrication (0.0089) is excluded: DGITM IV.6 §2
+    asks for upstream and operation only. Electric buses are not covered: the factor is for the
+    thermal fleet. Register: docs/plan/research/20261211-fr-co2-opex.md.
+
+bus_vehicle_km_factor_sensitivity:
+  value: {over_250k: 1.599, from_100k_to_250k: 1.557, under_100k_or_interurban: 1.384}
+  unit: "kgCO2e/vehicle-km (mixed CO2e and CO2), urban thermal fleet by agglomeration population"
+  price_base: "not monetary"
+  source_title: "Guide Information CO2 des prestations de transport (2012 consumption) with ADEME Base Carbone (grade C)"
+  url: "https://www.ecologie.gouv.fr/sites/default/files/publications/Guide_Information_CO2-2.pdf"
+  table_page: >-
+    p. 159, Table 42: diesel and GNV litres per km by class. Diesel L/km x 3.10 (Base Carbone ID
+    25775, B7) + GNV L/km x 2.13 (guide Table 41, CO2). Consumption values date from 2012.
 
 infrastructure_period:
   value: 50
@@ -759,16 +770,17 @@ tad_cost_benchmark:
 j2_fare_revenue_per_trip:
   value: 0.522
   unit: EUR per trip, provincial network average (not per scheme)
-  price_base: 2022, price base not confirmed against the report PDF
+  price_base: 2022
   source_title: >-
-    Cour des comptes 2025, Contribution des usagers aux transports collectifs, dataset G7
-    (grade B until FR-03b confirms the price base and page in the report PDF)
-  url: https://www.ccomptes.fr/sites/default/files/2025-10/20250915-donnees-Contribution-usagers-transports-collectifs.zip
+    Cour des comptes 2025, La contribution des usagers au financement des transports collectifs
+    urbains, Graphique 7 (value grade A, price base grade C)
+  url: https://www.ccomptes.fr/sites/default/files/2025-09/20250915-Contribution-usagers-transports-collectifs.pdf
   table_page: >-
-    G7.csv column "Recette par voy. Province", row ANNEE 22 (2022), 0.52245; ANNEE 19 (2019)
-    gives 0.523. These are ANNEE values, not file line numbers. Copy in
-    data/raw/france/schemes/j2/ccomptes_2025_G7.csv, sha in SOURCE.json. Check the price base
-    and report page against the PDF before use.
+    Report p. 51, Graphique n° 7; G7.csv column "Recette par voy. Province", row ANNEE 22 (2022),
+    0.52245; copy in data/raw/france/schemes/j2/ccomptes_2025_G7.csv. Current euros (derived: p. 51
+    compares the series with inflation, which only works on nominal values), so 2022 euros,
+    converted by INSEE CPI. Recette is fare revenue divided by trips, 129 provincial networks.
+    Not applied to Île-de-France or interurban schemes. Method: docs/plan/research/20261211-fr-j2.md.
 
 ps2_evening_vehicle_km_method:
   value: >-
@@ -808,72 +820,104 @@ ps3_tad_observations:
     incremental trips for a new scheme are published, so no per-capita rate is derived.
 
 j2_bus_capex:
-  value: null
-  unit: EUR per bus
-  price_base: not available
-  source_title: Search trail, no unit purchase price found (FR-03 pass 2)
-  url: https://ted.europa.eu/en/notice/787184-2023/pdf
+  value: {electric: 474500, diesel: 213400, gnv: 230300}
+  unit: EUR per standard 12 m bus, excl. VAT, without options (grade B)
+  price_base: 2024
+  source_title: >-
+    CATP (AGIR), Étude comparative sur les différentes motorisations des autobus, June 2024
+  url: https://www.agir-transport.org/wp-content/uploads/2024/07/Etude-comparative-des-differentes-motorisations-de-bus-2024.pdf
   table_page: >-
-    Null: no cited unit price. Searched TED 787184-2023 (UGAP total only), UGAP lot 5, BOAMP
-    24-98784, 25-37459 and 25-117064 (ceilings), Mulhouse M2A 2024-11-25 (mixed batch),
-    Tisséo D.2024.02.07.5.1, CEE TRA-EQ-128. Next: UGAP price schedule or an AOM award price.
+    Electric, battery slow charge, p. 39 (includes a 139,000 EUR 450 kWh battery); diesel Euro VI
+    step E p. 13; GNV p. 25. Options (80,000 EUR) and chargers or stations are excluded. Central
+    is electric, diesel and GNV are sensitivity (DECISIONS 2026-12-11, FR-03c).
+  local_file: data/raw/france/schemes/j2/catp_2024_motorisations_bus.pdf
+
+j2_bus_life_years:
+  value: {diesel: 15, gnv: 15}
+  unit: years (electric uses period_by_asset electric_new)
+  price_base: not monetary
+  source_title: >-
+    CATP (AGIR), Étude comparative sur les différentes motorisations des autobus, June 2024
+  url: https://www.agir-transport.org/wp-content/uploads/2024/07/Etude-comparative-des-differentes-motorisations-de-bus-2024.pdf
+  table_page: "pp. 13 (diesel) and 25 (GNV): 15 years or 600,000 km."
 
 j2_residual_value:
-  value: null
-  unit: share of capex or EUR
-  price_base: not available
-  source_title: Search trail, no cited residual-value rule for buses (FR-03 pass 2)
-  url: https://www.ecologie.gouv.fr/sites/default/files/documents/TRA-EQ-128%20vA68-3%20%C3%A0%20compter%20du%2028-05-2025.pdf
+  value: {financial_eur: 0, socio_economic: straight line on the remaining asset life}
+  unit: rule (grade A rule, grade C application)
+  price_base: not monetary
+  source_title: >-
+    France Stratégie Guide de l’évaluation socioéconomique 2023, complément F; DGITM fiche VI.1
+  url: https://www.ecologie.gouv.fr/sites/default/files/documents/VI.1.pdf
   table_page: >-
-    Null: a 20-year life is cited (CEE TRA-EQ-128 vA68-3) but no residual rule. Searched Cerema
-    guide 2021 pp. 123-130, France Stratégie 2023, Cour des comptes TCU 2025; DGITM référentiel
-    not reached. No straight-line rule without a cited method.
+    VI.1 p. 3: the financial analysis counts a residual value only if it is a real cash flow.
+    France Stratégie pp. 116-117 and 123: without a used market, depreciate (linear allowed).
+    Residual = capital × max(0, 1 − appraisal years / asset life), socio-economic account only.
 
 ps4_opex_change_after_retender:
   value: null
   unit: percent change in operating cost or contribution
   price_base: not available
-  source_title: Search trail, no before-and-after cost figure (FR-03 pass 2)
-  url: https://www.utpf-mobilites.fr/system/files/2026-05/utpf_etude_concurrence_2025.pdf
+  source_title: Search trail, no before-and-after bus cost figure (FR-03b)
+  url: https://www.senat.fr/questions/base/2026/qSEQ260508692.html
   table_page: >-
-    Null: UTPF competition study 2024-2025 pp. 1-25 (market structure only), IGF IDFM 2023
-    p. 18, Sénat report 633, CRC Occitanie OCR2023-06, Autorité de la concurrence 2020, Sénat
-    question 2026-05-07, Niort DSP (confounded). Next: AOM delegate-choice reports and CRC.
+    Null: the Ministry gives no figure (Sénat written question, answered 16 July 2026). The
+    DGITM −20% to −30% forecast is for rail only and is not transferable to bus. Also searched
+    UTPF competition study 2024-2025, IGF IDFM 2023, Sénat report 633, CRC Occitanie
+    OCR2023-06, Autorité de la concurrence 2020, Niort DSP (confounded).
 
 opex_rate_route_type_2:
-  value: null
-  unit: EUR per train-km
-  price_base: not available
-  source_title: Search trail, no dated official TER rate (FR-03 pass 2)
-  url: https://www.cerema.fr/system/files/documents/2021/04/guide_eval_socio_eco_tc_version_provisoire.pdf
+  value:
+    national: null
+    local:
+      - {scope: Grand Est TER average (year not printed), eur: 23.4}
+      - {scope: Sud ordered train-km 2024, eur: 34.3}
+      - {scope: Sud ordered train-km 2025, eur: 33.6}
+      - {scope: Sud ordered train-km from 2026, eur: 30.5}
+      - {scope: Amiens lot after tendering, eur: 22}
+      - {scope: Nantes intercity lines after tendering, eur: 23.0}
+  unit: EUR per train-km, local observations only (grade B)
+  price_base: as published (various)
+  source_title: Sénat, rapport provisoire sur la concurrence ferroviaire (19 May 2026)
+  url: https://www.senat.fr/fileadmin/Commissions/Finances/2025-2026/Controles/Rapport_concurrence_ferroviaire_rapport_provisoire.pdf
   table_page: >-
-    Null: Cerema guide 2021 p. 127 prices bus, BHNS, tram and metro only. Searched Cerema bus
-    fiche 2022, ART bilan ferroviaire 2023-2024, Cour des comptes TER reports, an undated
-    Cerema deck and IFRAP. A bus rate must not price a rail route.
+    pp. 39-41. Regional and lot values with different perimeters, never averaged and never
+    applied outside their scope. No national value opened (ART, IGF and Cour des comptes not
+    reached). A bus rate must not price a rail route.
+  local_file: null
+  download_status: Not stored locally; read on 2026-12-11 (research/20261211-fr-co2-opex.md).
 
 opex_rate_route_type_200:
-  value: null
-  unit: EUR per vehicle-km
-  price_base: not available
-  source_title: Search trail, no official coach operating rate (FR-03 pass 2)
-  url: https://www.ort.bourgogne-franche-comte.developpement-durable.gouv.fr/IMG/pdf/cnr_-_les_couts_du_trv_-_bilan_2024_et_perspectives_2025.pdf
+  value:
+    national: null
+    local:
+      - {scope: "RDT13 Le Car lines, Aix-Marseille, 2019", eur: 2.91}
+      - {scope: "Créon-Bordeaux line, forecast about 2019-20 (derived)", eur: 2}
+      - {scope: "Nancy-Vittel corridor model, May 2024 (derived)", eur: 3.1}
+  unit: EUR per coach-km excl. VAT, local observations only
+  price_base: as published (various)
+  source_title: France Mobilités, Évaluation cars express (2020); Cerema Coufer cost model (2024)
+  url: https://www.francemobilites.fr/sites/frenchmobility/files/inline-files/France%20Mobilit%C3%A9s%20-%20Evaluation%20cars%20express%20-%20Version%20finale_4.pdf
   table_page: >-
-    Null: CNR Coûts du TRV 2024 pp. 1-8 (indices only), Cerema bus fiche, ART coach report 2025
-    (revenue), Banque des Territoires (user cost), Guadeloupe ORT (overseas), Cerema guide 2021.
-    Next: regional coach DSP awards and the DGITM référentiel.
+    pp. 28 and 33; https://www.cerema.fr/system/files/documents/2024/08/presentation_modele_de_couts.pdf
+    slide 19. One operator, line or corridor each, never applied outside it. No national value
+    opened (ART and CGDD not reached).
+  local_file: null
+  download_status: Not stored locally; read on 2026-12-11 (research/20261211-fr-co2-opex.md).
 
 scheme_cost_evidence:
   value:
     j2: >-
-      Searched Cerema/DGITM guidance and published AOM delegated-service accounts.
-      Cerema supplies standard-bus operating bounds. No reviewed matching capital,
-      residual value, fare, tax or complete benefit stream is available for this scheme.
+      Bus purchase price, residual value rule and a provincial fare benchmark are cited
+      (CATP 2024, France Stratégie 2023, Cour des comptes 2025). Needs the scheme fleet
+      size (buses to buy), tax accounts and a complete benefit stream for a benefit-cost
+      ratio.
     a7: >-
       Needs reference-weekday boardable bus patterns and representative commercial
       vehicle-km per added run for each pattern serving a positive departure gap.
     ps4: >-
-      No published change in operating costs for the selected AOMs. Searched
-      the IGF IDFM review and the CRC Occitanie Montpellier concession review.
+      No published change in bus operating costs after re-tendering. The Ministry gives no
+      figure (Sénat question, July 2026) and the rail forecast does not transfer to bus.
+      Searched the IGF IDFM review and the CRC Occitanie Montpellier concession review.
   unit: evidence note
   price_base: not monetary
   source_title: Cerema Recommandations pour l’évaluation socio-économique des projets de transport collectif
