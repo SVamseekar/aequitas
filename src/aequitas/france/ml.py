@@ -5,10 +5,14 @@ from typing import Any
 
 import numpy as np
 import pandas as pd
-from sklearn.model_selection import train_test_split
+from joblib import parallel_config
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.model_selection import KFold, train_test_split
+from sklearn.preprocessing import StandardScaler
 
 from aequitas.analytics.coverage_model import (
     MIN_FEATURES,
+    MIN_LEAF,
     MIN_ROWS,
     N_FOLDS,
     CoverageFit,
@@ -17,7 +21,11 @@ from aequitas.analytics.coverage_model import (
 )
 from aequitas.analytics.ml_anomaly import detect_anomalies
 from aequitas.analytics.ml_clustering import cluster_lsoas_hdbscan
-from aequitas.analytics.ml_prediction import compute_shap_importance, train_coverage_model
+from aequitas.analytics.ml_prediction import (
+    compute_shap_importance,
+    fit_jobs,
+    train_coverage_model,
+)
 from aequitas.analytics.reach import CUTOFFS_MIN
 from aequitas.france.destinations import DEST_TYPES
 from aequitas.france.process import fedi_decile_from_score
@@ -418,15 +426,23 @@ def _iris_archetype(profile: pd.Series, national: pd.Series) -> str:
     return f"{service}, {deprivation} F-EDI"
 
 
+def _cluster_eligible(areas: pd.DataFrame) -> pd.DataFrame:
+    return areas.loc[areas[_TARGET].ge(0)].dropna(subset=list(_IRIS_CLUSTER))
+
+
+def _assign_clusters(rows: pd.DataFrame) -> pd.DataFrame:
+    return rows.assign(cluster=cluster_lsoas_hdbscan(rows[list(_IRIS_CLUSTER)].to_numpy()))
+
+
 def _iris_clusters(areas: pd.DataFrame) -> SectionPayload:
-    rows = areas.loc[areas[_TARGET].ge(0)].dropna(subset=list(_IRIS_CLUSTER))
+    rows = _cluster_eligible(areas)
     n = len(rows)
     if n < _MIN_CLUSTER_SIZE:
         return _unavailable(
             f"HDBSCAN needs at least {_MIN_CLUSTER_SIZE} complete IRIS.",
             n_iris=n, n_clusters=None, n_noise=None, clusters=[],
         )
-    rows = rows.assign(cluster=cluster_lsoas_hdbscan(rows[list(_IRIS_CLUSTER)].to_numpy()))
+    rows = _assign_clusters(rows)
     counts = rows["cluster"].value_counts()
     profile_cols = [*_IRIS_CLUSTER, "urban_rural"]
     national = rows[profile_cols].mean()
@@ -506,6 +522,105 @@ def _anomalies(areas: pd.DataFrame, random_state: int) -> SectionPayload:
             "F-EDI 2021", "Service Quality Index",
         ),
     }
+
+
+def _empty(columns: dict[str, str]) -> pd.DataFrame:
+    return pd.DataFrame({name: pd.Series(dtype=kind) for name, kind in columns.items()})
+
+
+def _cluster_artifacts(areas: pd.DataFrame) -> dict[str, pd.DataFrame]:
+    """Scaler, centroids in scaled space and row labels of the d6 IRIS clustering."""
+    transform = _empty({"feature": "str", "position": "int64", "mean": "float64",
+                        "scale": "float64"})
+    centroids = _empty({"cluster": "int64", "feature": "str", "value": "float64"})
+    assignment = _empty({"iris_code": "str", "cluster": "int64"})
+    rows = _cluster_eligible(prepare_iris_features(areas))
+    if len(rows) >= _MIN_CLUSTER_SIZE:
+        rows = _assign_clusters(rows)
+        columns = list(_IRIS_CLUSTER)
+        # The same fit that cluster_lsoas_hdbscan applies before HDBSCAN.
+        scaler = StandardScaler()
+        scaled = pd.DataFrame(
+            scaler.fit_transform(rows[columns].to_numpy()), columns=columns, index=rows.index,
+        )
+        transform = pd.DataFrame({
+            "feature": columns,
+            "position": np.arange(len(columns)),
+            "mean": scaler.mean_,
+            "scale": scaler.scale_,
+        })
+        centroids = (
+            scaled.loc[rows["cluster"].ne(-1)]
+            .groupby(rows["cluster"])
+            .mean()
+            .rename_axis(index="cluster", columns="feature")
+            .stack()
+            .rename("value")
+            .reset_index()
+        )
+        assignment = rows[["iris_code", "cluster"]].reset_index(drop=True)
+    return {
+        "ml_iris_cluster_transform": transform,
+        "ml_iris_cluster_centroids": centroids,
+        "ml_iris_cluster_assignment": assignment,
+    }
+
+
+def _shap_artifact(areas: pd.DataFrame, random_state: int) -> pd.DataFrame:
+    """Signed SHAP per IRIS from the folds behind the national out-of-fold coverage fit.
+
+    All values are on the fitted log1p(trips_per_capita) scale. A predictor that
+    the fit does not use has a null column.
+    """
+    shap_columns = [f"shap_{name}" for name in _IRIS_MODEL]
+    fit, complete = _fit_iris_coverage(areas, random_state=random_state)
+    if fit.reason is not None:
+        return _empty({
+            "iris_code": "str", "fold": "int64",
+            **dict.fromkeys(("baseline_log1p", "prediction_log1p", *shap_columns), "float64"),
+        })
+    import shap
+
+    features = [name for name in _IRIS_MODEL if complete[name].notna().any()]
+    X = pd.DataFrame(complete[features].to_numpy(float), columns=features)
+    y_log = np.log1p(complete[_TARGET].to_numpy(float))
+    fold_ids = np.empty(len(X), dtype=int)
+    baseline = np.empty(len(X))
+    predicted = np.empty(len(X))
+    signed = np.empty((len(X), len(features)))
+    # Repeats the folds of coverage_model._fit, which keeps only mean absolute SHAP.
+    folds = KFold(n_splits=N_FOLDS, shuffle=True, random_state=random_state)
+    for fold, (train, test) in enumerate(folds.split(X)):
+        forest = RandomForestRegressor(
+            n_estimators=200, max_depth=10, min_samples_leaf=MIN_LEAF,
+            n_jobs=fit_jobs(), random_state=random_state,
+        )
+        forest.fit(X.iloc[train], y_log[train])
+        forest.set_params(n_jobs=1)
+        explainer = shap.TreeExplainer(forest)
+        fold_ids[test] = fold
+        predicted[test] = forest.predict(X.iloc[test])
+        signed[test] = explainer.shap_values(X.iloc[test])
+        baseline[test] = np.ravel(explainer.expected_value)[0]
+    if not np.array_equal(np.expm1(predicted), np.asarray(fit.y_pred)):
+        raise ValueError("SHAP folds do not reproduce the published coverage predictions")
+    values = pd.DataFrame(signed, columns=[f"shap_{name}" for name in features])
+    return pd.DataFrame({
+        "iris_code": complete["iris_code"].to_numpy(),
+        "fold": fold_ids,
+        "baseline_log1p": baseline,
+        "prediction_log1p": predicted,
+    }).join(values.reindex(columns=shap_columns))
+
+
+def build_ml_artifacts(areas: pd.DataFrame, *, random_state: int = 42) -> dict[str, pd.DataFrame]:
+    """Return the national tables that let a verifier recompute the France ML checks.
+
+    Pass the unfiltered IRIS rows of one mode. Section payloads are not touched.
+    """
+    with parallel_config(backend="threading"):
+        shap_rows = _shap_artifact(areas, random_state)
+    return {**_cluster_artifacts(areas), "ml_iris_shap": shap_rows}
 
 
 def build_section_results(

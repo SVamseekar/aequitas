@@ -25,6 +25,7 @@ from aequitas.analytics.ml_prediction import SKLEARN_JOBS_ENV
 from aequitas.analytics.score import compute_score, terms_from_section_stats
 from aequitas.core.datastore import data_dir
 from aequitas.core.timing import _peak_rss_mb, record_stage
+from aequitas.france import ml
 from aequitas.france.bands import france_service_bands
 from aequitas.france.constants import DENSITY_NOTE, FR_EVENING_NOTE, FR_MODES, FR_REGIONS
 from aequitas.france.process import CARPOOL_TABLE_COLUMNS, apply_warehouse_aliases
@@ -66,7 +67,9 @@ def _limit_sklearn_jobs(n_jobs: int) -> None:
 
 def _precompute_mode(
     areas: pd.DataFrame, extras: dict[str, Any]
-) -> tuple[list[dict[str, Any]], dict[str, tuple[float, float, float]]]:
+) -> tuple[
+    list[dict[str, Any]], dict[str, pd.DataFrame], dict[str, tuple[float, float, float]]
+]:
     timings: dict[str, tuple[float, float, float]] = {}
 
     @contextmanager
@@ -83,7 +86,9 @@ def _precompute_mode(
 
     with measure("sections"):
         rows = precompute_france(areas, extras, measure=measure)
-    return rows, timings
+    with measure("ml_artifacts"):
+        artifacts = ml.build_ml_artifacts(areas)
+    return rows, artifacts, timings
 
 
 def _write_rows(conn: duckdb.DuckDBPyConnection, rows_by_mode: dict[str, list[dict]]) -> None:
@@ -130,6 +135,17 @@ def _write_carpool_routes(conn: duckdb.DuckDBPyConnection, frame: pd.DataFrame) 
             conn, "INSERT INTO carpool_routes BY NAME",
             frame.reindex(columns=list(CARPOOL_ROUTE_TYPES)),
         )
+
+
+def _write_ml_artifacts(
+    conn: duckdb.DuckDBPyConnection, artifacts_by_mode: dict[str, dict[str, pd.DataFrame]]
+) -> None:
+    """Cluster and SHAP evidence for the verifier, one table per artifact, rows by mode."""
+    for name in next(iter(artifacts_by_mode.values())):
+        frames = [tables[name].assign(mode=mode) for mode, tables in artifacts_by_mode.items()]
+        # An empty mode adds no rows and must not widen another mode's column types.
+        filled = [frame for frame in frames if not frame.empty]
+        _write_frame(conn, name, pd.concat(filled or frames[:1], ignore_index=True))
 
 
 def _write_mode_tables(
@@ -307,6 +323,7 @@ def build_france_warehouse(
             # serial baseline; compare with scripts/warehouse_table_hash.py (exact by default).
             # The children run at once, so they share the CPUs for forest fitting.
             rows_by_mode = {}
+            artifacts_by_mode = {}
             with ProcessPoolExecutor(
                 max_workers=len(FR_MODES),
                 mp_context=get_context("spawn"),
@@ -323,7 +340,7 @@ def build_france_warehouse(
                     for mode in FR_MODES
                 }
                 for mode, future in pending.items():
-                    rows, timings = future.result()
+                    rows, artifacts_by_mode[mode], timings = future.result()
                     rows_by_mode[mode] = rows
                     for family, (wall, cpu, rss) in timings.items():
                         record_stage(
@@ -355,6 +372,7 @@ def build_france_warehouse(
                     )
                     regional_scores[slug] = compute_score(terms, n_areas=n_areas).score
             _write_rows(conn, rows_by_mode)
+            _write_ml_artifacts(conn, artifacts_by_mode)
             _write_mode_tables(conn, areas_by_mode, extras_by_mode, stops_by_mode or {})
 
             # Shared country endpoints use these compatibility names. The native
