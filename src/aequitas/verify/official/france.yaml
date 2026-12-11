@@ -49,7 +49,7 @@
   year: 2021
   local_evidence: data/raw/france/EDI2021_IRIS_FM.xlsx, nominal 1/10 among ranked areas
 - metric: national_stop_count
-  value: 8348
+  value: 8262
   tolerance: 0
   source_url: https://transport.data.gouv.fr/resources/81333
   publication: >-
@@ -63,8 +63,11 @@
     `uv run python -m aequitas.verify.france.pan_stops`). Stop IDs and coordinates are the export's
     own boarding rows inside the metropolitan frame. The harvest GTFS (FR-06d editions) only sets
     the scope (67 of 372 shared resources with bus service on 2026-12-08, the reference_day of
-    nap_fr06d_refresh_log.json, or the Saturday and Sunday before it, have the export's exact ID set; 62 of them serve a stop that day),
-    the bus and date filter and the spec trip de-duplication (FR-2_evidence.md section 2), so
+    nap_fr06d_refresh_log.json, have the export's exact ID set; 62 of them serve a stop that week:
+    the reference day, or the Saturday and Sunday before it, else the feed's own busiest
+    non-holiday Saturday or Sunday),
+    the bus and date filter and the spec trip de-duplication per day type among feeds on the
+    same date (FR-2_evidence.md section 2), so
     this is grade C, not an independent official total: an error in a harvest stops.txt that the
     export repeats is not caught here. Tolerance 0 because both sides are exact counts of distinct
     IDs; no rounding or sampling is involved. The check counts the warehouse per resource in the
@@ -113,11 +116,11 @@
     82664: {export: 751, bus_any_service: 751, reference_date: 751}
     82689: {export: 74, bus_any_service: 74, reference_date: 73}
     82874: {export: 54, bus_any_service: 54, reference_date: 54}
-    83200: {export: 212, bus_any_service: 201, reference_date: 113}
+    83200: {export: 212, bus_any_service: 201, reference_date: 134}
     83326: {export: 528, bus_any_service: 517, reference_date: 517}
     83383: {export: 16, bus_any_service: 16, reference_date: 16}
     83394: {export: 134, bus_any_service: 134, reference_date: 134}
-    83418: {export: 292, bus_any_service: 292, reference_date: 288}
+    83418: {export: 292, bus_any_service: 292, reference_date: 292}
     83509: {export: 97, bus_any_service: 97, reference_date: 97}
     83512: {export: 111, bus_any_service: 111, reference_date: 111}
     83528: {export: 24, bus_any_service: 24, reference_date: 24}
@@ -130,5 +133,5 @@
     83775: {export: 46, bus_any_service: 46, reference_date: 46}
     83782: {export: 100, bus_any_service: 100, reference_date: 100}
     83783: {export: 185, bus_any_service: 185, reference_date: 157}
-    83789: {export: 255, bus_any_service: 248, reference_date: 172, deduplicated: 74}
+    83789: {export: 255, bus_any_service: 248, reference_date: 61, deduplicated: 186}
     83793: {export: 164, bus_any_service: 164, reference_date: 164}

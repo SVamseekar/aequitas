@@ -11,6 +11,7 @@ from aequitas.verify.france.pan_stops import (
     StopExpectation,
     active_services,
     classify,
+    feed_days,
     fingerprints,
     kept_trips,
     measure,
@@ -263,7 +264,7 @@ def test_kept_trips_follow_spec_rank_and_counts() -> None:
 def test_measure_feed_splits_deduplicated_stops(export_csv: Path, tmp_path: Path) -> None:
     feed = _zip(tmp_path / "100.zip", FEED_100)
     with zipfile.ZipFile(feed) as zf:
-        got = measure_feed(zf, read_export(export_csv)["100"], DAY, frozenset({"T4"}))
+        got = measure_feed(zf, read_export(export_csv)["100"], DAY, {"weekday": frozenset({"T4"})})
     # T1 (stop A) was matched to an earlier feed; B stays through T4.
     assert got == StopExpectation(export=3, bus_any_service=3, reference_date=1, deduplicated=1)
 
@@ -303,3 +304,46 @@ def test_fingerprints_follow_spec_cells_and_skip_unmatched(tmp_path: Path) -> No
         "T3": None,
         "T4": (3, 48.8, 2.3, 48.9, 2.4, 1500),
     }
+
+
+FALLBACK_FEED = {
+    "stops.txt": "stop_id,stop_lat,stop_lon,location_type\n"
+    "A,48.8,2.3,0\nB,48.8,2.3,0\nC,48.8,2.3,0\n",
+    "routes.txt": "route_id,route_type\nBUS,3\n",
+    "trips.txt": "route_id,service_id,trip_id\n"
+    "BUS,WED,w1\nBUS,XMAS,x1\nBUS,XMAS,x2\nBUS,XMAS,x3\nBUS,JAN,j1\nBUS,JAN,j2\nBUS,SAT,s1\n",
+    "stop_times.txt": "trip_id,stop_id,stop_sequence\n"
+    "w1,A,1\nx1,B,1\nx2,B,1\nx3,B,1\nj1,C,1\nj2,C,1\ns1,B,1\n",
+    "calendar.txt": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,"
+    "start_date,end_date\nWED,0,0,1,0,0,0,0,20261101,20271231\n"
+    "SAT,0,0,0,0,0,1,0,20261101,20261130\n",
+    # 2027-08-15 is a Sunday public holiday (busiest, skipped); 3 and 10 Jan tie: earliest wins.
+    "calendar_dates.txt": "service_id,date,exception_type\n"
+    "XMAS,20270815,1\nJAN,20270103,1\nJAN,20270110,1\n",
+}
+
+
+def test_feed_days_fall_back_to_the_feed_s_busiest_non_holiday_day(tmp_path: Path) -> None:
+    with zipfile.ZipFile(_zip(tmp_path / "f.zip", FALLBACK_FEED)) as zf:
+        # National Saturday 2026-11-28 runs SAT, so it is kept; Sunday 2026-11-29 does not.
+        assert feed_days(zf, DAY) == {
+            "weekday": DAY, "saturday": "20261128", "sunday": "20270103",
+        }
+
+
+def test_feed_days_omit_a_day_type_with_no_bus_service(tmp_path: Path) -> None:
+    tables = dict(FALLBACK_FEED, **{"calendar_dates.txt": "service_id,date,exception_type\n"})
+    with zipfile.ZipFile(_zip(tmp_path / "f.zip", tables)) as zf:
+        assert "sunday" not in feed_days(zf, DAY)
+
+
+def test_measure_feed_deduplicates_each_day_type(tmp_path: Path) -> None:
+    export = {sid: (48.8, 2.3) for sid in "ABC"}
+    with zipfile.ZipFile(_zip(tmp_path / "f.zip", FALLBACK_FEED)) as zf:
+        everything = measure_feed(zf, export, DAY)
+        # s1 (stop B, Saturday only) matched to an earlier feed that Saturday.
+        saturday = measure_feed(zf, export, DAY, {"saturday": frozenset()})
+    assert everything == StopExpectation(export=3, bus_any_service=3, reference_date=3)
+    assert saturday == StopExpectation(
+        export=3, bus_any_service=3, reference_date=2, deduplicated=1,
+    )

@@ -121,6 +121,71 @@ def weekend_days(day: str) -> tuple[str, str]:
     return (sunday - timedelta(days=1)).strftime("%Y%m%d"), sunday.strftime("%Y%m%d")
 
 
+def _day(text: str) -> date:
+    return date(int(text[:4]), int(text[4:6]), int(text[6:]))
+
+
+DAY_KINDS = ("weekday", "saturday", "sunday")
+
+
+def feed_days(zf: zipfile.ZipFile, day: str) -> dict[str, str]:
+    """The feed's own date per day type, as the spec picks it (FR-2_evidence.md section 2).
+
+    Weekday is the national reference ``day``. Saturday and Sunday are the national days
+    (``weekend_days``) when a bus trip runs that day and it is not a public holiday;
+    otherwise the feed's non-holiday day of that kind with the most bus trips (earliest
+    on a tie). A day type with no bus service anywhere is absent.
+    """
+    from aequitas.verify.calendar_inputs import holidays
+
+    trip_service = {t["trip_id"]: t.get("service_id", "") for t in _rows(zf, "trips.txt")}
+    bus_services: dict[str, int] = defaultdict(int)
+    for trip in _bus_trips(zf, day):
+        bus_services[trip_service.get(trip, "")] += 1
+
+    def trips(d: str) -> int:
+        return sum(bus_services.get(s, 0) for s in active_services(zf, d))
+
+    span = sorted(
+        {c[k] for c in _rows(zf, "calendar.txt") for k in ("start_date", "end_date")
+         if len(c.get(k, "")) == 8 and c[k].isdigit()}
+        | {d["date"] for d in _rows(zf, "calendar_dates.txt")
+           if len(d.get("date", "")) == 8 and d["date"].isdigit()}
+    )
+    out = {"weekday": day}
+    for kind, national in zip(DAY_KINDS[1:], weekend_days(day), strict=True):
+        target = _day(national)
+        years = {_day(x).year for x in span} | {target.year}
+        off = {h for y in years for h in holidays("france", y)}
+        if target not in off and trips(national):
+            out[kind] = national
+            continue
+        if not span:
+            continue
+        first, last = _day(span[0]), _day(span[-1])
+        cur = first + timedelta(days=(target.weekday() - first.weekday()) % 7)
+        best: tuple[int, str] | None = None
+        while cur <= last:
+            text = cur.strftime("%Y%m%d")
+            if cur not in off and (n := trips(text)) and (best is None or n > best[0]):
+                best = (n, text)
+            cur += timedelta(days=7)
+        if best is not None:
+            out[kind] = best[1]
+    return out
+
+
+def active_by_kind(zf: zipfile.ZipFile, day: str) -> dict[str, frozenset[str]]:
+    """Day type -> bus trips running on the feed's own date for it (``feed_days``)."""
+    bus = _bus_trips(zf, day)
+    services = {t["trip_id"]: t.get("service_id", "") for t in _rows(zf, "trips.txt")}
+    out = {}
+    for kind, d in feed_days(zf, day).items():
+        on = active_services(zf, d)
+        out[kind] = frozenset(t for t in bus if services.get(t) in on)
+    return out
+
+
 def in_metro(lat: float | None, lon: float | None) -> bool:
     west, south, east, north = METRO_BBOX
     return lat is not None and lon is not None and south <= lat <= north and west <= lon <= east
@@ -322,33 +387,34 @@ def measure_feed(
     zf: zipfile.ZipFile,
     export_stops: dict[str, Coords],
     day: str,
-    kept: frozenset[str] | None = None,
+    kept: Mapping[str, frozenset[str]] | None = None,
 ) -> StopExpectation | None:
     """Counts for one feed, or None when its boarding stop IDs differ from the export's.
 
-    ``kept`` is the feed's de-duplicated active trips; None keeps every active trip.
+    Served = a bus calls on the feed's own weekday, Saturday or Sunday (``feed_days``),
+    the three day types every section reads. ``kept`` maps a day type to that day's
+    de-duplicated trips; a day type absent from it keeps every active trip.
     """
     if _boarding_stops(zf).keys() != export_stops.keys():
         return None
+    active = active_by_kind(zf, day)
+    kept = kept or {}
+    on_any = set().union(*active.values())
+    survivors = set().union(
+        *(trips if kind not in kept else trips & kept[kind] for kind, trips in active.items())
+    )
     bus_trips = _bus_trips(zf, day)
-    weekend = set().union(*(active_services(zf, d) for d in weekend_days(day)))
-    weekend_trips = {
-        t["trip_id"] for t in _rows(zf, "trips.txt") if t.get("service_id", "") in weekend
-    }
     any_service: set[str] = set()
     on_date: set[str] = set()
     on_kept: set[str] = set()
     for st in _rows(zf, "stop_times.txt"):
         trip = st.get("trip_id", "")
-        entry = bus_trips.get(trip)
-        if entry is None or not st.get("stop_id"):
+        if trip not in bus_trips or not st.get("stop_id"):
             continue
         any_service.add(st["stop_id"])
-        # Served = a bus calls on the reference weekday, Saturday or Sunday (the three
-        # day types every section reads). De-duplication covers weekday trips only.
-        if entry[0] or trip in weekend_trips:
+        if trip in on_any:
             on_date.add(st["stop_id"])
-            if kept is None or trip in kept or (not entry[0] and trip in weekend_trips):
+            if trip in survivors:
                 on_kept.add(st["stop_id"])
     metro = {sid for sid, (lat, lon) in export_stops.items() if in_metro(lat, lon)}
     return StopExpectation(
@@ -383,19 +449,27 @@ def _overlaps(box: BBox | None, boxes: list[BBox]) -> bool:
 
 
 def measure(export_csv: Path, manifest: Path, root: Path, day: str) -> Measurement:
-    """Scope = selected feeds with the export's exact ID set and reference-day bus stops."""
+    """Scope = selected feeds with the export's exact ID set and bus stops served that week."""
     export = read_export(export_csv)
     paths = selected_feeds(manifest, root)
     feeds: dict[str, Feed] = {}
+    days: dict[str, dict[str, str]] = {}
+    active: dict[str, dict[str, frozenset[str]]] = {}
     for rid, path in paths.items():
         try:
             with zipfile.ZipFile(path) as zf:
-                feed = read_feed(zf, day)
+                kinds = active_by_kind(zf, day)
+                own = feed_days(zf, day)
+                bus = _bus_trips(zf, day)
+                stops = _boarding_stops(zf)
         except (zipfile.BadZipFile, KeyError) as exc:
             logger.warning("resource {} unreadable: {}", rid, type(exc).__name__)
             continue
-        if feed.trips:
-            feeds[rid] = feed
+        trips = {t: bus[t][1] for t in set().union(*kinds.values())}
+        # Admission: a bus trip on the national reference weekday (no weekday fallback).
+        if kinds.get("weekday"):
+            feeds[rid] = Feed(trips=trips, stops=stops)
+            days[rid], active[rid] = own, kinds
     in_both = sorted(export.keys() & feeds.keys(), key=int)
     candidates = [rid for rid in in_both if feeds[rid].stops.keys() == export[rid].keys()]
     boxes = [box for rid in candidates if (box := feeds[rid].bbox()) is not None]
@@ -404,13 +478,28 @@ def measure(export_csv: Path, manifest: Path, root: Path, day: str) -> Measureme
         if _overlaps(feed.bbox(), boxes):
             with zipfile.ZipFile(paths[rid]) as zf:
                 prints[rid] = fingerprints(zf, feed)
-    kept = kept_trips(prints, {rid: len(feed.trips) for rid, feed in feeds.items()})
+    # Per day type, feeds are compared only with feeds counted on the same date, so a
+    # feed on a fallback date is never compared with feeds on the national date.
+    kept: dict[str, dict[str, frozenset[str]]] = defaultdict(dict)
+    for kind in DAY_KINDS:
+        by_date: dict[str, list[str]] = defaultdict(list)
+        for rid in feeds:
+            if kind in days[rid]:
+                by_date[days[rid][kind]].append(rid)
+        for members in by_date.values():
+            group = {
+                rid: {t: prints[rid][t] for t in active[rid][kind]}
+                for rid in members if rid in prints
+            }
+            counts = {rid: len(active[rid][kind]) for rid in members}
+            for rid, trips in kept_trips(group, counts).items():
+                kept[rid][kind] = trips
     scope: dict[int, StopExpectation] = {}
     for rid in candidates:
         with zipfile.ZipFile(paths[rid]) as zf:
-            counts = measure_feed(zf, export[rid], day, kept.get(rid))
-        if counts is not None and counts.reference_date:
-            scope[int(rid)] = counts
+            counts_ = measure_feed(zf, export[rid], day, kept.get(rid))
+        if counts_ is not None and counts_.reference_date:
+            scope[int(rid)] = counts_
     return Measurement(
         reference_day=day, export_resources=len(export), in_both=len(in_both),
         identical_id_sets=len(candidates), selected_feeds=len(feeds), scope=scope,
