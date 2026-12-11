@@ -2737,20 +2737,69 @@ def _invariants(
         )
 
 
+def _outside_band(
+    root: Path, utpf: pd.DataFrame, share_range: Collection[float],
+) -> tuple[set[str], int, int]:
+    """Bus-only AOMs whose ratio check is not passed by the verifier's own GTFS km.
+
+    Ratio = scheduled bus km over feed_links.SERVICE_YEAR (a7.annual_scheduled_bus_km)
+    / UTPF 2023 km produced. An AOM is listed when the ratio lies outside one minus the
+    deadhead band, or when its own km or UTPF km is null (the claim then stays pending).
+    Returns the AOMs, the count tested and the count outside the band.
+    """
+    from aequitas.verify.france.a7 import annual_scheduled_bus_km
+
+    low, high = sorted(float(v) for v in share_range)
+    feeds, _ = feed_links.scheduled_feeds(root)
+    rows = utpf.dropna(subset=["aom_siren"])
+    out: set[str] = set()
+    tested = outside = 0
+    for siren, group in rows.groupby("aom_siren", sort=True):
+        if not bool(group["bus_only"].all()):
+            continue
+        produced = float(group["km_produced_k"].sum(min_count=len(group))) * 1000
+        km, _reason = annual_scheduled_bus_km(feeds.get(str(siren), []), feed_links.SERVICE_YEAR)
+        if km is None or not produced > 0:
+            out.add(str(siren))
+            continue
+        tested += 1
+        if not 1 - high <= km / produced <= 1 - low:
+            outside += 1
+            out.add(str(siren))
+    return out, tested, outside
+
+
 def _null_inputs(root: Path, p: dict[str, Any], evidence: SecondEvidence) -> None:
-    """Register inputs that prove specific published null reasons."""
+    """Register the AOM outturn claims, from the verifier's own UTPF 2023 parse."""
     p["aom_scope_proof"] = ()
-    sentences: tuple[str, ...] = ()
+    literals: tuple[str, ...] = ()
+    patterns: tuple[str, ...] = ()
     try:
-        path = _input(root, root / null_reasons.OUTTURN, evidence)
-        sentences = null_reasons.aom_scope_sentences(path)
-    except LOAD_ERRORS as exc:
-        evidence.notes.append(f"A-POLICY AOM outturn register unavailable: {_detail(exc)}")
-    if sentences:
-        p["aom_scope_proof"] = (register_proof_set(null_reasons.AOM_SCOPE_SET, sentences),)
+        _input(root, root / UTPF_NETWORKS, evidence)
+        _input(root, root / UTPF_CROSSWALK, evidence)
+        datasets_path = _input(root, root / feed_links.DATASETS, evidence)
+        datasets = json.loads(datasets_path.read_text(encoding="utf-8"))
+        _input(root, root / feed_links.MANIFEST, evidence)
+        utpf = load_utpf(root)
+        linked, _ = feed_links.aom_scope(datasets, feed_links.harvested(root))
+        band = p["deadhead_share_range"]
+        outside, tested, out_of_band = _outside_band(root, utpf, band)
+        literals, patterns = null_reasons.aom_scope_claims(
+            utpf, linked, deadhead_range=band, outside_band=outside,
+        )
+        evidence.notes.append(
+            f"A-POLICY deadhead scope check: {tested} bus-only AOMs with own GTFS km, "
+            f"{out_of_band} outside the band; {len(outside) - out_of_band} untested (pending)"
+        )
+    except (*LOAD_ERRORS, json.JSONDecodeError) as exc:
+        evidence.notes.append(f"A-POLICY UTPF AOM outturn claims unavailable: {_detail(exc)}")
+    if literals:
+        p["aom_scope_proof"] = (
+            register_proof_set(null_reasons.AOM_SCOPE_SET, literals), *patterns,
+        )
     evidence.notes.append(
-        f"A-POLICY null proofs: {len(sentences)} AOM scope sentences (pending scoped "
-        "AOM contribution evidence)"
+        f"A-POLICY null proofs: {len(literals)} AOM scope sentences and {len(patterns)} "
+        "patterns from UTPF 2023 (pending scoped AOM contribution evidence)"
     )
 
 

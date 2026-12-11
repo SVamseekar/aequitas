@@ -96,14 +96,38 @@ def test_links_union_datasets_of_one_aom() -> None:
     assert feed_links.aom_resources(datasets) == {SIREN: (101, 201)}
 
 
+REFERENCE_DAY = "2026-12-08"  # a Tuesday
+
+
+def _gtfs(path: Path, start: str = "20260101", end: str = "20271231") -> None:
+    """A minimal zip whose calendar runs every day from ``start`` to ``end``."""
+    path.parent.mkdir(parents=True, exist_ok=True)
+    days = "1,1,1,1,1,1,1"
+    with ZipFile(path, "w") as archive:
+        archive.writestr(
+            "calendar.txt",
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,"
+            f"start_date,end_date\ns,{days},{start},{end}\n",
+        )
+
+
+def _refresh_log(root: Path) -> None:
+    from aequitas.verify.france import pan_stops
+
+    (root / pan_stops.REFRESH_LOG).parent.mkdir(parents=True, exist_ok=True)
+    (root / pan_stops.REFRESH_LOG).write_text(
+        json.dumps({"reference_day": REFERENCE_DAY}), encoding="utf-8"
+    )
+
+
 def _write_inputs(root: Path, datasets: list[dict[str, Any]], harvested: dict[int, str]) -> None:
     (root / feed_links.DATASETS).parent.mkdir(parents=True, exist_ok=True)
     (root / feed_links.DATASETS).write_text(json.dumps(datasets), encoding="utf-8")
     feeds = [{"resource_id": rid, "path": path} for rid, path in harvested.items()]
     (root / feed_links.MANIFEST).write_text(json.dumps({"feeds": feeds}), encoding="utf-8")
     for path in harvested.values():
-        (root / path).parent.mkdir(parents=True, exist_ok=True)
-        (root / path).write_bytes(b"zip")
+        _gtfs(root / path)
+    _refresh_log(root)
 
 
 def test_scheduled_feeds_resolve_harvested_paths(tmp_path: Path) -> None:
@@ -131,6 +155,13 @@ def test_harvested_needs_a_file_on_disk(tmp_path: Path) -> None:
     ]
     (tmp_path / feed_links.MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
     assert feed_links.harvested(tmp_path) == {101}
+
+
+def test_harvested_drops_an_edition_with_no_reference_day_service(tmp_path: Path) -> None:
+    # Chatellerault 82166: the file is on disk but every edition ended in July.
+    _write_inputs(tmp_path, [_dataset()], {101: "data/raw/france/nap_gtfs/101.zip"})
+    _gtfs(tmp_path / "data/raw/france/nap_gtfs/101.zip", end="20260705")
+    assert feed_links.harvested(tmp_path) == set()
 
 
 def test_scope_links_an_aom_with_one_resource_on_disk() -> None:

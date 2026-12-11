@@ -16,6 +16,7 @@ import pytest
 from aequitas.verify.france import feed_links, null_reasons, policy
 from aequitas.verify.france.policy import load_utpf, utpf_calibration
 from aequitas.verify.second import SecondEvidence
+from tests.verify.france.test_feed_links import _gtfs, _refresh_log
 
 NETWORKS = (
     "network,utpf_class,population_k,km_produced_k,trips_k,fleet,revenue_k_eur,opex_k_eur,"
@@ -186,9 +187,8 @@ def test_prepare_registers_rates_and_counts(tmp_path: Path) -> None:
         json.dumps([_dataset("d1", ("200000001",)), _dataset("d5", ("200000005",))]),
         encoding="utf-8",
     )
-    zipped = tmp_path / "data/raw/france/nap_gtfs/1.zip"
-    zipped.parent.mkdir(parents=True)
-    zipped.write_bytes(b"zip")
+    _gtfs(tmp_path / "data/raw/france/nap_gtfs/1.zip")
+    _refresh_log(tmp_path)
     feeds = [
         {"resource_id": 1, "path": "data/raw/france/nap_gtfs/1.zip"},
         {"resource_id": 5, "path": "data/raw/france/nap_gtfs/5.zip"},

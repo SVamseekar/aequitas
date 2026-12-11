@@ -149,15 +149,32 @@ def test_zero_headway_is_null_not_crash(tmp_path: Path) -> None:
     assert annual_scheduled_bus_km([feed], YEAR_2023) == (None, null_reasons.UTPF_GTFS_UNTRACED)
 
 
-def test_deadhead_register_scope_claims_only_what_it_states(tmp_path: Path) -> None:
-    # The verifier never computes a scheduled-to-outturn ratio or its band, so it
-    # must not expect a sentence that claims the ratio lies outside one.
-    register = tmp_path / "aom_outturn.csv"
-    register.write_text(
-        "aom,year,trips,vehicle_km,source_file,scope\n"
-        "200003325,2016,1,1,a.pdf,historical_bus_km_including_deadhead\n",
-        encoding="utf-8",
+def test_deadhead_band_check_uses_own_gtfs_km(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    # Own scheduled km / UTPF km produced: inside 77.23%-91.6% passes the scope check,
+    # outside or untestable (null km) leaves the band claim admitted.
+    import pandas as pd
+
+    from aequitas.verify.france import a7, feed_links, policy
+
+    utpf = pd.DataFrame({
+        "network": ["In", "Out", "Null", "Tram"],
+        "aom_siren": ["1", "2", "3", "4"],
+        "bus_only": [True, True, True, False],
+        "not_in_panel": [False] * 4,
+        "trips_k": [1.0] * 4,
+        "km_produced_k": [100.0] * 4,
+        "page": ["1"] * 4,
+    })
+    km = {"1": 85_000.0, "2": 95_000.0, "3": None, "4": 1.0}
+    monkeypatch.setattr(
+        feed_links, "scheduled_feeds", lambda _root: ({s: [Path(s)] for s in km}, {}),
     )
-    claims = null_reasons.aom_scope_sentences(register)
-    assert claims[0].endswith("Reported bus-km include deadheading.")
-    assert not any("band" in claim for claim in claims)
+    monkeypatch.setattr(
+        a7, "annual_scheduled_bus_km",
+        lambda feeds, _window: (km[str(feeds[0])], None if km[str(feeds[0])] else "x"),
+    )
+    outside, tested, out_of_band = policy._outside_band(tmp_path, utpf, (0.084, 0.2277))
+    assert outside == {"2", "3"}
+    assert (tested, out_of_band) == (2, 1)

@@ -15,6 +15,7 @@ harvest date) remains only for ``scheduled_feeds`` km checks.
 from __future__ import annotations
 
 import json
+import zipfile
 from collections import defaultdict
 from collections.abc import Collection, Iterable, Mapping
 from datetime import date, timedelta
@@ -82,13 +83,26 @@ def aom_resources(datasets: Iterable[Mapping[str, Any]]) -> dict[str, tuple[int,
 
 
 def harvested(root: Path) -> set[int]:
-    """GTFS resource ids in the harvest manifest whose file is on disk."""
+    """Manifest GTFS resource ids on disk that run any service on the reference day.
+
+    The reference day is the raw FR-06d refresh log's; an expired edition on disk
+    (Chatellerault 82166 ends 2026-07-05) serves nobody, so it links no AOM.
+    """
+    from aequitas.verify.france import pan_stops
+
+    day = pan_stops.reference_day(root / pan_stops.REFRESH_LOG)
     manifest = json.loads((root / MANIFEST).read_text(encoding="utf-8"))
-    return {
-        int(f["resource_id"])
-        for f in manifest["feeds"]
-        if f.get("path") and (root / f["path"]).exists()
-    }
+    out: set[int] = set()
+    for f in manifest["feeds"]:
+        if not f.get("path") or not (path := root / f["path"]).exists():
+            continue
+        try:
+            with zipfile.ZipFile(path) as zf:
+                if pan_stops.active_services(zf, day):
+                    out.add(int(f["resource_id"]))
+        except (zipfile.BadZipFile, KeyError):
+            continue
+    return out
 
 
 def aom_scope(

@@ -13,10 +13,12 @@ retention) can prove it.
 
 from __future__ import annotations
 
-import csv
-from collections.abc import Iterable, Mapping
-from pathlib import Path
-from typing import Any
+import re
+from collections.abc import Collection, Iterable, Mapping, Sequence
+from typing import TYPE_CHECKING, Any
+
+if TYPE_CHECKING:
+    import pandas as pd
 
 # Field-level reasons of the verifier's own UTPF 2023 per-AOM calibration
 # (policy.utpf_calibration). Written by the verifier; production text is never read.
@@ -65,25 +67,22 @@ def feed_not_on_disk(dataset_ids: Iterable[str]) -> str:
         "nap_gtfs_manifest.json with a file on disk."
     )
 
-OUTTURN = Path("data/processed/france/aom_outturn.csv")
 COMMERCIAL_SCOPE = "urban_regular_bus_commercial"
+UTPF_YEAR = 2023
+# Scope of one AOM's UTPF 2023 outturn, from the verifier's own TCSP icon parse
+# (policy.load_utpf). UTPF km produced include deadhead (p.48 Lexique): bus-only
+# networks report bus km with deadhead; a TCSP network reports every mode.
+BUS_DEADHEAD = "historical_bus_km_including_deadhead"
+NETWORK_DEADHEAD = "historical_operator_network_including_deadhead"
 
-# What each non-commercial register scope states about its own row. The
-# register's scope label is the evidence; the wording is the published form.
 MIXED_TOTAL = (
     "Reported total covers more than regular bus (multimodal, school or demand-responsive "
     "services) and the source publishes no bus split."
 )
 SCOPE_SENTENCES = {
-    # Only what the register row states; the verifier computes no scheduled-to-outturn ratio.
-    "historical_bus_km_including_deadhead": ("Reported bus-km include deadheading.",),
-    "historical_operator_network_including_deadhead": (
+    BUS_DEADHEAD: ("Reported bus-km include deadheading.",),
+    NETWORK_DEADHEAD: (
         "Network mileage includes deadheading and needs a scope-matched commercial split.",
-        MIXED_TOTAL,
-    ),
-    "published_network_context": (
-        "Published network context needs reviewed matching routes and evidence that "
-        "boardings and commercial vehicle-km cover the same fixed-route services.",
         MIXED_TOTAL,
     ),
 }
@@ -93,6 +92,110 @@ SCOPE_COMPANIONS = (
     "Commercial bus-km or a sourced deadhead adjustment is needed for comparison with "
     "scheduled commercial bus-km.",
 )
+# Follow-ons for an AOM whose UTPF network prints the TCSP icon: no bus split.
+UTPF_SPLIT_COMPANIONS = (
+    "The publication gives no bus split, so boardings are not apportioned.",
+    "Needs a cited bus split (operator report or CRC).",
+)
+# Follow-on for an AOM with more than one UTPF network.
+UTPF_SUM_COMPANION = (
+    "Network totals are not summed or split without a reviewed route scope for each."
+)
+# Claim heads (FR-10 diag-2 group 1). The verifier checks the claim that each head
+# makes; the rest of the published sentence is free detail.
+BHNS_MIX_HEAD = "Network totals mix standard bus and BHNS"
+BHNS_SPLIT_HEAD = "Needs a cited standard-bus split"
+BHNS_CENSUS_GAPS_HEAD = (
+    "The Cerema BHNS census is built from AOM and operator declarations and may omit lines"
+)
+NOT_LINKED_HEAD = "Not every network of this AOM is linked to a GTFS feed"
+NOT_IN_PANEL_HEAD = (
+    "UTPF 2023 marks network {name} N.S. (not retained for ratios, data may be biased), "
+)
+
+
+def _head(text: str) -> str:
+    """Regex for a sentence that starts with ``text`` and ends at a word boundary."""
+    return re.escape(text) + r"(?:\W.*)?"
+
+
+def _pages(page: str) -> str:
+    """Regex for the UTPF page cell as printed: p. 12 or pp. 24-25 (hyphen or en dash)."""
+    parts = [re.escape(part.strip()) for part in re.split(r"[-–]", page) if part.strip()]
+    return r"pp?\. " + "[-–]".join(parts) + r"\.?"
+
+
+def deadhead_band_sentence(share_range: Sequence[float]) -> str:
+    """Scope check for a scheduled-to-outturn ratio outside one minus the deadhead band."""
+    low, high = sorted(float(v) for v in share_range)
+    return (
+        f"Scheduled-to-outturn bus-km ratio is outside {(1 - high) * 100:.1f}%–"
+        f"{(1 - low) * 100:.1f}%, the cited deadhead share range ({low * 100:.1f}%–"
+        f"{high * 100:.1f}%)."
+    )
+
+
+def aom_scope_claims(
+    utpf: pd.DataFrame,
+    linked: Collection[str],
+    *,
+    deadhead_range: Sequence[float],
+    outside_band: Collection[str] = (),
+) -> tuple[tuple[str, ...], tuple[str, ...]]:
+    """AOM outturn claims from the verifier's own UTPF 2023 parse: (literals, patterns).
+
+    ``utpf`` is ``policy.load_utpf`` output. Scope per AOM: any TCSP network makes it
+    NETWORK_DEADHEAD, else BUS_DEADHEAD. ``linked`` is the verifier's own PAN feed map
+    (``feed_links.aom_scope``); an AOM outside it, or with more than one UTPF network,
+    may say that not every network is linked. ``outside_band`` holds the bus-only AOMs
+    whose own scheduled GTFS km over UTPF km produced lies outside one minus the
+    deadhead band. Patterns (``re:`` entries) cover a page cell or a claim head.
+    """
+    rows = utpf.dropna(subset=["aom_siren"])
+    literals: list[str] = []
+    patterns: list[str] = []
+    scoped: dict[str, list[str]] = {}
+    unlinked: dict[str, list[str]] = {}
+    multimodal = several = False
+    band = deadhead_band_sentence(deadhead_range)
+    for siren, group in rows.groupby("aom_siren", sort=True):
+        aom = str(siren)
+        scope = BUS_DEADHEAD if bool(group["bus_only"].all()) else NETWORK_DEADHEAD
+        prefix = f"AOM {aom} ({UTPF_YEAR}, {scope}): "
+        scoped.setdefault(scope, []).append(aom)
+        literals.extend(prefix + text for text in SCOPE_SENTENCES[scope])
+        if scope == BUS_DEADHEAD and aom in outside_band:
+            literals.append(prefix + band)
+        multimodal |= scope == NETWORK_DEADHEAD
+        several |= len(group) > 1
+        if aom not in linked or len(group) > 1:
+            unlinked.setdefault(scope, []).append(aom)
+        for network, page in group.loc[group["not_in_panel"], ["network", "page"]].itertuples(
+            index=False
+        ):
+            head = NOT_IN_PANEL_HEAD.format(name=network)
+            patterns.append("re:" + re.escape(prefix + head) + _pages(str(page)))
+    if not literals:
+        return (), ()
+    for scope, aoms in sorted(unlinked.items()):
+        names = "|".join(map(re.escape, aoms))
+        lead = re.escape(f"({UTPF_YEAR}, {scope}): ")
+        patterns.append(f"re:AOM (?:{names}) {lead}{_head(NOT_LINKED_HEAD)}")
+    companions = list(SCOPE_COMPANIONS)
+    heads: list[str] = []
+    if multimodal:
+        companions.extend(UTPF_SPLIT_COMPANIONS)
+        heads.extend((BHNS_MIX_HEAD, BHNS_SPLIT_HEAD, BHNS_CENSUS_GAPS_HEAD))
+    if several:
+        companions.append(UTPF_SUM_COMPANION)
+    literals.extend(companions)
+    # A follow-on may also carry one of these AOMs' prefixes.
+    names = "|".join(re.escape(aom) for aoms in scoped.values() for aom in aoms)
+    scopes = "|".join(sorted(scoped))
+    lead = rf"(?:AOM (?:{names}) \({UTPF_YEAR}, (?:{scopes})\): )?"
+    patterns.extend(f"re:{lead}{re.escape(text)}" for text in companions)
+    patterns.extend(f"re:{lead}{_head(text)}" for text in heads)
+    return tuple(literals), tuple(patterns)
 
 # Production-specific prerequisites. None is proven by the empty appraisal
 # inventory alone: each names the scope's own outturn, timetable, cohort or
@@ -131,6 +234,8 @@ COST_BY_SCENARIO = {
     ),
 }
 LINE_CLASS = "Needs an official line classification as standard bus or BHNS."
+# Caveat on the Cerema BHNS census behind that classification (a pattern entry).
+BHNS_CENSUS_GAPS = "re:" + _head(BHNS_CENSUS_GAPS_HEAD)
 HEADWAY_BUS = (
     "Needs timed weekday headways in minutes and annual bus vehicle-km in below-target "
     "F-EDI decile-1 IRIS."
@@ -168,29 +273,6 @@ ADMITTED_ALL_TYPES = frozenset(
      *range(900, 1000)}
 )
 AOM_SCOPE_SET = "france-aom-outturn-scope"
-
-
-def aom_scope_sentences(path: Path) -> tuple[str, ...]:
-    """Prefixed reasons for each AOM's newest register row when it is not commercial bus."""
-    rows: dict[str, list[dict[str, str]]] = {}
-    with path.open(newline="", encoding="utf-8") as handle:
-        for row in csv.DictReader(handle):
-            if (row.get("source_file") or "").strip():  # An uncited row proves nothing.
-                rows.setdefault(row["aom"], []).append(row)
-    newest: dict[str, dict[str, str]] = {}
-    for aom, cited in rows.items():
-        latest = max(int(row["year"]) for row in cited)
-        tied = [row for row in cited if int(row["year"]) == latest]
-        if len(tied) > 1:
-            raise ValueError(f"AOM {aom} has {len(tied)} cited {latest} outturn rows")
-        newest[aom] = tied[0]
-    out: list[str] = []
-    for aom, row in sorted(newest.items()):
-        for text in SCOPE_SENTENCES.get(row["scope"], ()):
-            out.append(f"AOM {aom} ({row['year']}, {row['scope']}): {text}")
-    if out:
-        out.extend(SCOPE_COMPANIONS)
-    return tuple(out)
 
 
 def costed_route_types(p: Mapping[str, Any]) -> frozenset[int]:
@@ -242,8 +324,8 @@ def pending_claims(
     if field == "operating_cost":
         if scenario == "ps1":
             if bus:
-                return (LINE_CLASS, HEADWAY_BUS)
-            return (LINE_CLASS, HEADWAY_ALL, *route_type_sentences(p))
+                return (LINE_CLASS, BHNS_CENSUS_GAPS, HEADWAY_BUS)
+            return (LINE_CLASS, BHNS_CENSUS_GAPS, HEADWAY_ALL, *route_type_sentences(p))
         return COST_BY_SCENARIO.get(scenario or "", ())
     if scenario == "ps1" and field in {"net_tonnes_saved", "carbon_benefit", "j3_emissions"}:
         return (FLEET_BUS, CAR_DIVERSION, *COHORT) if bus else (FLEET_ALL,)

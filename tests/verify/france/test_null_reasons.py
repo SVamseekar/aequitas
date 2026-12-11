@@ -3,6 +3,7 @@
 from pathlib import Path
 
 import duckdb
+import pandas as pd
 import pytest
 
 from aequitas.verify import compare
@@ -14,20 +15,31 @@ from aequitas.verify.registry import Scope, SectionMetric
 P = {
     "opex_mode_bounds": {"bus": [2, 6], "bhns": [4.5, 6], "tram": [6.5, 9.5], "metro": [7, 14]},
 }
-AOM = "AOM 200000628 (2016, historical_operator_network_including_deadhead)"
-REGISTER = (
-    "aom,year,voyages,veh_km,source_file,page,scope,method\n"
-    "200000628,2015,1,1,a.csv,p,urban_regular_bus_commercial,m\n"
-    "200000628,2016,1,1,a.csv,p,historical_operator_network_including_deadhead,m\n"
-    "200003325,2016,1,1,,p,historical_bus_km_including_deadhead,m\n"
-    "241200187,2023,1,1,b.pdf,p,urban_regular_bus_commercial,m\n"
-)
+BAND = (0.084, 0.2277)
+TCSP = "200000628"  # one TCSP network: operator-network scope
+BUS = "200003325"  # two bus-only networks, one N.S., linked
+LONE = "241200187"  # one bus-only network, not linked
+AOM = f"AOM {TCSP} (2023, historical_operator_network_including_deadhead)"
+BUS_AOM = f"AOM {BUS} (2023, historical_bus_km_including_deadhead)"
+LONE_AOM = f"AOM {LONE} (2023, historical_bus_km_including_deadhead)"
+UTPF = pd.DataFrame({
+    "network": ["Tramville", "Busville", "Petitbus", "Seulbus", "Nobody"],
+    "aom_siren": [TCSP, BUS, BUS, LONE, None],
+    "bus_only": [False, True, True, True, True],
+    "not_in_panel": [False, False, True, False, False],
+    "trips_k": [1.0, 1.0, 1.0, 1.0, 1.0],
+    "km_produced_k": [1.0, 1.0, 1.0, 1.0, 1.0],
+    "page": ["24-25", "30-31", "36-37", "40", "41"],
+})
 
 
-def _aom(tmp_path: Path, text: str = REGISTER) -> tuple[str, ...]:
-    path = tmp_path / "aom_outturn.csv"
-    path.write_text(text, encoding="utf-8")
-    return (register_proof_set(nr.AOM_SCOPE_SET, nr.aom_scope_sentences(path)),)
+def _claims(outside: frozenset[str] = frozenset({LONE})) -> tuple[tuple[str, ...], ...]:
+    return nr.aom_scope_claims(UTPF, {TCSP, BUS}, deadhead_range=BAND, outside_band=outside)
+
+
+def _aom(_tmp_path: Path | None = None) -> tuple[str, ...]:
+    literals, patterns = _claims()
+    return (register_proof_set(nr.AOM_SCOPE_SET, literals), *patterns)
 
 
 def _status(
@@ -39,36 +51,86 @@ def _status(
     return null_reason_status(reason, proven, pending)[0]
 
 
-def test_aom_register_newest_cited_non_commercial_row(tmp_path: Path) -> None:
-    path = tmp_path / "r.csv"
-    path.write_text(REGISTER, encoding="utf-8")
-    sentences = nr.aom_scope_sentences(path)
-    assert f"{AOM}: {nr.MIXED_TOTAL}" in sentences
-    assert not any("200003325" in s or "241200187" in s for s in sentences)
+def test_aom_scope_from_own_utpf_parse() -> None:
+    literals, _ = _claims()
+    assert f"{AOM}: {nr.MIXED_TOTAL}" in literals
+    assert f"{BUS_AOM}: Reported bus-km include deadheading." in literals
+    assert not any(s.startswith(f"AOM {BUS} (2023, historical_operator") for s in literals)
+    assert not any("Nobody" in s or "None" in s for s in literals)  # no SIREN, no claim
 
 
-@pytest.mark.parametrize("order", ["old-first", "new-first"])
-def test_aom_register_ties_checked_at_newest_year_only(tmp_path: Path, order: str) -> None:
-    old = "9,2015,1,1,a,p,published_network_context,m\n" * 2
-    new = "9,2016,1,1,a,p,published_network_context,m\n"
-    header = REGISTER.splitlines(keepends=True)[0]
-    path = tmp_path / "r.csv"
-    path.write_text(header + (old + new if order == "old-first" else new + old))
-    assert any(s.startswith("AOM 9 (2016") for s in nr.aom_scope_sentences(path))
-    path.write_text(header + new * 2)
-    with pytest.raises(ValueError, match="2 cited 2016"):
-        nr.aom_scope_sentences(path)
+def test_deadhead_band_sentence_only_for_listed_bus_aoms() -> None:
+    band = nr.deadhead_band_sentence(BAND)
+    assert band == (
+        "Scheduled-to-outturn bus-km ratio is outside 77.2%–91.6%, the cited deadhead "
+        "share range (8.4%–22.8%)."
+    )
+    literals, _ = _claims(frozenset({LONE, TCSP}))
+    assert f"{LONE_AOM}: {band}" in literals
+    assert not any(s.endswith(band) and BUS in s for s in literals)
+    assert not any(s.endswith(band) and TCSP in s for s in literals)  # TCSP: no bus ratio
 
 
-def test_aom_claims_pending_on_ps1_demand_only(tmp_path: Path) -> None:
-    aom = _aom(tmp_path)
+def test_aom_claims_pending_on_ps1_demand_only() -> None:
+    aom = _aom()
     claim = f"{AOM}: {nr.MIXED_TOTAL}"
     assert _status(claim, "time_benefit", aom=aom) == "pending"
     assert _status(claim, "time_benefit", mode="all", aom=aom) == "pending"
     assert _status(claim, "operating_cost", aom=aom) == "unmatched"
     assert _status(claim, "time_benefit", scenario="ps4", aom=aom) == "unmatched"
-    wrong_year = claim.replace("2016", "2015")
+    wrong_year = claim.replace("2023", "2016")
     assert _status(wrong_year, "time_benefit", aom=aom) == "unmatched"
+    wrong_scope = f"{BUS_AOM.replace('bus_km', 'operator_network')}: {nr.MIXED_TOTAL}"
+    assert _status(wrong_scope, "time_benefit", aom=aom) == "unmatched"
+
+
+@pytest.mark.parametrize(
+    ("sentence", "status"),
+    [
+        (f"{BUS_AOM}: UTPF 2023 marks network Petitbus N.S. (not retained for ratios, data may "
+         "be biased), pp. 36-37.", "pending"),
+        (f"{BUS_AOM}: UTPF 2023 marks network Petitbus N.S. (not retained for ratios, data may "
+         "be biased), pp. 36–37.", "pending"),
+        (f"{BUS_AOM}: UTPF 2023 marks network Busville N.S. (not retained for ratios, data may "
+         "be biased), pp. 30-31.", "unmatched"),  # Busville is in the panel
+        (f"{BUS_AOM}: UTPF 2023 marks network Petitbus N.S. (not retained for ratios, data may "
+         "be biased), pp. 30-31.", "unmatched"),  # wrong page
+        (f"{LONE_AOM}: Not every network of this AOM is linked to a GTFS feed in the link "
+         "table.", "pending"),
+        (f"{BUS_AOM}: Not every network of this AOM is linked to a GTFS feed in the link "
+         "table.", "pending"),  # linked, but two networks
+        (f"{AOM}: Not every network of this AOM is linked to a GTFS feed.", "unmatched"),
+        ("Network totals are not summed or split without a reviewed route scope for each.",
+         "pending"),
+        ("The publication gives no bus split, so boardings are not apportioned.", "pending"),
+        (f"{AOM}: Needs a cited bus split (operator report or CRC).", "pending"),
+        ("Network totals mix standard bus and BHNS lines, per the census.", "pending"),
+        ("Network totals mix standard bus and BHNSX.", "unmatched"),
+        ("Needs a cited standard-bus split for each network.", "pending"),
+        ("The Cerema BHNS census is built from AOM and operator declarations and may omit "
+         "lines opened since.", "pending"),
+        ("AOM 999999999 (2023, historical_bus_km_including_deadhead): Reported bus-km include "
+         "deadheading.", "unmatched"),
+    ],
+)
+def test_utpf_follow_ons_and_heads(sentence: str, status: str) -> None:
+    assert _status(sentence, "time_benefit", aom=_aom()) == status
+
+
+def test_bhns_census_caveat_on_ps1_operating_cost_only() -> None:
+    caveat = (
+        "The Cerema BHNS census is built from AOM and operator declarations and may omit "
+        "lines."
+    )
+    assert _status(f"{nr.LINE_CLASS} {caveat}", "operating_cost") == "pending"
+    assert _status(caveat, "operating_cost", mode="all") == "pending"
+    assert _status(caveat, "operating_cost", scenario="ps2") == "unmatched"
+    assert _status(caveat, "time_benefit") == "unmatched"
+
+
+def test_no_utpf_rows_no_claims() -> None:
+    empty = UTPF[UTPF["aom_siren"].isna()]
+    assert nr.aom_scope_claims(empty, set(), deadhead_range=BAND) == ((), ())
 
 
 def test_demand_and_waiting_claims_bound_to_mode_and_scenario() -> None:
