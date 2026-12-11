@@ -122,6 +122,37 @@ def test_missing_harvest_file_nulls_the_aom(tmp_path: Path) -> None:
     assert reasons == {SIREN: null_reasons.FEED_NOT_HARVESTED}
 
 
+def test_harvested_needs_a_file_on_disk(tmp_path: Path) -> None:
+    _write_inputs(tmp_path, [_dataset()], {101: "data/raw/france/nap_gtfs/101.zip"})
+    manifest = json.loads((tmp_path / feed_links.MANIFEST).read_text(encoding="utf-8"))
+    manifest["feeds"] += [
+        {"resource_id": 104, "path": "data/raw/france/nap_gtfs/104.zip"},
+        {"resource_id": 105, "path": None},
+    ]
+    (tmp_path / feed_links.MANIFEST).write_text(json.dumps(manifest), encoding="utf-8")
+    assert feed_links.harvested(tmp_path) == {101}
+
+
+def test_scope_links_an_aom_with_one_resource_on_disk() -> None:
+    datasets = [_dataset(resources=({"id": 101, "format": "GTFS"}, {"id": 104, "format": "GTFS"}))]
+    linked, reasons = feed_links.aom_scope(datasets, {104})
+    assert linked == {SIREN}
+    assert reasons == {}
+
+
+def test_scope_reason_names_the_dataset_without_a_file() -> None:
+    datasets = [_dataset("d1"), _dataset("d2", resources=({"id": 201, "format": "GTFS"},))]
+    linked, reasons = feed_links.aom_scope(datasets, set())
+    assert linked == set()
+    assert reasons == {SIREN: null_reasons.feed_not_on_disk(["d1", "d2"])}
+    assert "d1, d2" in reasons[SIREN]
+    # A shared dataset of the same owner does not override the on-disk reason.
+    shared = [*datasets, _dataset("d0", owners=(SIREN, OTHER))]
+    _, reasons = feed_links.aom_scope(shared, set())
+    assert reasons[SIREN] == null_reasons.feed_not_on_disk(["d1", "d2"])
+    assert reasons[OTHER] == null_reasons.FEED_SHARED_OWNER
+
+
 def test_service_year_window_is_one_year_from_harvest() -> None:
     start, end = feed_links.SERVICE_YEAR
     assert start == date(2026, 12, 2)
@@ -148,13 +179,14 @@ def test_flex_stop_times_without_stop_id_is_untraced(tmp_path: Path) -> None:
 
 def test_calibration_keeps_the_link_reason() -> None:
     utpf = pd.DataFrame({
-        "network": ["Busville"], "aom_siren": [SIREN], "bus_only": [True],
+        "network": ["Busville"], "aom_siren": [SIREN], "bus_only": [True], "not_in_panel": [False],
         "trips_k": [1000.0], "km_produced_k": [500.0],
     })
     table = utpf_calibration(
-        utpf, {}, feed_links.SERVICE_YEAR, (0.084, 0.2277),
-        unmapped_reasons={SIREN: null_reasons.FEED_NOT_HARVESTED},
+        utpf, set(), unmapped_reasons={SIREN: null_reasons.FEED_SHARED_OWNER},
     )
-    assert table.loc[0, "rate_reason"] == null_reasons.FEED_NOT_HARVESTED
-    plain = utpf_calibration(utpf, {}, feed_links.SERVICE_YEAR, (0.084, 0.2277))
+    assert table.loc[0, "rate_reason"] == null_reasons.FEED_SHARED_OWNER
+    plain = utpf_calibration(utpf, set())
     assert plain.loc[0, "rate_reason"] == null_reasons.UTPF_GTFS_UNMAPPED
+    linked = utpf_calibration(utpf, {SIREN})
+    assert linked.loc[0, "rate"] == 2.0

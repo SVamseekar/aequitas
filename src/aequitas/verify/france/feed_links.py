@@ -6,15 +6,17 @@ carries the ``urban`` sub-type and lists exactly one legal owner with a SIREN
 links that owner to the dataset's own GTFS resources (community resources are
 excluded). Every other dataset stays unlinked with a field-level reason.
 
-The annual window is the GTFS current service year (DECISIONS 2026-12-09): the
-365 days starting on the harvest reference date.
+The UTPF calibration uses this map only for scope (``aom_scope``, DECISIONS
+2026-12-10); its rate takes no GTFS km. Linked there also needs a resource file
+on disk from the harvest manifest (``harvested``). ``SERVICE_YEAR`` (365 days from the
+harvest date) remains only for ``scheduled_feeds`` km checks.
 """
 
 from __future__ import annotations
 
 import json
 from collections import defaultdict
-from collections.abc import Iterable, Mapping
+from collections.abc import Collection, Iterable, Mapping
 from datetime import date, timedelta
 from pathlib import Path
 from typing import Any
@@ -77,6 +79,49 @@ def aom_resources(datasets: Iterable[Mapping[str, Any]]) -> dict[str, tuple[int,
         if link.aom_siren:
             out[link.aom_siren].update(link.resource_ids)
     return {siren: tuple(sorted(ids)) for siren, ids in sorted(out.items())}
+
+
+def harvested(root: Path) -> set[int]:
+    """GTFS resource ids in the harvest manifest whose file is on disk."""
+    manifest = json.loads((root / MANIFEST).read_text(encoding="utf-8"))
+    return {
+        int(f["resource_id"])
+        for f in manifest["feeds"]
+        if f.get("path") and (root / f["path"]).exists()
+    }
+
+
+def aom_scope(
+    datasets: Iterable[Mapping[str, Any]], on_disk: Collection[int]
+) -> tuple[set[str], dict[str, str]]:
+    """Linked AOM SIRENs, and a field-level reason for each owner SIREN never linked.
+
+    This is the UTPF calibration scope (DECISIONS 2026-12-10): no GTFS km is read.
+    An AOM is linked when one of its sole-owner urban datasets has a resource in
+    ``on_disk`` (``harvested``); else its reason names those datasets. An owner seen
+    only in unclassified datasets takes the reason of its first dataset by id.
+    """
+    rows = sorted(datasets, key=lambda d: str(d.get("id")))
+    owned: dict[str, list[DatasetLink]] = defaultdict(list)
+    for link in map(classify, rows):
+        if link.aom_siren:
+            owned[link.aom_siren].append(link)
+    linked: set[str] = set()
+    reasons: dict[str, str] = {}
+    for siren, links in owned.items():
+        if any(rid in on_disk for link in links for rid in link.resource_ids):
+            linked.add(siren)
+        else:
+            reasons[siren] = null_reasons.feed_not_on_disk(link.dataset_id for link in links)
+    for dataset in rows:
+        link = classify(dataset)
+        if link.reason is None:
+            continue
+        for owner in dataset.get("legal_owners") or []:
+            siren = str(owner.get("siren") or "").strip()
+            if siren and siren not in linked:
+                reasons.setdefault(siren, link.reason)
+    return linked, reasons
 
 
 def scheduled_feeds(root: Path) -> tuple[dict[str, list[Path]], dict[str, str]]:

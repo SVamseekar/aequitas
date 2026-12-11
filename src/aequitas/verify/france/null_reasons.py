@@ -26,6 +26,10 @@ UTPF_MULTIMODAL = (
     "cited bus split exists; boardings are not apportioned."
 )
 UTPF_VALUE_MISSING = "UTPF 2023 prints no usable trips or km produced for a network of this AOM."
+UTPF_NOT_IN_PANEL = (
+    "UTPF 2023 marks a network of this AOM N.S. (not retained for ratios; data may be "
+    "biased), so no rate is drawn from it."
+)
 UTPF_GTFS_UNMAPPED = "No raw GTFS feed is mapped to this AOM."
 UTPF_GTFS_WINDOW = "Raw GTFS calendar does not cover the whole annual window."
 UTPF_GTFS_NO_BUS = "Raw GTFS has no scheduled bus km in the annual window."
@@ -51,6 +55,15 @@ FEED_NOT_HARVESTED = (
     "A GTFS resource linked to this AOM is not in the 2026-12-02 harvest, so its "
     "scheduled km would be incomplete."
 )
+
+
+def feed_not_on_disk(dataset_ids: Iterable[str]) -> str:
+    """Reason for an AOM whose sole-owner urban PAN datasets have no harvested file."""
+    names = ", ".join(sorted(dataset_ids))
+    return (
+        f"Sole-owner urban PAN dataset {names} has no GTFS resource in "
+        "nap_gtfs_manifest.json with a file on disk."
+    )
 
 OUTTURN = Path("data/processed/france/aom_outturn.csv")
 COMMERCIAL_SCOPE = "urban_regular_bus_commercial"

@@ -19,9 +19,10 @@ Inputs, all read here with this module's own code:
 * The Cerema Base nationale des AOM (``RT_2026_AOM`` and
   ``RT_2026_composition_communale`` sheets of ``base-rt-2026.ods``).
 * The UTPF *Chiffres clés 2023* per-network CSV and its network -> AOM
-  crosswalk (``load_utpf``, a data loader) plus raw GTFS feeds, for the
-  per-AOM calibration rate ``utpf_calibration``. Cerema TCU 2016 is a
-  sensitivity column only.
+  crosswalk under ``data/raw/france/schemes/utpf`` (``load_utpf``), for the
+  per-AOM calibration rate ``utpf_calibration`` = UTPF boardings / UTPF km
+  produced. The verifier's own PAN feed map (``feed_links``) sets scope only.
+  Cerema TCU 2016 is a sensitivity column only.
 * A-AREA's ``area_service`` table (population, F-EDI decile, weekday and
   evening calls, 400 m cover) and A-CORR's ``corr_census`` elderly cells.
   Plugins run in module-name order, so both exist before this module runs.
@@ -42,7 +43,7 @@ import hashlib
 import json
 import re
 import unicodedata
-from collections.abc import Callable, Iterable, Mapping, Sequence
+from collections.abc import Callable, Collection, Iterable, Mapping
 from datetime import date
 from math import isfinite
 from pathlib import Path
@@ -57,7 +58,7 @@ import pyarrow.parquet as pq
 import yaml
 
 from aequitas.verify.compare import register_proof_set
-from aequitas.verify.france import null_reasons
+from aequitas.verify.france import feed_links, null_reasons
 from aequitas.verify.france.area import REGIONS, SUMMATION_DRIFT, _half, _input
 from aequitas.verify.registry import FRANCE_SCOPES, CompareKind, Scope, SectionMetric
 
@@ -2758,6 +2759,7 @@ def prepare(db: duckdb.DuckDBPyConnection, root: Path, evidence: SecondEvidence)
     areas = _areas(db)
     p = _parameters(_input(root, root / PARAMETERS, evidence))
     _null_inputs(root, p, evidence)
+    utpf_rates(db, root, evidence)
     elderly = _elderly(db)
     if elderly is None:
         areas["elderly_share"] = np.nan
@@ -2833,35 +2835,54 @@ def prepare(db: duckdb.DuckDBPyConnection, root: Path, evidence: SecondEvidence)
 # --------------------------------------------------------------------------- UTPF calibration
 
 UTPF_SOURCE = "UTPF 2023"
+UTPF_DIR = Path("data/raw/france/schemes/utpf")
+UTPF_NETWORKS = UTPF_DIR / "utpf_2023_networks.csv"
+UTPF_CROSSWALK = UTPF_DIR / "network_aom.csv"
+UTPF_MODES = {"bus_only": True, "tcsp": False}
 CALIBRATION_COLUMNS = (
-    "aom_siren", "networks", "trips", "km_produced", "scheduled_commercial_km",
-    "implied_deadhead_share", "rate", "rate_reason", "rate_source",
+    "aom_siren", "networks", "trips", "km_produced", "rate", "rate_reason", "rate_source",
     "tcu_2016_rate", "tcu_2016_rate_reason",
 )  # fmt: skip
 
 
-def _scheduled_km(
-    source: float | Sequence[Path] | None, window: tuple[date, date],
-) -> tuple[float | None, str | None]:
-    from aequitas.verify.france.a7 import annual_scheduled_bus_km
+def load_utpf(root: Path) -> pd.DataFrame:
+    """UTPF 2023 per-network rows joined to their AOM SIREN, read from the raw folder.
 
-    if source is None:
-        return None, null_reasons.UTPF_GTFS_UNMAPPED
-    if isinstance(source, int | float):
-        return float(source), None
-    return annual_scheduled_bus_km(list(source), window)
+    Columns: network, aom_siren (string or NA), bus_only, not_in_panel (UTPF "N.S."),
+    trips_k, km_produced_k (thousands; NaN where the PDF prints no usable value), page.
+    """
+    nets = pd.read_csv(root / UTPF_NETWORKS, dtype=str, keep_default_na=False)
+    xw = pd.read_csv(root / UTPF_CROSSWALK, dtype=str, keep_default_na=False)
+    net_cols = ("network", "trips_k", "km_produced_k", "modes", "not_in_panel", "page")
+    for frame, name, cols in (
+        (nets, UTPF_NETWORKS.name, net_cols),
+        (xw, UTPF_CROSSWALK.name, ("network", "aom_siren")),
+    ):
+        if missing := set(cols) - set(frame.columns):
+            raise ValueError(f"{name} lacks columns: {', '.join(sorted(missing))}")
+    if unknown := set(nets["modes"]) - UTPF_MODES.keys():
+        raise ValueError(f"{UTPF_NETWORKS.name} has unknown modes: {', '.join(sorted(unknown))}")
+    if bad := set(nets["not_in_panel"]) - {"true", "false"}:
+        raise ValueError(f"{UTPF_NETWORKS.name} has bad not_in_panel: {', '.join(sorted(bad))}")
+    for frame, name in ((nets, UTPF_NETWORKS.name), (xw, UTPF_CROSSWALK.name)):
+        if frame["network"].duplicated().any():
+            raise ValueError(f"duplicate network rows in {name}")
+    out = nets[["network", "page"]].copy()
+    out["bus_only"] = nets["modes"].map(UTPF_MODES).astype(bool)
+    out["not_in_panel"] = nets["not_in_panel"].eq("true")
+    for col in ("trips_k", "km_produced_k"):
+        out[col] = pd.to_numeric(nets[col].str.replace(",", ".", regex=False), errors="coerce")
+    siren = out["network"].map(xw.set_index("network")["aom_siren"].str.strip())
+    out["aom_siren"] = siren.where(siren.fillna("").ne(""), None)
+    cols = ["network", "aom_siren", "bus_only", "not_in_panel", "trips_k", "km_produced_k", "page"]
+    return out[cols]
 
 
-def _central_rate(
-    group: pd.DataFrame,
-    source: float | Sequence[Path] | None,
-    window: tuple[date, date],
-    deadhead_range: tuple[float, float],
-) -> dict[str, Any]:
-    """UTPF 2023 trips / scheduled commercial km for one AOM, or null with a reason.
+def _central_rate(group: pd.DataFrame, linked: bool, unlinked_reason: str) -> dict[str, Any]:
+    """UTPF 2023 boardings / UTPF 2023 vehicle-km produced for one AOM, or null with a reason.
 
-    The deadhead range only decides whether GTFS km and UTPF km produced are the
-    same service; no deadhead share enters the rate.
+    UTPF km produced include deadhead and special services (p.48 Lexique). No GTFS
+    km, service window or deadhead share enters the rate (DECISIONS 2026-12-10).
     """
     out: dict[str, Any] = dict.fromkeys(CALIBRATION_COLUMNS[2:])
     if not group["bus_only"].all():
@@ -2873,34 +2894,27 @@ def _central_rate(
     if produced <= 0:
         return out | {"rate_reason": null_reasons.UTPF_VALUE_MISSING}
     out.update(trips=trips, km_produced=produced)
-    km, reason = _scheduled_km(source, window)
-    if km is None:
-        return out | {"rate_reason": reason}
-    share = 1 - km / produced
-    out.update(scheduled_commercial_km=km, implied_deadhead_share=share)
-    low, high = deadhead_range
-    if not low <= share <= high:
-        return out | {"rate_reason": null_reasons.UTPF_DEADHEAD_SCOPE}
-    return out | {"rate": trips / km, "rate_source": UTPF_SOURCE}
+    if group["not_in_panel"].any():
+        return out | {"rate_reason": null_reasons.UTPF_NOT_IN_PANEL}
+    if not linked:
+        return out | {"rate_reason": unlinked_reason}
+    return out | {"rate": trips / produced, "rate_source": UTPF_SOURCE}
 
 
 def utpf_calibration(
     utpf: pd.DataFrame,
-    scheduled: Mapping[str, float | Sequence[Path]],
-    window: tuple[date, date],
-    deadhead_range: tuple[float, float],
+    linked: Collection[str],
     tcu_2016: Mapping[str, tuple[float, float]] | None = None,
     unmapped_reasons: Mapping[str, str] | None = None,
 ) -> pd.DataFrame:
-    """Per-AOM calibration rate = UTPF 2023 trips / scheduled commercial bus km.
+    """Per-AOM calibration rate = UTPF 2023 boardings / UTPF 2023 vehicle-km produced.
 
-    ``utpf`` is ``load_utpf`` output. ``scheduled`` maps an AOM SIREN to raw GTFS
-    feeds (summed over ``window``) or to a km figure already measured from them.
-    ``deadhead_range`` is france.yaml ``deadhead_share_range``. ``tcu_2016`` maps
-    a SIREN to Cerema TCU 2016 (trips, vehicle-km): a sensitivity column only.
-    ``unmapped_reasons`` (``feed_links.scheduled_feeds``) gives a SIREN missing
-    from ``scheduled`` a more specific reason than UTPF_GTFS_UNMAPPED.
-    One row per AOM; a network without a SIREN keeps its own null row.
+    ``utpf`` is ``load_utpf`` output. ``linked`` holds the SIRENs that the verifier's
+    own PAN feed map links (``feed_links.aom_scope``): scope only, no GTFS km.
+    ``unmapped_reasons`` gives an unlinked SIREN a more specific reason than
+    UTPF_GTFS_UNMAPPED. ``tcu_2016`` maps a SIREN to Cerema TCU 2016 (trips,
+    vehicle-km): a sensitivity column only. One row per AOM; a network without a
+    SIREN keeps its own null row.
     """
     tcu = tcu_2016 or {}
     unmapped = unmapped_reasons or {}
@@ -2913,9 +2927,8 @@ def utpf_calibration(
         })
     for siren, group in utpf.dropna(subset=["aom_siren"]).groupby("aom_siren", sort=True):
         row = {"aom_siren": siren, "networks": " | ".join(sorted(group["network"]))}
-        row |= _central_rate(group, scheduled.get(siren), window, deadhead_range)
-        if siren not in scheduled and siren in unmapped and row["trips"] is not None:
-            row["rate_reason"] = unmapped[siren]
+        reason = unmapped.get(siren, null_reasons.UTPF_GTFS_UNMAPPED)
+        row |= _central_rate(group, siren in linked, reason)
         trips, km = tcu.get(siren, (None, None))
         if trips is not None and km:
             row |= {"tcu_2016_rate": trips / km, "tcu_2016_rate_reason": None}
@@ -2923,7 +2936,40 @@ def utpf_calibration(
             row |= {"tcu_2016_rate": None, "tcu_2016_rate_reason": null_reasons.UTPF_TCU_MISSING}
         rows.append(row)
     table = pd.DataFrame(rows, columns=list(CALIBRATION_COLUMNS))
-    for col in CALIBRATION_COLUMNS[2:]:
-        if not col.endswith(("_reason", "_source")):
-            table[col] = pd.to_numeric(table[col]).astype("Float64")
+    for col in ("trips", "km_produced", "rate", "tcu_2016_rate"):
+        table[col] = pd.to_numeric(table[col]).astype("Float64")
+    return table
+
+
+def utpf_rates(
+    db: duckdb.DuckDBPyConnection, root: Path, evidence: SecondEvidence
+) -> pd.DataFrame | None:
+    """Compute per-AOM UTPF rates, register ``verify_utpf_calibration``, note the count."""
+    try:
+        _input(root, root / UTPF_NETWORKS, evidence)
+        _input(root, root / UTPF_CROSSWALK, evidence)
+        datasets_path = _input(root, root / feed_links.DATASETS, evidence)
+        datasets = json.loads(datasets_path.read_text(encoding="utf-8"))
+        _input(root, root / feed_links.MANIFEST, evidence)
+        on_disk = feed_links.harvested(root)
+        utpf = load_utpf(root)
+    except (*LOAD_ERRORS, json.JSONDecodeError) as exc:
+        evidence.notes.append(f"A-POLICY UTPF calibration unavailable: {_detail(exc)}")
+        return None
+    linked, reasons = feed_links.aom_scope(datasets, on_disk)
+    table = utpf_calibration(utpf, linked, unmapped_reasons=reasons)
+    db.register("utpf_calibration_source", table)
+    try:
+        db.execute(
+            "CREATE OR REPLACE TEMP TABLE verify_utpf_calibration AS "
+            "SELECT * FROM utpf_calibration_source"
+        )
+    finally:
+        db.unregister("utpf_calibration_source")
+    aoms = int(table["aom_siren"].notna().sum())
+    rated = int(table["rate"].notna().sum())
+    evidence.notes.append(
+        f"A-POLICY UTPF calibration: {rated} of {aoms} AOMs with a rate (UTPF 2023 "
+        f"boardings / km produced); {len(linked)} AOMs linked by the PAN feed map"
+    )
     return table
