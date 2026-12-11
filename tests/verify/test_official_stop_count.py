@@ -9,15 +9,22 @@ import pytest
 
 from aequitas.verify.france.pan_stops import (
     StopExpectation,
+    active_services,
     classify,
+    fingerprints,
+    kept_trips,
     measure,
     measure_feed,
     read_export,
+    read_feed,
+    reference_day,
+    selected_feeds,
 )
 from aequitas.verify.official_checks import Reference, _observations, check_official, references
 
 ROOT = Path(__file__).resolve().parents[2]
 SOURCE = ROOT / "data/raw/france/verify/pan_stops/SOURCE.json"
+DAY = "20261202"  # a Wednesday, as in the FEED_100 calendar
 
 EXPORT_HEADER = "resource_id,stop_id,stop_name,stop_lat,stop_lon,location_type\n"
 EXPORT_ROWS = (
@@ -74,7 +81,7 @@ def test_read_export_keeps_boarding_ids_with_export_coordinates(export_csv: Path
 def test_measure_feed_counts_export_ids_by_bus_service(export_csv: Path, tmp_path: Path) -> None:
     feed = _zip(tmp_path / "100.zip", FEED_100)
     with zipfile.ZipFile(feed) as zf:
-        got = measure_feed(zf, read_export(export_csv)["100"])
+        got = measure_feed(zf, read_export(export_csv)["100"], DAY)
     # export: A, B, C in the bbox (D is out by the export's lat). Any bus trip: A (T1),
     # B (T2, T4), C (T5; T3 is a tram). On 2026-12-02: T1 (A), T4 (B, added date);
     # T5 is removed that day and T2 runs on Sundays.
@@ -86,7 +93,7 @@ def test_measure_feed_rejects_feed_whose_ids_differ_from_export(
 ) -> None:
     tables = dict(FEED_100, **{"stops.txt": "stop_id,stop_lat,stop_lon\nA,48.8,2.3\n"})
     with zipfile.ZipFile(_zip(tmp_path / "100.zip", tables)) as zf:
-        assert measure_feed(zf, read_export(export_csv)["100"]) is None
+        assert measure_feed(zf, read_export(export_csv)["100"], DAY) is None
 
 
 def test_measure_scopes_to_identical_feeds_with_reference_day_service(
@@ -104,9 +111,10 @@ def test_measure_scopes_to_identical_feeds_with_reference_day_service(
         ]}),
         encoding="utf-8",
     )
-    got = measure(export_csv, manifest, tmp_path)
+    got = measure(export_csv, manifest, tmp_path, DAY)
     assert got.scope == {100: StopExpectation(export=3, bus_any_service=3, reference_date=2)}
     assert (got.export_resources, got.in_both, got.identical_id_sets) == (2, 2, 1)
+    assert (got.reference_day, got.selected_feeds) == (DAY, 2)
 
 
 @pytest.mark.parametrize(
@@ -114,7 +122,7 @@ def test_measure_scopes_to_identical_feeds_with_reference_day_service(
     [
         (5, None),
         (0, "missing"),
-        (3, "same date rule"),
+        (3, "same date and de-duplication rule"),
         (7, "date rule differs"),
         (9, "not served by bus"),
         (11, "more IDs than the export"),
@@ -220,3 +228,78 @@ def test_yaml_scope_matches_source_record() -> None:
     assert ref.by_resource is not None
     assert {str(k): v.model_dump() for k, v in ref.by_resource.items()} == record["by_resource"]
     assert ref.value == record["expected_total"]
+
+
+def test_reference_day_comes_from_refresh_log(tmp_path: Path) -> None:
+    log = tmp_path / "log.json"
+    log.write_text(json.dumps({"reference_day": "2026-12-08"}), encoding="utf-8")
+    assert reference_day(log) == "20261208"
+    log.write_text(json.dumps({"reference_day": "2026-12-12"}), encoding="utf-8")
+    with pytest.raises(ValueError, match="not a weekday"):
+        reference_day(log)
+
+
+def test_active_services_use_the_day_s_own_weekday(tmp_path: Path) -> None:
+    with zipfile.ZipFile(_zip(tmp_path / "f.zip", FEED_100)) as zf:
+        assert active_services(zf, "20261202") == {"WED", "ADDED"}
+        assert active_services(zf, "20261206") == {"SUN"}
+
+
+def test_kept_trips_follow_spec_rank_and_counts() -> None:
+    fp = (3, 48.8, 2.3, 48.9, 2.4, 480)
+    other = (3, 48.8, 2.3, 48.9, 2.4, 481)
+    feeds = {
+        "20": {"a": fp, "b": fp, "c": None},  # 3 active trips
+        "10": {"x": fp, "y": other, "z": other},  # 3 active trips, lower id: ranked first
+        "30": {"p": fp},  # 1 active trip: ranked first of all
+    }
+    kept = kept_trips(feeds, {"20": 3, "10": 3, "30": 1, "40": 9})
+    assert kept["30"] == {"p"}
+    assert kept["10"] == {"y", "z"}  # fp: 1 - max earlier 1 = 0 kept
+    assert kept["20"] == {"a", "c"}  # fp: 2 - max earlier 1 = 1 kept, lowest trip_id first
+    assert "40" not in kept  # no fingerprints: matches nothing
+
+
+def test_measure_feed_splits_deduplicated_stops(export_csv: Path, tmp_path: Path) -> None:
+    feed = _zip(tmp_path / "100.zip", FEED_100)
+    with zipfile.ZipFile(feed) as zf:
+        got = measure_feed(zf, read_export(export_csv)["100"], DAY, frozenset({"T4"}))
+    # T1 (stop A) was matched to an earlier feed; B stays through T4.
+    assert got == StopExpectation(export=3, bus_any_service=3, reference_date=1, deduplicated=1)
+
+
+def test_selected_feeds_drop_orphans_and_modified_copy(tmp_path: Path) -> None:
+    for name in ("1", "2", "84306"):
+        (tmp_path / f"{name}.zip").write_bytes(b"")
+    manifest = tmp_path / "m.json"
+    manifest.write_text(json.dumps({"feeds": [
+        {"resource_id": 1, "path": "1.zip", "status": "present"},
+        {"resource_id": 2, "path": "2.zip", "status": "orphan"},
+        {"resource_id": 84306, "path": "84306.zip", "status": "present"},
+        {"resource_id": 3, "path": "3.zip", "status": "present"},
+    ]}), encoding="utf-8")
+    assert selected_feeds(manifest, tmp_path) == {"1": tmp_path / "1.zip"}
+
+
+def test_fingerprints_follow_spec_cells_and_skip_unmatched(tmp_path: Path) -> None:
+    tables = {
+        "stops.txt": "stop_id,stop_lat,stop_lon\nA,48.80001,2.30001\nB,48.9,2.4\n"
+        "C,48.80004,2.30004\n",
+        "routes.txt": "route_id,route_type\nR,3\n",
+        "trips.txt": "route_id,service_id,trip_id\nR,S,T1\nR,S,T2\nR,S,T3\nR,S,T4\n",
+        "calendar.txt": "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,"
+        "start_date,end_date\nS,1,1,1,1,1,0,0,20260101,20261231\n",
+        "stop_times.txt": "trip_id,arrival_time,departure_time,stop_id,stop_sequence\n"
+        "T1,08:00:00,08:00:30,A,1\nT1,08:10:00,08:10:00,B,2\n"
+        "T2,,,A,1\nT2,08:10:00,08:10:00,B,2\n"  # no first time: never matched
+        "T3,08:00:00,08:00:00,A,1\nT3,08:01:00,08:01:00,C,2\n"  # same cell at both ends
+        "T4,25:05:00,25:05:00,B,2\nT4,25:00:00,25:00:00,A,1\n",  # ordered by sequence
+    }
+    with zipfile.ZipFile(_zip(tmp_path / "f.zip", tables)) as zf:
+        got = fingerprints(zf, read_feed(zf, DAY))
+    assert got == {
+        "T1": (3, 48.8, 2.3, 48.9, 2.4, 480),
+        "T2": None,
+        "T3": None,
+        "T4": (3, 48.8, 2.3, 48.9, 2.4, 1500),
+    }

@@ -114,7 +114,7 @@ def test_pan_stops_drops_carpool_stops(tmp_path: Path) -> None:
     feed = _feed(tmp_path / "83634.zip", DESC_ROUTES, TWO_AGENCIES)
     export = {s: (48.0, 2.0) for s in ("bus_a", "bus_b", "car_a", "car_b")}
     with ZipFile(feed) as z:
-        got = pan_stops.measure_feed(z, export)
+        got = pan_stops.measure_feed(z, export, "20261208")
     assert got is not None
     assert (got.export, got.bus_any_service, got.reference_date) == (4, 2, 2)
 
