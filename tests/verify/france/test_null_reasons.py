@@ -297,3 +297,45 @@ def test_compare_section_statuses(reason: str, status: str) -> None:
         pending_null=nr.COST_BY_SCENARIO["ps4"],
     )
     assert compare.compare_section("a", metric, actual, reference).status == status
+
+
+def _matches(sentence: str, patterns: tuple[str, ...]) -> bool:
+    import re
+
+    return any(re.fullmatch(p[3:], sentence) for p in patterns if p.startswith("re:"))
+
+
+def test_census_bhns_line_makes_a_bus_only_aom_network_scope() -> None:
+    literals, patterns = nr.aom_scope_claims(
+        UTPF, {TCSP, BUS, LONE}, deadhead_range=BAND, census={LONE: ["Ligne A"]},
+    )
+    lone_net = f"AOM {LONE} (2023, historical_operator_network_including_deadhead)"
+    assert f"{lone_net}: {nr.MIXED_TOTAL}" in literals
+    claim = (
+        "UTPF 2023 prints no TCSP icon for network Seulbus, but the Cerema BHNS census lists "
+        "Ligne A there (bhns_routes.csv)."
+    )
+    assert _matches(f"{lone_net}: {claim}", patterns)
+    assert _matches(claim, patterns)  # after an all-mode lead sentence
+    # Another network's name is not proven.
+    assert not _matches(claim.replace("Seulbus", "Tramville"), patterns)
+
+
+def test_icon_several_networks_and_unlinked_follow_on() -> None:
+    _, patterns = _claims()
+    icon = (
+        "UTPF 2023 prints the TCSP icon for network Tramville (the icon, not a mode census), "
+        "so network totals may include non-bus or BHNS modes."
+    )
+    assert _matches(f"{AOM}: {icon}", patterns)
+    # Two networks keep bus scope: the row is withheld before any scope test.
+    several = "UTPF 2023 prints several networks for this AOM (Busville; Petitbus)."
+    assert _matches(f"{BUS_AOM}: {several}", patterns)
+    assert not _matches(f"{AOM}: {several}", patterns)
+    assert _matches("Unlinked: Seulbus.", patterns)
+    assert not _matches("Unlinked: Tramville.", patterns)
+
+
+def test_bhns_census_attributed_through_own_feed_owner() -> None:
+    census = pd.DataFrame({"feed": ["10", "99"], "census_line": ["Ligne A", "Ligne Z"]})
+    assert nr.bhns_by_aom(census, {LONE: (10, 11)}) == {LONE: ["Ligne A"]}

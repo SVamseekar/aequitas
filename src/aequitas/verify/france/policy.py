@@ -2784,8 +2784,12 @@ def _null_inputs(root: Path, p: dict[str, Any], evidence: SecondEvidence) -> Non
         linked, _ = feed_links.aom_scope(datasets, feed_links.harvested(root))
         band = p["deadhead_share_range"]
         outside, tested, out_of_band = _outside_band(root, utpf, band)
+        census_path = _input(root, root / BHNS_CENSUS, evidence)
+        census = null_reasons.bhns_by_aom(
+            pd.read_csv(census_path, dtype=str), feed_links.sole_owner_resources(datasets)
+        )
         literals, patterns = null_reasons.aom_scope_claims(
-            utpf, linked, deadhead_range=band, outside_band=outside,
+            utpf, linked, deadhead_range=band, outside_band=outside, census=census,
         )
         evidence.notes.append(
             f"A-POLICY deadhead scope check: {tested} bus-only AOMs with own GTFS km, "
@@ -2887,6 +2891,8 @@ UTPF_SOURCE = "UTPF 2023"
 UTPF_DIR = Path("data/raw/france/schemes/utpf")
 UTPF_NETWORKS = UTPF_DIR / "utpf_2023_networks.csv"
 UTPF_CROSSWALK = UTPF_DIR / "network_aom.csv"
+# Cerema BHNS census lines with their GTFS feed (raw, reviewed per line).
+BHNS_CENSUS = Path("data/raw/france/schemes/bhns_routes.csv")
 UTPF_MODES = {"bus_only": True, "tcsp": False}
 CALIBRATION_COLUMNS = (
     "aom_siren", "networks", "trips", "km_produced", "rate", "rate_reason", "rate_source",

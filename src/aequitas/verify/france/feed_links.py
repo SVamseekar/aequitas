@@ -82,6 +82,22 @@ def aom_resources(datasets: Iterable[Mapping[str, Any]]) -> dict[str, tuple[int,
     return {siren: tuple(sorted(ids)) for siren, ids in sorted(out.items())}
 
 
+def sole_owner_resources(datasets: Iterable[Mapping[str, Any]]) -> dict[str, tuple[int, ...]]:
+    """SIREN -> own GTFS resource ids of every dataset with that single legal owner.
+
+    Wider than ``aom_resources`` (any sub-type): it attributes a cited feed, such as a
+    Cerema BHNS census line's, to its owner, not a calibration link.
+    """
+    out: dict[str, set[int]] = defaultdict(set)
+    for dataset in datasets:
+        owners = {
+            str(o.get("siren") or "").strip() for o in dataset.get("legal_owners") or []
+        } - {""}
+        if len(owners) == 1:
+            out[owners.pop()].update(_own_gtfs(dataset))
+    return {siren: tuple(sorted(ids)) for siren, ids in sorted(out.items())}
+
+
 def harvested(root: Path) -> set[int]:
     """Manifest GTFS resource ids on disk that run any service on the reference day.
 

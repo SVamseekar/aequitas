@@ -109,6 +109,9 @@ BHNS_CENSUS_GAPS_HEAD = (
     "The Cerema BHNS census is built from AOM and operator declarations and may omit lines"
 )
 NOT_LINKED_HEAD = "Not every network of this AOM is linked to a GTFS feed"
+ICON_HEAD = "UTPF 2023 prints the TCSP icon for network {name}"
+CENSUS_HEAD = "UTPF 2023 prints no TCSP icon for network {name}"
+SEVERAL_HEAD = "UTPF 2023 prints several networks for this AOM"
 NOT_IN_PANEL_HEAD = (
     "UTPF 2023 marks network {name} N.S. (not retained for ratios, data may be biased), "
 )
@@ -141,6 +144,7 @@ def aom_scope_claims(
     *,
     deadhead_range: Sequence[float],
     outside_band: Collection[str] = (),
+    census: Mapping[str, Sequence[str]] | None = None,
 ) -> tuple[tuple[str, ...], tuple[str, ...]]:
     """AOM outturn claims from the verifier's own UTPF 2023 parse: (literals, patterns).
 
@@ -149,19 +153,35 @@ def aom_scope_claims(
     (``feed_links.aom_scope``); an AOM outside it, or with more than one UTPF network,
     may say that not every network is linked. ``outside_band`` holds the bus-only AOMs
     whose own scheduled GTFS km over UTPF km produced lies outside one minus the
-    deadhead band. Patterns (``re:`` entries) cover a page cell or a claim head.
+    deadhead band. ``census`` maps a SIREN to its Cerema BHNS census lines, matched
+    through the verifier's own feed map (``bhns_by_aom``); such an AOM is network scope
+    too. Patterns (``re:`` entries) cover a page cell or a claim head.
     """
+    census = census or {}
     rows = utpf.dropna(subset=["aom_siren"])
     literals: list[str] = []
     patterns: list[str] = []
     scoped: dict[str, list[str]] = {}
     unlinked: dict[str, list[str]] = {}
+    unlinked_networks: list[str] = []
     multimodal = several = False
     band = deadhead_band_sentence(deadhead_range)
     for siren, group in rows.groupby("aom_siren", sort=True):
         aom = str(siren)
-        scope = BUS_DEADHEAD if bool(group["bus_only"].all()) else NETWORK_DEADHEAD
+        icon = not bool(group["bus_only"].all())
+        # Several networks withhold the row before any scope test, so it keeps bus scope.
+        mixed = len(group) == 1 and (icon or aom in census)
+        scope = NETWORK_DEADHEAD if mixed else BUS_DEADHEAD
         prefix = f"AOM {aom} ({UTPF_YEAR}, {scope}): "
+        # In an all-mode reason the claim can follow a lead sentence, without the prefix.
+        own = f"(?:{re.escape(prefix)})?"
+        for network, bus_only in group[["network", "bus_only"]].itertuples(index=False):
+            if not bus_only:
+                patterns.append("re:" + own + _head(ICON_HEAD.format(name=network)))
+            elif aom in census:
+                patterns.append("re:" + own + _head(CENSUS_HEAD.format(name=network)))
+        if len(group) > 1:
+            patterns.append("re:" + own + _head(SEVERAL_HEAD))
         scoped.setdefault(scope, []).append(aom)
         literals.extend(prefix + text for text in SCOPE_SENTENCES[scope])
         if scope == BUS_DEADHEAD and aom in outside_band:
@@ -170,6 +190,7 @@ def aom_scope_claims(
         several |= len(group) > 1
         if aom not in linked or len(group) > 1:
             unlinked.setdefault(scope, []).append(aom)
+            unlinked_networks.extend(group["network"])
         for network, page in group.loc[group["not_in_panel"], ["network", "page"]].itertuples(
             index=False
         ):
@@ -195,7 +216,23 @@ def aom_scope_claims(
     lead = rf"(?:AOM (?:{names}) \({UTPF_YEAR}, (?:{scopes})\): )?"
     patterns.extend(f"re:{lead}{re.escape(text)}" for text in companions)
     patterns.extend(f"re:{lead}{_head(text)}" for text in heads)
+    if unlinked_networks:
+        # The NOT_LINKED follow-on names the AOM's networks without a feed.
+        nets = "|".join(sorted(map(re.escape, set(unlinked_networks))))
+        patterns.append(f"re:{lead}Unlinked: (?:{nets})(?:; (?:{nets}))*\\.?")
     return tuple(literals), tuple(patterns)
+
+
+def bhns_by_aom(
+    census: pd.DataFrame, resources: Mapping[str, Sequence[int]]
+) -> dict[str, list[str]]:
+    """SIREN -> Cerema BHNS census lines whose GTFS feed the AOM owns (own feed map)."""
+    owner = {int(rid): siren for siren, ids in resources.items() for rid in ids}
+    out: dict[str, set[str]] = {}
+    for feed, line in census[["feed", "census_line"]].itertuples(index=False):
+        if (siren := owner.get(int(feed))) is not None:
+            out.setdefault(siren, set()).add(str(line))
+    return {siren: sorted(lines) for siren, lines in out.items()}
 
 # Production-specific prerequisites. None is proven by the empty appraisal
 # inventory alone: each names the scope's own outturn, timetable, cohort or
