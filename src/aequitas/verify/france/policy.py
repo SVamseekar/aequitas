@@ -454,6 +454,10 @@ SECTION_METRICS = (
     _metric(J3, "co2_value_k", MONEY / 1e3),
     _metric(J3, "modal_shift_trips", TRIPS),
     _metric(J3, "carbon_price", MONEY),
+    *(
+        _metric(J3, f"bus_factor_sensitivity.{field}", TONNES)
+        for field in ("gross_bus_tonnes_low", "gross_bus_tonnes_high")
+    ),
     _metric(J3, "carbon_sensitivity.quinet_2019.carbon_price", MONEY),
     _metric(J3, "carbon_sensitivity.quinet_2019.co2_value_k", MONEY / 1e3),
     *(
@@ -700,21 +704,22 @@ def _money_inputs(scheme: dict[str, Any], p: dict[str, Any]) -> dict[str, Any]:
 
     ``scheme`` is already in the common price year. A cited local value always wins.
 
-    * ps1 (j2) only, not Île-de-France or interurban: Cour des comptes 2025
-      provincial fare revenue per trip, rebased with INSEE CPI.
-    * ps1 (j2) only: straight-line residual on the remaining asset life, France
-      Stratégie 2023 complément F. It enters ``pv_costs`` and never the public
-      funding account (DGITM VI.1). An unknown asset life leaves it null.
+    * Every provincial bus scheme (any scenario), not Île-de-France or interurban:
+      Cour des comptes 2025 provincial fare revenue per trip, rebased with INSEE CPI.
+    * Every bus scheme with capital (any scenario): straight-line residual on the
+      remaining asset life, France Stratégie 2023 complément F. It is taken on the
+      capital before optimism bias and enters ``pv_costs``, never the public funding
+      account (DGITM VI.1). An unknown asset life leaves it null.
     * Every thermal bus scheme: ADEME-derived kgCO2e per vehicle-km. The factor
       does not cover electric buses.
     """
     out = dict(scheme)
     asset = str(scheme.get("fr_asset_type") or "")
-    j2 = scheme["scenario"] == "ps1"
+    bus = scheme.get("mode", "bus") == "bus"
     capital = scheme.get("capital_cost")
     life = p["period_by_asset"].get(asset) or p["j2_bus_life_years"].get(asset)
     if (
-        j2 and capital is not None and life and scheme.get("residual_value") is None
+        bus and capital is not None and life and scheme.get("residual_value") is None
         and "residual_value" not in _unavailable_money(scheme)
     ):
         out["residual_value"] = capital * max(0.0, 1 - _horizon(scheme, p) / life)
@@ -729,7 +734,7 @@ def _money_inputs(scheme: dict[str, Any], p: dict[str, Any]) -> dict[str, Any]:
             p["j2_fare_revenue_per_trip"], p["bases"]["j2_fare_revenue_per_trip"],
             scheme["price_year"], p["indices"],
         )
-        if j2 and provincial else None
+        if bus and provincial else None
     )
     thermal = scheme.get("mode", "bus") == "bus" and not asset.startswith("electric")
 
@@ -1858,6 +1863,32 @@ def _j3_emissions_balance(
     return modal_shift_trips, tonnes, reason
 
 
+BUS_FACTOR_NO_KM = "Needs added bus vehicle-km (DGITM IV.6 §2)."
+
+
+def _bus_factor_sensitivity(
+    scheme: Mapping[str, Any] | None,
+    annual: Mapping[str, Any] | None,
+    additional_trips: float | None,
+    p: Mapping[str, Any],
+) -> dict[str, Any]:
+    """Gross bus tonnes: added bus vehicle-km x min and max Guide CO2 factor / 1000."""
+    km: float | None = None
+    if scheme is not None and annual is not None:
+        a = _prepare_annual_quantities(dict(scheme), dict(annual))
+        _derive_distance_quantities(a, additional_trips)
+        km = _added_bus_vehicle_km(scheme, a)
+    factors = list(p["bus_vehicle_km_factor_sensitivity"].values())
+    bounds = {"gross_bus_tonnes_low": min(factors), "gross_bus_tonnes_high": max(factors)}
+    out: dict[str, Any] = {
+        name: None if km is None else km * factor / 1000.0 for name, factor in bounds.items()
+    }
+    reason = NO_J3_ACTIVITY if scheme is None else BUS_FACTOR_NO_KM
+    out["unavailable"] = {name: reason for name in bounds} if km is None else {}
+    out["unverified"] = {}
+    return out
+
+
 def _carbon_stats(
     scheme: dict[str, Any] | None,
     appraisal: dict[str, Any],
@@ -1916,6 +1947,7 @@ def _carbon_stats(
         "unavailable": {},
         "unverified": {},
         "carbon_sensitivity": {"quinet_2019": alternative},
+        "bus_factor_sensitivity": _bus_factor_sensitivity(None, None, None, p),
     }
     why = stats["unavailable"]
     if scheme is None:
@@ -1992,16 +2024,9 @@ def _carbon_stats(
     if trips is None:
         why["modal_shift_trips"] = "Needs evidence of displaced car passenger trips."
     stats["co2_saving_tonnes"] = tonnes
-    # Guide Information CO2 agglomeration-size factors in place of the thermal default.
-    # No published field for this range is declared in SECTION_METRICS.
-    default = bool(annual and annual.get(DEFAULT_BUS_FACTOR))
-    stats["bus_factor_sensitivity"] = {
-        size: _j3_emissions_balance(
-            scheme, {**annual, "bus_kgco2e_per_vehicle_km": factor},
-            appraisal.get("additional_trips"),
-        )[1] if default and annual is not None else None
-        for size, factor in p["bus_vehicle_km_factor_sensitivity"].items()
-    }
+    stats["bus_factor_sensitivity"] = _bus_factor_sensitivity(
+        scheme, annual, appraisal.get("additional_trips"), p,
+    )
     if tonnes is None and reason is not None:
         why["co2_saving_tonnes"] = reason
     if tonnes is not None and price is not None:

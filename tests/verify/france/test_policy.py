@@ -1051,12 +1051,44 @@ def test_provincial_fare_benchmark_is_cpi_rebased() -> None:
         {"region": "ile-de-france"},
         {"ile_de_france": True},
         {"fr_interurban_mode": "coach"},
-        {"scenario": "ps2"},
+        {"mode": "rail"},
     ],
 )
-def test_fare_benchmark_excludes_idf_interurban_and_other_schemes(excluded: dict) -> None:
+def test_fare_benchmark_excludes_idf_interurban_and_non_bus_schemes(excluded: dict) -> None:
     result = policy.appraise({**BENCHMARKED, **excluded}, _cited())
     assert result["fare_revenue"] is None and result["unavailable"]["fare_revenue"]
+
+
+@pytest.mark.parametrize("scenario", ["ps1", "ps2", "ps3", "ps4"])
+def test_fare_benchmark_and_residual_apply_to_every_provincial_bus_scenario(
+    scenario: str,
+) -> None:
+    p = _cited()
+    # ps3 and ps4 have no Cerema opex bounds, so the record cites its own operating cost.
+    annual = {**BENCHMARKED["annual"], "local_operating_cost": 300.0}
+    study = {**BENCHMARKED, "scenario": scenario, "annual": annual}
+    got = policy.appraise(study, p)
+    assert got["fare_revenue"] == pytest.approx(380 * FARE_2022)
+    base = policy.appraise({**study, "residual_value": 0.0}, p)
+    rate = p["rural_discount"]["1"] if scenario == "ps3" else DISCOUNT
+    residual = 1000.0 * (1 - 2 / 20) / (1 + rate) ** 2
+    for case in ("low", "high"):
+        assert got["sensitivity"][case]["pv_costs"] == pytest.approx(
+            base["sensitivity"][case]["pv_costs"] - residual,
+        )
+
+
+def test_residual_is_on_capital_before_optimism_bias() -> None:
+    p = _cited()
+    risk_adjusted = {**BENCHMARKED, "capital_risk_adjusted": True}
+    plain = policy.appraise(BENCHMARKED, p)["sensitivity"]["low"]["pv_costs"]
+    zero = policy.appraise({**BENCHMARKED, "residual_value": 0.0}, p)["sensitivity"]["low"]
+    adjusted = policy.appraise(risk_adjusted, p)["sensitivity"]["low"]["pv_costs"]
+    zero_adjusted = policy.appraise(
+        {**risk_adjusted, "residual_value": 0.0}, p,
+    )["sensitivity"]["low"]["pv_costs"]
+    # The residual deducted is the same with or without the capital uplift.
+    assert zero["pv_costs"] - plain == pytest.approx(zero_adjusted - adjusted)
 
 
 @pytest.mark.parametrize(("asset", "life"), [("electric_new", 20), ("diesel", 15), ("gnv", 15)])
@@ -1091,10 +1123,9 @@ def test_thermal_bus_factor_and_agglomeration_sensitivity() -> None:
     j3 = policy._carbon_stats(study, result, p)
     assert j3["co2_saving_tonnes"] == pytest.approx(result["net_tonnes_saved"])
     sensitivity = j3["bus_factor_sensitivity"]
-    for size, factor in (
-        ("over_250k", 1.599), ("from_100k_to_250k", 1.557), ("under_100k_or_interurban", 1.384),
-    ):
-        assert sensitivity[size] == pytest.approx(CAR_TONNES - 500 * factor / 1000)
+    assert sensitivity["gross_bus_tonnes_low"] == pytest.approx(500 * 1.384 / 1000)
+    assert sensitivity["gross_bus_tonnes_high"] == pytest.approx(500 * 1.599 / 1000)
+    assert sensitivity["unavailable"] == {}
 
 
 def test_thermal_bus_factor_never_covers_electric_or_cited_fleets() -> None:
@@ -1105,7 +1136,27 @@ def test_thermal_bus_factor_never_covers_electric_or_cited_fleets() -> None:
     cited = {**study, "annual": {**study["annual"], "bus_kgco2e_per_vehicle_km": 2.0}}
     result = policy.appraise(cited, p)
     assert result["net_tonnes_saved"] == pytest.approx(CAR_TONNES - 1.0)
-    assert set(policy._carbon_stats(cited, result, p)["bus_factor_sensitivity"].values()) == {None}
+    # The range is gross bus tonnes at the Guide CO2 bounds, whatever factor the record cites.
+    gross = policy._carbon_stats(cited, result, p)["bus_factor_sensitivity"]
+    assert gross["gross_bus_tonnes_high"] == pytest.approx(500 * 1.599 / 1000)
+
+
+def test_bus_factor_sensitivity_is_null_with_reason_without_vehicle_km() -> None:
+    p = _cited()
+    annual = {
+        k: v for k, v in BENCHMARKED["annual"].items()
+        if k not in {"additional_vehicle_km", "frequency_scales_service_km"}
+    }
+    study = {**BENCHMARKED, "fr_asset_type": "diesel", "forecasts": {}, "annual": annual}
+    gross = policy._carbon_stats(study, policy.appraise(study, p), p)["bus_factor_sensitivity"]
+    for field in ("gross_bus_tonnes_low", "gross_bus_tonnes_high"):
+        assert gross[field] is None and gross["unavailable"][field]
+    none = policy._carbon_stats(None, policy.appraise(None, p), p)["bus_factor_sensitivity"]
+    assert none["gross_bus_tonnes_low"] is None and none["unavailable"]["gross_bus_tonnes_high"]
+    assert {m.json_path for m in policy.SECTION_METRICS} >= {
+        "$.bus_factor_sensitivity.gross_bus_tonnes_low",
+        "$.bus_factor_sensitivity.gross_bus_tonnes_high",
+    }
 
 
 def test_verifier_carbon_plateau_and_valuation_year() -> None:
