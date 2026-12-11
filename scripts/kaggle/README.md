@@ -67,7 +67,8 @@ Once authorized to upload and submit, run these commands after the second audit 
 ```sh
 dataset=OWNER/fr-rerun-input-6c5c986
 bash scripts/kaggle/push.sh upload "$stage" "$dataset" &&
-uv run python -m scripts.kaggle.rerun submit "$stage" "$dataset" "$stage-audit.json" --verify-on-kaggle
+uv run python -m scripts.kaggle.rerun submit "$stage" "$dataset" "$stage-audit.json" \
+  --kernel-prefix fr-reach-6c5c986 --verify-on-kaggle  # prefix is a slug, no OWNER/
 ```
 
 The upload contains the committed code, current IRIS and destination parquets, schedule, region list, manifest, and newly staged inputs. Keep the symlink targets in place through upload. `push.sh` uploads each `part-NN` folder to a `-pNN` dataset. `submit` attaches those parts along with the base dataset and datasets selected by the audit. Each kernel hashes files across all attached mounts and reports missing or mismatched entries before installing the runtime.
