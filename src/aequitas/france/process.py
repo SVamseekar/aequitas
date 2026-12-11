@@ -71,6 +71,9 @@ TIME_COLUMNS = ("first_dep_min", "last_dep_min")
 # publishers' stop coordinates for the same stop land in one cell, fine enough to
 # keep different stops apart. A trip missing any key is never matched (kept).
 DEDUP_COORD_DECIMALS = 3
+# Coordinates are first rounded to 6 decimals (about 0.1 m) to drop float noise, so a
+# feed's 5.7785 and another's 5.7785000434 land in the same 3-decimal cell.
+DEDUP_NOISE_DECIMALS = 6
 _FINGERPRINT_COLUMNS = ("route_type", "first_lat", "first_lon", "last_lat", "last_lon", "first_dep_min")
 # Per feed and day type: the feed's own date when it is not the national one (per-feed date map
 # for reach.py, which must apply the same rule).
@@ -424,6 +427,12 @@ def supply_trip_flags(
     return flags
 
 
+def _cell(values: pd.Series) -> np.ndarray:
+    """Coordinate cell: float noise dropped at 6 decimals, then 3 decimals (about 110 m)."""
+    # + 0.0 turns -0.0 into 0.0: they compare equal but hash apart (Greenwich crosses France).
+    return (values.round(DEDUP_NOISE_DECIMALS).round(DEDUP_COORD_DECIMALS) + 0.0).to_numpy()
+
+
 def _fingerprints(trips: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
     """Hash of (mode, origin cell, destination cell, first departure, last stop time, stop count) per
     trip, and a validity mask.
@@ -435,10 +444,10 @@ def _fingerprints(trips: pd.DataFrame) -> tuple[np.ndarray, np.ndarray]:
     """
     key = pd.DataFrame({
         "route_type": trips["route_type"].to_numpy(),
-        "first_lat": trips["first_lat"].round(DEDUP_COORD_DECIMALS).to_numpy(),
-        "first_lon": trips["first_lon"].round(DEDUP_COORD_DECIMALS).to_numpy(),
-        "last_lat": trips["last_lat"].round(DEDUP_COORD_DECIMALS).to_numpy(),
-        "last_lon": trips["last_lon"].round(DEDUP_COORD_DECIMALS).to_numpy(),
+        "first_lat": _cell(trips["first_lat"]),
+        "first_lon": _cell(trips["first_lon"]),
+        "last_lat": _cell(trips["last_lat"]),
+        "last_lon": _cell(trips["last_lon"]),
         "first_dep_min": trips["first_dep_min"].to_numpy(),
     })
     # A trip whose origin and destination cell coincide (single stop, or a loop) says nothing
@@ -519,7 +528,8 @@ def deduplicate_trips(
     report: dict = {
         "method": (
             "cross-feed trip fingerprint (route_type, origin/destination cell at "
-            f"{DEDUP_COORD_DECIMALS} decimals, first departure minute, last-stop minute, stop count), "
+            f"{DEDUP_COORD_DECIMALS} decimals after {DEDUP_NOISE_DECIMALS}-decimal noise rounding, "
+            "first departure minute, last-stop minute, stop count), "
             "narrower feed first"
         ),
         "unmatchable_trips": int((~valid).sum()),

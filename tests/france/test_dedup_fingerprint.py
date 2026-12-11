@@ -44,3 +44,16 @@ def test_frames_without_the_new_columns_keep_the_coarse_key() -> None:
     legacy = pd.DataFrame(rows).drop(columns=["last_dep_min", "n_stops"])
     _, report = pr.deduplicate_trips(legacy)
     assert report["weekday"]["duplicate_trips_removed"] == 1
+
+
+def test_float_noise_does_not_split_a_copy_across_cells() -> None:
+    # 5.7785 and 5.7785000434 are the same point; rounded straight to 3 decimals they split.
+    a = dict(_trip("a", "1"), first_lon=5.7785)
+    b = dict(_trip("b", "9"), first_lon=5.7785000434)
+    assert _removed([a, b]) == 1
+
+
+def test_negative_zero_longitude_folds_with_zero() -> None:
+    a = dict(_trip("a", "1"), first_lon=-0.0001)  # rounds to -0.0
+    b = dict(_trip("b", "9"), first_lon=0.0)
+    assert _removed([a, b]) == 1
