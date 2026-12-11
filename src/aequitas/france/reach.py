@@ -115,8 +115,9 @@ MAX_TRAVEL_MINUTES = 45
 CACHED_UNREACHABLE = 255
 SITE_COORDS = ["lon", "lat"]
 # Bump when GTFS repair or event extraction changes feed admission or departures.
-GTFS_EVENT_VERSION = 6
-GTFS_CLIP_VERSION = 11
+# 7/12: carpool routes removed from admission, and the FR-06d feed refresh.
+GTFS_EVENT_VERSION = 7
+GTFS_CLIP_VERSION = 12
 OSM_CUT_VERSION = 3
 MOTOR_ONLY_HIGHWAYS = frozenset({"motorway", "motorway_link"})
 CLOSED_ACCESS = frozenset({"private", "no"})
