@@ -722,7 +722,15 @@ def read_feed(
         classification = _classify_cost_routes(feed_routes, path.stem)
         for field in classification:
             trips[field] = trips["route_id"].map(classification[field])
-        trips = trips.merge(visits, on="trip_id", how="left", validate="one_to_one")
+        trips = trips.merge(
+            visits, on="trip_id", how="left", validate="one_to_one", indicator=True,
+        )
+        # A trip with no stop_times row calls nowhere: it is not a scheduled run and adds no
+        # run, km or untraced share (DECISIONS 2026-12-12, FR-10 d2).
+        no_calls = trips.pop("_merge").eq("left_only")
+        if no_calls.any():
+            audit["trips_without_stop_times"] = {"trips.txt": int(no_calls.sum())}
+        trips = trips.loc[~no_calls].reset_index(drop=True)
         lengths = (
             trips.pop("shape_km") if "shape_km" in trips else pd.Series(np.nan, index=trips.index)
         )
@@ -753,6 +761,8 @@ def read_feed(
         ]
         result = trips.sort_values("trip_id").reset_index(drop=True)
         result.attrs.update(route_ids=route_ids, bus_routes=bus_routes, repair_audit=audit)
+        if result.empty:
+            result.attrs["excluded_reason"] = f"no usable {service} stop times"
         return result, stops
 
 

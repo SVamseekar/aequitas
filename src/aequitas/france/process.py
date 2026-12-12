@@ -78,6 +78,8 @@ _FINGERPRINT_COLUMNS = ("route_type", "first_lat", "first_lon", "last_lat", "las
 # Per feed and day type: the feed's own date when it is not the national one (per-feed date map
 # for reach.py, which must apply the same rule).
 FALLBACK_FEEDS = "gtfs_fallback_feeds"
+# Stops a feed serves before cross-feed trip de-dup: the stop-owner rank (FR-2 §2).
+SERVED_STOPS = "served_stops_pre_dedup"
 EXPIRED_WEEKDAY_REASON = "calendar_ends_before_shared_reference_weekday"
 # Arrondissements are not in the INSEE density grid: the parent commune's level applies.
 ARRONDISSEMENT_PARENT = {
@@ -708,16 +710,26 @@ def _flex_boarding_stops(feed: ScheduleFeed, store: FeedTables, trip_ids: pd.Ind
     return fixed_stops - {""}
 
 
-def count_stop_service(zf: ZipFile, stop_times_name: str, flags: pd.DataFrame) -> pd.DataFrame:
+def count_stop_service(
+    zf: ZipFile, stop_times_name: str, flags: pd.DataFrame, served_only: pd.Index | None = None,
+) -> pd.DataFrame:
     """Per-stop weekday, weekday evening, Saturday and Sunday departures plus the weekday span.
 
     One pass over stop_times. Weekday, evening and Sunday follow the shared
     ``core.gtfs_calendar.count_stop_service`` rule exactly. A day type with no reference
     date in this feed is NULL, as there with ``unavailable_as_null``; the span follows weekday.
+    ``served_only`` trips (active before cross-feed trip de-dup) count toward nothing but
+    ``attrs[SERVED_STOPS]``, the stops served before de-dup (FR-2 §2 stop-owner rank).
     """
     frequencies = read_frequencies(zf)
-    dated = flags[list(DAY_TYPES)]
-    templates = dated.index[dated.any(axis=1)].intersection(pd.Index(list(frequencies)))
+    dated = flags[list(DAY_TYPES)].assign(_counted=True)
+    if served_only is not None and len(served_only):
+        extra = served_only.difference(dated.index)
+        dated = pd.concat([dated, pd.DataFrame(
+            {**{d: False for d in DAY_TYPES}, "_counted": False}, index=extra,
+        )])
+    active = dated[list(DAY_TYPES)].any(axis=1) | ~dated["_counted"]
+    templates = dated.index[active].intersection(pd.Index(list(frequencies)))
     with stop_visit_store(
         zf, stop_times_name, dated.index, frequencies, templates, chunk_size=400_000, max_rows=None,
     ) as con:
@@ -729,15 +741,24 @@ def count_stop_service(zf: ZipFile, stop_times_name: str, flags: pd.DataFrame) -
                        count(*) FILTER (WHERE sunday) AS sunday,
                        count(*) FILTER (WHERE saturday) AS saturday,
                        min(dep_min) FILTER (WHERE weekday) AS first_dep_min,
-                       max(dep_min) FILTER (WHERE weekday) AS last_dep_min
+                       max(dep_min) FILTER (WHERE weekday) AS last_dep_min,
+                       count(*) FILTER (WHERE _counted) AS _counted_visits,
+                       count(*) FILTER (WHERE weekday OR saturday OR sunday OR NOT _counted)
+                           AS _served_visits
                 FROM stop_visits JOIN day_flags USING (trip_id)
                 GROUP BY stop_id
             """, [EVENING_START_MIN]).fetchdf()
         finally:
             con.unregister("day_flags")
+    served = set(result.loc[result["_served_visits"].gt(0), "stop_id"].astype(str))
+    served.discard("")
+    result = result.loc[result["_counted_visits"].gt(0)].drop(
+        columns=["_counted_visits", "_served_visits"],
+    ).reset_index(drop=True)
     for col in TIME_COLUMNS:
         result[col] = result[col].astype("Int64")
     result.attrs.update(flags.attrs)
+    result.attrs[SERVED_STOPS] = len(served)
     missing = unavailable_day_types(result)
     follows = {"evening": "weekday", "first_dep_min": "weekday", "last_dep_min": "weekday"}
     for col in ("weekday", "evening", "saturday", "sunday", *TIME_COLUMNS):
@@ -766,6 +787,7 @@ def harvest_one_gtfs(
     duplicates: Mapping[str, set[str]] | None = None,
     repair: bool = False,
     weekday_bus_ids: set[str] | None = None,
+    weekday_bus_served_ids: set[str] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """Stops + per-stop service for one NAP zip. Calendar may be dates-only.
 
@@ -818,6 +840,7 @@ def harvest_one_gtfs(
                         )
                 if ignored:
                     meta["calendar_tables_ignored"] = ignored
+                pre_dedup = flags.copy()
                 for day, trip_ids in (duplicates or {}).items():
                     hit = flags.index.isin(trip_ids)
                     meta[f"duplicate_{day}_trips"] = int((hit & flags[day].to_numpy()).sum())
@@ -827,12 +850,20 @@ def harvest_one_gtfs(
                     bus_trips = mode_trips.loc[mode_trips["route_id"].isin(bus_routes), "trip_id"]
                     flags.loc[flags.index.isin(bus_trips), "weekday"] = False
                     flags.loc[flags.index.isin(weekday_bus_ids), "weekday"] = True
+                    # The stop-owner rank counts bus trips before de-dup (FR-2 §2): every bus
+                    # trip running on the bus weekday, duplicates included.
+                    pre_dedup.loc[pre_dedup.index.isin(bus_trips), "weekday"] = False
+                    pre_dedup.loc[
+                        pre_dedup.index.isin(weekday_bus_served_ids or weekday_bus_ids), "weekday"
+                    ] = True
+                pre_active = pre_dedup.index[pre_dedup[list(DAY_TYPES)].any(axis=1)]
                 flex_trip_ids = flags.index[flags["weekday"]]
                 # A day type with no reference date is NULL, not 0 (callers decide per day type).
                 active_flags = flags.loc[flags["weekday"] | flags["saturday"] | flags["sunday"]]
                 with scheduled_stop_times(zf) as store:
                     svc = count_stop_service(
                         zf, names["stop_times.txt"], flags if undated else active_flags,
+                        served_only=None if undated else pre_active,
                     )
                     weekday_stops = _flex_boarding_stops(zf, store, flex_trip_ids)
                 svc = svc.loc[svc["stop_id"].ne("")].copy()
@@ -852,6 +883,8 @@ def harvest_one_gtfs(
                 else:
                     meta["undated"] = True
                 meta.update(svc.attrs)
+                if undated:
+                    meta.pop(SERVED_STOPS, None)
                 meta[FALLBACK_FEEDS] = {zip_path.name: fallback} if fallback else {}
             stops = stops[stops["stop_id"].isin(eligible_stops)].copy()
             stops["weekday_covered"] = stops["stop_id"].isin(weekday_stops)
@@ -872,29 +905,31 @@ def harvest_one_gtfs(
         return empty_stops, empty_svc, meta
 
 
-def _clean_stop_name(value: object) -> str:
-    """Lower-case, accent-free, single-spaced stop name for matching copies across feeds."""
-    import unicodedata
-
-    text = unicodedata.normalize("NFKD", str(value)).encode("ascii", "ignore").decode()
-    return " ".join(text.lower().split())
-
-
 def _harvest_job(args: tuple) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
-    zp, prefix, mode, national_dates, duplicates, repair, weekday_bus_ids = args
+    zp, prefix, mode, national_dates, duplicates, repair, weekday_bus_ids, served_ids = args
     return harvest_one_gtfs(
         zp, prefix, mode=mode, national_dates=national_dates, duplicates=duplicates, repair=repair,
-        weekday_bus_ids=weekday_bus_ids,
+        weekday_bus_ids=weekday_bus_ids, weekday_bus_served_ids=served_ids,
     )
+
+
+def _feed_rank(feeds: pd.Series, feed_sizes: Mapping[str, int] | None) -> pd.Series:
+    counts = feeds.map(feeds.value_counts())
+    if not feed_sizes:
+        return counts
+    return feeds.map(feed_sizes).fillna(counts).astype(int)
 
 
 def collapse_cross_feed_stops(
     stops: pd.DataFrame, svc: pd.DataFrame, *, bus_stop_ids: Collection[str] = (),
+    feed_sizes: Mapping[str, int] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     """One stop where several feeds publish the same point (identical to 1 m), as England dedups by id.
 
     The narrower feed owns a coordinate, the same priority as ``deduplicate_trips``: the feed
-    with the fewest stops in ``stops``, then the sorted-first prefix. A local AOM feed thus
+    serving the fewest stops before trip de-dup (``feed_sizes``, FR-2 §2; else its stop count
+    in ``stops``), then the sorted-first prefix. The key is the point rounded to 6 then 5
+    decimals and the trimmed name, case and accents kept (FR-2 §2). A local AOM feed thus
     keeps its ids against a regional aggregate. Copies from other feeds are folded into the
     owner's id and their service counts summed. Same-feed stops are never merged.
     Only stops that also carry the same non-empty ``stop_name`` fold: two publishers
@@ -904,13 +939,14 @@ def collapse_cross_feed_stops(
     report = {"stops_before": int(len(stops)), "stops_after": int(len(stops))}
     if stops.empty or "stop_name" not in stops:
         return stops, svc, report
-    name = stops["stop_name"].fillna("").map(_clean_stop_name)
+    name = stops["stop_name"].fillna("").astype(str).str.strip()
     named = name.ne("")
     feeds = stops["stop_id"].str.split(":", n=1).str[0]
     work = stops.loc[named].assign(
         _feed=feeds[named],
-        _size=feeds[named].map(feeds.value_counts()),
-        _lat=stops.loc[named, "stop_lat"].round(5), _lon=stops.loc[named, "stop_lon"].round(5),
+        _size=_feed_rank(feeds, feed_sizes)[named],
+        _lat=stops.loc[named, "stop_lat"].round(6).round(5),
+        _lon=stops.loc[named, "stop_lon"].round(6).round(5),
         _name=name[named],
     )
     order = ["_lat", "_lon", "_name", "_size", "_feed", "stop_id"]
@@ -960,6 +996,7 @@ def merge_nap_feeds(
     if mode != "all":
         bus_stops = None
     bus_ids = None
+    bus_served_ids = None
     weekday_bus = None
     flagged, dedup_report = pd.DataFrame(), {}
     if dedup:
@@ -975,10 +1012,13 @@ def merge_nap_feeds(
                     selection, "bus", workers, bus_dates, _duplicate_trip_ids(bus_flagged), {},
                     dedup=True,
                 )
-            bus_ids = {}
+            bus_ids, bus_served_ids = {}, {}
             if not weekday_bus.empty:
                 kept = weekday_bus.loc[~weekday_bus["dup_weekday"]]
                 bus_ids = {str(feed): set(ids) for feed, ids in kept.groupby("feed")["trip_id"]}
+                bus_served_ids = {
+                    str(feed): set(ids) for feed, ids in weekday_bus.groupby("feed")["trip_id"]
+                }
             del bus_flagged
         scans = network.scan_network(
             zips, national_dates, cache_dir,
@@ -990,7 +1030,7 @@ def merge_nap_feeds(
     del flagged
     return _harvest_nap_feeds(
         selection, mode, workers, national_dates, dups, dedup_report,
-        dedup=dedup, bus_stops=bus_stops, bus_ids=bus_ids,
+        dedup=dedup, bus_stops=bus_stops, bus_ids=bus_ids, bus_served_ids=bus_served_ids,
     )
 
 
@@ -999,6 +1039,7 @@ def _harvest_nap_feeds(
     dups: dict[str, dict[str, set[str]]], dedup_report: dict,
     *, dedup: bool, bus_stops: pd.DataFrame | None = None,
     bus_ids: dict[str, set[str]] | None = None,
+    bus_served_ids: dict[str, set[str]] | None = None,
 ) -> tuple[pd.DataFrame, pd.DataFrame, dict]:
     zips = selection.paths
     stop_frames: list[pd.DataFrame] = []
@@ -1011,7 +1052,8 @@ def _harvest_nap_feeds(
     repaired_feeds = selection.repaired_feeds
     jobs = [
         (zp, zp.stem, mode, national_dates, dups.get(zp.stem), zp.name in repaired_feeds,
-         bus_ids.get(zp.stem, set()) if bus_ids is not None else None)
+         bus_ids.get(zp.stem, set()) if bus_ids is not None else None,
+         bus_served_ids.get(zp.stem, set()) if bus_served_ids is not None else None)
         for zp in zips
     ]
     if workers > 1 and len(jobs) > 1:  # feeds are independent: count them in parallel
@@ -1019,7 +1061,10 @@ def _harvest_nap_feeds(
             harvested = list(pool.map(_harvest_job, jobs, chunksize=2))
     else:
         harvested = [_harvest_job(j) for j in jobs]
-    for stops, svc, meta in harvested:
+    served_sizes: dict[str, int] = {}
+    for job, (stops, svc, meta) in zip(jobs, harvested, strict=True):
+        if SERVED_STOPS in meta:
+            served_sizes[job[1]] = int(meta.pop(SERVED_STOPS))
         if not stops.empty:
             keep = [
                 c for c in ("stop_id", "stop_lat", "stop_lon", "stop_name", "weekday_covered")
@@ -1064,6 +1109,7 @@ def _harvest_nap_feeds(
                 stops = pd.concat([stops, missing], ignore_index=True)
         stops, svc, stop_report = collapse_cross_feed_stops(
             stops, svc, bus_stop_ids=bus_stops["stop_id"] if bus_stops is not None else (),
+            feed_sizes=served_sizes,
         )
     svc.attrs.update({
         REFERENCE_DATES: reference_dates,

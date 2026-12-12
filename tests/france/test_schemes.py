@@ -75,6 +75,30 @@ def test_trip_length_uses_network_rule(
     assert trips.at[0, "length_source"] == source
 
 
+def test_trip_without_stop_times_is_not_a_run(tmp_path: Path) -> None:
+    # DECISIONS 2026-12-12 (FR-10 d2): a trip with a shape but no stop_times calls
+    # nowhere, so it adds no run, km or untraced share.
+    archive = tmp_path / "empty-trip.zip"
+    with ZipFile(archive, "w") as feed:
+        feed.writestr("routes.txt", "route_id,route_type\nr,3\n")
+        feed.writestr("trips.txt", "trip_id,route_id,service_id,shape_id\nt,r,w,s\nghost,r,w,s\n")
+        feed.writestr("calendar_dates.txt", "service_id,date,exception_type\nw,20261208,1\n")
+        feed.writestr("stops.txt", "stop_id,stop_lat,stop_lon\na,48.0,2\nb,48.01,2\n")
+        feed.writestr(
+            "stop_times.txt",
+            "trip_id,stop_id,stop_sequence,arrival_time,departure_time\n"
+            "t,a,1,08:00:00,08:00:00\nt,b,2,08:04:00,08:04:00\n",
+        )
+        feed.writestr(
+            "shapes.txt",
+            "shape_id,shape_pt_sequence,shape_pt_lat,shape_pt_lon\ns,1,48.0,2\ns,2,48.01,2\n",
+        )
+    trips, _ = read_feed(archive, sample_week("2026-12-08"), reference_day=1)
+    assert trips["trip_id"].tolist() == ["t"]
+    assert trips.attrs["repair_audit"]["trips_without_stop_times"] == {"trips.txt": 1}
+    assert trips["length_km"].notna().all()
+
+
 def test_trip_length_skips_unlocated_middle_stop(tmp_path: Path) -> None:
     from aequitas.france import network
 
@@ -133,7 +157,7 @@ def test_calendar_and_geometry_preserve_missing_and_expand_frequencies(tmp_path:
             "stop_times.txt",
             "trip_id,stop_sequence,stop_id,departure_time\n"
             "a,2,y,06:10:00\na,1,x,06:00:00\nb,1,x,07:00:00\nb,2,y,07:10:00\n"
-            "c,1,x,08:00:00\nc,2,z,08:10:00\n",
+            "c,1,x,08:00:00\nc,2,z,08:10:00\nd,1,x,09:00:00\nd,2,y,09:10:00\n",
         )
         feed.writestr(
             "shapes.txt",

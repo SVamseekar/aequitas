@@ -64,7 +64,7 @@ def test_cross_feed_stop_folds_into_narrower_feed_without_losing_stops() -> None
         "stop_id": ["82373:A", "82373:L", "82321:X", "82321:Y", "82321:Z"],
         "stop_lat": [44.85, 44.86, 44.85, 45.0, 45.1],
         "stop_lon": [0.48, 0.49, 0.48, 0.5, 0.6],
-        "stop_name": ["Gare", "Local", "GARE", "Y", "Z"],
+        "stop_name": ["Gare", "Local", " Gare ", "Y", "Z"],
         "weekday_covered": [True, True, True, True, True],
     })
     svc = pd.DataFrame({
@@ -82,6 +82,37 @@ def test_cross_feed_stop_folds_into_narrower_feed_without_losing_stops() -> None
     weekday = service.set_index("stop_id")["weekday"].to_dict()
     assert weekday == {"82373:A": 5, "82373:L": 2, "82321:Y": 3, "82321:Z": 3}
     assert sum(weekday.values()) == svc["weekday"].sum()
+
+
+def test_cross_feed_stop_fold_keeps_case_and_accents_in_the_name_key() -> None:
+    stops = pd.DataFrame({
+        "stop_id": ["1:A", "2:A", "3:A"], "stop_lat": [48.0] * 3, "stop_lon": [2.0] * 3,
+        "stop_name": ["Gare", "GARE", "Garé"],
+    })
+    svc = pd.DataFrame({"stop_id": stops["stop_id"], "weekday": [1, 1, 1]})
+
+    kept, _, _ = pr.collapse_cross_feed_stops(stops, svc)
+
+    assert sorted(kept["stop_id"]) == ["1:A", "2:A", "3:A"]
+
+
+def test_cross_feed_stop_owner_ranks_by_stops_served_before_trip_dedup() -> None:
+    # 83789 kept few stops after trip de-dup but served more before it than 83291:
+    # 83291 serves fewer stops in the reference week, so it keeps the shared ID.
+    stops = pd.DataFrame({
+        "stop_id": ["83789:A", "83291:A", "83291:B", "83291:C"],
+        "stop_lat": [43.8] * 4, "stop_lon": [5.7, 5.7, 5.8, 5.9],
+        "stop_name": ["Centre", "Centre", "B", "C"],
+    })
+    svc = pd.DataFrame({"stop_id": stops["stop_id"], "weekday": [1, 1, 1, 1]})
+
+    kept, _, _ = pr.collapse_cross_feed_stops(
+        stops, svc, feed_sizes={"83789": 245, "83291": 238},
+    )
+    assert "83291:A" in set(kept["stop_id"]) and "83789:A" not in set(kept["stop_id"])
+
+    kept_post, _, _ = pr.collapse_cross_feed_stops(stops, svc)
+    assert "83789:A" in set(kept_post["stop_id"])
 
 
 def test_cross_feed_stop_fold_ties_on_stop_count_go_to_sorted_first_prefix() -> None:
@@ -127,3 +158,64 @@ def test_feed_still_running_after_elected_weekday_gets_no_fallback(tmp_path: Pat
     assert meta[pr.FALLBACK_FEEDS] == {}
     reason = meta[pr.REFERENCE_DATE_REASONS]["5.zip"]["weekday"]
     assert reason == "no_service_on_shared_reference_weekday"
+
+
+def _two_trip_feed(path: Path, u_weekdays_only: bool = False) -> None:
+    """Trip t calls A, B; trip u calls B, C. Both run every day unless u is weekdays only."""
+    with ZipFile(path, "w") as zf:
+        zf.writestr("routes.txt", "route_id,route_short_name,route_type\nr,1,3\n")
+        u_service = "w" if u_weekdays_only else "s"
+        zf.writestr("trips.txt", f"route_id,service_id,trip_id\nr,s,t\nr,{u_service},u\n")
+        zf.writestr("stops.txt", "stop_id,stop_name,stop_lat,stop_lon\nA,A,48.0,2.0\n"
+                    "B,B,48.01,2.0\nC,C,48.02,2.0\n")
+        zf.writestr("stop_times.txt", "trip_id,stop_id,stop_sequence,arrival_time,departure_time\n"
+                    "t,A,1,08:00:00,08:00:00\nt,B,2,08:10:00,08:10:00\n"
+                    "u,B,1,09:00:00,09:00:00\nu,C,2,09:10:00,09:10:00\n")
+        zf.writestr(
+            "calendar.txt",
+            "service_id,monday,tuesday,wednesday,thursday,friday,saturday,sunday,start_date,end_date\n"
+            "s,1,1,1,1,1,1,1,20261201,20261231\nw,1,1,1,1,1,0,0,20261201,20261231\n",
+        )
+
+
+def test_served_stop_rank_counts_trips_removed_by_dedup(tmp_path: Path) -> None:
+    zp = tmp_path / "7.zip"
+    _two_trip_feed(zp)
+    dup = {day: {"u"} for day in ("weekday", "saturday", "sunday")}
+
+    stops, svc, meta = pr.harvest_one_gtfs(
+        zp, "7", mode="bus", national_dates=NATIONAL, duplicates=dup,
+    )
+
+    assert meta[pr.SERVED_STOPS] == 3  # A, B, C: u is a duplicate but ran that week
+    assert sorted(stops["stop_id"]) == ["7:A", "7:B"]  # C has no kept service
+    assert sorted(svc["stop_id"]) == ["7:A", "7:B"]
+    assert svc.set_index("stop_id")["weekday"].to_dict() == {"7:A": 1, "7:B": 1}
+
+
+def test_served_stop_rank_without_dedup_matches_kept_stops(tmp_path: Path) -> None:
+    zp = tmp_path / "8.zip"
+    _two_trip_feed(zp)
+
+    _stops, svc, meta = pr.harvest_one_gtfs(zp, "8", mode="bus", national_dates=NATIONAL)
+
+    assert meta[pr.SERVED_STOPS] == 3
+    assert svc.set_index("stop_id")["weekday"].to_dict() == {"8:A": 1, "8:B": 2, "8:C": 1}
+
+
+def test_all_mode_served_rank_uses_bus_trips_before_dedup(tmp_path: Path) -> None:
+    # The bus weekday override keeps only t; u ran on the bus weekday but was a duplicate.
+    zp = tmp_path / "9.zip"
+    _two_trip_feed(zp, u_weekdays_only=True)
+
+    _stops, svc, meta = pr.harvest_one_gtfs(
+        zp, "9", mode="all", national_dates=NATIONAL,
+        weekday_bus_ids={"t"}, weekday_bus_served_ids={"t", "u"},
+    )
+    _, _, kept_only = pr.harvest_one_gtfs(
+        zp, "9", mode="all", national_dates=NATIONAL, weekday_bus_ids={"t"},
+    )
+
+    assert meta[pr.SERVED_STOPS] == 3
+    assert kept_only[pr.SERVED_STOPS] == 2  # the post-de-dup rank the ruling rejects
+    assert svc.set_index("stop_id")["weekday"].to_dict() == {"9:A": 1, "9:B": 1}
