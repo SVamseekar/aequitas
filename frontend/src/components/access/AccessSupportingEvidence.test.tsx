@@ -55,6 +55,18 @@ it('keeps the legacy stop coverage gap separate from unavailable annual cost', (
   expect(screen.getByText('No cited operating cost for this scope.')).toBeVisible()
 })
 
+it.each([
+  ['Gap to national median weekday service', 'Gap to national median weekday service'],
+  [undefined, 'Gap to the service target'],
+  ['', 'Gap to the service target'],
+])('heads the service gap with stats.title %j', (title, heading) => {
+  render(<AccessSupportingEvidence section={{
+    section_id: 'a7_investment_gap', dimension: 'access', narrative: '', suppressed: false,
+    chart_data: {}, stats: { title, target: 0.15 },
+  }} />)
+  expect(screen.getByRole('heading', { level: 2, name: heading })).toBeVisible()
+})
+
 it('keeps the stored trip shortfall unit and missing-cost reason for current England a7', () => {
   render(<AccessSupportingEvidence section={{
     section_id: 'a7_investment_gap', dimension: 'access', narrative: '', suppressed: false,

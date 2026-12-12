@@ -101,7 +101,8 @@ export function AccessSupportingEvidence({ section }: { section: SectionItem }) 
   ]
   return <div className="access-supporting-evidence">
     <div className="access-supporting-main">
-      <section className="app-panel"><h2>{proximity ? 'Gap to national stop coverage' : 'Gap to the service target'}</h2>
+      <section className="app-panel"><h2>{proximity ? 'Gap to national stop coverage'
+        : typeof s.title === 'string' && s.title ? s.title : 'Gap to the service target'}</h2>
         <EvidenceDetails metrics={[
           ...(target ? [{ label: 'Service target', field: target, unit: 'trips per capita', digits: 3 }] : []),
           ...field('target_method', 'Target and population basis'),
