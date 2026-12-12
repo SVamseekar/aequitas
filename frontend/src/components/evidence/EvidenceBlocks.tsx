@@ -1,5 +1,6 @@
 import type { ReactNode } from 'react'
 import { FieldValue } from '@/components/fieldState/FieldValue'
+import { NullReason } from '@/components/fieldState/NullReason'
 import { formatMaxDigits } from '@/lib/serviceData'
 import {
   evidenceReason, fieldPointer, fieldRecord, fieldText,
@@ -55,7 +56,7 @@ export function EvidenceNotes({ fields, legacy = {} }: { fields?: EvidenceFields
   const values = Object.values(notes).map(evidenceText)
   if (!values.length && Array.isArray(legacy.qualifications)) values.push(...legacy.qualifications.map(fieldText))
   const reason = evidenceText(fields?.['/reason']) ?? evidenceReason(legacy)
-  return <>{reason && <p>{reason}</p>}{Array.from(new Set(values)).map(note => note && <p key={note}>{note}</p>)}</>
+  return <>{reason && <div><NullReason reason={reason} /></div>}{Array.from(new Set(values)).map(note => note && <p key={note}>{note}</p>)}</>
 }
 
 function sourceDetails(fields: EvidenceFields | undefined, legacy: Record<string, unknown> = {}, showValue: boolean) {

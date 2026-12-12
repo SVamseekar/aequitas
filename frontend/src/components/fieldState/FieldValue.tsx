@@ -1,4 +1,5 @@
-import { fieldNumber, type FieldScalar, type FieldState } from './fieldState'
+import { NullReason } from './NullReason'
+import { fieldNumber,type FieldScalar, type FieldState } from './fieldState'
 
 type Props =
   | { state: FieldState; status?: never; format?: (value: FieldScalar) => string }
@@ -31,6 +32,6 @@ export function FieldValue(props: Props) {
     {value && state.kind !== 'null' && <span>{value}</span>}
     {value && label && state.kind !== 'null' && ' · '}
     {label && <span>{label}</span>}
-    {label && <> · <span className="font-normal">{reason}</span></>}
+    {label && <> · <span className="font-normal"><NullReason reason={reason} /></span></>}
   </span>
 }
