@@ -139,6 +139,19 @@ def test_classify_names_which_rule_differs(warehouse: int, expected: str | None)
         assert got is not None and got.startswith("42 ") and expected in got
 
 
+def test_classify_names_owner_rule_before_deduplication() -> None:
+    # 83789 case: 8 + 106 folded = 114, and 114 <= 8 + 133 would also match de-duplication.
+    exp = StopExpectation(
+        export=255, bus_any_service=250, reference_date=8, deduplicated=133, folded=106
+    )
+    got = classify(83789, exp, 114)
+    assert got is not None and "stop owner rule differs" in got and "106" in got
+    assert "de-duplication differs" not in got
+    # A warehouse value that is not ref + folded keeps the de-duplication reading.
+    other = classify(83789, exp, 120)
+    assert other is not None and "de-duplication differs" in other
+
+
 def _stop_ref(by_resource: dict[int, dict[str, int]], value: int) -> Reference:
     return Reference.model_validate({
         "metric": "national_stop_count",

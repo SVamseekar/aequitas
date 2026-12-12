@@ -405,3 +405,40 @@ def test_blank_or_reversed_gtfs_values_are_null_not_crash(
     assert a7.annual_scheduled_bus_km([feed], YEAR_2023) == (
         None, null_reasons.UTPF_GTFS_UNTRACED
     )
+
+
+SHAPE_FILE = (
+    "shape_id,shape_pt_sequence,shape_pt_lat,shape_pt_lon\nSH,1,49.0,2.0\nSH,2,49.0,2.1\n"
+)
+SHAPED_HEAD = "route_id,service_id,trip_id,shape_id\n"
+
+
+def test_trip_without_stop_times_is_not_a_run(tmp_path: Path) -> None:
+    # T2 has a valid shape but no stop_times row: no run, no km.
+    alone = _bus_feed(
+        tmp_path / "alone.zip",
+        **{"trips.txt": SHAPED_HEAD + "R1,MON,T1,SH\n", "shapes.txt": SHAPE_FILE},
+    )
+    both = _bus_feed(
+        tmp_path / "both.zip",
+        **{"trips.txt": SHAPED_HEAD + "R1,MON,T1,SH\nR1,MON,T2,SH\n", "shapes.txt": SHAPE_FILE},
+    )
+    km_alone, reason_alone = a7.annual_scheduled_bus_km([alone], YEAR_2023)
+    assert reason_alone is None and km_alone is not None and km_alone > 0
+    assert a7.annual_scheduled_bus_km([both], YEAR_2023) == (km_alone, None)
+
+
+def test_trip_without_stop_times_or_shape_does_not_null_the_feed(tmp_path: Path) -> None:
+    feed = _bus_feed(
+        tmp_path / "f.zip",
+        **{"trips.txt": "route_id,service_id,trip_id\nR1,MON,T1\nR1,MON,T2\n"},
+    )
+    km, reason = a7.annual_scheduled_bus_km([feed], YEAR_2023)
+    assert reason is None and km is not None and km > 0
+
+
+def test_feed_without_stop_times_file_is_untraced(tmp_path: Path) -> None:
+    feed = _bus_feed(tmp_path / "f.zip", **{"stop_times.txt": ""})
+    assert a7.annual_scheduled_bus_km([feed], YEAR_2023) == (
+        None, null_reasons.UTPF_GTFS_UNTRACED
+    )

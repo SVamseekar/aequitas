@@ -583,6 +583,12 @@ def classify(resource: int, expected: StopExpectation, warehouse: int) -> str | 
     head = f"{resource} warehouse {warehouse} vs {ref}:"
     if warehouse == ref:
         return None
+    if expected.folded and warehouse == ref + expected.folded:
+        return (
+            f"{head} stop owner rule differs: {expected.folded} IDs are copies of another "
+            "feed's stops (same point, same name) that the warehouse keeps here; the feed "
+            "serving the fewest bus stops that week must own them (FR-2 section 2)"
+        )
     if warehouse == 0:
         return f"{head} missing, although the feed runs bus service on the reference day"
     if warehouse < ref:

@@ -96,11 +96,15 @@ def test_stop_missing_from_stops_txt_is_null_not_shorter(tmp_path: Path) -> None
     assert annual_scheduled_bus_km([feed], YEAR_2023) == (None, null_reasons.UTPF_GTFS_UNTRACED)
 
 
-def test_trip_without_stop_times_is_null_not_zero(tmp_path: Path) -> None:
-    feed = _feed(tmp_path / "f.zip", trips=[
+def test_trip_without_stop_times_is_not_a_run(tmp_path: Path) -> None:
+    # Ruling 2026-12-12: T2 has no stop_times row, so it adds no run, no km, no null.
+    alone = _feed(tmp_path / "alone.zip")
+    both = _feed(tmp_path / "both.zip", trips=[
         ["route_id", "service_id", "trip_id"], ["R1", "MON", "T1"], ["R1", "MON", "T2"],
     ])
-    assert annual_scheduled_bus_km([feed], YEAR_2023) == (None, null_reasons.UTPF_GTFS_UNTRACED)
+    km, reason = annual_scheduled_bus_km([alone], YEAR_2023)
+    assert reason is None and km is not None and km > 0
+    assert annual_scheduled_bus_km([both], YEAR_2023) == (km, None)
 
 
 def test_window_coverage_counts_bus_services_only(tmp_path: Path) -> None:

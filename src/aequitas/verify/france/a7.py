@@ -595,7 +595,8 @@ def _feed_bus_km(path: Path, window: tuple[date, date]) -> tuple[float, str | No
     legs. GTFS lists revenue trips only, so this is commercial km with no deadhead.
     Coverage is judged per bus service: the feed covers ``window`` only if every
     service of its bus trips declares dates from its start to its end. A feed
-    without routes.txt or trips.txt cannot be traced, so it nulls the total.
+    without routes.txt, trips.txt or stop_times.txt cannot be traced, so it nulls the
+    total. A trip with no stop_times row is dropped first: it is not a scheduled run.
     """
     from aequitas.verify.france import null_reasons
 
@@ -615,6 +616,12 @@ def _feed_bus_km(path: Path, window: tuple[date, date]) -> tuple[float, str | No
         window_reason = None if covered else null_reasons.UTPF_GTFS_WINDOW
         trips = trips.assign(days=trips["service_id"].map(days).fillna(0).astype(int))
         trips = trips[trips["days"] > 0].set_index("trip_id")
+        # A trip with no stop_times row is not a scheduled run: no run, no km, no untraced
+        # share (ruling 2026-12-12). Read from the raw file, before any shape lookup.
+        times = _gtfs_table(z, "stop_times.txt")
+        if times is None or "trip_id" not in times.columns:
+            return 0.0, null_reasons.UTPF_GTFS_UNTRACED
+        trips = trips[trips.index.isin(set(times["trip_id"]))]
         if trips.empty:
             return 0.0, window_reason
         km = pd.Series(np.nan, index=trips.index)
@@ -628,7 +635,7 @@ def _feed_bus_km(path: Path, window: tuple[date, date]) -> tuple[float, str | No
             shaped = trips["shape_id"].isin(shape_km.keys())
         missing = km.index[km.isna() & ~shaped]
         if len(missing):
-            stops, times = _gtfs_table(z, "stops.txt"), _gtfs_table(z, "stop_times.txt")
+            stops = _gtfs_table(z, "stops.txt")
             leg_km: dict[str, float] = {}
             # GTFS-Flex stop_times name zones, not stops: no leg, so the trip is untraced.
             if stops is not None and times is not None and "stop_id" in times.columns:
