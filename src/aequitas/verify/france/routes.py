@@ -16,7 +16,7 @@ import pandas as pd
 import shapely
 
 from aequitas.verify.compare import ChartDataMetric
-from aequitas.verify.france import carpool
+from aequitas.verify.france import carpool, on_demand
 from aequitas.verify.france.a7_geometry import OVERRUN_KM, Shape, _legs, trace_km
 from aequitas.verify.france.area import (
     ALL_TYPES,
@@ -80,6 +80,7 @@ SECTION_METRICS = (
         _metric("b4_route_frequency", field, kind="list")
         for field in ("top_routes", "bottom_routes")
     ),
+    _metric("b4_route_frequency", "on_demand_routes", kind="list"),
     *(
         _metric(section, field, _half(4))
         for section in (C1, C2)
@@ -119,7 +120,7 @@ MEMBERS = {
     "stops": ("stop_id", "stop_lat", "stop_lon"),
     "stop_times": (
         "trip_id", "stop_id", "stop_sequence", "departure_time", "arrival_time",
-        "shape_dist_traveled",
+        "shape_dist_traveled", *on_demand.COLUMNS,
     ),
     "shapes": (
         "shape_id", "shape_pt_lat", "shape_pt_lon", "shape_pt_sequence", "shape_dist_traveled",
@@ -259,6 +260,11 @@ def _feed(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path, sql: str) ->
         any((scratch / f"{member}.txt").is_file() for member in ("calendar", "calendar_dates"))
     ])
     sql = sql.replace("/*BUS_TYPES*/", BUS_TYPES).replace("/*ALL_TYPES*/", ALL_TYPES)
+    db.execute(
+        "CREATE OR REPLACE TEMP TABLE route_feed_on_demand AS "
+        + on_demand.trip_flags_sql("route_raw_stop_times")
+    )
+    db.execute("SET VARIABLE route_on_demand_reason = ?", [on_demand.REASON])
     calls, trips = sql.split("-- measure shapes\n")
     db.execute(calls)
     _measure_shapes(db)

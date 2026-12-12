@@ -15,6 +15,8 @@ CREATE TEMP TABLE route_trips (
     weekday DATE, saturday DATE, sunday DATE, signature VARCHAR,
     shape_km DOUBLE, stop_km DOUBLE, is_bus BOOLEAN
 );
+-- Routes whose every reference weekday trip is on demand (on_demand.py).
+CREATE TEMP TABLE route_on_demand (feed VARCHAR, mode VARCHAR, route_id VARCHAR);
 CREATE TEMP TABLE route_stops (
     feed VARCHAR, mode VARCHAR, route_id VARCHAR, stop_id VARCHAR, lat DOUBLE, lon DOUBLE
 );
@@ -137,6 +139,11 @@ FROM trips GROUP BY ALL;
 CREATE OR REPLACE TEMP TABLE route_feed_shape_lengths (trip_id VARCHAR, km DOUBLE);
 
 -- measure shapes
+
+INSERT INTO route_on_demand
+SELECT getvariable('route_feed'), t.mode, t.route_id
+FROM route_feed_trips t JOIN route_feed_on_demand d USING (trip_id)
+WHERE t.weekday IS NOT NULL GROUP BY t.mode, t.route_id HAVING bool_and(d.on_demand);
 
 INSERT INTO route_stops
 SELECT DISTINCT getvariable('route_feed'), t.mode, t.route_id, c.stop_id, c.lat, c.lon
@@ -287,23 +294,38 @@ WITH land AS (
                'n_routes', n_routes, 'area_km2', area_km2) ORDER BY value DESC, region)) AS regions,
            sum(n_routes) / sum(area_km2) AS national_routes_per_km2
     FROM densities GROUP BY mode, urban_rural
+), frequency_routes AS (
+    SELECT r.mode, r.region, r.urban_rural, r.weekday_trips, r.route_label, r.operator, r.label,
+           regexp_replace(r.feed, '\.zip$', '') || ':' || r.route_id AS route_key,
+           d.route_id IS NOT NULL AS on_demand
+    FROM route_scoped r LEFT JOIN route_on_demand d USING (mode, feed, route_id)
+    WHERE r.weekday_trips > 0
 ), frequency_ranks AS (
-    SELECT mode, region, urban_rural, weekday_trips,
-           regexp_replace(feed, '\.zip$', '') || ':' || route_id AS route_key,
+    SELECT mode, region, urban_rural, weekday_trips, route_key,
            -- Match the explicit France network ranking on the full route key.
            row_number() OVER (PARTITION BY mode, region, urban_rural
                               ORDER BY weekday_trips DESC, route_key ASC) AS highest,
            count(*) OVER (PARTITION BY mode, region, urban_rural) AS cohort_size,
            json_object('route_short_name', route_label, 'agency_name', operator,
                 'n_trips_per_day', weekday_trips, 'primary_region', label) AS record
-    FROM route_scoped WHERE weekday_trips > 0
-), frequency AS (
+    FROM frequency_routes WHERE NOT on_demand
+), ranked AS (
     SELECT mode, region, urban_rural, count(*) AS n_routes,
            to_json(list(record ORDER BY highest) FILTER (WHERE highest <= 5)) AS top_routes,
            -- Take the tail after excluding the top five, then display low frequency first.
-           to_json(list(record ORDER BY weekday_trips ASC, route_key ASC)
-                   FILTER (WHERE highest > greatest(5, cohort_size - 5))) AS bottom_routes
+           coalesce(to_json(list(record ORDER BY weekday_trips ASC, route_key ASC)
+                   FILTER (WHERE highest > greatest(5, cohort_size - 5))), '[]'::JSON)
+               AS bottom_routes
     FROM frequency_ranks GROUP BY mode, region, urban_rural
+), listed AS (
+    SELECT mode, region, urban_rural,
+           coalesce(to_json(list(json_object('route_id', route_key,
+               'route_short_name', route_label,
+               'reason', getvariable('route_on_demand_reason')) ORDER BY route_key)
+               FILTER (WHERE on_demand)), '[]'::JSON) AS on_demand_routes
+    FROM frequency_routes GROUP BY mode, region, urban_rural
+), frequency AS (
+    SELECT * FROM listed LEFT JOIN ranked USING (mode, region, urban_rural)
 ), route_values AS (
     SELECT mode, region, urban_rural, label, feed, route_id, section_id, value
     FROM route_scoped, LATERAL (VALUES ('c1_route_length', length_km),
@@ -395,7 +417,7 @@ WHERE d.regions IS NOT NULL OR s.mode IN (SELECT mode FROM route_lines)
 UNION ALL
 SELECT mode, region, urban_rural, 'b4_route_frequency',
     json_object('n_routes', n_routes, 'top_routes', top_routes,
-                'bottom_routes', coalesce(bottom_routes, '[]'::JSON))
+                'bottom_routes', bottom_routes, 'on_demand_routes', on_demand_routes)
 FROM frequency
 UNION ALL
 SELECT mode, region, urban_rural, section_id,
@@ -446,6 +468,7 @@ WITH fields(section_id, field, reason) AS (VALUES
     ('b4_route_frequency', 'n_routes', 'No route with weekday departures in this scope'),
     ('b4_route_frequency', 'top_routes', 'No route with weekday departures in this scope'),
     ('b4_route_frequency', 'bottom_routes', 'No route with weekday departures in this scope'),
+    ('b4_route_frequency', 'on_demand_routes', 'No route with weekday departures in this scope'),
     ('c1_route_length', 'mean', 'No route with an observed length in this scope'),
     ('c1_route_length', 'median', 'No route with an observed length in this scope'),
     ('c1_route_length', 'std', 'Requires at least two routes with an observed length'),
