@@ -343,7 +343,7 @@ FLEET_SIZE = (
     "Needs the scheme fleet size (buses to buy), tax accounts and a complete benefit stream "
     "for a benefit-cost ratio."
 )
-FLEET_SIZE_FIELDS = {"bcr", "npv", "pv_costs"}
+FLEET_SIZE_FIELDS = {"bcr", "npv", "pv_costs", "pv_benefits", "pv_net_public_expenditure"}
 RETENDER_KEY = "ps4_opex_change_after_retender"
 RETENDER = (
     "No published change in bus operating costs after re-tendering.",

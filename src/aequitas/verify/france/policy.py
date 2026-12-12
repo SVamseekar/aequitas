@@ -455,7 +455,7 @@ SECTION_METRICS = (
     _metric(J3, "modal_shift_trips", TRIPS),
     _metric(J3, "carbon_price", MONEY),
     *(
-        _metric(J3, f"bus_factor_sensitivity.{field}", TONNES)
+        _metric(J3, f"bus_factor_sensitivity.{field}", TONNES, optional=True)
         for field in ("gross_bus_tonnes_low", "gross_bus_tonnes_high")
     ),
     _metric(J3, "carbon_sensitivity.quinet_2019.carbon_price", MONEY),
@@ -1864,6 +1864,9 @@ def _j3_emissions_balance(
 
 
 BUS_FACTOR_NO_KM = "Needs added bus vehicle-km (DGITM IV.6 §2)."
+GROSS_BUS_SCREENED = (
+    "Gross bus tonnes use screened added bus vehicle-km, outside the reviewed scheme inventory."
+)
 
 
 def _bus_factor_sensitivity(
@@ -1885,7 +1888,9 @@ def _bus_factor_sensitivity(
     }
     reason = NO_J3_ACTIVITY if scheme is None else BUS_FACTOR_NO_KM
     out["unavailable"] = {name: reason for name in bounds} if km is None else {}
-    out["unverified"] = {}
+    out["unverified"] = (
+        {name: GROSS_BUS_SCREENED for name in bounds} if scheme is None else {}
+    )
     return out
 
 
@@ -1947,8 +1952,9 @@ def _carbon_stats(
         "unavailable": {},
         "unverified": {},
         "carbon_sensitivity": {"quinet_2019": alternative},
-        "bus_factor_sensitivity": _bus_factor_sensitivity(None, None, None, p),
     }
+    if mode == "bus":  # A bus-only factor: other service sets publish no block.
+        stats["bus_factor_sensitivity"] = _bus_factor_sensitivity(None, None, None, p)
     why = stats["unavailable"]
     if scheme is None:
         for payload, fields in (
@@ -2024,9 +2030,10 @@ def _carbon_stats(
     if trips is None:
         why["modal_shift_trips"] = "Needs evidence of displaced car passenger trips."
     stats["co2_saving_tonnes"] = tonnes
-    stats["bus_factor_sensitivity"] = _bus_factor_sensitivity(
-        scheme, annual, appraisal.get("additional_trips"), p,
-    )
+    if mode == "bus":
+        stats["bus_factor_sensitivity"] = _bus_factor_sensitivity(
+            scheme, annual, appraisal.get("additional_trips"), p,
+        )
     if tonnes is None and reason is not None:
         why["co2_saving_tonnes"] = reason
     if tonnes is not None and price is not None:

@@ -371,7 +371,7 @@ def _no_rate(route_type: int, family: str, unit: str) -> str:
 
 def test_fleet_size_claim_needs_a_yaml_without_a_fleet_size_input() -> None:
     p = _parameters()
-    for field in ("bcr", "npv", "pv_costs"):
+    for field in ("bcr", "npv", "pv_costs", "pv_benefits", "pv_net_public_expenditure"):
         for mode in ("bus", "all"):
             assert _absence(FLEET_SIZE, field, p, mode=mode) == "pending"
     assert _absence(FLEET_SIZE, "bcr", p, scenario="ps4") == "unmatched"
@@ -379,6 +379,18 @@ def test_fleet_size_claim_needs_a_yaml_without_a_fleet_size_input() -> None:
     for extra in ({"j2_fleet_size": 12}, {"scheme": {"buses_to_buy": 12}}):
         assert _absence(FLEET_SIZE, "bcr", p | extra) == "unmatched"
     assert _absence(FLEET_SIZE, "bcr", {"opex_mode_bounds": {}}) == "unmatched"
+
+
+@pytest.mark.parametrize("mode", ["bus", "all"])
+def test_j2_present_values_admit_fleet_size_claim_without_a_scheme(mode: str) -> None:
+    p = _parameters()
+    j2 = policy.appraise(None, p, inventory_checked=True, scenario="ps1", mode=mode)
+    for field in ("pv_benefits", "pv_net_public_expenditure"):
+        assert FLEET_SIZE in j2["pending_null"][field]
+        assert FLEET_SIZE not in j2["verified_null"][field]
+    other = policy.appraise(None, p, inventory_checked=True, scenario="ps4", mode=mode)
+    for field in ("pv_benefits", "pv_net_public_expenditure"):
+        assert FLEET_SIZE not in other.get("pending_null", {}).get(field, ())
 
 
 def test_retender_claims_need_a_null_yaml_input() -> None:

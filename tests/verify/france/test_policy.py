@@ -1120,7 +1120,7 @@ def test_thermal_bus_factor_and_agglomeration_sensitivity() -> None:
     study = {**BENCHMARKED, "fr_asset_type": "diesel", "forecasts": {}}
     result = policy.appraise(study, p)
     assert result["net_tonnes_saved"] == pytest.approx(CAR_TONNES - 500 * THERMAL_FACTOR / 1000)
-    j3 = policy._carbon_stats(study, result, p)
+    j3 = policy._carbon_stats(study, result, p, mode="bus")
     assert j3["co2_saving_tonnes"] == pytest.approx(result["net_tonnes_saved"])
     sensitivity = j3["bus_factor_sensitivity"]
     assert sensitivity["gross_bus_tonnes_low"] == pytest.approx(500 * 1.384 / 1000)
@@ -1137,7 +1137,7 @@ def test_thermal_bus_factor_never_covers_electric_or_cited_fleets() -> None:
     result = policy.appraise(cited, p)
     assert result["net_tonnes_saved"] == pytest.approx(CAR_TONNES - 1.0)
     # The range is gross bus tonnes at the Guide CO2 bounds, whatever factor the record cites.
-    gross = policy._carbon_stats(cited, result, p)["bus_factor_sensitivity"]
+    gross = policy._carbon_stats(cited, result, p, mode="bus")["bus_factor_sensitivity"]
     assert gross["gross_bus_tonnes_high"] == pytest.approx(500 * 1.599 / 1000)
 
 
@@ -1148,15 +1148,56 @@ def test_bus_factor_sensitivity_is_null_with_reason_without_vehicle_km() -> None
         if k not in {"additional_vehicle_km", "frequency_scales_service_km"}
     }
     study = {**BENCHMARKED, "fr_asset_type": "diesel", "forecasts": {}, "annual": annual}
-    gross = policy._carbon_stats(study, policy.appraise(study, p), p)["bus_factor_sensitivity"]
+    j3 = policy._carbon_stats(study, policy.appraise(study, p), p, mode="bus")
+    gross = j3["bus_factor_sensitivity"]
     for field in ("gross_bus_tonnes_low", "gross_bus_tonnes_high"):
         assert gross[field] is None and gross["unavailable"][field]
-    none = policy._carbon_stats(None, policy.appraise(None, p), p)["bus_factor_sensitivity"]
-    assert none["gross_bus_tonnes_low"] is None and none["unavailable"]["gross_bus_tonnes_high"]
+        assert field not in gross["unverified"]  # A reviewed scheme stays strict.
+    none = policy._carbon_stats(None, policy.appraise(None, p), p, mode="bus")
+    gross = none["bus_factor_sensitivity"]
+    assert gross["gross_bus_tonnes_low"] is None and gross["unavailable"]["gross_bus_tonnes_high"]
     assert {m.json_path for m in policy.SECTION_METRICS} >= {
         "$.bus_factor_sensitivity.gross_bus_tonnes_low",
         "$.bus_factor_sensitivity.gross_bus_tonnes_high",
     }
+
+
+@pytest.mark.parametrize("mode", ["all", None])
+def test_bus_factor_block_is_expected_in_bus_mode_only(mode: str | None) -> None:
+    p = _cited()
+    study = {**BENCHMARKED, "fr_asset_type": "diesel", "forecasts": {}}
+    for scheme in (study, None):
+        j3 = policy._carbon_stats(scheme, policy.appraise(scheme, p), p, mode=mode)
+        assert "bus_factor_sensitivity" not in j3
+
+
+@pytest.mark.parametrize(
+    ("mode", "published", "status"),
+    [
+        ("bus", '{"bus_factor_sensitivity": {"gross_bus_tonnes_low": 12.5}}', "UNVERIFIED"),
+        ("all", "{}", "PASS"),
+        ("all", '{"bus_factor_sensitivity": {"gross_bus_tonnes_low": 12.5}}', "FAIL"),
+        ("bus", "{}", "FAIL"),
+    ],
+)
+def test_bus_factor_status_without_a_reviewed_scheme(
+    mode: str, published: str, status: str,
+) -> None:
+    p = _cited()
+    metric = next(
+        m for m in policy.SECTION_METRICS
+        if m.json_path == "$.bus_factor_sensitivity.gross_bus_tonnes_low"
+    )
+    reference = policy._carbon_stats(
+        None, policy.appraise(None, p), p, mode=mode, inventory_checked=True,
+    )
+    with duckdb.connect() as db:
+        actual = query_section(db, "SELECT ?::JSON", metric, [published])
+        expected = query_section(db, "SELECT ?::JSON", metric, [json.dumps(reference)])
+    check = compare_section("a", metric, actual, expected)
+    assert check.status == status
+    if status == "UNVERIFIED":
+        assert check.detail == policy.GROSS_BUS_SCREENED
 
 
 def test_verifier_carbon_plateau_and_valuation_year() -> None:
