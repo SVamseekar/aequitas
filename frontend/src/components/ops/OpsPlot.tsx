@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import * as Plot from '@observablehq/plot'
+import * as Plot from '@/components/charts/plot'
 import { fieldNumber } from '@/components/fieldState/fieldState'
 import { useChartWidth } from '@/hooks/useChartWidth'
 

@@ -123,7 +123,7 @@ describe("GaugeChart", () => {
       />,
     )
     const svg = screen.getByRole('img').querySelector('svg')!
-    const circle = svg.querySelector('[aria-label="dot"] circle')!
+    const circle = svg.querySelector('[data-mark="dot"] circle')!
     const cx = Number(circle.getAttribute('cx'))
     const cy = Number(circle.getAttribute('cy'))
     const proto = SVGElement.prototype as SVGElement & { getBBox?: () => DOMRect }

@@ -6,7 +6,7 @@ describe('Feature importance measure boundaries', () => {
     render(<ShapBarChart chartData={{ model_r2: null, features: [{ name: 'nocar_pct', importance: 0.083 }, { name: 'urban_enc', importance: 0 }, { name: 'Missing', importance: null }] }} />)
     const plot = screen.getByRole('img')
     expect(plot).toHaveTextContent('Car-free households')
-    expect(plot.querySelectorAll('[aria-label="bar"] rect')).toHaveLength(2)
+    expect(plot.querySelectorAll('[data-mark="bar"] rect')).toHaveLength(2)
     expect(plot).not.toHaveTextContent('Missing')
     expect(plot).not.toHaveTextContent('R²')
   })

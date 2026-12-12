@@ -8,7 +8,7 @@ describe('Stored route distributions',()=>{
     render(<BoxViolinChart chartData={{unit:'km',groups:[{label:'Actual region',min:0,q1:5,median:10,q3:15,max:40,outliers:[40,null]}]}} />)
     const plot=screen.getByRole('img')
     expect(plot).toHaveTextContent('km')
-    expect(plot.querySelectorAll('[aria-label="dot"] circle')).toHaveLength(1)
+    expect(plot.querySelectorAll('[data-mark="dot"] circle')).toHaveLength(1)
     expect(screen.getByText(/No density curve is inferred/)).toBeInTheDocument()
   })
   it('keeps missing and invalid quartiles unavailable',()=>{

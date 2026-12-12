@@ -1,5 +1,5 @@
 import { useRef, useEffect, useMemo } from 'react'
-import * as Plot from '@observablehq/plot'
+import * as Plot from '@/components/charts/plot'
 import { CATEGORICAL } from '@/lib/colours'
 import { useChartWidth } from '@/hooks/useChartWidth'
 import { ChartDataDisclosure } from './DataTable'

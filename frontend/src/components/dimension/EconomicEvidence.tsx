@@ -94,7 +94,7 @@ export function EconomicEvidence({ section }: { section: SectionItem }) {
       <h2>{label}</h2>
       {row.field.state === 'value' || row.field.state === 'range'
         ? <strong className="break-words"><EvidenceValue {...row} /></strong>
-        : <p><EvidenceValue {...row} /></p>}
+        : <div><EvidenceValue {...row} /></div>}
     </section>)}</div>
     {priority ? <EconomicPriorities section={section} /> : <>
       <div className={hasEvidencePanel && exhibitChart ? 'network-main' : undefined}>

@@ -1,5 +1,5 @@
 import { useRef, useEffect, useMemo } from 'react'
-import * as Plot from '@observablehq/plot'
+import * as Plot from '@/components/charts/plot'
 import { CATEGORICAL } from '@/lib/colours'
 import { useChartWidth } from '@/hooks/useChartWidth'
 import { finiteObservation as finite } from '@/lib/serviceData'
@@ -30,7 +30,7 @@ export default function ScatterClustersChart({ chartData, onPointSelect }: { cha
       color:{domain,range:colors,legend:!compact,tickFormat:name,label:'Stored cluster'},
       marks:[Plot.dot(points,{x:'x',y:'y',fill:row=>String(row.cluster),opacity:0.55,r:2.5,tip:true,
         title:row=>`${row.id??'Source identifier unavailable'}\n${clusters.find(cluster=>key(cluster)===String(row.cluster))?.label??`Cluster ${row.cluster}`}\n${chartData.x_label??'X'}: ${row.x}\n${chartData.y_label??'Y'}: ${row.y}`})]})
-    if (onPointSelect) plot.querySelectorAll('[aria-label="dot"] circle').forEach((circle,index)=>{
+    if (onPointSelect) plot.querySelectorAll('[data-mark="dot"] circle').forEach((circle,index)=>{
       circle.addEventListener('click',()=>onPointSelect(points[index]))
       ;(circle as SVGElement).style.cursor='pointer'
     })

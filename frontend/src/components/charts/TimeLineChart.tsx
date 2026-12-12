@@ -1,5 +1,5 @@
 import { useEffect, useRef } from "react"
-import * as Plot from "@observablehq/plot"
+import * as Plot from "@/components/charts/plot"
 import { useChartWidth } from "@/hooks/useChartWidth"
 import type { TimePoint } from "@/api/types"
 
@@ -70,7 +70,7 @@ export default function TimeLineChart({
 
   return (
     <div ref={containerRef} className="p-2 overflow-x-auto">
-      <div ref={ref} data-testid="time-chart" />
+      <div ref={ref} data-testid="time-chart" role="img" aria-label={`${metricLabel} over time`} />
     </div>
   )
 }

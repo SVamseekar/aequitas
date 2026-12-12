@@ -1,5 +1,5 @@
 import { useRef, useEffect } from "react"
-import * as Plot from "@observablehq/plot"
+import * as Plot from "@/components/charts/plot"
 import { useChartWidth } from "@/hooks/useChartWidth"
 
 interface CurvePoint {

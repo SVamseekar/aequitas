@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import * as Plot from '@observablehq/plot'
+import * as Plot from '@/components/charts/plot'
 import { EvidenceTable, EvidenceValue } from '@/components/evidence/EvidenceBlocks'
 import { useChartWidth } from '@/hooks/useChartWidth'
 import type { ReachBandRow, ReachResult } from '@/api/types'

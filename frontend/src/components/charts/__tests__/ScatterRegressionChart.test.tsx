@@ -57,8 +57,8 @@ describe('ScatterRegressionChart source precision', () => {
     const plot = screen.getByRole('img')
     expect(plot).toHaveTextContent('r = -0.3127')
     expect(plot).toHaveTextContent('p < 0.0001')
-    expect(plot.querySelectorAll('[aria-label="dot"] circle')).toHaveLength(2)
-    expect(plot.querySelectorAll('[aria-label="line"] path')).toHaveLength(0)
+    expect(plot.querySelectorAll('[data-mark="dot"] circle')).toHaveLength(2)
+    expect(plot.querySelectorAll('[data-mark="line"] path')).toHaveLength(0)
   })
   it('reports unavailable rather than drawing an empty relationship plot', () => {
     render(<ScatterRegressionChart chartData={{ data: [{ x: null, y: null }] }} />)

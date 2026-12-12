@@ -1,5 +1,5 @@
 import { useEffect, useRef } from 'react'
-import * as Plot from '@observablehq/plot'
+import * as Plot from '@/components/charts/plot'
 import { useChartWidth } from '@/hooks/useChartWidth'
 
 export interface DecileRow { decile: number; gained: number | null; lost: number | null }

@@ -383,7 +383,7 @@ export default function ChoroplethMap({ chartData, onAreaClick, className,onStat
         ref={ref}
         className="h-full w-full"
         aria-label={(chartData.title as string | undefined) ?? "Choropleth map"}
-        role="img"
+        role="region"
       />
       {svgMarkup && (
         <div

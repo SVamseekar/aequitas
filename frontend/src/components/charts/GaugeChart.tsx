@@ -1,5 +1,5 @@
 import { useEffect, useMemo, useRef } from 'react'
-import * as Plot from '@observablehq/plot'
+import * as Plot from '@/components/charts/plot'
 import { useChartWidth } from '@/hooks/useChartWidth'
 import { formatMaxDigits, roundDisplay } from '@/lib/serviceData'
 import { hhiBandLabel, isHhi } from './chartPrecision'

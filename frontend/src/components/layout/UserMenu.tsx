@@ -92,7 +92,7 @@ export function UserMenu() {
         onKeyDown={handleTriggerKeyDown}
         aria-haspopup="menu"
         aria-expanded={open}
-        aria-label="User menu"
+        aria-label={name ? `${name}, user menu` : "User menu"}
         className="flex items-center gap-2 hover:opacity-80 transition-opacity"
       >
         {avatar && !imgError ? (

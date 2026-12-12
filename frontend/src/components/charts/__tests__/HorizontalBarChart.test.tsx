@@ -5,13 +5,13 @@ import HorizontalBarChart from '../HorizontalBarChart'
 describe('HorizontalBarChart observations', () => {
   it('preserves supplied category order and zeroes when a reference uses geography order', () => {
     render(<HorizontalBarChart chartData={{type:'horizontal_bar',order:'source',color_by:'rank',palette:['#7ba17b','#db6139'],data:[{label:'Source first',value:0},{label:'Source second',value:12}]}} />)
-    const labels=Array.from(screen.getByRole('img').querySelectorAll('[aria-label="y-axis tick label"] text')).map(node=>node.textContent)
+    const labels=Array.from(screen.getByRole('img').querySelectorAll('[data-mark="y-axis tick label"] text')).map(node=>node.textContent)
     expect(labels).toEqual(['Source first','Source second'])
     expect(screen.getByRole('img')).toHaveTextContent('0')
   })
   it('maps grouped colors in supplied series order rather than alphabetic order', () => {
     render(<HorizontalBarChart chartData={{ type: 'grouped_bar', categories: ['Region'], palette: ['#6a98b6','#d65b2d'], series: [{ name: 'Weekday departures', values: [20] }, { name: 'Sunday departures', values: [10] }] }} />)
-    const bars = screen.getByRole('img').querySelectorAll('[aria-label="bar"] rect')
+    const bars = screen.getByRole('img').querySelectorAll('[data-mark="bar"] rect')
     expect(bars[0]).toHaveAttribute('fill', '#6a98b6')
     expect(bars[1]).toHaveAttribute('fill', '#d65b2d')
   })
@@ -54,7 +54,7 @@ describe('HorizontalBarChart observations', () => {
     render(<HorizontalBarChart chartData={{ type: 'grouped_bar', categories: ['West Midlands'],
       series: [{ name: 'Urban', values: [67.718] }, { name: 'Rural', values: [37.842] }],
     }} />)
-    const bars = screen.getByRole('img').querySelectorAll('[aria-label="bar"] rect')
+    const bars = screen.getByRole('img').querySelectorAll('[data-mark="bar"] rect')
     expect(bars).toHaveLength(2)
     expect(bars[0].getAttribute('x')).toBe(bars[1].getAttribute('x'))
     expect(bars[0].getAttribute('y')).not.toBe(bars[1].getAttribute('y'))
@@ -71,6 +71,6 @@ describe('HorizontalBarChart observations', () => {
 
 it('uses zero-width marks for a series with only observed zeroes', () => {
   render(<HorizontalBarChart chartData={{ type: 'horizontal_bar', data: [{ label: 'Corse', value: 0 }] }} />)
-  const bar = screen.getByRole('img').querySelector('[aria-label="bar"] rect')
+  const bar = screen.getByRole('img').querySelector('[data-mark="bar"] rect')
   expect(bar).toHaveAttribute('width', '0')
 })

@@ -1,6 +1,6 @@
 import { ChartInsights } from '@/components/dimension/ChartInsights'
 import { useEffect, useRef } from 'react'
-import * as Plot from '@observablehq/plot'
+import * as Plot from '@/components/charts/plot'
 import type { SectionItem } from '@/api/types'
 import { useChartWidth } from '@/hooks/useChartWidth'
 import { finiteObservation as finite, operatingHours, serviceClock, serviceObservation } from '@/lib/serviceData'

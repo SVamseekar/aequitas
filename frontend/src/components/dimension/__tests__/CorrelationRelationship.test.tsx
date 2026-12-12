@@ -7,7 +7,7 @@ describe('Relationship reference summary',()=>{
  it('keeps full-filter count separate from sample points and retains observed zero',async()=>{
   render(<CorrelationRelationship section={section} />)
   const plot=await screen.findByRole('img',{name:'IMD score and Stops per 1,000 residents'})
-  expect(plot.querySelectorAll('[aria-label="dot"] circle')).toHaveLength(1)
+  expect(plot.querySelectorAll('[data-mark="dot"] circle')).toHaveLength(1)
   const aside=screen.getByRole('complementary')
   expect(aside.querySelector('.correlation-value')).toHaveTextContent(/^0\.000$/)
   expect(within(aside).getByText('300')).toBeInTheDocument()

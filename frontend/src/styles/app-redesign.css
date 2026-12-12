@@ -5,7 +5,7 @@
 .app-nav-label { padding: 0 16px; margin: 6px 0 9px; font-size: 12px; text-transform: uppercase; color: #343332; }
 .app-nav-link { display: flex; align-items: center; gap: 14px; border-radius: 4px; padding: 8px 18px; min-height: 39px; font-size: 14px; color: #33322f; }
 .app-nav-link:hover { background: #e9e5df; }
-.app-nav-link.is-active { color: #b84115; background: #f4dfd2; font-weight: 500; }
+.app-nav-link.is-active { color: #a93a10; background: #f4dfd2; font-weight: 500; }
 .app-methodology { margin-top: auto; }
 .app-navigation-disclosure > summary { display: none; }
 .app-workspace { margin-left: 198px; display: flex; flex-direction: column; min-height: 100vh; }
