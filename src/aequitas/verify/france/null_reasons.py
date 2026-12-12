@@ -337,6 +337,76 @@ def route_type_sentences(p: Mapping[str, Any]) -> tuple[str, ...]:
     )
 
 
+# FR-03c absences (research/20261211-fr-j2.md, 20261211-fr-co2-opex.md). Each claim is
+# admitted only while france.yaml, read as data, still shows the absence it names.
+FLEET_SIZE = (
+    "Needs the scheme fleet size (buses to buy), tax accounts and a complete benefit stream "
+    "for a benefit-cost ratio."
+)
+FLEET_SIZE_FIELDS = {"bcr", "npv", "pv_costs"}
+RETENDER_KEY = "ps4_opex_change_after_retender"
+RETENDER = (
+    "No published change in bus operating costs after re-tendering.",
+    "The Ministry gives no figure (Sénat question, July 2026) and the rail forecast does not "
+    "transfer to bus.",
+)
+RATE_PREFIX = "opex_rate_route_type_"
+# Route type -> (yaml entry researched for its family, family, unit of the missing rate).
+RATE_FAMILIES = {
+    **{t: (f"{RATE_PREFIX}2", "rail", "train-km") for t in (2, 100)},
+    **{t: (f"{RATE_PREFIX}200", "coach", "coach-km") for t in (200, 204)},
+}
+UNMATCHED_ROUTE = "No screened route is matched to a local published value."
+
+
+def _names_fleet_size(node: object) -> bool:
+    """Whether any parameter name or value key in ``node`` names a fleet size."""
+    if isinstance(node, Mapping):
+        return any(
+            re.search("fleet|buses", str(key), re.IGNORECASE) or _names_fleet_size(value)
+            for key, value in node.items()
+        )
+    return isinstance(node, (list, tuple)) and any(map(_names_fleet_size, node))
+
+
+def _no_national(p: Mapping[str, Any], key: str) -> bool:
+    """``key`` is a researched rate entry whose national value is null."""
+    entry = p.get(key)
+    return isinstance(entry, Mapping) and "national" in entry and entry["national"] is None
+
+
+def _rate_claims(p: Mapping[str, Any]) -> tuple[str, ...]:
+    claims = []
+    for route_type, (family_key, family, unit) in sorted(RATE_FAMILIES.items()):
+        own = f"{RATE_PREFIX}{route_type}"
+        if not _no_national(p, family_key) or (own in p and not _no_national(p, own)):
+            continue
+        claims.append(
+            f"No applicable operating-cost rate for GTFS route type {route_type}: "
+            f"no national {family} value per {unit}."
+        )
+    keys = [key for key in p if key.startswith(RATE_PREFIX)]
+    if keys and all(_no_national(p, key) and p[key].get("local") for key in keys):
+        claims.append(UNMATCHED_ROUTE)  # france.yaml holds local rates only.
+    return tuple(claims)
+
+
+def absence_claims(
+    field: str, scenario: str | None, mode: str, p: Mapping[str, Any]
+) -> tuple[str, ...]:
+    """FR-03c claims that france.yaml currently supports for one calculation."""
+    if scenario == "ps1" and field in FLEET_SIZE_FIELDS:
+        # An empty parameter set proves nothing: the cited bus price must be there.
+        return (FLEET_SIZE,) if "j2_bus_capex" in p and not _names_fleet_size(p) else ()
+    if field != "operating_cost":
+        return ()
+    if scenario == "ps4" and RETENDER_KEY in p and p[RETENDER_KEY] is None:
+        return RETENDER
+    if scenario == "ps1" and mode != "bus":
+        return _rate_claims(p)
+    return ()
+
+
 def pending_claims(
     field: str,
     scenario: str | None,
@@ -351,6 +421,21 @@ def pending_claims(
     computes it (J1, J2, J3 and G5 use PS1), ``mode`` the scope's service set.
     Named parameter sensitivities never receive these claims.
     """
+    return (
+        *_prerequisite_claims(field, scenario, mode, aom_proof=aom_proof, p=p),
+        *absence_claims(field, scenario, mode, p),
+    )
+
+
+def _prerequisite_claims(
+    field: str,
+    scenario: str | None,
+    mode: str,
+    *,
+    aom_proof: Iterable[str],
+    p: Mapping[str, Any],
+) -> tuple[str, ...]:
+    """Claims naming the calculation's own prerequisites."""
     bus = mode == "bus"
     if scenario == "ps1" and field in {"additional_trips", "time_benefit"}:
         claims = [DEMAND_BUS if bus else DEMAND_ALL]

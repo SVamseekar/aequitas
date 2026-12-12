@@ -209,7 +209,9 @@ def test_named_sensitivities_get_inventory_proof_only() -> None:
         assert "pending_null" not in named, name
         for proof in named["verified_null"].values():
             assert proof == (policy.NO_SCHEME, policy.APPRAISAL_REQUIRED), name
-    assert result["pending_null"]["operating_cost"] == nr.COST_BY_SCENARIO["ps4"]
+    assert result["pending_null"]["operating_cost"] == (
+        *nr.COST_BY_SCENARIO["ps4"], *nr.RETENDER,
+    )
     low = result["sensitivity"]["low"]["verified_null"]["operating_cost"]
     assert policy.REASONS["operating_cost"] not in low  # Cerema central-estimate wording.
 
@@ -339,3 +341,103 @@ def test_icon_several_networks_and_unlinked_follow_on() -> None:
 def test_bhns_census_attributed_through_own_feed_owner() -> None:
     census = pd.DataFrame({"feed": ["10", "99"], "census_line": ["Ligne A", "Ligne Z"]})
     assert nr.bhns_by_aom(census, {LONE: (10, 11)}) == {LONE: ["Ligne A"]}
+
+
+FLEET_SIZE = (
+    "Needs the scheme fleet size (buses to buy), tax accounts and a complete benefit stream "
+    "for a benefit-cost ratio."
+)
+RETENDER = (
+    "No published change in bus operating costs after re-tendering.",
+    "The Ministry gives no figure (Sénat question, July 2026) and the rail forecast does not "
+    "transfer to bus.",
+)
+UNMATCHED_ROUTE = "No screened route is matched to a local published value."
+
+
+def _absence(
+    reason: str, field: str, p: dict, scenario: str = "ps1", mode: str = "all",
+) -> str:
+    pending = nr.pending_claims(field, scenario, mode, aom_proof=(), p=p)
+    return null_reason_status(reason, policy.generic_proof(field, mode), pending)[0]
+
+
+def _no_rate(route_type: int, family: str, unit: str) -> str:
+    return (
+        f"No applicable operating-cost rate for GTFS route type {route_type}: "
+        f"no national {family} value per {unit}."
+    )
+
+
+def test_fleet_size_claim_needs_a_yaml_without_a_fleet_size_input() -> None:
+    p = _parameters()
+    for field in ("bcr", "npv", "pv_costs"):
+        for mode in ("bus", "all"):
+            assert _absence(FLEET_SIZE, field, p, mode=mode) == "pending"
+    assert _absence(FLEET_SIZE, "bcr", p, scenario="ps4") == "unmatched"
+    assert _absence(FLEET_SIZE, "time_benefit", p) == "unmatched"
+    for extra in ({"j2_fleet_size": 12}, {"scheme": {"buses_to_buy": 12}}):
+        assert _absence(FLEET_SIZE, "bcr", p | extra) == "unmatched"
+    assert _absence(FLEET_SIZE, "bcr", {"opex_mode_bounds": {}}) == "unmatched"
+
+
+def test_retender_claims_need_a_null_yaml_input() -> None:
+    p = _parameters()
+    key = "ps4_opex_change_after_retender"
+    for sentence in (*RETENDER, " ".join(RETENDER)):
+        assert _absence(sentence, "operating_cost", p, scenario="ps4") == "pending"
+        assert _absence(sentence, "operating_cost", p, scenario="ps2") == "unmatched"
+        assert _absence(sentence, "bcr", p, scenario="ps4") == "unmatched"
+        published = p | {key: -5.0}
+        assert _absence(sentence, "operating_cost", published, scenario="ps4") == "unmatched"
+        missing = {k: v for k, v in p.items() if k != key}
+        assert _absence(sentence, "operating_cost", missing, scenario="ps4") == "unmatched"
+
+
+@pytest.mark.parametrize(
+    ("route_type", "family", "unit", "key"),
+    [
+        (2, "rail", "train-km", "opex_rate_route_type_2"),
+        (100, "rail", "train-km", "opex_rate_route_type_2"),
+        (200, "coach", "coach-km", "opex_rate_route_type_200"),
+        (204, "coach", "coach-km", "opex_rate_route_type_200"),
+    ],
+)
+def test_no_national_rate_claims_need_a_null_national_value(
+    route_type: int, family: str, unit: str, key: str,
+) -> None:
+    p = _parameters()
+    claim = _no_rate(route_type, family, unit)
+    assert _absence(claim, "operating_cost", p) == "pending"
+    assert _absence(claim, "operating_cost", p, mode="bus") == "unmatched"
+    assert _absence(claim, "operating_cost", p, scenario="ps2") == "unmatched"
+    priced = p | {key: p[key] | {"national": 20.0}}
+    assert _absence(claim, "operating_cost", priced) == "unmatched"
+    own = p | {f"opex_rate_route_type_{route_type}": {"national": 20.0, "local": []}}
+    assert _absence(claim, "operating_cost", own) == "unmatched"
+    unresearched = {k: v for k, v in p.items() if k != key}
+    assert _absence(claim, "operating_cost", unresearched) == "unmatched"
+
+
+def test_no_national_rate_claim_names_the_right_family_and_type() -> None:
+    p = _parameters()
+    for wrong in (
+        _no_rate(2, "coach", "coach-km"),
+        _no_rate(200, "rail", "train-km"),
+        _no_rate(3, "rail", "train-km"),
+        _no_rate(4, "coach", "coach-km"),
+    ):
+        assert _absence(wrong, "operating_cost", p) == "unmatched"
+
+
+def test_unmatched_route_claim_needs_local_only_rates() -> None:
+    p = _parameters()
+    combined = f"{_no_rate(2, 'rail', 'train-km')} {UNMATCHED_ROUTE}"
+    assert _absence(UNMATCHED_ROUTE, "operating_cost", p) == "pending"
+    assert _absence(combined, "operating_cost", p) == "pending"
+    assert _absence(UNMATCHED_ROUTE, "operating_cost", p, mode="bus") == "unmatched"
+    assert _absence(UNMATCHED_ROUTE, "bcr", p) == "unmatched"
+    priced = p | {"opex_rate_route_type_2": p["opex_rate_route_type_2"] | {"national": 20.0}}
+    assert _absence(UNMATCHED_ROUTE, "operating_cost", priced) == "unmatched"
+    empty = {k: v for k, v in p.items() if not k.startswith("opex_rate_route_type_")}
+    assert _absence(UNMATCHED_ROUTE, "operating_cost", empty) == "unmatched"
