@@ -1,13 +1,14 @@
 import type { SectionItem } from '@/api/types'
 import { BusAppraisal } from '@/components/dimension/BusAppraisal'
 import { DrtBenchmark, ProcurementEvidence, ScenarioSources } from '@/components/dimension/ScenarioScreenEvidence'
-import { groupMetrics, scenarioEvidence, topLevelMetrics } from '@/components/dimension/scenarioEvidenceFields'
+import { groupMetrics, scenarioEvidence, targetPopulationLabel, topLevelMetrics } from '@/components/dimension/scenarioEvidenceFields'
 import {
   AomProvenance, EvidenceDetails, EvidenceNotes, EvidenceSource, EvidenceSources,
   EvidenceValue, UnstoredEvidenceSources,
 } from '@/components/evidence/EvidenceBlocks'
 import { evidenceText, humanFieldName, missingEvidence, sectionMetric } from '@/components/evidence/evidenceFields'
 import { FieldValue } from '@/components/fieldState/FieldValue'
+import { OnDemandRoutes } from '@/components/service/OnDemandRoutes'
 import { evidenceReason, fieldRecord } from '@/components/fieldState/fieldState'
 import { economicContext, economyMetrics } from '@/lib/economicPresentation'
 import { CONCENTRATION_DEFINITION, PALMA_DEFINITION } from '@/lib/metricsCanon'
@@ -28,7 +29,7 @@ function PublicScenarioDetails({ section, country }: { section: SectionItem; cou
   const costUnit = screenUnit ?? (currency && `${currency}/year`)
   return <>
     <EvidenceDetails metrics={[
-      { label: 'Target population', field: target.read('population_affected', 'people'), unit: 'people' },
+      { label: targetPopulationLabel(target), field: target.read('population_affected', 'people'), unit: 'people' },
       { label: 'Targeting basis', field: target.read('scope', 'who') },
       { label: 'CO₂ saved', field: target.read('co2_saving_t_yr', 'co2_t'), unit: 'tonnes/year' },
       ...(!procurement && (!hasScreen || target.has('estimated_annual_cost_m', 'cost_m')) ? [{
@@ -59,7 +60,7 @@ function PublicScenarioDetails({ section, country }: { section: SectionItem; cou
     <EvidenceNotes fields={target.fields} legacy={target.record} />
     <ScenarioSources group={target} /><ScenarioSources group={stats} />
     <details><summary>Stored scenario inputs</summary><EvidenceDetails metrics={topLevelMetrics(target, [
-      'reason', 'id', 'name', 'scope', 'who', 'population_affected', 'people', 'co2_saving_t_yr', 'co2_t', 'estimated_annual_cost_m', 'cost_m',
+      'reason', 'id', 'name', 'scope', 'who', 'population_affected', 'people', 'co2_saving_t_yr', 'co2_t', 'estimated_annual_cost_m', 'cost_m', 'population_geography',
     ])} /></details>
   </>
 }
@@ -106,6 +107,7 @@ export function PublicExhibitDetails({ section, country }: { section: SectionIte
     <EvidenceSources fields={section.fields} legacy={section.stats} records={['source']} arrays={['provenance']} />
     <AomProvenance fields={screen} />
     <UnstoredEvidenceSources fields={screen} />
+    <OnDemandRoutes section={section} />
     {isEconomic && (section.appraisal || Object.keys(appraisal).length > 0) && <BusAppraisal appraisal={section.appraisal} stats={appraisal} />}
   </>
 }

@@ -25,6 +25,7 @@ import { AccessDeserts } from '@/components/access/AccessDeserts'
 import { AccessSettlement } from '@/components/access/AccessSettlement'
 import { OperatingHours } from '@/components/service/OperatingHours'
 import { ServiceRoutes } from '@/components/service/ServiceRoutes'
+import { OnDemandRoutes } from '@/components/service/OnDemandRoutes'
 import { ServiceEvidence } from '@/components/service/ServiceEvidence'
 import { ServiceSummary } from '@/components/service/ServiceSummary'
 import { NetworkDistribution } from '@/components/network/NetworkDistribution'
@@ -224,7 +225,8 @@ function DimensionPageContent() {
         : selected && ['bsa1_franchising_readiness', 'bsa2_operator_concentration', 'bsa3_tier_distribution'].includes(selected.section_id) ? <PolicyEvidence section={selected} sections={unique} />
         : selected && country==='england' && (apiDimensionId==='equity'||selected.section_id==='a4_coverage_equity') ? <EquityEvidence section={selected} />
         : selected ? <SectionCard key={selected.section_id} section={selected} featured />
-        : <p className='app-panel'><FieldValue state={{ kind: 'null', reason: `This exhibit is unavailable for the selected country and filter. ${scopeLabel} · ${pack || 'Current network'}.` }} /></p>}</>}
+        : <p className='app-panel'><FieldValue state={{ kind: 'null', reason: `This exhibit is unavailable for the selected country and filter. ${scopeLabel} · ${pack || 'Current network'}.` }} /></p>}
+      {selected && <OnDemandRoutes section={selected} />}</>}
     </div>
   )
 }

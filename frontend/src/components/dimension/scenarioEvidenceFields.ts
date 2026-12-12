@@ -1,4 +1,4 @@
-import type { FieldState, SectionItem } from '@/api/types'
+import type { FieldState, PopulationGeography, SectionItem } from '@/api/types'
 import {
   evidenceField, evidenceNumber, evidenceText, humanFieldName, nestedEvidence, type EvidenceFields, type EvidenceMetric,
 } from '@/components/evidence/evidenceFields'
@@ -66,6 +66,12 @@ export function topLevelMetrics(group: EvidenceGroup, exclude: readonly string[]
     if (exclude.includes(key) || (!group.fields?.[fieldPointer([key])] && legacy != null && typeof legacy === 'object')) return []
     return [{ label: humanFieldName(key), field: group.read(key), grouping: !key.endsWith('_year') }]
   })
+}
+
+/** Say so when a scenario population ignores the selected area filters. */
+export function targetPopulationLabel(target: EvidenceGroup): string {
+  const national: PopulationGeography = 'national'
+  return evidenceText(target.read('population_geography')) === national ? 'Target population (national)' : 'Target population'
 }
 
 export const scenarioExhibits: Record<string, string> = {

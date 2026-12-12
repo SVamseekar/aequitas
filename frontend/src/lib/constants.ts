@@ -418,6 +418,7 @@ export const FRANCE_SECTION_TITLES: Record<string, string> = {
   a3_walking_distance: "Population within 400 m of a NAP stop",
   a5_service_deserts: "Service deserts (people beyond 400 m)",
   a6_urban_rural_gap: "Urban vs rural coverage (INSEE density)",
+  a7_investment_gap: "Gap to national median weekday service",
   b1_frequency: "Average weekday service quality by région",
   b3_weekend_penalty: "Sunday NAP penalty",
   b5_frequency_deprivation: "Frequency vs F-EDI 2021",

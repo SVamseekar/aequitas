@@ -530,3 +530,23 @@ def test_parse_ademe_factor_exactly_one_match():
     assert S.parse_ademe_factor(lines, name_contains="tramway", unit_contains="passager.km") is None  # none
     assert S.parse_ademe_factor(lines.drop(columns=["Unité_français"]), name_contains="voiture",
                                 unit_contains="passager.km") is None
+
+
+# ---------------------------------------------------------------- FR-12 labels
+
+
+def test_a7_chart_title_names_the_departure_gap() -> None:
+    stats = P.build_a7_stats(AREAS, AREAS, PARAMS, min_areas=1)
+    chart = P.policy_chart("a7_investment_gap", stats)
+    assert chart["title"] == "Gap to national median weekday service"
+
+
+@pytest.mark.parametrize("region", ["R1", "R3"])
+def test_ps4_population_is_labelled_national_in_regional_scopes(region: str) -> None:
+    regional = P.build_ps_scenarios(AREAS[AREAS["region"] == region], AREAS, AOM, PARAMS)
+    national = P.build_ps_scenarios(AREAS, AREAS, AOM, PARAMS)
+    ps4 = regional["ps4"]
+    assert ps4["population_affected"] == national["ps4"]["population_affected"]
+    assert ps4["population_geography"] == "national"
+    assert "national" in ps4["name"] and ps4["scope"].startswith("National")
+    assert all("population_geography" not in regional[sid] for sid in ("ps1", "ps2", "ps3"))

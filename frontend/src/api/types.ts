@@ -460,3 +460,13 @@ type OptionalEvidence<T, Keys extends keyof T> = Omit<T, Keys> & Partial<Pick<T,
 export type SectionItem = OptionalEvidence<SectionEvidence, "fields" | "chart_fields" | "scheme_screen" | "appraisal" | "reach_status">
 
 export type ReachResponse = OptionalEvidence<ReachResult, "status">
+
+/** One route left out of the frequency rankings (`stats.on_demand_routes`). */
+export interface OnDemandRoute {
+  route_id: string
+  route_short_name: string
+  reason: string
+}
+
+/** `scenario.population_geography`: set when the population ignores the area filters. */
+export type PopulationGeography = 'national'

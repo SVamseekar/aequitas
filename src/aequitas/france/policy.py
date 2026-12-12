@@ -71,7 +71,7 @@ MIN_AREAS_DEFAULT = 30
 SCENARIO_IDS = ("ps1", "ps2", "ps3", "ps4")
 
 SECTION_TITLES: dict[str, str] = {
-    "a7_investment_gap": "Investment to reach national median service",
+    "a7_investment_gap": "Gap to national median weekday service",
     "g5_scenario_model": "Scenario modelling",
     "j1_economic_value": "Economic value per région",
     "j2_bcr": "BCR for coverage gaps",
@@ -112,8 +112,12 @@ _SCENARIO_META: dict[str, dict[str, str]] = {
     },
     "ps4": {
         "section": "ps4_franchise",
-        "name": "Combined AOM package (top-5 underserved AOMs, excl. IDFM)",
-        "scope": "IRIS in the five AOMs with the largest service deficit, Île-de-France Mobilités excluded",
+        "name": "Combined AOM package, national (top-5 underserved AOMs, excl. IDFM)",
+        "scope": (
+            "National, not limited to the selected region or area type: IRIS in the five AOMs "
+            "with the largest service deficit, Île-de-France Mobilités excluded"
+        ),
+        "population_geography": "national",
         "confidence": "low",
     },
 }
@@ -585,7 +589,9 @@ def build_scenario(
         unavailable["price_year"] = (
             "No annual operating cost with a documented price year is available."
         )
+    geography = meta.get("population_geography")
     return {
+        **({"population_geography": geography} if geography else {}),
         "id": scenario_id,
         "name": meta["name"],
         "scope": meta["scope"],

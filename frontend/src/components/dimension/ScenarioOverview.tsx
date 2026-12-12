@@ -9,7 +9,7 @@ import { appPath } from '@/lib/appRoutes'
 import { BusAppraisal } from './BusAppraisal'
 import { ScenarioPopulation } from './ScenarioPopulation'
 import { DrtBenchmark, ProcurementEvidence, ScenarioSources } from './ScenarioScreenEvidence'
-import { groupMetrics, populationEvidence, scenarioEvidence, topLevelMetrics } from './scenarioEvidenceFields'
+import { groupMetrics, populationEvidence, scenarioEvidence, targetPopulationLabel, topLevelMetrics } from './scenarioEvidenceFields'
 
 export function ScenarioOverview({ section }: { section: SectionItem }) {
   const { country, region, urbanRural, pack, mode } = useFilters()
@@ -39,7 +39,7 @@ export function ScenarioOverview({ section }: { section: SectionItem }) {
   const carbon = target.read('co2_saving_t_yr', 'co2_t')
   const legacyUnit = currency && `${currency} million/year`
   const values: EvidenceMetric[] = [
-    { label: 'Target population', field: population, unit: 'people' },
+    { label: targetPopulationLabel(target), field: population, unit: 'people' },
     ...(!procurement ? [{ label: 'Annual operating cost', field: annualHeadline, unit: showScreenHeadline || bandHeadline ? costUnit : legacyUnit }] : []),
     { label: 'CO₂ saved', field: carbon, unit: 'tonnes/year' },
   ]
@@ -127,7 +127,7 @@ export function ScenarioOverview({ section }: { section: SectionItem }) {
         <details className="app-panel"><summary>Stored scenario inputs</summary>
           <EvidenceDetails metrics={topLevelMetrics(target, ['id', 'name', 'scope', 'who', 'population_affected', 'people',
             'estimated_annual_cost_m', 'co2_saving_t_yr', 'annual_time_benefit', 'time_benefit_eur', 'co2_value',
-            'bcr', 'price_year', 'opening_year', 'confidence', 'reason'])} />
+            'bcr', 'price_year', 'opening_year', 'confidence', 'reason', 'population_geography'])} />
         </details>
       </aside>
     </div>
