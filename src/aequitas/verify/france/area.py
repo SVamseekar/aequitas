@@ -807,6 +807,7 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
         )
         SELECT t.mode, t.trip_id,
                bool_or(a.kind = 'weekday') AS weekday,
+               bool_or(a.kind = 'saturday') AS saturday,
                bool_or(a.kind = 'sunday') AS sunday
         FROM area_trip_modes t JOIN active a USING (mode, service_id) GROUP BY t.mode, t.trip_id;
 
@@ -864,7 +865,7 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
         FROM area_trip_modes t JOIN endpoints USING (trip_id);
 
         INSERT INTO area_active_trips
-        SELECT getvariable('area_feed'), mode, trip_id, signature, weekday, sunday, is_bus
+        SELECT getvariable('area_feed'), mode, trip_id, signature, weekday, sunday, is_bus, saturday
         FROM area_trip_meta JOIN area_trip_dates USING (mode, trip_id);
 
         -- Place untimed fixed stops only inside their trip's timed intervals.
@@ -915,7 +916,7 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
 
         CREATE OR REPLACE TEMP TABLE area_feed_stop_info AS
         SELECT DISTINCT ON (s.stop_id) s.stop_id, s.lat, s.lon,
-               trim(regexp_replace(lower(strip_accents(n.stop_name)),
+               trim(regexp_replace(n.stop_name,
                     '[\\s\\p{{Z}}\\v\\x{{85}}\\x{{1C}}-\\x{{1F}}]+', ' ', 'g')) AS name
         FROM feed_stops s LEFT JOIN area_feed_stops_labels n USING (stop_id)
         WHERE s.lat BETWEEN 41.30 AND 51.20 AND s.lon BETWEEN -5.20 AND 9.70
@@ -939,11 +940,11 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
             SELECT d.mode, d.trip_id, s.stop_id, d.weekday AS weekday_covered,
                    CASE WHEN d.weekday THEN s.calls ELSE 0 END AS weekday,
                    CASE WHEN d.weekday THEN s.late ELSE 0 END AS evening,
-                   CASE WHEN d.sunday THEN s.calls ELSE 0 END AS sunday
+                   CASE WHEN d.sunday THEN s.calls ELSE 0 END AS sunday,
+                   CASE WHEN d.saturday THEN s.calls ELSE 0 END AS saturday
             FROM scheduled s JOIN area_trip_dates d USING (trip_id)
-            WHERE d.weekday OR d.sunday
             UNION ALL
-            SELECT d.mode, d.trip_id, f.stop_id, true, 0, 0, 0
+            SELECT d.mode, d.trip_id, f.stop_id, true, 0, 0, 0, 0
             FROM flex f JOIN area_trip_dates d USING (trip_id) WHERE d.weekday
         )
         SELECT s.* FROM service s SEMI JOIN area_feed_stop_info i USING (stop_id);
@@ -987,11 +988,12 @@ def _gtfs(db: duckdb.DuckDBPyConnection, root: Path, raw: Path, evidence: Second
         );
         CREATE TEMP TABLE area_calls (
             feed VARCHAR, mode VARCHAR, trip_id VARCHAR, stop_id VARCHAR,
-            weekday_covered BOOLEAN, weekday BIGINT, evening BIGINT, sunday BIGINT
+            weekday_covered BOOLEAN, weekday BIGINT, evening BIGINT, sunday BIGINT,
+            saturday BIGINT
         );
         CREATE TEMP TABLE area_active_trips (
             feed VARCHAR, mode VARCHAR, trip_id VARCHAR, signature VARCHAR,
-            weekday BOOLEAN, sunday BOOLEAN, is_bus BOOLEAN
+            weekday BOOLEAN, sunday BOOLEAN, is_bus BOOLEAN, saturday BOOLEAN
         );
         CREATE TEMP TABLE area_supply_events (
             lat DOUBLE, lon DOUBLE, line VARCHAR, minute BIGINT, departures BIGINT
@@ -1035,21 +1037,39 @@ def _gtfs(db: duckdb.DuckDBPyConnection, root: Path, raw: Path, evidence: Second
     db.execute(Path(__file__).with_name("area_stops.sql").read_text(encoding="utf-8"))
 
 
+def _reach_fingerprint(db: duckdb.DuckDBPyConnection, path: Path) -> str | None:
+    """Read the routing input fingerprint stored in the Parquet file metadata."""
+    row = db.execute(
+        "SELECT decode(value) FROM parquet_kv_metadata(?) WHERE decode(key) = 'PANDAS_ATTRS'",
+        [str(path)],
+    ).fetchone()
+    return json.loads(row[0]).get("input_fingerprint") if row else None
+
+
 def _reach(
     db: duckdb.DuckDBPyConnection, root: Path, processed: Path, evidence: SecondEvidence
 ) -> None:
-    path = processed / "reach_france.parquet"
+    """Load the 13 regional reach files of one routing snapshot, or none of them."""
+    paths = [processed / "reach" / region / "reach_france.parquet" for _, region, _ in REGIONS]
     db.execute(
         "CREATE TEMP TABLE area_reach (iris_code VARCHAR, dest_type VARCHAR, "
         "t_15 DOUBLE, t_30 DOUBLE, t_45 DOUBLE, PRIMARY KEY (iris_code, dest_type))"
     )
-    if not path.is_file():
+    if missing := [path.parent.name for path in paths if not path.is_file()]:
         evidence.notes.append(
-            "A-AREA reach unavailable: missing data/processed/france/reach_france.parquet"
+            f"A-AREA reach unavailable: missing regional files for {', '.join(missing)}"
         )
         return
     try:
-        reach = db.read_parquet(str(path))
+        fingerprints = {_reach_fingerprint(db, path) for path in paths}
+        reach = db.read_parquet([str(path) for path in paths])
+        dates = {day for (day,) in reach.project("reference_date").distinct().fetchall()}
+        for name, values in (("input_fingerprint", fingerprints), ("reference_date", dates)):
+            if len(values) != 1 or None in values:
+                evidence.notes.append(
+                    f"A-AREA reach unavailable: regional files do not share one {name}"
+                )
+                return
         iris = "iris_code" if "iris_code" in reach.columns else "lsoa"
         if "reason" in reach.columns:
             reach = reach.filter("reason IS NULL")
@@ -1060,10 +1080,11 @@ def _reach(
                 for col in ("t_15", "t_30", "t_45")
             )
         ).insert_into("area_reach")
-    except duckdb.Error as exc:
+    except (duckdb.Error, ValueError) as exc:
         evidence.notes.append(f"A-AREA reach unavailable: {str(exc).splitlines()[0]}")
     else:
-        _input(root, path, evidence)
+        for path in paths:
+            _input(root, path, evidence)
 
 
 def prepare(db: duckdb.DuckDBPyConnection, root: Path, evidence: SecondEvidence) -> None:

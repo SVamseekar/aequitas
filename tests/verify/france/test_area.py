@@ -16,6 +16,7 @@ from pyproj import Transformer
 from shapely.geometry import box
 
 from aequitas.verify.compare import SectionObservation, compare_section, query_section
+from aequitas.verify.france.area import REGIONS
 from aequitas.verify.france.pins import (
     IGN_IRIS_ARCHIVE_SHA256,
     IGN_IRIS_ARCHIVE_URL,
@@ -158,15 +159,37 @@ def _feed(
         )
 
 
-def _fixture_reach(root: Path, db: duckdb.DuckDBPyConnection) -> None:
-    processed = root / "data/processed/france"
-    processed.mkdir(parents=True, exist_ok=True)
-    db.sql("""
-        SELECT * FROM (VALUES
-            ('2A0010001', 'gp', 0, 2, 10, NULL), ('2A0020001', 'gp', NULL, 4, 20, NULL),
-            ('350010001', 'gp', 3, 6, 30, NULL), ('350020001', 'gp', 0, 0, 0, 'Unroutable')
-        ) t(iris_code, dest_type, t_15, t_30, t_45, reason)
-    """).write_parquet(str(processed / "reach_france.parquet"))
+def _fixture_reach(
+    root: Path,
+    db: duckdb.DuckDBPyConnection,
+    *,
+    skip: str | None = None,
+    odd_fingerprint: str | None = None,
+    odd_date: str | None = None,
+) -> None:
+    """Write the 13 regional reach files. Only Bretagne and Corse hold fixture IRIS."""
+    rows = {
+        "corse": "('2A0010001', 'gp', 0, 2, 10, NULL), ('2A0020001', 'gp', NULL, 4, 20, NULL)",
+        "bretagne": "('350010001', 'gp', 3, 6, 30, NULL), "
+        "('350020001', 'gp', 0, 0, 0, 'Unroutable')",
+    }
+    for _, region, _ in REGIONS:
+        if region == skip:
+            continue
+        folder = root / "data/processed/france/reach" / region
+        folder.mkdir(parents=True, exist_ok=True)
+        odd = region == "corse"
+        fingerprint = odd_fingerprint if odd and odd_fingerprint else "one"
+        day = odd_date if odd and odd_date else "2026-12-08"
+        values = rows.get(region, f"('{region}', 'gp', 1, 1, 1, NULL)")
+        attrs = json.dumps({"input_fingerprint": fingerprint})
+        db.execute(f"""
+            COPY (SELECT * REPLACE (reason::VARCHAR AS reason), '{day}' AS reference_date
+                  FROM (VALUES {values})
+                  t(iris_code, dest_type, t_15, t_30, t_45, reason))
+            TO '{folder / "reach_france.parquet"}'
+            (FORMAT parquet, KV_METADATA {{PANDAS_ATTRS: '{attrs}'}})
+        """)
 
 
 @pytest.fixture
@@ -710,6 +733,7 @@ def test_all_mode_keeps_bus_stop_owners_and_five_decimal_cells(tmp_path: Path) -
     feeds.mkdir(parents=True)
     for feed, route_type, stops, calls in (
         ("a-tram", 0, "tram,42.1,9.100001,Le\u00a0 Hub", "tram,1,08:00:00"),
+        # One cell after 6-then-5 rounding; direct 5-decimal rounding would split them.
         ("b-bus", 3, "b,44.7511983,4.9203646,Gare", "b,1,07:00:00"),
         ("z-bus", 3, "z,44.751198,4.920365,Gare\nhub,42.1,9.100004,Le Hub",
          "z,1,07:10:00\nhub,2,08:00:00"),
@@ -728,12 +752,10 @@ def test_all_mode_keeps_bus_stop_owners_and_five_decimal_cells(tmp_path: Path) -
         assert db.sql("""
             SELECT mode, feed, id, weekday FROM area_stops ORDER BY mode, feed, id
         """).fetchall() == [
-            ("all", "b-bus.zip", "b", 1),
+            ("all", "b-bus.zip", "b", 2),
             ("all", "z-bus.zip", "hub", 2),
-            ("all", "z-bus.zip", "z", 1),
-            ("bus", "b-bus.zip", "b", 1),
+            ("bus", "b-bus.zip", "b", 2),
             ("bus", "z-bus.zip", "hub", 1),
-            ("bus", "z-bus.zip", "z", 1),
         ]
 
 
@@ -979,3 +1001,177 @@ def test_bounded_clocks_change_sfca_supply_and_exclude_unplaced_stops(
         ]
         urban = _metric(db, "a3_walking_distance", "sfca_score_norm", urban_rural="urban")
         assert urban.value == 0.5
+
+
+def test_reach_reads_the_regional_files_not_the_national_file(tmp_path: Path) -> None:
+    from aequitas.verify.france.area import _reach
+
+    processed = tmp_path / "data/processed/france"
+    with closing(duckdb.connect()) as db:
+        _fixture_reach(tmp_path, db)
+        db.sql(
+            "SELECT '2A0010001' AS iris_code, 'gp' AS dest_type, 99.0 AS t_15, 99.0 AS t_30, "
+            "99.0 AS t_45"
+        ).write_parquet(str(processed / "reach_france.parquet"))
+        evidence = SecondEvidence()
+        _reach(db, tmp_path, processed, evidence)
+        assert db.sql(
+            "SELECT t_15, t_30, t_45 FROM area_reach WHERE iris_code = '2A0010001'"
+        ).fetchall() == [(0, 2, 10)]
+        assert sorted(evidence.inputs) == sorted(
+            f"data/processed/france/reach/{region}/reach_france.parquet"
+            for _, region, _ in REGIONS
+        )
+
+
+@pytest.mark.parametrize(
+    ("fault", "message"),
+    [
+        ({"skip": "normandie"}, "normandie"),
+        ({"odd_fingerprint": "two"}, "input_fingerprint"),
+        ({"odd_date": "2026-12-01"}, "reference_date"),
+    ],
+)
+def test_reach_refuses_an_incomplete_or_mixed_regional_set(
+    tmp_path: Path, fault: dict[str, str], message: str
+) -> None:
+    from aequitas.verify.france.area import _reach
+
+    with closing(duckdb.connect()) as db:
+        _fixture_reach(tmp_path, db, **fault)
+        evidence = SecondEvidence()
+        _reach(db, tmp_path, tmp_path / "data/processed/france", evidence)
+        assert db.sql("SELECT count(*) FROM area_reach").fetchone() == (0,)
+        assert any(message in note for note in evidence.notes), evidence.notes
+        assert not evidence.inputs
+
+
+def _stop_feed(
+    folder: Path,
+    name: str,
+    stops: dict[str, tuple[float, float, str]],
+    trips: list[tuple[int, str, tuple[str, ...]]],
+) -> None:
+    """Write (route_type, service, stop_ids) trips; services are w (Tuesday) and s (Saturday)."""
+    folder.mkdir(parents=True, exist_ok=True)
+    with ZipFile(folder / f"{name}.zip", "w") as archive:
+        types = sorted({route_type for route_type, _, _ in trips})
+        archive.writestr(
+            "routes.txt", "route_id,route_type\n" + "".join(f"r{t},{t}\n" for t in types)
+        )
+        archive.writestr(
+            "stops.txt",
+            "stop_id,stop_lat,stop_lon,stop_name\n"
+            + "".join(f"{i},{lat},{lon},{label}\n" for i, (lat, lon, label) in stops.items()),
+        )
+        archive.writestr(
+            "trips.txt",
+            "trip_id,route_id,service_id\n"
+            + "".join(f"t{n},r{t},{service}\n" for n, (t, service, _) in enumerate(trips)),
+        )
+        archive.writestr(
+            "calendar_dates.txt",
+            "service_id,date,exception_type\nw,20261208,1\ns,20261212,1\n",
+        )
+        archive.writestr(
+            "stop_times.txt",
+            "trip_id,stop_id,stop_sequence,departure_time\n"
+            + "".join(
+                f"t{n},{stop},{k},{8 + n:02d}:{k:02d}:00\n"
+                for n, (_, _, path) in enumerate(trips)
+                for k, stop in enumerate(path, 1)
+            ),
+        )
+
+
+def _owned_stops(root: Path, mode: str) -> list[tuple[str, str]]:
+    from aequitas.verify.france.area import _gtfs
+
+    with closing(duckdb.connect()) as db:
+        _gtfs(db, root, root / "data/raw/france", SecondEvidence())
+        return db.execute(
+            "SELECT feed, id FROM area_stops WHERE mode = ? ORDER BY feed, id", [mode]
+        ).fetchall()
+
+
+HUB = (42.1, 9.1, "Hub")
+
+
+def test_all_mode_prefers_the_bus_mode_owner_over_another_bus_copy(tmp_path: Path) -> None:
+    feeds = tmp_path / "data/raw/france/nap_gtfs"
+    # a: one bus stop, three stops in all mode. b: two bus stops, two in all mode.
+    _stop_feed(
+        feeds, "a", {"hub": HUB, "m": (42.2, 9.2, "M"), "n": (42.3, 9.3, "N")},
+        [(3, "w", ("hub",)), (0, "w", ("m", "n"))],
+    )
+    _stop_feed(feeds, "b", {"hub": HUB, "q": (42.4, 9.4, "Q")}, [(3, "w", ("hub", "q"))])
+    assert _owned_stops(tmp_path, "all") == [
+        ("a.zip", "hub"), ("a.zip", "m"), ("a.zip", "n"), ("b.zip", "q"),
+    ]
+
+
+@pytest.mark.parametrize("mode", ["bus", "all"])
+def test_a_saturday_only_bus_stop_can_own_a_point(tmp_path: Path, mode: str) -> None:
+    feeds = tmp_path / "data/raw/france/nap_gtfs"
+    # a needs one weekday trip elsewhere to be admitted at all.
+    _stop_feed(
+        feeds, "a", {"hub": HUB, "r": (42.2, 9.2, "R")}, [(3, "s", ("hub",)), (3, "w", ("r",))]
+    )
+    _stop_feed(
+        feeds, "b", {"hub": HUB, "q": (42.4, 9.4, "Q"), "z": (42.5, 9.5, "Z")},
+        [(3, "w", ("hub", "q", "z"))],
+    )
+    assert _owned_stops(tmp_path, mode) == [
+        ("a.zip", "hub"), ("a.zip", "r"), ("b.zip", "q"), ("b.zip", "z"),
+    ]
+
+
+def test_owner_rank_counts_stops_before_trip_deduplication(tmp_path: Path) -> None:
+    feeds = tmp_path / "data/raw/france/nap_gtfs"
+    shared = {"u": (42.2, 9.2, "U"), "v": (42.3, 9.3, "V")}
+    _stop_feed(feeds, "a", shared, [(3, "w", ("u", "v"))])
+    # b serves three stops. c serves four, but two only on the trip that copies a.
+    _stop_feed(
+        feeds, "b", {"hub": HUB, "q": (42.4, 9.4, "Q"), "z": (42.5, 9.5, "Z")},
+        [(3, "w", ("hub", "q", "z"))],
+    )
+    _stop_feed(
+        feeds, "c", {**shared, "hub": HUB, "x": (42.6, 9.6, "X")},
+        [(3, "w", ("u", "v")), (3, "w", ("hub", "x"))],
+    )
+    assert _owned_stops(tmp_path, "bus") == [
+        ("a.zip", "u"), ("a.zip", "v"), ("b.zip", "hub"), ("b.zip", "q"), ("b.zip", "z"),
+        ("c.zip", "x"),
+    ]
+
+
+def test_a_saturday_trip_copied_from_another_feed_does_not_serve_its_stop(tmp_path: Path) -> None:
+    feeds = tmp_path / "data/raw/france/nap_gtfs"
+    ends = {"u": (42.1, 9.1, "U"), "v": (42.2, 9.2, "V")}
+    _stop_feed(
+        feeds, "a",
+        {**ends, "p": (42.3, 9.3, "P"), "q": (42.4, 9.4, "Q"), "r": (42.5, 9.5, "R")},
+        [(3, "s", ("u", "v")), (3, "w", ("p", "q", "r"))],
+    )
+    # b has fewer stops, but its Saturday trip is a's trip, so only a serves u and v.
+    _stop_feed(
+        feeds, "b", {**ends, "m": (42.6, 9.6, "M"), "n": (42.7, 9.7, "N")},
+        [(3, "s", ("u", "v")), (3, "w", ("m", "n"))],
+    )
+    assert _owned_stops(tmp_path, "bus") == [
+        ("a.zip", "p"), ("a.zip", "q"), ("a.zip", "r"), ("a.zip", "u"), ("a.zip", "v"),
+        ("b.zip", "m"), ("b.zip", "n"),
+    ]
+
+
+@pytest.mark.parametrize(("label", "kept"), [(" Église ", 2), ("église", 3), ("Eglise", 3)])
+def test_the_fold_name_is_trimmed_and_keeps_case_and_accents(
+    tmp_path: Path, label: str, kept: int
+) -> None:
+    feeds = tmp_path / "data/raw/france/nap_gtfs"
+    _stop_feed(feeds, "a", {"hub": (42.1, 9.1, "Église")}, [(3, "w", ("hub",))])
+    _stop_feed(
+        feeds, "b", {"hub": (42.1, 9.1, label), "q": (42.4, 9.4, "Q")},
+        [(3, "w", ("hub", "q"))],
+    )
+    assert len(_owned_stops(tmp_path, "bus")) == kept
