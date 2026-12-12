@@ -1712,3 +1712,39 @@ def test_scope_with_only_on_demand_routes_keeps_the_list() -> None:
     }
     assert nw.with_on_demand_routes({}, []) == {"insufficient_data": True, "on_demand_routes": []}
     assert nw.with_on_demand_routes({"n_routes": 2}, [])["on_demand_routes"] == []
+
+
+def test_route_with_deduplicated_scheduled_trips_is_not_on_demand(tmp_path: Path) -> None:
+    """FR-10t: a scheduled trip removed as a cross-feed copy still keeps its route ranked."""
+    import zipfile
+
+    def feed(name: str) -> Path:
+        path = write_feed(
+            tmp_path / f"{name}.zip",
+            routes=[("R1", 3, "1", "A1")],
+            trips=[("o", "R1", ""), ("p", "R1", "")],
+            stop_times=[
+                ("o", 1, "S1", "08:00:00"), ("o", 2, "S2", "08:10:00"),
+                ("p", 1, "S1", "1" + name[0] + ":00:00"), ("p", 2, "S2", "1" + name[0] + ":10:00"),
+            ],
+        )
+        with zipfile.ZipFile(path) as z:
+            files = {n: z.read(n).decode() for n in z.namelist()}
+        rows = files["stop_times.txt"].splitlines()
+        files["stop_times.txt"] = "\n".join(
+            [rows[0] + ",pickup_type,drop_off_type"]
+            + [row + (",2,2" if row.startswith("p,") else ",0,0") for row in rows[1:]]
+        ) + "\n"
+        with zipfile.ZipFile(path, "w") as z:
+            for n, text in files.items():
+                z.writestr(n, text)
+        return path
+
+    tables = nw.build_route_tables(
+        {"100": scan(feed("100")), "200": scan(feed("200"))}, geography(), mode="bus",
+    )
+    rg = tables.route_geometries.set_index("route_id")
+
+    assert sorted(rg["n_trips_per_day"]) == [1, 2]  # the copy of "o" counts once
+    assert not rg["on_demand"].any()
+    assert tables.route_trip_frequency["route_id"].nunique() == 2

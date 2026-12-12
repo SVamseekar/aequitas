@@ -1424,16 +1424,20 @@ def build_route_tables(
     tt = with_dups.loc[with_dups["alive"] & with_dups["route_type"].isin(allowed)]
     if has_bus_weekday:
         tt = tt.assign(rejected_trip=tt["trip_id"].where(tt["shape_rejected"]))
-    trip_on_demand = (
-        tt["on_demand"].fillna(False).astype(bool) if "on_demand" in tt
-        else pd.Series(False, index=tt.index)
-    )
     # A route is on demand when every reference weekday trip is (FR-10t), counted before
-    # cross-feed de-dup as the verifier does; weekends do not count.
-    weekday_run = tt["weekday"].fillna(False).astype(bool)
-    tt = tt.assign(
-        weekday_scheduled=weekday_run & ~trip_on_demand,
-        weekday_on_demand=weekday_run & trip_on_demand,
+    # cross-feed de-dup as the verifier does: duplicate trips leave `tt` (not alive) but
+    # still count here. Weekends do not count.
+    od_rows = with_dups.loc[
+        with_dups["route_type"].isin(allowed) & with_dups["weekday"].fillna(False).astype(bool)
+    ]
+    trip_on_demand = (
+        od_rows["on_demand"].fillna(False).astype(bool) if "on_demand" in od_rows
+        else pd.Series(False, index=od_rows.index)
+    )
+    od_routes = (
+        od_rows.assign(od=trip_on_demand)
+        .groupby(route_keys)["od"].agg(lambda s: bool(len(s)) and bool(s.all()))
+        .rename("on_demand").reset_index()
     )
     grp = tt.groupby(route_keys)
 
@@ -1449,10 +1453,9 @@ def build_route_tables(
         n_shape_trips_rejected=(
             ("rejected_trip", "nunique") if has_bus_weekday else ("shape_rejected", "sum")
         ),
-        weekday_scheduled=("weekday_scheduled", "any"),
-        weekday_on_demand=("weekday_on_demand", "any"),
     ).reset_index()
-    agg["on_demand"] = agg.pop("weekday_on_demand") & ~agg.pop("weekday_scheduled")
+    agg = agg.merge(od_routes, on=route_keys, how="left")
+    agg["on_demand"] = agg["on_demand"].fillna(False).astype(bool)
     pair_counts = pairs.merge(agg[["feed", "route_id"]], on=["feed", "route_id"])
     # Cached route-stop pairs can include GTFS-Flex locations with a blank fixed-stop ID.
     fixed_stop = pair_counts["stop_id"].str.strip().fillna("").ne("")
