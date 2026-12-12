@@ -22,7 +22,7 @@ from aequitas.france.environment import PM25_SECTION, environment_result
 from aequitas.france.network import NetworkTables, topology_stats
 from aequitas.france.network import section_stats as network_stats
 from aequitas.france.policy import PolicyParameters, build_j3_stats, policy_chart
-from aequitas.france.schemes import CAR_DIVERSION_REASON
+from aequitas.france.schemes import CAR_DIVERSION_REASON, bus_factor_sensitivity
 from aequitas.intelligence import chart_data_builder as chart
 from aequitas.intelligence.chart_data_builder import build_kpi_tiles
 from aequitas.intelligence.section_registry import SECTION_REGISTRY
@@ -497,6 +497,12 @@ def _carbon_exhibit(
             tonnes_reason=stats["unavailable"].get("co2_saving_tonnes"),
         )
     stats["reason"] = stats["unavailable"].get("co2_saving_tonnes")
+    if mode == "bus":
+        stats["bus_factor_sensitivity"] = bus_factor_sensitivity(
+            stats.get("incremental_bus_vehicle_km"),
+            stats["unavailable"].get("incremental_bus_vehicle_km")
+            or "Needs scoped additional bus vehicle-km.",
+        )
     snapshot = screen.get("ademe_snapshot") or source
     stats["source"] = {**snapshot, "selected_factor_ids": {"car": "43791"}} if snapshot else None
     if stats["source"] is None:
@@ -1493,6 +1499,13 @@ def _a7_scheme_stats(
     stats["insufficient_data"] = stats["gap_trips"] is None and observed_gap is None
 
 
+def _keep_cited(target: dict, *screens: dict) -> None:
+    """Keep the screens' cited inputs beside the reasons copied from them."""
+    cited = dict.fromkeys(text for screen in screens for text in screen.get("inputs_cited", ()))
+    if cited:
+        target["inputs_cited"] = list(cited)
+
+
 def _policy_sections(
     areas: pd.DataFrame,
     national: pd.DataFrame,
@@ -1558,6 +1571,7 @@ def _policy_sections(
             )
             st["omit_euro"] = st["bcr"] is None
         st["reason"] = st["unavailable"].get(field)
+        _keep_cited(st, screen)
         if not reviewed and st[field] is not None:
             for year in ("price_year", "opening_year"):
                 st[year] = screen[year]
@@ -1632,6 +1646,7 @@ def _policy_sections(
             scenario, "co2_value", carbon_screen, "annual_carbon_benefit_eur",
             reviewed=reviewed, use_screen_reason=False,
         )
+        _keep_cited(scenario, screen, *([screens["j2"]] if short_id == "ps1" else []))
         unavailable = scenario["unavailable"]
         money_fields = (
             "estimated_annual_cost_m", "opex_low_eur", "opex_high_eur", "time_benefit_eur",

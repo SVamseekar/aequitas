@@ -1402,12 +1402,12 @@ def outturn_provenance(validation: pd.DataFrame) -> dict[str, dict]:
 
 def outturn_reason(outturn: list[dict], iris_without_outturn: int, *, mode: str = "bus") -> str:
     """Name each contributing AOM whose reported outturn could not calibrate demand."""
-    reasons = [
+    reasons = list(dict.fromkeys(
         f"AOM {item['aom_id']} ({item.get('year')}, {item.get('scope')}): "
         f"{item['calibration_reason']}"
         for item in outturn
         if item.get("calibration_reason")
-    ]
+    ))
     if mode == "all":
         reasons.insert(0, ALL_DEMAND_REASON)
     elif iris_without_outturn or not reasons:
@@ -2801,6 +2801,48 @@ def _frequency_effect_reasons(unavailable: dict) -> None:
             unavailable[field] = REASONS[effect]
 
 
+_UNMATCHED_LOCAL = " and no screened route is matched to them."
+
+
+def split_cited(reason: str) -> tuple[str, list[str]]:
+    """Separate the sentences that name a missing input from those that cite inputs."""
+    kept: list[str] = []
+    cited: list[str] = []
+    for sentence in re.split(r"(?<=\.) (?=[A-Z])", reason):
+        if " are cited " in sentence or sentence.startswith("Searched the IGF"):
+            cited.append(sentence)
+        elif sentence.startswith("Published values are local ("):
+            cited.append(sentence.removesuffix(_UNMATCHED_LOCAL).rstrip(".") + ".")
+            kept.append("No screened route is matched to a local published value.")
+        else:
+            kept.append(sentence)
+    if not kept:
+        return reason, []
+    return " ".join(dict.fromkeys(kept)), cited
+
+
+def _move_cited(node: object, cited: dict[str, None]) -> object:
+    """Copy of a stats payload whose reasons hold only absences; citations go to ``cited``."""
+    def clean(text: object) -> object:
+        if not isinstance(text, str):
+            return text
+        reason, found = split_cited(text)
+        cited.update(dict.fromkeys(found))
+        return reason
+
+    if isinstance(node, list):
+        return [_move_cited(item, cited) for item in node]
+    if not isinstance(node, dict):
+        return node
+    out = {}
+    for key, value in node.items():
+        if key in ("unavailable", "partial") and isinstance(value, dict):
+            out[key] = {field: clean(text) for field, text in value.items()}
+        else:
+            out[key] = clean(value) if key == "reason" else _move_cited(value, cited)
+    return out
+
+
 def section_rows(
     areas: pd.DataFrame,
     year: int,
@@ -3247,6 +3289,12 @@ def section_rows(
                 if value is None:
                     missing["value"] = reason
                 stats["unavailable"] = missing
+                cited: dict[str, None] = {}
+                stats = _move_cited(stats, cited)
+                if cited:
+                    stats["inputs_cited"] = list(cited)
+                if value is None:
+                    reason = stats["unavailable"]["value"]
                 rows.append(
                     {
                         "section_id": section,
