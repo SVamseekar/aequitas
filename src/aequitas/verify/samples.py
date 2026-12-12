@@ -22,6 +22,8 @@ from pydantic import BaseModel, Field, PositiveInt, PrivateAttr
 from aequitas.verify.compare import Check, close, number
 from aequitas.verify.france.commune_rates import FIELDS as ML_RATE_FIELDS
 from aequitas.verify.france.commune_rates import CommuneRates
+from aequitas.verify.france.ml import FIELDS as ML_MODEL_FIELDS
+from aequitas.verify.france.ml import ml_checks
 from aequitas.verify.registry import METRICS
 
 INPUTS = (
@@ -1025,10 +1027,13 @@ def _check_raw_sample(
     if sample.kind != "ml":
         return _compare_raw_fields(sample, actual, tolerances, detail)
     others = sample.model_copy(update={"expected": {
-        key: value for key, value in sample.expected.items() if key not in ML_RATE_FIELDS
+        key: value for key, value in sample.expected.items()
+        if key not in ML_RATE_FIELDS and key not in ML_MODEL_FIELDS
     }})
-    return _compare_raw_fields(others, actual, tolerances, detail) + _check_ml_rates(
-        db, sample, rates
+    return (
+        _compare_raw_fields(others, actual, tolerances, detail)
+        + _check_ml_rates(db, sample, rates)
+        + ml_checks(db, sample.sample_id, sample.row_key, sample.expected)
     )
 
 
