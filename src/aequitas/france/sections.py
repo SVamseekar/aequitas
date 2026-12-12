@@ -623,7 +623,7 @@ _DISTRIBUTION_FIELDS = (
 )
 _ROUTE_FIELDS = {
     "a1_route_density": ("regions", "national_routes_per_km2"),
-    "b4_route_frequency": ("n_routes", "top_routes", "bottom_routes"),
+    "b4_route_frequency": ("n_routes", "top_routes", "bottom_routes", "on_demand_routes"),
     "c1_route_length": _DISTRIBUTION_FIELDS,
     "c2_stops_per_route": _DISTRIBUTION_FIELDS,
     "c3_operator_hhi": ("hhi", "by_region"),

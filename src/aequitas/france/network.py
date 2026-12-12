@@ -100,7 +100,8 @@ from aequitas.france.process import (
 )
 from aequitas.processing.route_geometry import _haversine_km
 
-SCAN_VERSION = 13  # Shape speed check reads minute-rounded times as MobilityData does.
+SCAN_VERSION = 14  # On-demand (TAD) trip flag, NL U-flex rule (FR-10t).
+# Previous: 13 — Shape speed check reads minute-rounded times as MobilityData does.
 # Stop / shape points outside this box (0,0 placeholders, swapped or truncated values) are
 # treated as missing; it still spans every country a French route reaches (GB to Poland).
 COORD_BOX = (35.0, 72.0, -25.0, 45.0)  # lat min, lat max, lon min, lon max
@@ -881,6 +882,47 @@ def operator_key(name: str) -> str:
 # --------------------------------------------------------------------------- one feed
 
 
+# FR-10t (DECISIONS 2026-12-12), after the NL U-flex rule: a trip is on demand when any row
+# names a booking rule or a pickup/drop-off window, or when every row has pickup_type or
+# drop_off_type 2 (phone the agency). Type 3 marks ordinary request stops and never counts.
+_PHONE_COLUMNS = ("pickup_type", "drop_off_type")
+_BOOKING_COLUMNS = (
+    "pickup_booking_rule_id", "drop_off_booking_rule_id", "start_pickup_drop_off_window",
+    "end_pickup_drop_off_window",
+)
+# Reason code published per excluded route in b4_route_frequency.on_demand_routes.
+ON_DEMAND_CODE = "on_demand_service"
+ON_DEMAND_REASON = (
+    "On-demand (TAD) route: every trip runs only when booked (GTFS booking rule, pickup/drop-off "
+    "window or phone-the-agency stops), so its published slots are not scheduled departures. "
+    "Excluded from frequency and most-trips rankings, as Netherlands U-flex."
+)
+
+
+def _on_demand_partials(df: pd.DataFrame) -> pd.DataFrame:
+    booked = pd.Series(False, index=df.index)
+    for col in _BOOKING_COLUMNS:
+        if col in df:
+            booked |= df[col].fillna("").str.strip().ne("")
+    phone = pd.Series(False, index=df.index)
+    for col in _PHONE_COLUMNS:
+        if col in df:
+            phone |= df[col].fillna("").str.strip().eq("2")
+    return pd.DataFrame({"trip_id": df["trip_id"], "booked": booked, "phone": phone}).groupby(
+        "trip_id", observed=True,
+    ).agg(booked=("booked", "any"), phone=("phone", "sum"), rows=("phone", "size"))
+
+
+def _on_demand_trips(parts: list[pd.DataFrame]) -> set[str]:
+    if not parts:
+        return set()
+    per_trip = pd.concat(parts).groupby(level=0).agg(
+        booked=("booked", "any"), phone=("phone", "sum"), rows=("rows", "sum"),
+    )
+    flagged = per_trip["booked"] | per_trip["phone"].eq(per_trip["rows"])
+    return set(per_trip.index[flagged].astype(str))
+
+
 def _scan_feed(
     zip_path: Path, national_dates: Mapping[str, str | None], use_arrow: bool, mode: str = "all",
     repair: bool = False,
@@ -980,12 +1022,14 @@ def _scan_feed(
         weekday_trips = trips.index[trips["weekday"]] if mode == "bus" else pd.Index([])
         active = set(trips.index)
         row_offset = 0
+        demand_parts: list[pd.DataFrame] = []
         for df in _iter_frames(
             zf, names["stop_times.txt"],
             ["trip_id", "stop_id", "stop_sequence", "departure_time", "arrival_time",
-             "shape_dist_traveled"],
+             "shape_dist_traveled", *_PHONE_COLUMNS, *_BOOKING_COLUMNS],
             keep_trips=active, use_arrow=use_arrow,
         ):
+            demand_parts.append(_on_demand_partials(df))
             if "stop_id" not in df:
                 # GTFS-Flex / demand-responsive zones (location_id instead of stop_id): no fixed stops to map.
                 return {"feed": feed, "status": "no-fixed-stops", "meta": meta,
@@ -1032,6 +1076,7 @@ def _scan_feed(
                     .drop_duplicates().astype("category")
                 )
         tt = _combine_partials(parts)
+        on_demand = _on_demand_trips(demand_parts)
         if tt.empty:
             return {"feed": feed, "status": "no-stop-times", "meta": meta,
                     "routes": routes.iloc[0:0], "trips": pd.DataFrame(), "route_stops": pd.DataFrame()}
@@ -1044,6 +1089,7 @@ def _scan_feed(
             ["n_stops", "seq_length_km", "first_lat", "first_lon", "last_lat", "last_lon", "first_dep_min",
              "last_dep_min"]
         ]).dropna(subset=["n_stops"])
+        trips["on_demand"] = trips.index.isin(on_demand)
         trips["shape_km"] = np.nan
         trips["shape_rejected"] = False
         trips["shape_rejection_reason"] = pd.Series(pd.NA, index=trips.index, dtype="string")
@@ -1378,6 +1424,17 @@ def build_route_tables(
     tt = with_dups.loc[with_dups["alive"] & with_dups["route_type"].isin(allowed)]
     if has_bus_weekday:
         tt = tt.assign(rejected_trip=tt["trip_id"].where(tt["shape_rejected"]))
+    trip_on_demand = (
+        tt["on_demand"].fillna(False).astype(bool) if "on_demand" in tt
+        else pd.Series(False, index=tt.index)
+    )
+    # A route is on demand when every reference weekday trip is (FR-10t), counted before
+    # cross-feed de-dup as the verifier does; weekends do not count.
+    weekday_run = tt["weekday"].fillna(False).astype(bool)
+    tt = tt.assign(
+        weekday_scheduled=weekday_run & ~trip_on_demand,
+        weekday_on_demand=weekday_run & trip_on_demand,
+    )
     grp = tt.groupby(route_keys)
 
     def _total(s: pd.Series) -> float:
@@ -1392,7 +1449,10 @@ def build_route_tables(
         n_shape_trips_rejected=(
             ("rejected_trip", "nunique") if has_bus_weekday else ("shape_rejected", "sum")
         ),
+        weekday_scheduled=("weekday_scheduled", "any"),
+        weekday_on_demand=("weekday_on_demand", "any"),
     ).reset_index()
+    agg["on_demand"] = agg.pop("weekday_on_demand") & ~agg.pop("weekday_scheduled")
     pair_counts = pairs.merge(agg[["feed", "route_id"]], on=["feed", "route_id"])
     # Cached route-stop pairs can include GTFS-Flex locations with a blank fixed-stop ID.
     fixed_stop = pair_counts["stop_id"].str.strip().fillna("").ne("")
@@ -1488,9 +1548,12 @@ def build_route_tables(
         "length_source", "stop_count", "n_shapes", "n_shape_trips_rejected", "n_aoms", "cross_aom",
         "cross_la", "n_communes",
         "n_regions", "n_placed", "has_geometry", "n_active_trips", "n_trips_per_day", "n_trips_saturday",
-        "n_trips_sunday", "urban_rural_classification", *weekday_columns,
+        "n_trips_sunday", "urban_rural_classification", "on_demand", *weekday_columns,
     ]] if geo is not None else out.assign(route_id=out["route_key"])
-    weekday = out[out["n_trips_per_day"] > 0]
+    on_demand = out["on_demand"].fillna(False).astype(bool) if "on_demand" in out else (
+        pd.Series(False, index=out.index)
+    )
+    weekday = out[(out["n_trips_per_day"] > 0) & ~on_demand]
     route_trip_frequency = weekday.assign(route_id=weekday["route_key"])[
         ["route_id", "n_trips_per_day", "route_short_name", "agency_name", "primary_region"]
     ].reset_index(drop=True)
@@ -1501,6 +1564,13 @@ def build_route_tables(
 
     extras = _extras(route_geometries, route_trip_frequency, route_urban_rural, dedup_report, ok, scans, mode)
     extras["out_of_scope"] = scope
+    demand = out.loc[on_demand]
+    extras["on_demand_routes"] = {
+        "n_routes": int(len(demand)),
+        "weekday_trips": int(demand["n_trips_per_day"].fillna(0).sum()),
+        "route_ids": sorted(demand["route_key"].astype(str)),
+        "reason": ON_DEMAND_REASON,
+    }
     extras["seconds_assemble"] = round(perf_counter() - t0, 1)
     return NetworkTables(route_geometries, route_trip_frequency, route_urban_rural, extras)
 
@@ -1581,6 +1651,33 @@ def _extras(
     }
 
 
+def with_on_demand_routes(b4: dict, records: list[dict]) -> dict:
+    """b4 with the on-demand list; a scope with no ranked route stays unavailable, list kept."""
+    if not b4:
+        return {"insufficient_data": True, "on_demand_routes": records}
+    return {**b4, "on_demand_routes": records}
+
+
+def _on_demand_records(
+    rg: pd.DataFrame, rur: pd.DataFrame, region: str, region_name: str, urban_rural: str,
+) -> list[dict]:
+    """On-demand routes left out of the b4 ranking in this scope (FR-10t), by route id."""
+    if "on_demand" not in rg:
+        return []
+    routes = rg[rg["on_demand"].fillna(False).astype(bool) & rg["n_trips_per_day"].fillna(0).gt(0)]
+    routes = routes.dropna(subset=["primary_region"])
+    if region != "all":
+        routes = routes[routes["primary_region"] == region_name]
+    if urban_rural != "all":
+        kept = rur.loc[rur["urban_rural_classification"] == urban_rural, "route_id"]
+        routes = routes[routes["route_id"].isin(kept)]
+    return [
+        {"route_id": str(r.route_id), "route_short_name": str(r.route_short_name),
+         "reason": ON_DEMAND_CODE}
+        for r in routes.sort_values("route_id").itertuples()
+    ]
+
+
 def _route_records(frame: pd.DataFrame) -> list[dict]:
     """England ``_route_record`` shape."""
     return [
@@ -1648,8 +1745,12 @@ def section_stats(
     scoped = rg if region == "all" else rg[rg["primary_region"] == region_name]
     if urban_rural != "all":
         scoped = scoped[scoped["urban_rural_classification"] == urban_rural]
+    b4 = with_on_demand_routes(
+        build_route_frequency_stats(rtf, rur, region, region_name, urban_rural),
+        _on_demand_records(rg, rur, region, region_name, urban_rural),
+    )
     out: dict[str, dict] = {
-        "b4_route_frequency": build_route_frequency_stats(rtf, rur, region, region_name, urban_rural),
+        "b4_route_frequency": b4,
         "c1_route_length": _build_distribution_section(rg, region, region_name, "length_km", "route length", "km"),
         "c2_stops_per_route": _build_distribution_section(rg, region, region_name, "stop_count", "stops per route", "stops"),
         "c4_urban_rural_routes": build_urban_rural_gap_stats(

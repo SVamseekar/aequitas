@@ -1654,3 +1654,61 @@ def test_france_section_strength_matches_three_decimal_narrative() -> None:
     assert section["stats"]["r"] == pytest.approx(target_r)
     assert section["stats"]["strength"] == "weak"
     assert "r = 0.300" in section["narrative"]
+
+
+def test_on_demand_trip_follows_the_nl_u_flex_rule() -> None:
+    from aequitas.france import network as nw
+
+    frame = pd.DataFrame({
+        "trip_id": [
+            "book", "book", "phone", "phone", "mixed", "mixed", "plain", "plain", "ask", "ask",
+        ],
+        "pickup_booking_rule_id": ["r1", "", "", "", "", "", "", "", "", ""],
+        "pickup_type": ["", "", "2", "2", "2", "0", "0", "0", "3", "3"],
+        "drop_off_type": ["", "", "2", "2", "0", "0", "0", "0", "3", "3"],
+    })
+
+    flagged = nw._on_demand_trips([nw._on_demand_partials(frame)])
+
+    # A booking rule or all-phone rows mark a trip; one phone stop or ask-the-driver does not.
+    assert flagged == {"book", "phone"}
+
+
+def test_on_demand_routes_are_listed_per_scope_with_weekday_trips_only() -> None:
+    from aequitas.france import network as nw
+
+    rg = pd.DataFrame({
+        "route_id": ["82093:1007", "82093:1006", "1:A", "82093:1104"],
+        "route_short_name": ["TAD07", "TAD06", "A", "S"],
+        "primary_region": ["Nouvelle-Aquitaine", "Bretagne", "Nouvelle-Aquitaine", None],
+        "n_trips_per_day": [1450, 1166, 40, 3],
+        "on_demand": [True, True, False, True],
+    })
+    rur = pd.DataFrame({
+        "route_id": ["82093:1007", "82093:1006"], "urban_rural_classification": ["urban", "rural"],
+    })
+
+    national = nw._on_demand_records(rg, rur, "all", "France", "all")
+    regional = nw._on_demand_records(rg, rur, "nouvelle-aquitaine", "Nouvelle-Aquitaine", "all")
+    rural = nw._on_demand_records(rg, rur, "all", "France", "rural")
+
+    assert [r["route_id"] for r in national] == ["82093:1006", "82093:1007"]
+    assert national[0] == {
+        "route_id": "82093:1006", "route_short_name": "TAD06", "reason": nw.ON_DEMAND_CODE,
+    }
+    assert [r["route_id"] for r in regional] == ["82093:1007"]
+    assert [r["route_id"] for r in rural] == ["82093:1006"]
+
+
+def test_scope_with_only_on_demand_routes_keeps_the_list() -> None:
+    from aequitas.france import network as nw
+
+    listed = [
+        {"route_id": "82093:1007", "route_short_name": "TAD07", "reason": "on_demand_service"},
+    ]
+
+    assert nw.with_on_demand_routes({}, listed) == {
+        "insufficient_data": True, "on_demand_routes": listed,
+    }
+    assert nw.with_on_demand_routes({}, []) == {"insufficient_data": True, "on_demand_routes": []}
+    assert nw.with_on_demand_routes({"n_routes": 2}, [])["on_demand_routes"] == []
