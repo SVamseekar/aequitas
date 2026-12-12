@@ -732,7 +732,7 @@ def test_all_mode_keeps_bus_stop_owners_and_five_decimal_cells(tmp_path: Path) -
     feeds = raw / "nap_gtfs"
     feeds.mkdir(parents=True)
     for feed, route_type, stops, calls in (
-        ("a-tram", 0, "tram,42.1,9.100001,Le\u00a0 Hub", "tram,1,08:00:00"),
+        ("a-tram", 0, "tram,42.1,9.100001,Le Hub\u00a0", "tram,1,08:00:00"),
         # One cell after 6-then-5 rounding; direct 5-decimal rounding would split them.
         ("b-bus", 3, "b,44.7511983,4.9203646,Gare", "b,1,07:00:00"),
         ("z-bus", 3, "z,44.751198,4.920365,Gare\nhub,42.1,9.100004,Le Hub",
@@ -1170,6 +1170,27 @@ def test_the_fold_name_is_trimmed_and_keeps_case_and_accents(
 ) -> None:
     feeds = tmp_path / "data/raw/france/nap_gtfs"
     _stop_feed(feeds, "a", {"hub": (42.1, 9.1, "Église")}, [(3, "w", ("hub",))])
+    _stop_feed(
+        feeds, "b", {"hub": (42.1, 9.1, label), "q": (42.4, 9.4, "Q")},
+        [(3, "w", ("hub", "q"))],
+    )
+    assert len(_owned_stops(tmp_path, "bus")) == kept
+
+
+NBSP = chr(0xA0)
+
+
+@pytest.mark.parametrize(
+    ("label", "kept"),
+    [
+        (f"{NBSP}La  Gare  Sud{NBSP}", 2),  # ends trimmed, two inner spaces kept
+        ("La Gare Sud", 3),
+        (f"La  Gare{NBSP}Sud", 3),
+    ],
+)
+def test_the_fold_name_keeps_inner_whitespace(tmp_path: Path, label: str, kept: int) -> None:
+    feeds = tmp_path / "data/raw/france/nap_gtfs"
+    _stop_feed(feeds, "a", {"hub": (42.1, 9.1, "La  Gare  Sud")}, [(3, "w", ("hub",))])
     _stop_feed(
         feeds, "b", {"hub": (42.1, 9.1, label), "q": (42.4, 9.4, "Q")},
         [(3, "w", ("hub", "q"))],

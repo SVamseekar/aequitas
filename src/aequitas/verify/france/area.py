@@ -916,8 +916,10 @@ def _feed_calls(db: duckdb.DuckDBPyConnection, path: Path, scratch: Path) -> Non
 
         CREATE OR REPLACE TEMP TABLE area_feed_stop_info AS
         SELECT DISTINCT ON (s.stop_id) s.stop_id, s.lat, s.lon,
-               trim(regexp_replace(n.stop_name,
-                    '[\\s\\p{{Z}}\\v\\x{{85}}\\x{{1C}}-\\x{{1F}}]+', ' ', 'g')) AS name
+               -- Spec: trim Unicode whitespace at the ends only (trim() keeps no-break space).
+               regexp_replace(n.stop_name,
+                    '^[\\s\\p{{Z}}\\v\\x{{85}}\\x{{1C}}-\\x{{1F}}]+|[\\s\\p{{Z}}\\v\\x{{85}}\\x{{1C}}-\\x{{1F}}]+$',
+                    '', 'g') AS name
         FROM feed_stops s LEFT JOIN area_feed_stops_labels n USING (stop_id)
         WHERE s.lat BETWEEN 41.30 AND 51.20 AND s.lon BETWEEN -5.20 AND 9.70
         ORDER BY s.stop_id, s.rowid;
