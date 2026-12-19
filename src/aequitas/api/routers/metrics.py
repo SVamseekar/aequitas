@@ -2,29 +2,16 @@
 from __future__ import annotations
 
 import json
+import math
 
 import duckdb
 from fastapi import APIRouter, Depends
 from loguru import logger
 
+from aequitas.analytics.equity import DEPRIVATION_RANK_ORDER, PALMA_FORMULA
 from aequitas.api.deps import country_warehouse
 
 router = APIRouter(tags=["metrics"])
-
-# Locked Phase 0 ground truth packing (do not change without re-running audit).
-# Equity keys always use this pack — section_results currently truncates Palma/CI.
-_FALLBACK: list[dict] = [
-    {"key": "gini", "label": "Gini Coefficient", "value": "0.5741", "sub": "bus service inequality"},
-    {"key": "palma", "label": "Palma Ratio", "value": "5.702×", "sub": "top 10% vs bottom 40%"},
-    {"key": "concentration_index", "label": "Concentration Index", "value": "+0.1358", "sub": "pro-rich bias"},
-    {"key": "evening_isolated", "label": "Evening Isolated", "value": "15.4%", "sub": "5,189 LSOAs"},
-    {"key": "sunday_deserts", "label": "Sunday Deserts", "value": "20.0%", "sub": "6,745 LSOAs"},
-    {"key": "mean_sqi", "label": "Mean SQI", "value": "65.4", "sub": "out of 100"},
-]
-
-# Equity metrics locked to ground-truth packing (gini 4 dp, palma 3 dp, CI 4 dp).
-_EQUITY_LOCKED_KEYS = frozenset({"gini", "palma", "concentration_index"})
-
 
 @router.get("/metrics/ticker")
 def get_ticker_metrics(
@@ -33,23 +20,10 @@ def get_ticker_metrics(
     country: str = "england",
     mode: str = "bus",
     db: duckdb.DuckDBPyConnection | None = Depends(country_warehouse),
-) -> list[dict]:
+) -> list[dict[str, str | None]]:
     """Return headline stats for the metrics ticker for the active filters."""
     if db is None:
-        if country in {"ireland", "netherlands", "france"}:
-            return [
-                {
-                    "key": "pack",
-                    "label": {
-                        "ireland": "Ireland pack",
-                        "netherlands": "Netherlands pack",
-                        "france": "France pack",
-                    }[country],
-                    "value": "—",
-                    "sub": "warehouse not built",
-                }
-            ]
-        return list(_FALLBACK)
+        return _build_live_ticker({})
 
     try:
         cols = [r[1] for r in db.execute("PRAGMA table_info('section_results')").fetchall()]
@@ -68,67 +42,24 @@ def get_ticker_metrics(
             params.append(m)
         rows = db.execute(sql, params).fetchall()
     except duckdb.CatalogException:
-        logger.warning("section_results table not found — returning fallback ticker")
-        if country in {"ireland", "netherlands", "france"}:
-            return [
-                {
-                    "key": "pack",
-                    "label": country.title(),
-                    "value": "—",
-                    "sub": "warehouse table missing",
-                }
-            ]
-        return list(_FALLBACK)
+        logger.warning("section_results table not found")
+        return _build_live_ticker({})
 
     if not rows:
-        logger.info("No ticker rows in warehouse — returning fallback")
-        if country in {"ireland", "netherlands", "france"}:
-            return [
-                {
-                    "key": "pack",
-                    "label": {
-                        "netherlands": "Netherlands",
-                        "france": "France",
-                    }.get(country, "Ireland"),
-                    "value": "—",
-                    "sub": "no ticker rows for this filter",
-                }
-            ]
-        return list(_FALLBACK)
+        return _build_live_ticker({})
 
-    stats_by_section: dict[str, dict] = {}
-    for section_id, stats in rows:
-        stats_by_section[section_id] = json.loads(stats) if isinstance(stats, str) else stats
-
-    # Prefer filter-specific equity stats; national provenance only as fallback.
-    f1 = stats_by_section.get("f1_gini") or {}
-    filter_equity: dict[str, float] = {}
-    if isinstance(f1.get("gini"), (int, float)):
-        filter_equity["gini"] = float(f1["gini"])
-    if isinstance(f1.get("palma"), (int, float)):
-        filter_equity["palma"] = float(f1["palma"])
-    if isinstance(f1.get("concentration_index"), (int, float)):
-        filter_equity["concentration_index"] = float(f1["concentration_index"])
-
-    provenance_equity = _read_equity_from_provenance(db)
-    if region == "all" and urban_rural == "all":
-        merged = {**provenance_equity, **filter_equity} if filter_equity else provenance_equity
-    else:
-        merged = filter_equity
-    allow_fallback = country == "england" and region == "all" and urban_rural == "all"
-    entity = (
-        "Small Areas"
-        if country == "ireland"
-        else "buurten"
-        if country == "netherlands"
-        else "IRIS"
-        if country == "france"
-        else "LSOAs"
-    )
+    stats_by_section = {
+        section_id: json.loads(stats) if isinstance(stats, str) else (stats or {})
+        for section_id, stats in rows
+    }
+    entity = {
+        "ireland": "Small Areas",
+        "netherlands": "buurten",
+        "france": "IRIS",
+    }.get(country, "LSOAs")
     metrics = _build_live_ticker(
         stats_by_section,
-        merged,
-        allow_equity_fallback=allow_fallback,
+        england_national=country == "england" and region == urban_rural == "all",
         entity=entity,
     )
     try:
@@ -141,7 +72,7 @@ def get_ticker_metrics(
             score_chip = {
                 "key": "in_country_score",
                 "label": "In-country score",
-                "value": "—",
+                "value": None,
                 "sub": scored.note or "no score for this filter",
             }
         else:
@@ -187,193 +118,71 @@ def _network_date_chip(country: str) -> dict | None:
         return None
 
 
-def _filter_sqi(
-    freq_stats: dict,
-    *,
-    allow_equity_fallback: bool,
-    stats_by_section: dict[str, dict],
-) -> float | None:
-    """SQI for the ticker. Filtered views never reuse England's national_avg."""
-    if freq_stats.get("insufficient_data"):
+def _number(value: object) -> float | None:
+    return float(value) if isinstance(value, (int, float)) and math.isfinite(value) else None
+
+
+def _filter_sqi(stats_by_section: dict[str, dict], *, england_national: bool) -> float | None:
+    """Read SQI using observations from the requested filter."""
+    freq = stats_by_section.get("b1_frequency") or {}
+    if freq.get("insufficient_data"):
         return None
-    if allow_equity_fallback:
-        avg = freq_stats.get("national_avg")
-        if isinstance(avg, (int, float)):
-            return float(avg)
-        val = freq_stats.get("value")
-        return float(val) if isinstance(val, (int, float)) else None
-    # Empty cuts (London × rural) sometimes leak a regional `value` / national_avg.
+    if england_national:
+        return _number(freq.get("national_avg", freq.get("value")))
+    # Some historical empty cuts still carry a regional or national SQI.
     has_areas = bool(stats_by_section.get("f1_gini")) or (
-        "n_evening_isolated" in (stats_by_section.get("b2_operating_hours") or {})
+        (stats_by_section.get("b2_operating_hours") or {}).get("n_evening_isolated") is not None
     )
-    if not has_areas:
-        return None
-    val = freq_stats.get("value")
-    return float(val) if isinstance(val, (int, float)) else None
-
-
-def _read_equity_from_provenance(db: duckdb.DuckDBPyConnection) -> dict[str, float]:
-    """Load locked equity values from provenance when available."""
-    out: dict[str, float] = {}
-    try:
-        rows = db.execute(
-            """
-            SELECT metric_id, value FROM provenance
-            WHERE metric_id IN ('gini_national', 'palma_ratio', 'concentration_index')
-            """
-        ).fetchall()
-    except duckdb.CatalogException:
-        return out
-    for metric_id, value in rows:
-        if metric_id == "gini_national" and value is not None:
-            out["gini"] = float(value)
-        elif metric_id == "palma_ratio" and value is not None:
-            out["palma"] = float(value)
-        elif metric_id == "concentration_index" and value is not None:
-            out["concentration_index"] = float(value)
-    return out
+    return _number(freq.get("value")) if has_areas else None
 
 
 def _build_live_ticker(
     stats_by_section: dict[str, dict],
-    provenance_equity: dict[str, float] | None = None,
-    allow_equity_fallback: bool = True,
+    *,
+    england_national: bool = False,
     entity: str = "LSOAs",
-) -> list[dict]:
-    """Map live warehouse stats onto ticker shape; Gini always 4 decimal places."""
-    fallback_by_key = {m["key"]: m for m in _FALLBACK}
-    provenance_equity = provenance_equity or {}
-    metrics: list[dict] = []
+) -> list[dict[str, str | None]]:
+    """Format the six headline observations from the active section rows."""
+    equity = stats_by_section.get("f1_gini") or {}
+    gini = _number(equity.get("gini"))
+    current_order = equity.get("deprivation_rank_order") == DEPRIVATION_RANK_ORDER
+    palma = _number(equity.get("palma")) if current_order else None
+    ci = _number(equity.get("concentration_index")) if current_order else None
+    ci_note = "negative indicates concentration among more deprived people"
+    if ci is not None:
+        if ci < 0:
+            ci_note = "concentrated among more deprived people"
+        elif ci > 0:
+            ci_note = "concentrated among less deprived people"
+        else:
+            ci_note = "no net concentration by deprivation rank"
 
-    if "gini" in provenance_equity:
-        g = provenance_equity["gini"]
-        metrics.append(
-            {
-                "key": "gini",
-                "label": "Gini Coefficient",
-                "value": f"{g:.4f}",
-                "sub": "bus service inequality",
-            }
-        )
-    elif allow_equity_fallback:
-        metrics.append(fallback_by_key["gini"])
-    else:
-        metrics.append({"key": "gini", "label": "Gini Coefficient", "value": "—", "sub": f"no {entity} for this filter"})
+    metrics = [
+        {"key": "gini", "label": "Gini Coefficient", "value": f"{gini:.4f}" if gini is not None else None,
+         "sub": "bus service inequality"},
+        {"key": "palma", "label": "Palma Ratio", "value": f"{palma:.3f}×" if palma is not None else None,
+         "sub": PALMA_FORMULA},
+        {"key": "concentration_index", "label": "Concentration Index", "value": f"{ci:+.4f}" if ci is not None else None,
+         "sub": ci_note},
+    ]
 
-    if "palma" in provenance_equity:
-        p = provenance_equity["palma"]
-        palma_sub = (
-            "bottom 40% have no weekday NAP trips"
-            if p == 0.0 and entity == "IRIS"
-            else "bottom 40% have no weekday trips"
-            if p == 0.0 and entity == "Small Areas"
-            else "top 10% vs bottom 40%"
-        )
-        metrics.append(
-            {
-                "key": "palma",
-                "label": "Palma Ratio",
-                "value": f"{p:.3f}×",
-                "sub": palma_sub,
-            }
-        )
-    elif allow_equity_fallback:
-        metrics.append(fallback_by_key["palma"])
-    else:
-        metrics.append({"key": "palma", "label": "Palma Ratio", "value": "—", "sub": f"no {entity} for this filter"})
+    for section_id, suffix, key, label in (
+        ("b2_operating_hours", "evening_isolated", "evening_isolated", "Evening Isolated"),
+        ("b3_weekend_penalty", "sunday_desert", "sunday_deserts", "Sunday Deserts"),
+    ):
+        stats = stats_by_section.get(section_id) or {}
+        if stats.get("insufficient_data"):
+            stats = {}
+        count = _number(stats.get(f"n_{suffix}"))
+        pct = _number(stats.get(f"pct_{suffix}"))
+        metrics.append({
+            "key": key, "label": label, "value": f"{pct:.1f}%" if pct is not None else None,
+            "sub": f"{count:,.0f} {entity}" if count is not None else "no count for this filter",
+        })
 
-    if "concentration_index" in provenance_equity:
-        ci = provenance_equity["concentration_index"]
-        sign = "+" if ci >= 0 else ""
-        sub = "pro-rich bias" if ci >= 0 else "pro-poor bias"
-        metrics.append(
-            {
-                "key": "concentration_index",
-                "label": "Concentration Index",
-                "value": f"{sign}{ci:.4f}",
-                "sub": sub,
-            }
-        )
-    elif allow_equity_fallback:
-        metrics.append(fallback_by_key["concentration_index"])
-    else:
-        metrics.append(
-            {
-                "key": "concentration_index",
-                "label": "Concentration Index",
-                "value": "—",
-                "sub": f"no {entity} for this filter",
-            }
-        )
-
-    hours_stats = stats_by_section.get("b2_operating_hours")
-    if hours_stats and "n_evening_isolated" in hours_stats and "pct_evening_isolated" in hours_stats:
-        metrics.append(
-            {
-                "key": "evening_isolated",
-                "label": "Evening Isolated",
-                "value": f"{hours_stats['pct_evening_isolated']:.1f}%",
-                "sub": f"{hours_stats['n_evening_isolated']:,} {entity}",
-            }
-        )
-    elif allow_equity_fallback:
-        metrics.append(fallback_by_key["evening_isolated"])
-    else:
-        metrics.append(
-            {
-                "key": "evening_isolated",
-                "label": "Evening Isolated",
-                "value": "—",
-                "sub": "no figure for this filter",
-            }
-        )
-
-    weekend_stats = stats_by_section.get("b3_weekend_penalty")
-    if weekend_stats and "n_sunday_desert" in weekend_stats and "pct_sunday_desert" in weekend_stats:
-        metrics.append(
-            {
-                "key": "sunday_deserts",
-                "label": "Sunday Deserts",
-                "value": f"{weekend_stats['pct_sunday_desert']:.1f}%",
-                "sub": f"{weekend_stats['n_sunday_desert']:,} {entity}",
-            }
-        )
-    elif allow_equity_fallback:
-        metrics.append(fallback_by_key["sunday_deserts"])
-    else:
-        metrics.append(
-            {
-                "key": "sunday_deserts",
-                "label": "Sunday Deserts",
-                "value": "—",
-                "sub": "no figure for this filter",
-            }
-        )
-
-    freq_stats = stats_by_section.get("b1_frequency") or {}
-    sqi = _filter_sqi(freq_stats, allow_equity_fallback=allow_equity_fallback, stats_by_section=stats_by_section)
-    if sqi is not None:
-        metrics.append(
-            {
-                "key": "mean_sqi",
-                "label": "Mean SQI",
-                "value": f"{sqi:.1f}",
-                "sub": "out of 100",
-            }
-        )
-    elif allow_equity_fallback:
-        metrics.append(fallback_by_key["mean_sqi"])
-    else:
-        metrics.append(
-            {
-                "key": "mean_sqi",
-                "label": "Mean SQI",
-                "value": "—",
-                "sub": "no figure for this filter",
-            }
-        )
-
-    # Base keys stay in FALLBACK order; optional score chip is prepended by the router.
-    assert [m["key"] for m in metrics] == [m["key"] for m in _FALLBACK]
-    assert _EQUITY_LOCKED_KEYS  # referenced for documentation / lint
+    sqi = _filter_sqi(stats_by_section, england_national=england_national)
+    metrics.append({
+        "key": "mean_sqi", "label": "Mean SQI", "value": f"{sqi:.1f}" if sqi is not None else None,
+        "sub": "out of 100",
+    })
     return metrics

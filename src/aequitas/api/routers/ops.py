@@ -4,13 +4,14 @@ from __future__ import annotations
 
 from fastapi import APIRouter, HTTPException, Query
 
+from aequitas.api.models.readouts import OpsResponse
 from aequitas.ops.store import COUNTRIES, load_latest_rollup
 from aequitas.warehouse.packs import resolve_pack
 
 router = APIRouter(tags=["ops"])
 
 
-@router.get("/ops")
+@router.get("/ops", responses={200: {"model": OpsResponse}})
 def get_ops(
     country: str = Query("england"),
     pack: str | None = Query(None),

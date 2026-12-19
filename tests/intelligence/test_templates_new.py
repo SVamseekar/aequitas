@@ -27,7 +27,7 @@ TEMPLATE_TEST_CASES = [
     ("bcr_analysis", {"bcr": 1.32, "area_name": "rural South West", "vfm_band": "Low", "investment_m": 12.5, "appraisal_years": 60}),
     ("carbon_reduction", {"co2_saving_tonnes": 952, "scope": "bottom IMD decile", "co2_value_k": 247, "carbon_price": 259.87, "modal_shift_trips": 34_600_000}),
     ("tier_distribution", {"n_total": 298, "n_tier1": 1, "n_tier2": 102, "n_tier3": 195, "top_lad": "North Yorkshire", "top_score": 87.3}),
-    ("scenario_comparison", {"scenarios": [{"name": "Freq restoration", "population": 5_700_000, "cost_m": 45.0, "co2_t": 952}, {"name": "Evening extension", "population": 8_400_000, "cost_m": 32.0, "co2_t": 450}], "best_bcr_scenario": "Freq restoration"}),
+    ("scenario_comparison", {"scenarios": [{"name": "Freq restoration", "population": 5_700_000, "cost_m": 45.0, "co2_t": 952}, {"name": "Evening extension", "population": 8_400_000, "cost_m": 32.0, "co2_t": 450}], "lowest_cost_per_person_scenario": "Freq restoration"}),
 ]
 
 # Map template name → section_id that uses it

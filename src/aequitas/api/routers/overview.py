@@ -58,15 +58,15 @@ _DIMENSION_META_IE = {
 }
 
 
-def _severity(dim_id: str, value: float) -> str:
+def _severity(dim_id: str, value: float | None) -> str:
     """Severity bands aligned to the headline metric actually returned.
 
     higher_is_worse dimensions: equity (Gini), route_network (HHI), |r| for correlations.
     higher_is_better (inverted): accessibility coverage %, service SQI, readiness.
     scenarios / economic: informational — low unless extreme.
     """
-    if value == 0.0:
-        # Missing / empty filter combo — do not pretend a reading is "low severity".
+    if value is None:
+        # Unknown headline: no severity claim (the UI shows "Unavailable"). A real 0.0 is a reading.
         return "low"
 
     if dim_id == "equity":
@@ -144,7 +144,7 @@ def get_overview(
                 DimensionOverview(
                     id=dim_id,
                     name=name,
-                    headline_stat=HeadlineStat(value=0.0, label=label, severity="low"),
+                    headline_stat=HeadlineStat(value=None, label=label, severity="low"),
                     summary="",
                     route=route,
                 )
@@ -163,7 +163,7 @@ def get_overview(
     except Exception:
         pass
 
-    rows = query_overview(db, region, urban_rural)
+    rows = query_overview(db, region, urban_rural, mode=mode)
 
     dimensions = []
     for row in rows:

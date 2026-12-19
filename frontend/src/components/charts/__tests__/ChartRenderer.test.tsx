@@ -74,3 +74,18 @@ describe("ChartRenderer", () => {
     expect(screen.getByText("Scenario")).toBeTruthy()
   })
 })
+
+it('keeps an observed zero alongside missing heatmap cells and exposes their reasons in a table', async () => {
+  render(<ChartRenderer chartData={{
+    type: 'heatmap', title: 'F-EDI coverage', x_labels: ['Urban', 'Rural'], y_labels: ['D1'],
+    values: [[0, null]], empty_reason: 'Some cells unavailable',
+    unavailable: { values: 'No paired rural IRIS' },
+  }} />)
+  expect(screen.getByText('Some cells unavailable')).toBeVisible()
+  const disclosure = screen.getByText('View data table')
+  expect(disclosure.tagName).toBe('SUMMARY')
+  disclosure.click()
+  expect(await screen.findByRole('table', { name: 'F-EDI coverage' })).toBeVisible()
+  expect(screen.getByRole('cell', { name: '0' })).toBeVisible()
+  expect(screen.getByRole('cell', { name: /No paired rural IRIS/ })).toBeVisible()
+})

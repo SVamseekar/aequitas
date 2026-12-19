@@ -60,3 +60,10 @@ def test_lsoa_archetype_clusters_from_prelabelled_column():
 
 def test_empty_df_returns_empty():
     assert build_ml_clusters_stats("g1_route_clusters", pd.DataFrame()) == {}
+
+
+def test_route_cluster_description_band_matches_rounded_length():
+    from aequitas.warehouse.stats_builders.ml_clusters import _describe_route_cluster
+
+    assert _describe_route_cluster(1, 14.99, 20.0, 0.0).startswith("Medium-length within-authority routes averaging 15.0 km")
+    assert _describe_route_cluster(2, 35.01, 20.0, 1.0).startswith("Medium-length cross-boundary routes averaging 35.0 km")
