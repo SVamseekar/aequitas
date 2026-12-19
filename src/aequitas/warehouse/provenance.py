@@ -10,6 +10,8 @@ This ensures every figure on screen can be traced back to source data.
 
 from dataclasses import dataclass, field
 
+from aequitas.analytics.equity import CI_FORMULA, DEPRIVATION_RANK_ORDER, PALMA_FORMULA
+
 
 @dataclass
 class ProvenanceEntry:
@@ -24,9 +26,9 @@ class ProvenanceEntry:
     """
 
     metric_id: str
-    value: float
+    value: float | None
     formula: str
-    inputs: dict[str, float] = field(default_factory=dict)
+    inputs: dict[str, float | None] = field(default_factory=dict)
     source_files: list[str] = field(default_factory=list)
 
     def to_dict(self) -> dict:
@@ -40,7 +42,7 @@ class ProvenanceEntry:
         }
 
 
-def build_equity_provenance(gini: float, palma: float, ci: float) -> list[ProvenanceEntry]:
+def build_equity_provenance(gini: float | None, palma: float | None, ci: float | None) -> list[ProvenanceEntry]:
     """Build provenance entries for the three equity metrics.
 
     Args:
@@ -53,7 +55,7 @@ def build_equity_provenance(gini: float, palma: float, ci: float) -> list[Proven
     """
     return [
         ProvenanceEntry(
-            metric_id="gini_coefficient",
+            metric_id="gini_national",
             value=gini,
             formula="1 - 2 * trapezoid(cum_service, cum_pop)",
             inputs={"gini": gini},
@@ -62,15 +64,42 @@ def build_equity_provenance(gini: float, palma: float, ci: float) -> list[Proven
         ProvenanceEntry(
             metric_id="palma_ratio",
             value=palma,
-            formula="mean_service_top10pct / mean_service_bottom40pct",
+            formula=PALMA_FORMULA,
             inputs={"palma": palma},
             source_files=["lsoa_service_quality.parquet", "master_lsoa_table.parquet"],
         ),
         ProvenanceEntry(
             metric_id="concentration_index",
             value=ci,
-            formula="2 * cov(service, fractional_rank) / mean_service",
+            formula=CI_FORMULA,
             inputs={"ci": ci},
             source_files=["lsoa_service_quality.parquet", "imd2025_all_ranks_scores_deciles.csv"],
         ),
     ]
+
+
+# These stored narratives can contain superseded equity or appraisal claims.
+EQUITY_APPRAISAL_SECTIONS = frozenset({
+    "f1_gini", "a4_coverage_equity", "j1_economic_value", "j2_bcr", "ps5_scenario_comparison",
+    "a7_investment_gap", "j3_carbon",
+})
+
+
+def has_legacy_metric_narrative(section_id: str, stats: dict, narrative: str) -> bool:
+    """Identify stored claims from the former equity or BCR methods."""
+    if section_id in {"f1_gini", "a4_coverage_equity"}:
+        return (
+            ("palma" in stats or "concentration_index" in stats)
+            and stats.get("deprivation_rank_order") != DEPRIVATION_RANK_ORDER
+        )
+    if section_id == "j1_economic_value":
+        return "annual_benefit" in stats and stats.get("appraisal_method") != "bus_scheme_v1"
+    if section_id == "j2_bcr":
+        return stats.get("bcr") is not None and (not stats.get("appraisal_source") or stats.get("appraisal_method") != "bus_scheme_v1")
+    if section_id == "ps5_scenario_comparison":
+        return "best_bcr_scenario" in stats
+    if section_id == "a7_investment_gap":
+        return "strongest BCR" in narrative
+    if section_id == "j3_carbon":
+        return "included in BCR calculations" in narrative
+    return False

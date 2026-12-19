@@ -6,6 +6,7 @@ from fastapi.middleware.cors import CORSMiddleware
 
 from aequitas.api.config import ApiConfig
 from aequitas.api.deps import lifespan
+from aequitas.api.models.readouts import PacksResponse
 
 
 def create_app() -> FastAPI:
@@ -50,7 +51,7 @@ def create_app() -> FastAPI:
         finally:
             generator.close()
 
-    @app.get("/api/packs")
+    @app.get("/api/packs", responses={200: {"model": PacksResponse}})
     def packs() -> dict:
         from pathlib import Path
 

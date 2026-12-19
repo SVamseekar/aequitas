@@ -7,6 +7,8 @@ from typing import Any, AsyncGenerator
 import numpy as np
 from loguru import logger
 
+from aequitas.warehouse.provenance import EQUITY_APPRAISAL_SECTIONS
+
 
 def retrieve_chunks(
     query: str,
@@ -27,6 +29,8 @@ def retrieve_chunks(
         if idx < 0 or idx >= len(faiss_metadata):
             continue
         chunk = faiss_metadata[idx].copy()
+        if chunk.get("section_id") in EQUITY_APPRAISAL_SECTIONS and not chunk.get("equity_appraisal_current"):
+            continue
         want = str((context or {}).get("country") or "").lower()
         have = str(chunk.get("country") or "").lower()
         if want and have and have != want:

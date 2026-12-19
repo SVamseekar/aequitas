@@ -10,17 +10,18 @@ Analysis of **{{ n|int|format_thousands }} LSOAs** shows a **{{ strength }} {{ d
 
 ## Interpretation
 
+{% set band = {"very strong": "|r| ≥ 0.9", "strong": "0.7 ≤ |r| < 0.9", "moderate": "0.5 ≤ |r| < 0.7", "weak": "0.3 ≤ |r| < 0.5", "negligible": "|r| < 0.3"} -%}
 {% if direction == "positive" -%}
-LSOAs with higher {{ x_label }} tend to have higher {{ y_label }}. {% if strength == "strong" %}The strong positive correlation (|r| > 0.5) indicates these variables are closely aligned — changes in one are reliably reflected in the other.{% elif strength == "moderate" %}The moderate positive correlation suggests a real but incomplete relationship — other factors also shape outcomes independently.{% else %}The weak positive association suggests the relationship exists but explains only a small fraction of overall variation.{% endif %}
+LSOAs with higher {{ x_label }} tend to have higher {{ y_label }}. The {{ strength }} positive correlation ({{ band[strength] }}) {% if strength in ["very strong", "strong"] %}indicates these variables are closely aligned — changes in one are reliably reflected in the other.{% elif strength == "moderate" %}suggests a real but incomplete relationship — other factors also shape outcomes independently.{% elif strength == "weak" %}suggests the relationship exists but explains only a small fraction of overall variation.{% else %}explains almost none of the variation; the two variables move largely independently.{% endif %}
 {%- elif direction == "negative" -%}
-LSOAs with higher {{ x_label }} tend to have lower {{ y_label }}. {% if strength == "strong" %}The strong negative correlation (|r| > 0.5) indicates a systematic inverse relationship — this is a robust structural pattern, not statistical noise.{% elif strength == "moderate" %}The moderate negative correlation points to a real tension between these two variables across the LSOA landscape.{% else %}The weak negative association hints at a pattern worth monitoring, though its policy significance is limited at this strength.{% endif %}
+LSOAs with higher {{ x_label }} tend to have lower {{ y_label }}. The {{ strength }} negative correlation ({{ band[strength] }}) {% if strength in ["very strong", "strong"] %}indicates a systematic inverse relationship — this is a robust structural pattern, not statistical noise.{% elif strength == "moderate" %}points to a real tension between these two variables across the LSOA landscape.{% elif strength == "weak" %}hints at a pattern worth monitoring, though its policy significance is limited at this strength.{% else %}explains almost none of the variation; the two variables move largely independently.{% endif %}
 {%- endif %}
 
 **Causal note:** Correlation does not imply causation. The observed association likely reflects underlying structural factors — land use, settlement density, and historical investment patterns — that jointly influence both variables. Policy interventions should be informed by this correlation but grounded in mechanism-based evidence.
 
 ## Policy Implications
 
-{% if strength in ["strong", "moderate"] and p_value < sig_threshold -%}
+{% if strength in ["very strong", "strong", "moderate"] and p_value < sig_threshold -%}
 The {{ strength }} association between {{ x_label }} and {{ y_label }} provides a quantitative basis for targeted policy intervention. LTAs designing route networks or subsidy programmes can use this correlation to identify areas where changing one variable (e.g., increasing service frequency) is likely to have measurable effects on the other. This type of evidence is particularly relevant for BSIP funding bids, where DfT expects demonstration of data-driven prioritisation.
 {%- else -%}
 The weak or uncertain association between {{ x_label }} and {{ y_label }} suggests these variables are largely independent in this dataset. Policy design should not assume that improving one will automatically improve the other — targeted analysis of specific LSOAs or LADs is recommended before committing resources.

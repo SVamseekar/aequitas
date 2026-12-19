@@ -14,6 +14,8 @@ from pathlib import Path
 from loguru import logger
 
 from aequitas.core.config import PipelineConfig
+from aequitas.core.datastore import data_dir
+from aequitas.core.gtfs_tables import feed_tables
 
 
 @dataclass
@@ -30,6 +32,10 @@ class StageReport:
             f"Stage '{self.stage}' complete in {self.duration_s:.1f}s — "
             f"{self.checks_passed} checks PASS, status: {status}"
         )
+        # Feed the per-run timing JSON when one is active (cli `run`).
+        from aequitas.core.timing import record_stage
+
+        record_stage("england", self.stage, self.duration_s, source="stage_report", ok=self.checks_failed == 0)
 
 
 def run_ingestion(cfg: PipelineConfig | None = None) -> StageReport:
@@ -114,6 +120,11 @@ def run_processing(cfg: PipelineConfig | None = None) -> StageReport:
     if cfg is None:
         cfg = PipelineConfig()
 
+    with feed_tables(cfg.raw_dir / "bods" / "bods_gtfs_all.zip"):
+        return _run_processing(cfg)
+
+
+def _run_processing(cfg: PipelineConfig) -> StageReport:
     cfg.processed_dir.mkdir(parents=True, exist_ok=True)
     t0 = time.perf_counter()
     logger.info("Stage 2: Processing — spatial joins, geometry, service quality")
@@ -392,11 +403,11 @@ def run_rag_index(cfg: PipelineConfig | None = None, *, country: str = "england"
     t0 = time.perf_counter()
     kwargs: dict = {"country": country}
     if country == "ireland":
-        kwargs["warehouse_path"] = cfg.project_root / "data" / "aequitas_ireland.duckdb"
+        kwargs["warehouse_path"] = data_dir(cfg.project_root) / "aequitas_ireland.duckdb"
     elif country == "france":
-        kwargs["warehouse_path"] = cfg.project_root / "data" / "aequitas_france.duckdb"
+        kwargs["warehouse_path"] = data_dir(cfg.project_root) / "aequitas_france.duckdb"
     elif country == "netherlands":
-        kwargs["warehouse_path"] = cfg.project_root / "data" / "aequitas_netherlands.duckdb"
+        kwargs["warehouse_path"] = data_dir(cfg.project_root) / "aequitas_netherlands.duckdb"
     result = build_faiss_index(cfg, **kwargs)
     return StageReport(
         stage="rag_index",

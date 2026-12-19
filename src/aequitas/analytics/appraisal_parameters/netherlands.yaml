@@ -1,0 +1,182 @@
+vot:
+  value: {"low":7,"central":7.12,"high":7.24}
+  unit: "EUR/hour"
+  price_base: 2022
+  source_title: "KiM Nieuwe waarderingskengetallen voor reistijd, betrouwbaarheid en comfort"
+  url: "https://www.kimnet.nl/site/binaries/site-content/collections/documents/2023/12/04/nieuwe-waarderingskengetallen-voor-reistijd%2C+betrouwbaarheid+en+comfort/Nieuwe+waarderingskengetallen+voor+reistijd%2C+betrouwbaarheid+en+comfort.pdf"
+  table_page: "Table S1, all-purpose BTM, 7.12 ± 0.12, market prices"
+
+wage_share:
+  value: 0.5
+  unit: "fraction"
+  price_base: "not monetary"
+  source_title: "KiM Nieuwe waarderingskengetallen voor reistijd, betrouwbaarheid en comfort"
+  url: "https://www.kimnet.nl/site/binaries/site-content/collections/documents/2023/12/04/nieuwe-waarderingskengetallen-voor-reistijd%2C+betrouwbaarheid+en+comfort/Nieuwe+waarderingskengetallen+voor+reistijd%2C+betrouwbaarheid+en+comfort.pdf"
+  table_page: "§8.3, p. 40"
+
+elasticity:
+  value: {"national":0.18,"density_0_2_5":0.28,"density_2_5_6":0.27,"density_6_25":0.24,"density_25_50":0.17,"density_50_85":0.13,"density_85_plus":0.09}
+  unit: "fraction"
+  price_base: "not monetary"
+  source_title: "Rijkswaterstaat Handboek Elasticiteiten"
+  url: "https://open.rijkswaterstaat.nl/publish/pages/195575/handboek_elasticiteiten-2024.pdf"
+  table_page: "Table 31 p. 24, BTM journeys; 10% test shock, §1.1"
+
+capital_ob:
+  value: 0
+  unit: "fraction added to expected capital costs"
+  price_base: "not monetary"
+  source_title: "CPB/PBL, Algemene leidraad voor maatschappelijke kosten-batenanalyse (2013)"
+  url: "https://www.pbl.nl/uploads/default/downloads/cpb-pbl-2013-algemene-leidraad-voor-maatschappelijke-kosten-batenanalyse-687.pdf"
+  table_page: "Ch. 9 §9.3, step 3, pp. 145–146 (expected costs excluding risk margins), and Ch. 10 §10.3.2 (macroeconomic risk in discount rate)"
+
+mcpf:
+  value: 1
+  unit: multiplier
+  price_base: not monetary
+  source_title: CPB/PBL, Algemene leidraad voor maatschappelijke kosten-batenanalyse
+  url: https://www.rijksfinancien.nl/sites/default/files/extrainfo/MKBA/Algemene%20MKBA-leidraad.pdf
+  table_page: "§9.3.5, De MCF in de MKBA. Use an implicit marginal cost of public funds of one."
+
+discount:
+  value: {"1":0.028,"36":0.018}
+  unit: "fraction"
+  price_base: "not monetary"
+  source_title: "Werkgroep discontovoet 2025"
+  url: "https://open.overheid.nl/documenten/43d845b2-d837-4e34-9a46-dffe460e043a/file"
+  table_page: "p. 7, standard rate"
+
+period:
+  value: 100
+  unit: "years"
+  price_base: "not monetary"
+  source_title: "Werkwijzer MKBA MIRT"
+  url: "https://www.rwseconomie.nl/site/binaries/site-content/collections/documents/2018/juni/08/werkwijzer-mkba-bij-mirt-verkenningen/WW+MKBA+MIRT+8+juni+2018.pdf"
+  table_page: "p. 48"
+
+indices:
+  value: {"2018":103.44,"2019":106.16,"2020":107.51,"2021":110.39,"2022":121.43,"2024":130.31}
+  unit: "index"
+  price_base: "2015=100"
+  source_title: "CBS Consumer prices, annual CPI"
+  url: "https://www.cbs.nl/nl-nl/cijfers/detail/83131NED"
+  table_page: "All households, annual all items"
+
+opex_bounds:
+  value: [120,160]
+  unit: "EUR/vehicle-hour"
+  price_base: 2021
+  source_title: "Rijkswaterstaat factsheet Verbeteren OV-verbindingen, CROW 2021"
+  url: "https://www.rijkswaterstaat.nl/zakelijk/zakendoen-met-rijkswaterstaat/werkwijzen/werkwijze-in-gww/nederland-bereikbaar-hinderaanpak/toolbox/factsheet-verbeteren-ov-verbindingen"
+  table_page: "Kosten, standard bus per DRU (includes depreciation)"
+
+fare:
+  value: 1.375586854460094
+  unit: "EUR/trip"
+  price_base: 2024
+  source_title: "GVB Jaarverslag 2024"
+  url: "https://over.gvb.nl/content/uploads/2025/05/Jaarverslag-Holding-NV-2024.pdf"
+  table_page: "Table 21 p. 76. Amsterdam BTM operator benchmark"
+
+carbon:
+  value:
+    "2025": {hoog_snel: 117, hoog_vertraagd: 94, laag_snel: 274, laag_vertraagd: 102}
+    "2040": {hoog_snel: 177, hoog_vertraagd: 142, laag_snel: 415, laag_vertraagd: 154}
+    "2050": {hoog_snel: 233, hoog_vertraagd: 187, laag_snel: 547, laag_vertraagd: 203}
+    "2060": {hoog_snel: 308, hoog_vertraagd: 246, laag_snel: 721, laag_vertraagd: 267}
+  unit: EUR/tCO2e
+  price_base: 2021
+  source_title: CPB/PBL WLO 2025 update efficiënte CO2-prijzen per 2026
+  url: https://www.wlo2025.nl/system/files/document/2025-12/cpb-pbl-publicatie-wlo2025-update-efficiente-co2-prijzen-per-2026.pdf
+  table_page: "Table 2.1 p. 5, basisprijzen excl. product taxes and subsidies."
+
+carbon_growth:
+  value: {"1": 0.028, "36": 0.018}
+  unit: real annual growth rate
+  price_base: not monetary
+  source_title: CPB/PBL WLO 2025 update efficiënte CO2-prijzen per 2026
+  url: https://www.wlo2025.nl/system/files/document/2025-12/cpb-pbl-publicatie-wlo2025-update-efficiente-co2-prijzen-per-2026.pdf
+  table_page: >-
+    pp. 3, 5–7. Use the common 2.8% path through 2060. Extrapolate from the
+    published 2060 price at the project-specific standard rate. The lower
+    rate starts 36 years after the first project cost or benefit.
+
+car_factor:
+  value: 0.19
+  unit: "kgCO2e/vehicle-km"
+  price_base: "not monetary"
+  source_title: "CO2-emissiefactoren Personenvervoer 2026"
+  url: "https://www.co2emissiefactoren.nl/factoren/2026/13/personenvervoer/"
+  table_page: "Personenwagen, brandstof onbekend, WTW"
+
+bus_factor:
+  value: 0.104
+  unit: "kgCO2e/passenger-km"
+  price_base: "not monetary"
+  source_title: "CO2-emissiefactoren Personenvervoer 2026"
+  url: "https://www.co2emissiefactoren.nl/factoren/2026/13/personenvervoer/"
+  table_page: "Bus, brandstof onbekend, WTW"
+
+drt_factor:
+  value: 0.123
+  unit: "kgCO2e/passenger-km"
+  price_base: "not monetary"
+  source_title: "CO2-emissiefactoren Personenvervoer 2026"
+  url: "https://www.co2emissiefactoren.nl/factoren/2026/13/personenvervoer/"
+  table_page: "Personenbusje max. 8 passagiers"
+
+accident:
+  value: {"urban":[251,65],"rural":[19,16],"motorway":[6.2,1.4]}
+  unit: "EUR/1000 passenger-km"
+  price_base: 2018
+  source_title: "CE Delft De prijs van een reis 2022"
+  url: "https://ce.nl/wp-content/uploads/2022/11/CE_Delft_200185_Prijs_van_een_reis_2022_DEF.pdf"
+  table_page: "Table 25 p. 59, car and bus respectively"
+
+operator_opex:
+  value: {"RET": 4.70, "HTM": 5.90, "GVB": 7.40}
+  unit: EUR/vehicle-km
+  price_base: 2019
+  source_title: ACM Prestatievergelijking stedelijke openbaarvervoerbedrijven
+  url: https://www.acm.nl/sites/default/files/documents/prestatievergelijking-stedelijke-openbaarvervoersbedrijven.pdf
+  table_page: Figure 26 p. 28, costs by operator including capacity and social safety
+
+congestion:
+  value: {"moderate": [224,605,364], "heavy": [318,747,517], "overloaded": [412,850,670]}
+  unit: EUR/1000 car passenger-km
+  price_base: 2018
+  source_title: CE Delft De prijs van een reis 2022
+  url: https://ce.nl/wp-content/uploads/2022/11/CE_Delft_200185_Prijs_van_een_reis_2022_DEF.pdf
+  table_page: Tables 59–61 pp. 108–109, I/C 0.8–1.0, 1.0–1.2 and above 1.2, other urban / main urban / motorway
+
+bus_congestion:
+  value: [77,208,125]
+  unit: EUR/1000 bus passenger-km
+  price_base: 2018
+  source_title: CE Delft De prijs van een reis 2022
+  url: https://ce.nl/wp-content/uploads/2022/11/CE_Delft_200185_Prijs_van_een_reis_2022_DEF.pdf
+  table_page: Tables 59–61 pp. 108–109, I/C 0.8–1.0, other urban / main urban / motorway
+
+noise:
+  value: {"metropolitan": [8.5,5.3], "urban": [0.47,0.29], "rural": [0.19,0.019]}
+  unit: EUR/1000 passenger-km
+  price_base: 2018
+  source_title: CE Delft De prijs van een reis 2022
+  url: https://ce.nl/wp-content/uploads/2022/11/CE_Delft_200185_Prijs_van_een_reis_2022_DEF.pdf
+  table_page: Table 53 p. 95, daytime busy roads, car and bus
+
+air:
+  value: [3.9,11,11]
+  unit: EUR/1000 passenger-km
+  price_base: 2018
+  source_title: CE Delft De prijs van een reis 2022
+  url: https://ce.nl/wp-content/uploads/2022/11/CE_Delft_200185_Prijs_van_een_reis_2022_DEF.pdf
+  table_page: Table 41 p. 80, central petrol car / diesel car / diesel bus
+
+vot_by_purpose:
+  value: {"commute": {"low": 7.42, "central": 7.62, "high": 7.82}, "business": {"low": 11.8, "central": 14.39, "high": 16.98}, "other": {"low": 6.46, "central": 6.66, "high": 6.86}}
+  unit: "EUR/hour"
+  price_base: 2022
+  source_title: "KiM Nieuwe waarderingskengetallen voor reistijd, betrouwbaarheid en comfort"
+  url: "https://www.kimnet.nl/site/binaries/site-content/collections/documents/2023/12/04/nieuwe-waarderingskengetallen-voor-reistijd%2C+betrouwbaarheid+en+comfort/Nieuwe+waarderingskengetallen+voor+reistijd%2C+betrouwbaarheid+en+comfort.pdf"
+  table_page: "Table S1, local public transport by purpose, central values and uncertainty bounds"

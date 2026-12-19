@@ -53,7 +53,7 @@ One function, applied inside each country:
 
 Missing terms are dropped and the remaining weights are renormalised. London has no rural LSOAs, so that filter is empty. Netherlands scores use SES–service correlation, never IMD.
 
-National scores on the current warehouses: **England 80.0**, **Ireland 55.5**, **Netherlands (bus) 69.6**, **France 47.7**.
+National scores on the current warehouses: **England 80.0**, **Ireland 55.5**, **Netherlands (bus) 69.6**, **France 63.9**.
 
 ---
 

@@ -15,6 +15,9 @@ import {
 } from "lucide-react"
 import type { DimensionOverview } from "@/api/types"
 import { SEVERITY } from "@/lib/colours"
+import { EvidenceValue } from '@/components/evidence/EvidenceBlocks'
+import { evidenceField } from '@/components/evidence/evidenceFields'
+import { formatHeadline } from "./formatHeadline"
 
 const DIMENSION_ICONS: Record<string, LucideIcon> = {
   equity: Scale,
@@ -25,15 +28,6 @@ const DIMENSION_ICONS: Record<string, LucideIcon> = {
   economic: PoundSterling,
   bus_services_act: FileText,
   scenarios: Sliders,
-}
-
-function formatHeadline(dim: DimensionOverview): string {
-  const v = dim.headline_stat.value
-  if (v == null || Number.isNaN(v)) return "—"
-  if (v >= 10000) return v.toLocaleString(undefined, { maximumFractionDigits: 0 })
-  if (dim.headline_stat.label.includes("%")) return `${v.toFixed(1)}%`
-  if (v < 10) return v.toFixed(v < 1 ? 3 : 1)
-  return v.toLocaleString(undefined, { maximumFractionDigits: 1 })
 }
 
 interface Props {
@@ -63,7 +57,9 @@ export function DimensionCard({ dim }: Props) {
         {dim.name}
       </h3>
       <p className="text-2xl font-bold tabular-nums mt-2" style={{ color: severityColor }}>
-        {formatHeadline(dim)}
+        <EvidenceValue field={evidenceField(undefined, 'value', {
+          value: dim.headline_stat.value == null || !Number.isFinite(dim.headline_stat.value) ? null : formatHeadline(dim, country),
+        }, 'The selected scope does not supply this headline measure.')} />
       </p>
       <p className="text-sm text-muted-foreground mt-1 leading-snug">{dim.headline_stat.label}</p>
     </Link>

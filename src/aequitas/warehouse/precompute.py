@@ -12,13 +12,18 @@ from typing import Callable
 import pandas as pd
 from loguru import logger
 
+from aequitas.analytics.appraisal import load_schemes
 from aequitas.core.config import PipelineConfig
 from aequitas.core.types import RegionCode
 from aequitas.intelligence.engine import InsightEngine
 from aequitas.intelligence.section_registry import SECTION_REGISTRY
-from aequitas.warehouse.stats_builders.correlation import build_correlation_stats
-from aequitas.warehouse.stats_builders.economic import build_economic_stats
 from aequitas.warehouse.stats_builders import equity
+from aequitas.warehouse.stats_builders.correlation import (
+    build_correlation_stats,
+    classify_correlation,
+    correlation_display_values,
+)
+from aequitas.warehouse.stats_builders.economic import build_economic_stats
 from aequitas.warehouse.stats_builders.equity import build_equity_stats
 from aequitas.warehouse.stats_builders.market_concentration import build_market_concentration_stats
 from aequitas.warehouse.stats_builders.misc import build_misc_stats
@@ -116,6 +121,8 @@ class _Sources:
     ranking_df: pd.DataFrame
     correlation_df: pd.DataFrame
     rf_r2: float | None
+    bus_appraisals: dict | None = None
+    master_lsoa_df: pd.DataFrame | None = None
 
 
 def _read_parquet_or_empty(path) -> pd.DataFrame:
@@ -132,7 +139,20 @@ def _load_service_quality(path) -> pd.DataFrame:
     if not path.exists():
         return pd.DataFrame()
     df = pd.read_parquet(path)
+    if "sqi" in df:
+        df = df.drop(columns="service_quality_index", errors="ignore").rename(
+            columns={"sqi": "service_quality_index"}
+        )
     return df.rename(columns={"LSOA21CD": "lsoa_cd"})
+
+
+def _trip_shortfall(df: pd.DataFrame, national_median: float) -> pd.Series:
+    """Per-LSOA (national median - trips_per_capita) x population, in trips.
+
+    LSOAs at or above the median contribute 0. A missing service level or
+    population stays NaN.
+    """
+    return (national_median - df["trips_per_capita"]).clip(lower=0) * df["population"]
 
 
 def _build_ranking_df(
@@ -161,10 +181,19 @@ def _build_ranking_df(
 
     Returns:
         Copy of policy_df with route_count, primary_region, stops_per_1k,
-        and franchising_readiness columns added (NaN where unavailable).
+        franchising_readiness and trip_shortfall columns added (NaN where
+        unavailable). trip_shortfall is the region's summed shortfall to the
+        national median, in trips (see _trip_shortfall).
     """
     df = policy_df.copy()
     df["primary_region"] = df["region"]
+
+    if {"trips_per_capita", "population"}.issubset(df.columns):
+        shortfall = _trip_shortfall(df, df["trips_per_capita"].median())
+        by_region = shortfall.groupby(df["region"]).sum(min_count=1)
+        df["trip_shortfall"] = df["region"].map(by_region)
+    else:
+        df["trip_shortfall"] = float("nan")
 
     if not route_geometries_df.empty and "primary_region" in route_geometries_df.columns:
         route_count_by_region = route_geometries_df.groupby("primary_region").size()
@@ -236,6 +265,14 @@ def _load_sources(cfg: PipelineConfig) -> _Sources | None:
         return None
 
     policy_df = pd.read_parquet(policy_path)
+    service_quality_df = _load_service_quality(_prefer(cfg, "lsoa_service_quality.parquet"))
+    service_fields = {"service_quality_index", "evening_isolated"}
+    source_fields = [field for field in service_quality_df if field in service_fields]
+    if source_fields:
+        policy_df = policy_df.drop(columns=source_fields, errors="ignore").merge(
+            service_quality_df[["lsoa_cd", *source_fields]], on="lsoa_cd", how="left",
+            validate="one_to_one",
+        )
 
     equity_summary: dict = {}
     summary_path = audit / "equity_summary.json"
@@ -267,7 +304,7 @@ def _load_sources(cfg: PipelineConfig) -> _Sources | None:
 
     route_geometries_df = _read_parquet_or_empty(audit / "route_geometries.parquet")
     route_urban_rural_df = _read_parquet_or_empty(audit / "route_urban_rural.parquet")
-    route_trip_frequency_df = _read_parquet_or_empty(audit / "route_trip_frequency.parquet")
+    route_trip_frequency_df = _read_parquet_or_empty(_prefer(cfg, "route_trip_frequency.parquet"))
     lta_df = _read_parquet_or_empty(audit / "lta_franchising_readiness.parquet")
     service_levels_df = _read_parquet_or_empty(audit / "lsoa_service_levels.parquet")
 
@@ -285,12 +322,14 @@ def _load_sources(cfg: PipelineConfig) -> _Sources | None:
         lta_df=lta_df,
         policy_scenarios_df=_read_parquet_or_empty(audit / "policy_scenarios.parquet"),
         service_levels_df=service_levels_df,
-        service_quality_df=_load_service_quality(audit / "lsoa_service_quality.parquet"),
+        service_quality_df=service_quality_df,
         appraisal_df=appraisal_df,
         national_median_trips_per_capita=float(policy_df["trips_per_capita"].median()),
         ranking_df=_build_ranking_df(policy_df, route_geometries_df, service_levels_df, lta_df),
         correlation_df=_build_correlation_df(policy_df, audit / "master_lsoa_table.parquet", service_levels_df),
         rf_r2=rf_r2,
+        bus_appraisals=load_schemes(cfg.processed_dir, "england"),
+        master_lsoa_df=_read_parquet_or_empty(audit / "master_lsoa_table.parquet"),
     )
 
 
@@ -384,7 +423,7 @@ def precompute_all_sections(cfg: PipelineConfig) -> list[dict]:
                     sources=sources,
                     lsoa_cds=lsoa_cds,
                 )
-                result = engine.generate(section_id=section_id, region=region, urban_rural=urban_rural, stats=stats)
+                narrative = _section_narrative(engine, section_id, region, urban_rural, stats)
                 chart_data = build_chart_data(
                     section_id=section_id,
                     stats=stats,
@@ -399,12 +438,75 @@ def precompute_all_sections(cfg: PipelineConfig) -> list[dict]:
                 results.append(
                     SectionResult(
                         region=region, urban_rural=urban_rural, section_id=section_id,
-                        stats=stats, chart_data=chart_data, narrative=result["narrative"],
+                        stats=stats, chart_data=chart_data, narrative=narrative,
                     ).to_dict()
                 )
 
     logger.info(f"Precomputed {len(results)} section results")
     return results
+
+
+_NARRATIVE_STAT_DIGITS = {
+    "a4_coverage_equity": {"gini": 4, "palma": 3, "concentration_index": 4},
+    "a6_urban_rural_gap": {"gap_pct": 1},
+    "a8_coverage_prediction": {"r2": 3},
+    "b2_operating_hours": {"pct_evening_isolated": 1},
+    "bsa2_operator_concentration": {"hhi": 1, "top_operator_share": 1},
+    "c1_route_length": {"median": 2, "p10": 2, "p90": 2, "cv": 3},
+    "c2_stops_per_route": {"median": 2, "p10": 2, "p90": 2, "cv": 3},
+    "c3_operator_hhi": {"hhi": 1, "top_operator_share": 1},
+    "c4_urban_rural_routes": {
+        "urban_value": 1, "rural_value": 1, "gap_pct": 1, "pct_mixed": 1, "pct_cross_la": 1,
+    },
+    "c7_network_topology": {"pct_cross_la": 1, "mean_length": 1, "median_length": 1},
+    "d8_feature_importance": {"r2": 3},
+    "f1_gini": {"gini": 4, "palma": 3, "concentration_index": 4},
+    "f2_disparity_ratio": {
+        "ratio": 1, "most_deprived_value": 1, "least_deprived_value": 1, "bottom_20_pct": 1,
+    },
+    "f5_rural_penalty": {"gap_pct": 1},
+    "g3_coverage_model": {"r2": 3},
+    "g4_shap": {"r2": 3},
+}
+
+
+def _section_narrative(
+    engine: InsightEngine, section_id: str, region: str, urban_rural: str, stats: dict,
+) -> str:
+    if section_id == "ps2_evening_extension" and stats and stats["scenario"]["population_affected"] is None:
+        return "Evening isolation is unavailable for this filter."
+    if section_id == "ps5_scenario_comparison" and "scenarios" in stats:
+        stats = {**stats, "scenarios": [row for row in stats["scenarios"] if row["population"] is not None]}
+    # Keep the existing narrative labels and threshold comparisons.
+    digits = _NARRATIVE_STAT_DIGITS.get(section_id, {})
+    stats = {
+        **stats,
+        **{key: round(stats[key], places) for key, places in digits.items()
+           if stats.get(key) is not None},
+    }
+    if (
+        section_id in _CORRELATION_SECTIONS
+        and stats.get("r") is not None
+        and stats.get("p_value") is not None
+    ):
+        r, p_value = stats["r"], stats["p_value"]
+        strength, direction, significant = classify_correlation(r, p_value)
+        display_r, display_p = correlation_display_values(r, p_value, "england")
+        stats.update(r=display_r, p_value=display_p, strength=strength,
+                     direction=direction, significant=significant)
+    narrative = engine.generate(
+        section_id=section_id, region=region, urban_rural=urban_rural, stats=stats,
+    )["narrative"]
+    if section_id in _MARKET_CONCENTRATION_SECTIONS and (hhi := stats.get("hhi")) is not None:
+        # The legacy template prints an integer even when given a one-place HHI.
+        formatted_hhi = f"{hhi:,.1f}".removesuffix(".0")
+        narrative = narrative.replace(
+            f"(HHI) of **{round(hhi)}**", f"(HHI) of **{formatted_hhi}**", 1,
+        )
+        narrative = narrative.replace("An HHI below 1,500", "An HHI of 1,500 or below", 1)
+        band = "moderately concentrated" if hhi > 1500 else "competitive"
+        narrative = narrative.replace("The moderately competitive market", f"The {band} market", 1)
+    return narrative
 
 
 def _dispatch(
@@ -447,7 +549,7 @@ def _dispatch(
         return build_ml_clusters_stats(section_id, df=cluster_df)
 
     if section_id in _ML_PREDICTION_SECTIONS:
-        return build_ml_prediction_stats(section_id, shap_df=sources.shap_df, r2=sources.rf_r2)
+        return build_ml_prediction_stats(section_id, filtered, features_df=sources.master_lsoa_df)
 
     if section_id in _MARKET_CONCENTRATION_SECTIONS:
         routes = sources.route_geometries_df
@@ -479,12 +581,17 @@ def _dispatch(
     if section_id in _URBAN_RURAL_GAP_SECTIONS:
         return build_urban_rural_gap_stats(section_id, region_df=region_df, urban_rural=urban_rural)
 
+    studies = sources.bus_appraisals or {}
     if section_id in _POLICY_SCENARIO_SECTIONS:
         elderly_df = _filter_by_lsoa(sources.correlation_df, lsoa_cds)
-        return build_policy_scenario_stats(section_id, scenarios_df=sources.policy_scenarios_df, elderly_df=elderly_df)
+        scoped = {sid: study for (r, u, mode, sid), study in studies.items()
+                  if (r, u, mode) == (region, urban_rural, "bus")}
+        return build_policy_scenario_stats(section_id, sources.policy_scenarios_df, elderly_df,
+                                           schemes=scoped, region_name=region_name)
 
     if section_id in _ECONOMIC_SECTIONS:
-        return build_economic_stats(section_id, appraisal_df=_filter_by_lsoa(sources.appraisal_df, lsoa_cds), region_name=region_name)
+        return build_economic_stats(section_id, appraisal_df=_filter_by_lsoa(sources.appraisal_df, lsoa_cds), region_name=region_name,
+                                    scheme=studies.get((region, urban_rural, "bus", "ps1")))
 
     if section_id in _EQUITY_SECTIONS:
         return build_equity_stats(section_id, equity_df=_filter_by_lsoa(sources.equity_df, lsoa_cds))
@@ -536,7 +643,7 @@ def _build_network_topology(routes_df: pd.DataFrame, region: str, region_name: s
     n_total = len(df)
     stats: dict = {
         "n_cross_la": int(len(cross_la)),
-        "pct_cross_la": round(len(cross_la) / n_total * 100, 1),
+        "pct_cross_la": len(cross_la) / n_total * 100,
     }
 
     # London: all routes have has_geometry=False -> length_km 100% null for
@@ -545,8 +652,8 @@ def _build_network_topology(routes_df: pd.DataFrame, region: str, region_name: s
     # mean_length/median_length being defined.
     lengths = df["length_km"].dropna()
     if not lengths.empty:
-        stats["mean_length"] = round(float(lengths.mean()), 1)
-        stats["median_length"] = round(float(lengths.median()), 1)
+        stats["mean_length"] = float(lengths.mean())
+        stats["median_length"] = float(lengths.median())
 
     if region == "all" and not cross_la.empty and "primary_region" in cross_la.columns:
         by_region = cross_la.groupby("primary_region").size()
@@ -575,9 +682,6 @@ def _build_gap_to_target(filtered: pd.DataFrame, national_median: float) -> dict
     below = filtered[filtered["trips_per_capita"] < national_median]
     n_below = len(below)
     mean_gap = float((national_median - below["trips_per_capita"]).mean()) if n_below > 0 else 0.0
-    # Methodology note in template: £500/LSOA/unit gap/year proxy for route contract cost.
-    total_gap = float((national_median - below["trips_per_capita"]).sum()) if n_below > 0 else 0.0
-    total_annual_cost_m = round(total_gap * 500 / 1_000_000, 1)
 
     return {
         "n_below": int(n_below),
@@ -586,5 +690,5 @@ def _build_gap_to_target(filtered: pd.DataFrame, national_median: float) -> dict
         "target_description": "national median",
         "unit": "trips/capita",
         "mean_gap": round(mean_gap, 2),
-        "total_annual_cost_m": total_annual_cost_m,
+        "total_annual_cost_m": None,  # no sourced unit cost for closing the gap
     }

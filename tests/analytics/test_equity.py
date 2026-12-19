@@ -24,12 +24,47 @@ def test_gini_maximum_inequality():
     assert compute_gini(values, weights) > 0.9
 
 
-def test_palma_ratio():
-    # Bottom 40% gets 10, top 10% gets 57 → Palma = 5.7
-    values = np.array([10] * 40 + [20] * 50 + [57] * 10)
-    weights = np.ones(100)
-    ratio = compute_palma_ratio(values, weights)
-    assert ratio == pytest.approx(5.7, abs=0.1)
+def test_wagstaff_four_areas():
+    """Four equal populations, deprivation ranks 1 to 4 and service [4, 3, 2, 1].
+
+    Population mid-ranks are 1/8, 3/8, 5/8 and 7/8. Mean service is 5/2.
+    Covariance is ((3/2)(-3/8) + (1/2)(-1/8) + (-1/2)(1/8)
+    + (-3/2)(3/8)) / 4 = -5/16. CI is 2(-5/16)/(5/2) = -1/4.
+    Reversing service reverses the covariance and gives +1/4.
+    """
+    service = np.array([4, 3, 2, 1])
+    rank = np.arange(1, 5)
+    population = np.ones(4)
+    assert compute_concentration_index(service, rank, population) == pytest.approx(-0.25)
+    assert compute_concentration_index(service[::-1], rank, population) == pytest.approx(0.25)
+    assert compute_concentration_index(np.ones(4), rank, population) == 0
+
+
+def test_palma_deprivation_service_shares():
+    """Bottom 40 people get 40×2 trips, top 10 get 10×8, so shares divide to 1."""
+    assert compute_palma_ratio(
+        np.array([8, 2, 100]), np.array([10, 1, 5]), np.array([20, 50, 30])
+    ) == pytest.approx(1.0)
+
+
+@pytest.mark.parametrize(
+    "service, rank, population",
+    [([], [], []), ([1, 2], [1, 1], [50, 50]), ([0, 2], [1, 10], [40, 60]),
+     ([1, np.nan], [1, 10], [40, 60]), ([1, 2], [1, 10], [0, 0])],
+    ids=["empty", "no-ranked-groups", "zero-denominator", "missing-service", "no-population"],
+)
+def test_palma_undefined_is_null(service, rank, population):
+    assert compute_palma_ratio(np.array(service), np.array(rank), np.array(population)) is None
+
+
+def test_palma_zero_and_tied_population():
+    rank = np.array([1, 1, 10])
+    population = np.array([20, 30, 50])
+    service = np.array([1, 3, 0])
+    assert compute_palma_ratio(service, rank, population) == 0
+    ci = compute_concentration_index(service, rank, population)
+    assert ci == pytest.approx(-0.5)
+    assert compute_concentration_index(service[::-1], rank[::-1], population[::-1]) == ci
 
 
 def test_vulnerability_index_range():

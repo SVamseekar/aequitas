@@ -173,13 +173,17 @@ def filter_centroids_for_studio(
     region: str,
     urban_rural: str,
 ) -> pd.DataFrame:
-    """Join pack demographics to ONS centroids. Never invents rural or coordinates."""
+    """Join pack demographics to centroid coordinates for Studio."""
     if demo.empty or centroids.empty:
         return pd.DataFrame(columns=["area", "name", "lat", "lon", "pop", "imd_decile"])
 
     d = demo.copy()
     code_col = next(
-        (c for c in ("lsoa_cd", "lsoa_code", "lsoa21cd", "lsoa", "sa_code") if c in d.columns),
+        (
+            c
+            for c in ("lsoa_cd", "lsoa_code", "lsoa21cd", "lsoa", "sa_code", "buurt_code", "iris_code")
+            if c in d.columns
+        ),
         None,
     )
     if code_col is None:
@@ -191,11 +195,23 @@ def filter_centroids_for_studio(
 
     d["area"] = d[code_col].astype(str)
     d["name"] = d[name_col].astype(str) if name_col else d["area"]
-    d["pop"] = pd.to_numeric(d[pop_col], errors="coerce").fillna(0)
-    if "imd_decile" in d.columns:
-        d["imd_decile"] = pd.to_numeric(d["imd_decile"], errors="coerce").fillna(0).astype(int)
+    d["pop"] = pd.to_numeric(d[pop_col], errors="coerce")
+    # Warehouse compatibility aliases can coexist with a pack's native rank.
+    dec_col = next(
+        (c for c in ("fedi_decile", "ses_decile", "hp_decile", "imd_decile") if c in d.columns),
+        None,
+    )
+    demo_columns = ["area", "name", "pop", "imd_decile"]
+    output_columns = ["area", "name", "lat", "lon", "pop", "imd_decile"]
+    if dec_col is not None:
+        d["imd_decile"] = pd.to_numeric(d[dec_col], errors="coerce").astype("Int64")
+        reason_col = f"{dec_col}_reason"
+        if reason_col in d.columns:
+            d["imd_decile_reason"] = d[reason_col]
+            demo_columns.append("imd_decile_reason")
+            output_columns.append("imd_decile_reason")
     else:
-        d["imd_decile"] = 0
+        d["imd_decile"] = pd.Series(pd.NA, index=d.index, dtype="Int64")
 
     label = region_label(region)
     if label and "region" in d.columns:
@@ -204,8 +220,8 @@ def filter_centroids_for_studio(
         d = d[d["urban_rural"].astype(str).str.lower() == str(urban_rural).lower()]
 
     pts = centroids.rename(columns={"lsoa_code": "area"})
-    merged = d.merge(pts[["area", "lat", "lon"]], on="area", how="inner")
-    return merged[["area", "name", "lat", "lon", "pop", "imd_decile"]].reset_index(drop=True)
+    merged = d[demo_columns].merge(pts[["area", "lat", "lon"]], on="area", how="inner")
+    return merged[output_columns].reset_index(drop=True)
 
 
 def bbox_of(centroids: pd.DataFrame, *, pad_deg: float = 0.02) -> tuple[float, float, float, float] | None:

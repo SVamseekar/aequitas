@@ -6,10 +6,8 @@ import {
   formatGini,
   formatPalma,
   headlineInequalityStats,
-  packEquityDisplayValue,
   scaleLine,
   scaleStats,
-  tickerFallbackMetrics,
 } from "../metricsCanon"
 
 describe("METRICS_CANON", () => {
@@ -30,8 +28,6 @@ describe("METRICS_CANON", () => {
     expect(METRICS_CANON.lsoas).toBe(33_755)
     expect(METRICS_CANON.population).toBe(56_490_056)
     expect(METRICS_CANON.populationDisplay).toBe("56.5M")
-    expect(METRICS_CANON.palma).toBe(5.702)
-    expect(METRICS_CANON.concentrationIndex).toBe(0.1358)
     expect(METRICS_CANON.qualityChecks).toBe(103)
     expect(METRICS_CANON.qualityFails).toBe(0)
     expect(METRICS_CANON.eveningIsolatedPct).toBe(15.4)
@@ -41,9 +37,14 @@ describe("METRICS_CANON", () => {
     expect(METRICS_CANON.filterCombos).toBe(30)
   })
 
-  it("formats Palma and CI with GT packing", () => {
-    expect(formatPalma()).toBe("5.702×")
-    expect(formatConcentrationIndex()).toBe("+0.1358")
+  it("formats observed Palma and signed CI and distinguishes null from zero", () => {
+    expect(formatPalma(5.7)).toBe("5.700×")
+    expect(formatConcentrationIndex(-0.25)).toBe("-0.2500")
+    expect(formatConcentrationIndex(0.25)).toBe("+0.2500")
+    expect(formatConcentrationIndex(0)).toBe("0.0000")
+    expect(formatPalma(0)).toBe("0.000×")
+    expect(formatPalma(null)).toBe("Unavailable")
+    expect(formatConcentrationIndex(null)).toBe("Unavailable")
   })
 
   it("builds scale line and scale stats from canon", () => {
@@ -67,26 +68,10 @@ describe("METRICS_CANON", () => {
   it("headline and auth stats use Gini 0.5741", () => {
     const headlines = headlineInequalityStats()
     expect(headlines[0].value).toBe("0.5741")
-    expect(headlines.some((h) => h.value.includes("5.702"))).toBe(true)
+    expect(headlines.find((h) => h.label === "Palma ratio")?.value).toBe("Unavailable")
 
     const auth = authHeadlineStats()
     expect(auth[0].value).toBe("0.5741")
-    expect(auth[1].value).toBe("5.702×")
-  })
-
-  it("packs truncated warehouse equity floats to GT display", () => {
-    expect(packEquityDisplayValue("gini", 0.574)).toBe("0.5741")
-    expect(packEquityDisplayValue("palma", 5.7)).toBe("5.702×")
-    expect(packEquityDisplayValue("concentration_index", 0.1344)).toBe("+0.1358")
-    // Far from GT → leave to caller
-    expect(packEquityDisplayValue("gini", 0.4)).toBeNull()
-    expect(packEquityDisplayValue("mean_sqi", 65.4)).toBeNull()
-  })
-
-  it("ticker fallback never uses truncated Gini", () => {
-    const ticker = tickerFallbackMetrics()
-    const gini = ticker.find((m) => m.key === "gini")
-    expect(gini?.value).toBe("0.5741")
-    expect(ticker.find((m) => m.key === "palma")?.value).toBe("5.702×")
+    expect(auth[1].value).toBe("Unavailable")
   })
 })

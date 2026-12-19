@@ -25,12 +25,12 @@ def _scenarios_df():
     })
 
 
-def test_ps1_returns_row_zero_with_nan_coalesced():
+def test_ps1_preserves_target_and_rejects_unverified_cost_and_carbon():
     stats = build_policy_scenario_stats("ps1_freq_restoration", scenarios_df=_scenarios_df())
     s = stats["scenario"]
     assert s["name"] == "Frequency restoration — bottom IMD decile"
-    assert s["co2_saving_t_yr"] == pytest.approx(952.0)
-    assert s["estimated_annual_cost_m"] == pytest.approx(72.7)
+    assert s["co2_saving_t_yr"] is None
+    assert s["estimated_annual_cost_m"] is None
 
 
 def test_ps2_preserves_nan_co2_as_none():
@@ -56,11 +56,10 @@ def test_ps5_builds_portfolio_with_best_bcr_by_cost_per_beneficiary():
     first = stats["scenarios"][0]
     assert first["name"] == "Frequency restoration — bottom IMD decile"
     assert first["population"] == 5689818
-    assert first["cost_m"] == pytest.approx(72.7)
-    assert first["co2_t"] == pytest.approx(952.0)
+    assert first["cost_m"] is None
+    assert first["co2_t"] is None
     assert stats["scenarios"][3]["cost_m"] is None  # row D not modeled, not coalesced to 0
-    # cost-per-beneficiary: A=12.78, B=13.92, C=20.81, D=excluded (no cost)
-    assert stats["best_bcr_scenario"] == "Frequency restoration — bottom IMD decile"
+    assert stats["lowest_cost_per_person_scenario"] is None
 
 
 def test_empty_scenarios_returns_empty():
@@ -93,9 +92,7 @@ def test_ps1_recomputes_population_from_imd_decile_1():
     assert stats["scenario"]["population_affected"] == 3900
     # smaller than the national constant
     assert stats["scenario"]["population_affected"] < 5689818
-    # trips scaled proportionally
-    expected_trips = round(34583390 * (3900 / 5689818))
-    assert stats["scenario"]["annual_additional_trips"] == expected_trips
+    assert stats["scenario"]["annual_additional_trips"] is None
 
 
 def test_ps2_recomputes_population_from_evening_isolated():
@@ -117,13 +114,12 @@ def test_ps3_recomputes_population_from_rural_and_elderly_threshold():
     assert stats["scenario"]["population_affected"] < 5243877
 
 
-def test_ps4_stays_at_national_constant_regardless_of_filter():
+def test_ps4_missing_lad_does_not_publish_national_constant():
     stats = build_policy_scenario_stats(
         "ps4_franchise", scenarios_df=_scenarios_df(), elderly_df=_elderly_df(),
     )
-    # ps4 is LAD-level — top-5 LADs doesn't decompose by region
-    assert stats["scenario"]["population_affected"] == 760008
-    assert stats["scenario"]["annual_additional_trips"] == 4862418
+    assert stats["scenario"]["population_affected"] is None
+    assert stats["scenario"]["annual_additional_trips"] is None
 
 
 def test_empty_elderly_df_returns_zero_population():
@@ -141,4 +137,78 @@ def test_ps5_aggregates_recomputed_per_scenario_figures():
     assert populations["Frequency restoration — bottom IMD decile"] == 3900
     assert populations["Last bus extended to 23:00 — evening isolated"] == 3400
     assert populations["DRT in rural elderly LSOAs"] == 3400
-    assert populations["Bus Services Act — franchise top-5 LADs"] == 760008  # ps4 unchanged
+    assert populations["Bus Services Act — franchise top-5 LADs"] is None
+
+
+@pytest.mark.parametrize("flag,expected", [(pd.NA, None), (False, 0), (True, 1000)])
+def test_evening_scope_distinguishes_unknown_and_observed_zero(flag, expected):
+    elderly = _elderly_df().iloc[:1].assign(evening_isolated=pd.array([flag], dtype="boolean"))
+    scenarios = _scenarios_df()
+    single = build_policy_scenario_stats("ps2_evening_extension", scenarios, elderly)
+    comparison = build_policy_scenario_stats("ps5_scenario_comparison", scenarios, elderly)
+    assert single["scenario"]["population_affected"] == expected
+    assert comparison["scenarios"][1]["population"] == expected
+
+
+def test_ps4_and_comparison_use_population_for_intersecting_lads():
+    elderly = _elderly_df().assign(lad_cd=["x", "y", "x", "y", "y", "y"])
+    readiness = pd.DataFrame({"lad_cd": ["a", "b", "c", "d", "x", "y"],
+                              "franchising_readiness": [6, 5, 4, 3, 2, 1]})
+    stats = build_policy_scenario_stats(
+        "ps5_scenario_comparison", _scenarios_df(), elderly, readiness_df=readiness,
+    )
+    assert stats["scenarios"][3]["population"] == 2500
+    assert stats["scenarios"][3]["cost_m"] is None
+    assert stats["scenarios"][3]["cost_benchmarks"][0]["value"] == 3_300_000
+
+
+def test_ps3_exposes_sourced_benchmarks_without_filling_scheme_cost():
+    result = build_policy_scenario_stats("ps3_drt_rural", _scenarios_df(), _elderly_df())
+    assert result["scenario"]["estimated_annual_cost_m"] is None
+    assert result["appraisal"]["cost_benchmarks"][0]["value"] == 15.57
+    assert "DRT" in result["appraisal"]["unavailable"]["operating_cost"]
+
+
+@pytest.mark.parametrize("section,scenario", [("ps3_drt_rural", "ps3"), ("ps4_franchise", "ps4")])
+def test_scenario_publishes_reviewed_local_cost(section, scenario):
+    from aequitas.analytics.appraisal import AnnualInputs, Scheme
+
+    scheme = Scheme(
+        country="england", scenario=scenario, region="all", urban_rural="all",
+        price_year=2023, opening_year=2026, source_title="Test-only operating contract",
+        table_page="Fixture", url="https://example.test",
+        forecasts={2026: AnnualInputs(local_operating_cost=250_000)},
+    )
+    stats = build_policy_scenario_stats(
+        section, _scenarios_df(), _elderly_df(), schemes={scenario: scheme},
+    )
+    assert stats["scenario"]["estimated_annual_cost_m"] == 0.25
+    assert stats["scenario"]["bcr"] is None
+
+
+def test_ps5_shows_benchmark_estimates_with_price_bases_without_ranking_them():
+    from aequitas.analytics.appraisal import AnnualInputs, Scheme
+
+    drt = Scheme(
+        country="england", scenario="ps3", region="all", urban_rural="all",
+        price_year=2023, opening_year=2026, source_title="Test annual boarding baseline",
+        table_page="Fixture", url="https://example.test", annual=AnnualInputs(baseline_passengers=1000),
+    )
+    elderly = _elderly_df().assign(lad_cd="x")
+    readiness = pd.DataFrame({"lad_cd": ["x"], "franchising_readiness": [1]})
+    stats = build_policy_scenario_stats(
+        "ps5_scenario_comparison", _scenarios_df(), elderly,
+        schemes={"ps3": drt}, readiness_df=readiness,
+    )
+    drt_row, franchise_row = stats["scenarios"][2:]
+    net, gross = drt_row["benchmark_cost_estimates"]
+    assert net["amount"] == 15570
+    assert gross["amount"] == 7400
+    assert net["price_base"] != gross["price_base"]
+    admin, transition = franchise_row["benchmark_cost_estimates"]
+    assert admin["amount"] == pytest.approx(3_300_000 * 7400 / 2_867_762)
+    assert admin["period"] == "year"
+    assert transition["amount"] == pytest.approx(27_400_000 * 7400 / 1_551_765)
+    assert transition["period"] == "3 years"
+    assert drt_row["bcr"] is franchise_row["bcr"] is None
+    assert stats["lowest_cost_per_person_scenario"] is None
