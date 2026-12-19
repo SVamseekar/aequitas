@@ -1,0 +1,28 @@
+- metric: area_count
+  value: 14574
+  tolerance: 0
+  source_url: https://opendata.cbs.nl/ODataFeed/odata/85984NED/TypedDataSet
+  publication: CBS Kerncijfers wijken en buurten 2024, distinct BU codes
+  year: 2024
+  local_evidence: data/raw/netherlands/kerncijfers_85984NED.parquet, Codering_3 beginning BU
+- metric: total_population
+  value: 17942942
+  tolerance: 0
+  source_url: https://opendata.cbs.nl/ODataFeed/odata/85984NED/TypedDataSet
+  publication: CBS Kerncijfers wijken en buurten 2024, NL00 national population
+  year: 2024
+  local_evidence: data/raw/netherlands/kerncijfers_85984NED.parquet, AantalInwoners_5
+- metric: decile_share
+  value: 0.10
+  tolerance: 0.01
+  source_url: https://opendata.cbs.nl/ODataFeed/odata/86092NED/TypedDataSet
+  publication: CBS SES-WOA 2023, Aequitas equal-area rank-band check
+  year: 2023
+  local_evidence: data/raw/netherlands/ses_woa_86092NED_2023.parquet, nominal 1/10 among ranked areas
+- metric: national_stop_count
+  status: TODO
+  tolerance: 0
+  source_url: https://dova.nu/applicaties/halteviewer-centraal-halte-bestand
+  publication: DOVA Centraal Halte Bestand daily export and PassengerStopAssignment mapping, August 2026
+  year: 2026
+  reason: Obtain the August 2026 CHB full stop export and PassengerStopAssignment mapping from NDOV Loket. Match active bus boarding points to the OVapi ID scope.

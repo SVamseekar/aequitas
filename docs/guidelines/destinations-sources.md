@@ -68,7 +68,7 @@ aggregates, not HSE practice coordinates).
 |-------|--:|-------------------------|-------------|
 | `processed/ireland/sa_table.parquet` | 18,919 | none | jobs omit |
 | `processed/netherlands/buurt_table.parquet` | 13,827 | `labour_part` (rate), `ww` (benefit count) | jobs omit — not a workplace count |
-| `processed/france/iris_table.parquet` | 48,522 | none | jobs omit |
+| `processed/france/iris_table.parquet` | 48,512 | none | jobs omit |
 
 Do not treat population or labour participation as jobs.
 

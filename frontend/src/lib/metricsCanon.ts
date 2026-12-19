@@ -21,8 +21,6 @@ export const METRICS_CANON = {
   qualityWarns: 14,
   spatialJoinPct: 99.9993,
   gini: 0.5741,
-  palma: 5.702,
-  concentrationIndex: 0.1358,
   zeroStopLsoas: 4_245,
   tripleDeprivedLsoas: 612,
   eveningIsolatedLsoas: 5_189,
@@ -42,17 +40,17 @@ export function formatGini(value: number = METRICS_CANON.gini): string {
   return value.toFixed(4)
 }
 
-/** Palma display with × suffix (5.702×). */
-export function formatPalma(value: number = METRICS_CANON.palma): string {
-  return `${value.toFixed(3)}×`
+export const PALMA_DEFINITION = "Service share of the least-deprived 10% divided by the service share of the most-deprived 40%."
+export const CONCENTRATION_DEFINITION = "Population ranked from most to least deprived. Negative values indicate concentration among more deprived people."
+
+export function formatPalma(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value) ? `${value.toFixed(3)}×` : "Unavailable"
 }
 
-/** Concentration index with sign (+0.1358). */
-export function formatConcentrationIndex(
-  value: number = METRICS_CANON.concentrationIndex,
-): string {
-  const sign = value >= 0 ? "+" : ""
-  return `${sign}${value.toFixed(4)}`
+export function formatConcentrationIndex(value: unknown): string {
+  return typeof value === "number" && Number.isFinite(value)
+    ? `${value > 0 ? "+" : ""}${value.toFixed(4)}`
+    : "Unavailable"
 }
 
 /** One-line scale summary for README / marketing. */
@@ -76,8 +74,8 @@ export function headlineInequalityStats(): ReadonlyArray<{
     },
     {
       label: "Palma ratio",
-      value: formatPalma(m.palma),
-      sub: "Top 10% vs bottom 40%",
+      value: formatPalma(null),
+      sub: PALMA_DEFINITION,
     },
     {
       label: "Evening isolated",
@@ -138,87 +136,13 @@ export function authHeadlineStats(): ReadonlyArray<{
     },
     {
       label: "PALMA RATIO",
-      value: formatPalma(m.palma),
-      note: "top 10% vs bottom 40%",
+      value: formatPalma(null),
+      note: PALMA_DEFINITION,
     },
     {
       label: "EVENING ISO",
       value: `${m.eveningIsolatedPct.toFixed(1)}%`,
       note: "of LSOAs",
-    },
-  ]
-}
-
-/**
- * Pack warehouse equity floats to GT display when they are clearly the
- * truncated national values (section_results may store 5.7 / 0.1344).
- * Only remaps known equity keys; other stats pass through.
- */
-export function packEquityDisplayValue(
-  key: string,
-  value: number,
-): string | null {
-  const k = key.toLowerCase()
-  const near = (a: number, b: number, tol: number) => Math.abs(a - b) <= tol
-
-  if (k === "gini" || k.endsWith("_gini")) {
-    if (near(value, METRICS_CANON.gini, 0.002)) return formatGini(METRICS_CANON.gini)
-  }
-  if (k === "palma" || k.includes("palma")) {
-    if (near(value, METRICS_CANON.palma, 0.05)) return formatPalma(METRICS_CANON.palma)
-  }
-  if (k === "concentration_index" || k.includes("concentration")) {
-    if (near(value, METRICS_CANON.concentrationIndex, 0.002)) {
-      return formatConcentrationIndex(METRICS_CANON.concentrationIndex)
-    }
-  }
-  return null
-}
-
-/** Ticker fallback rows (mirrors API ground-truth packing). */
-export function tickerFallbackMetrics(): ReadonlyArray<{
-  key: string
-  label: string
-  value: string
-  sub: string
-}> {
-  const m = METRICS_CANON
-  return [
-    {
-      key: "gini",
-      label: "Gini Coefficient",
-      value: formatGini(m.gini),
-      sub: "bus service inequality",
-    },
-    {
-      key: "palma",
-      label: "Palma Ratio",
-      value: formatPalma(m.palma),
-      sub: "top 10% vs bottom 40%",
-    },
-    {
-      key: "concentration_index",
-      label: "Concentration Index",
-      value: formatConcentrationIndex(m.concentrationIndex),
-      sub: "pro-rich bias",
-    },
-    {
-      key: "evening_isolated",
-      label: "Evening Isolated",
-      value: `${m.eveningIsolatedPct.toFixed(1)}%`,
-      sub: `${m.eveningIsolatedLsoas.toLocaleString("en-GB")} LSOAs`,
-    },
-    {
-      key: "sunday_deserts",
-      label: "Sunday Deserts",
-      value: `${m.sundayDesertPct.toFixed(1)}%`,
-      sub: `${m.sundayDesertLsoas.toLocaleString("en-GB")} LSOAs`,
-    },
-    {
-      key: "mean_sqi",
-      label: "Mean SQI",
-      value: "65.4",
-      sub: "out of 100",
     },
   ]
 }

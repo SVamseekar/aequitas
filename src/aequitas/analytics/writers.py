@@ -8,6 +8,7 @@ from __future__ import annotations
 
 from pathlib import Path
 
+import numpy as np
 import pandas as pd
 from loguru import logger
 
@@ -66,7 +67,7 @@ def write_equity_metrics(cfg: PipelineConfig) -> list[Path]:
         sq = pd.read_parquet(sq_path)
         sq_key = _resolve_lsoa_col(sq)
         trip_col = next(
-            (c for c in ("trips_per_capita", "annual_trips_per_capita", "trips") if c in sq.columns),
+            (c for c in ("trips_per_capita", "annual_trips_per_capita") if c in sq.columns),
             None,
         )
         if trip_col:
@@ -77,24 +78,33 @@ def write_equity_metrics(cfg: PipelineConfig) -> list[Path]:
                 df = df.drop(columns=["trips_per_capita_sq"])
 
     if "trips_per_capita" not in df.columns:
-        df["trips_per_capita"] = 0.0
-    df["trips_per_capita"] = pd.to_numeric(df["trips_per_capita"], errors="coerce").fillna(0.0)
+        df["trips_per_capita"] = float("nan")
+    df["trips_per_capita"] = pd.to_numeric(df["trips_per_capita"], errors="coerce")
 
     if "population" not in df.columns:
         raise ValueError("master LSOA table missing population")
 
-    values = df["trips_per_capita"].to_numpy(dtype=float)
-    weights = df["population"].to_numpy(dtype=float)
-    gini = compute_gini(values, weights) if weights.sum() > 0 else 0.0
-    palma = compute_palma_ratio(values, weights) if weights.sum() > 0 else 0.0
-    if "imd_rank" in df.columns:
-        ci = compute_concentration_index(
-            values,
-            df["imd_rank"].to_numpy(dtype=float),
-            weights,
+    values = df["trips_per_capita"].to_numpy(dtype=float, na_value=float("nan"))
+    weights = df["population"].to_numpy(dtype=float, na_value=float("nan"))
+    # Gini over observed rows only (same basis as Palma / CI): an unknown trips_per_capita is NULL,
+    # never a 0-trip area. None when nothing is observed.
+    observed = np.isfinite(values) & np.isfinite(weights) & (weights > 0)
+    gini = (
+        (
+            compute_gini(values[observed], weights[observed])
+            if (values[observed] * weights[observed]).sum() > 0
+            else 0.0  # every observed area has 0 trips: perfect equality
         )
-    else:
-        ci = 0.0
+        if observed.any()
+        else None
+    )
+    palma = ci = None
+    if "imd_decile" in df:
+        ranks = df["imd_decile"].where(df["imd_decile"].between(1, 10)).to_numpy(
+            dtype=float, na_value=float("nan")
+        )
+        palma = compute_palma_ratio(values, ranks, weights)
+        ci = compute_concentration_index(values, ranks, weights)
 
     try:
         df["vulnerability_index"] = compute_vulnerability_index(df)
@@ -107,9 +117,9 @@ def write_equity_metrics(cfg: PipelineConfig) -> list[Path]:
         logger.warning(f"Triple-deprived flag skipped: {exc}")
         df["triple_deprived"] = False
 
-    df["gini"] = round(float(gini), 4)
-    df["palma_ratio"] = round(float(palma), 3)
-    df["concentration_index"] = round(float(ci), 4)
+    df["gini"] = round(float(gini), 4) if gini is not None else float("nan")
+    df["palma_ratio"] = round(palma, 3) if palma is not None else float("nan")
+    df["concentration_index"] = round(ci, 4) if ci is not None else float("nan")
 
     keep = [
         "lsoa_cd",
@@ -130,7 +140,7 @@ def write_equity_metrics(cfg: PipelineConfig) -> list[Path]:
     out_df = df[extra].copy()
     paths = _write_both(out_df, cfg, "lsoa_equity_metrics.parquet")
     logger.info(
-        f"Wrote equity metrics: n={len(out_df):,} gini={gini:.4f} palma={palma:.3f} ci={ci:.4f}"
+        f"Wrote equity metrics: n={len(out_df):,} gini={gini} palma={palma} ci={ci}"
     )
     return paths
 

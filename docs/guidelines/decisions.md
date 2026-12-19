@@ -55,3 +55,12 @@ This document records the **intended architectural decisions, data processing in
 
 ### Decision D10: National Denominator
 - **Constraint:** The national population denominator used in calculations **must** always be exactly `56,490,056`. Do **not** use pipeline-filtered or region-specific population numbers as the base for national metrics.
+
+
+### Decision D11 — Deprivation-ranked equity and scheme appraisal
+
+- Wagstaff concentration index uses population mid-ranks from most to least deprived, with tied deciles sharing a mid-rank. Negative values indicate concentration among more deprived people. IMD, Pobal HP, SES-WOA and F-EDI are each ranked within their own country.
+- Palma divides the service share of the least-deprived 10% of the ranked population by the service share of the most-deprived 40%. Use scheduled trips per capita weighted by population. Allocate tied groups proportionally at each population boundary. Missing groups or a zero denominator make the result unavailable.
+- England coverage-gap BCR requires a traceable scheme appraisal. Inputs include baseline and intervention demand and travel-time changes, documented valuations of user and external benefits, incremental capital and operating costs, and a common price year, appraisal period and discount schedule. The section builder requires the source reference, appraisal period and comparable present values of benefits and costs with positive total cost. The historical uniform time saving, load factor and unit costs provide no scheme appraisal source.
+- France INERIS PM₂.₅ merges require every predecessor concentration. Weight by 2021 municipal population on 2024 boundaries when complete, otherwise use complete 2024 commune areas (`fr1_commune_areas_2024.csv`, `CODGEO,SUPERF` in km²). Publish null with a reason when required inputs are incomplete. [INSEE density grid](https://www.insee.fr/fr/information/6439600) · [INSEE commune area](https://www.insee.fr/fr/statistiques/8205247)
+- France admits a missing or NAP-flagged local GTFS feed when its repaired calendar has departures on the reference weekday, its stops are in scope, and no included feed has the same agency and routes. Keep the modified-copy exclusions and record catalogue status, last update, frequency-expanded trip departures and any exclusion reason.

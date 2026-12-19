@@ -67,10 +67,23 @@ def test_nl_mode_bus_excludes_rail(tmp_path: Path) -> None:
 def test_france_prefixes_dataset_id_so_route_ids_do_not_merge(tmp_path: Path) -> None:
     folder = tmp_path / "nap"
     folder.mkdir()
-    _write(folder / "111.zip", _feed(route_type="3", stops=["A", "B"]))
-    _write(folder / "222.zip", _feed(route_type="3", stops=["C", "D", "E", "F"]))
+    for resource, stops in (("111", ["A", "B"]), ("222", ["C", "D", "E", "F"])):
+        files = _feed(route_type="3", stops=stops)
+        files["trips.txt"] = "trip_id,route_id,service_id\nT1,R1,S\n"
+        files["calendar_dates.txt"] = "service_id,date,exception_type\nS,20261201,1\n"
+        files["stops.txt"] = "stop_id,stop_name,stop_lat,stop_lon\n" + "".join(
+            f"{stop},{stop},48.8{ord(stop)},2.35\n" for stop in stops
+        )
+        files["stop_times.txt"] = (
+            "trip_id,stop_id,stop_sequence,arrival_time,departure_time\n"
+            + "".join(
+                f"T1,{stop},{i},08:{i:02}:00,08:{i:02}:00\n"
+                for i, stop in enumerate(stops, start=1)
+            )
+        )
+        _write(folder / f"{resource}.zip", files)
     packed = load_nap_network(folder, mode="bus")
-    assert packed["route_length_km"] is None
+    assert len(packed["route_length_km"]) == 2
     assert sorted(packed["stops_per_route"]) == [2, 4]
     assert packed["n_routes"] == 2
     c1, c2 = network_charts(
@@ -79,7 +92,7 @@ def test_france_prefixes_dataset_id_so_route_ids_do_not_merge(tmp_path: Path) ->
         length_title="Route length — {place}",
         stops_title="Stops per NAP route — {place}",
     )
-    assert c1["empty_reason"] == LENGTH_OMIT
+    assert c1["n"] == 2
     assert c2["type"] == "histogram"
     assert c2["n"] == 2
     assert len(c2["data"]) <= 6

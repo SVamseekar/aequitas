@@ -137,7 +137,7 @@ export function LandingFooter() {
           {isAnalyticsConfigured() && (
             <p className="text-sm text-[var(--l-slate)]">
               Privacy-respecting analytics when configured.{" "}
-              <Link to="/privacy" className="text-[var(--l-rust)] hover:underline">
+              <Link to="/privacy" className="text-[var(--l-rust)] underline">
                 Privacy
               </Link>
             </p>

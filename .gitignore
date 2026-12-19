@@ -99,6 +99,9 @@ docs/*
 !docs/SEARCH_CONSOLE.md
 !docs/A11Y_REPORT.md
 !docs/guidelines/
+!docs/verify/
+docs/verify/*
+!docs/verify/rulings/
 ISSUES.md
 frontend/README.md
 .vercel
@@ -115,3 +118,22 @@ AGENTS.md
 .serena/
 docs/superpowers/
 
+# Local redesign execution memory and screenshot evidence
+CLAUDE.md
+frontend/CLAUDE.md
+.agents/
+.codex/
+design/
+implementation/
+frontend/design-evidence/
+
+# Local warehouse backups/temp files and rendered media
+data/*.bak*
+data/*.tmp
+data/*.tmp.wal
+data/refresh_state.json
+media/
+.gemini/
+data/*.pre-*
+data/scratch/
+tmp-report/

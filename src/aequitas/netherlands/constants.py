@@ -15,10 +15,10 @@ SES_WOA_PERIOD = "2023JJ00"
 SES_WOA_ODATA = "https://opendata.cbs.nl/ODataApi/odata/86092NED"
 SES_WOA_TYPED = "https://opendata.cbs.nl/ODataFeed/odata/86092NED/TypedDataSet"
 
-# CBS Kerncijfers wijken en buurten 2024 (matches SES 2024 regio-indeling).
-KERNCIJFERS_TABLE = "85984NED"
-KERNCIJFERS_ODATA = "https://opendata.cbs.nl/ODataApi/odata/85984NED"
-KERNCIJFERS_TYPED = "https://opendata.cbs.nl/ODataFeed/odata/85984NED/TypedDataSet"
+# CBS Kerncijfers wijken en buurten 2025 (falls back to local 85984NED if absent).
+KERNCIJFERS_TABLE = "86165NED"
+KERNCIJFERS_ODATA = "https://opendata.cbs.nl/ODataApi/odata/86165NED"
+KERNCIJFERS_TYPED = "https://opendata.cbs.nl/ODataFeed/odata/86165NED/TypedDataSet"
 
 # CBS Wijk- en Buurtkaart 2024 v2 — geometry + stedelijkheid attributes.
 WIJKBUURT_2024_URL = "https://geodata.cbs.nl/files/Wijkenbuurtkaart/WijkBuurtkaart_2024_v2.zip"

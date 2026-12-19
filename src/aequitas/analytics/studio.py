@@ -12,12 +12,13 @@ import hashlib
 import io
 import json
 import math
-from dataclasses import asdict, dataclass
-from datetime import datetime, timezone
+from dataclasses import asdict, dataclass, field
+from datetime import UTC, datetime
 from pathlib import Path
 from typing import Any
 
 import pandas as pd
+from jinja2 import Environment, FileSystemLoader, select_autoescape
 from loguru import logger
 
 from aequitas.analytics.reach import (
@@ -27,8 +28,6 @@ from aequitas.analytics.reach import (
     reach_output_path,
 )
 from aequitas.analytics.score import compute_score
-from jinja2 import Environment, FileSystemLoader, select_autoescape
-
 from aequitas.intelligence.engine import _TEMPLATES_DIR
 
 ALLOWED_OPS = ("add_stop", "remove_stop", "add_trips", "frequency_uplift")
@@ -37,13 +36,17 @@ ENGLAND_BBOX = (-6.5, 49.8, 2.0, 55.9)  # west, south, east, north
 try:
     from aequitas.ireland.constants import in_ireland_bbox, in_northern_ireland
 except ImportError:  # Ireland pack not on this branch
+
     def in_ireland_bbox(lat: float, lon: float) -> bool:
         return False
 
     def in_northern_ireland(lat: float, lon: float) -> bool:
         return False
+
+
 WALK_M = 400.0
 WALK_LABEL = "walk-to-stop change, not 45-minute jobs."
+_POPULATION_MISSING = "Population is missing."
 
 ITL1_NAMES: dict[str, str] = {
     "E12000001": "North East",
@@ -103,8 +106,8 @@ class StudioResult:
     patch: dict[str, Any]
     score_before: float | None
     score_after: float | None
-    people_gained: int
-    people_lost: int
+    people_gained: int | None
+    people_lost: int | None
     n_areas: int
     deciles: list[dict[str, Any]]
     areas: list[dict[str, Any]]
@@ -112,9 +115,22 @@ class StudioResult:
     needs_r5py: bool
     narrative: str
     default_region_note: str | None = None
+    unranked_reasons: dict[str, int] = field(default_factory=dict)
+    people_unranked: int | None = None
+    n_areas_unknown_population: int = 0
 
     def to_dict(self) -> dict[str, Any]:
-        return asdict(self)
+        payload = asdict(self)
+        if not self.unranked_reasons:
+            payload.pop("unranked_reasons")
+        if self.people_unranked is None:
+            payload.pop("people_unranked")
+        if not self.n_areas_unknown_population:
+            payload.pop("n_areas_unknown_population")
+        elif self.people_gained is None:
+            reason = "Population is missing for all areas in this run."
+            payload.update(people_gained_reason=reason, people_lost_reason=reason)
+        return payload
 
 
 def haversine_m(lat1: float, lon1: float, lat2: float, lon2: float) -> float:
@@ -138,6 +154,8 @@ def parse_studio_patch(raw: dict[str, Any]) -> tuple[StudioPatch | None, str | N
     country = str(raw.get("country") or "").strip().lower()
     if not country:
         return None, "Patch needs a country."
+    if country not in {"england", "ireland", "netherlands", "france"}:
+        return None, "Unknown country for this Studio draft."
     region = str(raw.get("region") or "all")
     urban_rural = str(raw.get("urban_rural") or "all")
     source = str(raw.get("source") or "drawn")
@@ -153,7 +171,8 @@ def parse_studio_patch(raw: dict[str, Any]) -> tuple[StudioPatch | None, str | N
         op = str(item.get("op") or "")
         if op not in ALLOWED_OPS:
             return None, (
-                f"Unknown operation “{op}”. Use add stop, remove stop, add trips, or frequency uplift."
+                f"Unknown operation “{op}”. "
+                "Use add stop, remove stop, add trips, or frequency uplift."
             )
         lat = item.get("lat")
         lon = item.get("lon")
@@ -167,25 +186,59 @@ def parse_studio_patch(raw: dict[str, Any]) -> tuple[StudioPatch | None, str | N
                 lon = float(lon)
             except (TypeError, ValueError):
                 return None, f"Operation {i + 1} has a longitude that is not a number."
+        if (lat is not None and not math.isfinite(lat)) or (
+            lon is not None and not math.isfinite(lon)
+        ):
+            return None, f"Operation {i + 1} needs finite coordinates."
         if op in ("add_stop", "remove_stop") and lat is not None and lon is not None:
             if country == "england" and not in_england_bbox(lat, lon):
                 return None, "That point is outside England. Studio only patches the England pack."
-            if country == "ireland":
-                if in_northern_ireland(lat, lon) or not in_ireland_bbox(lat, lon):
-                    return None, (
-                        "That point is outside the Republic of Ireland. "
-                        "Studio does not apply England or Northern Ireland clicks to the Ireland pack."
-                    )
+            if country == "ireland" and (
+                in_northern_ireland(lat, lon) or not in_ireland_bbox(lat, lon)
+            ):
+                return None, (
+                    "That point is outside the Republic of Ireland. "
+                    "Studio does not apply England or Northern Ireland clicks "
+                    "to the Ireland pack."
+                )
+            bounds = {"netherlands": (3.2, 50.75, 7.22, 53.7), "france": (-5.2, 41.3, 9.7, 51.2)}
+            if country in bounds:
+                west, south, east, north = bounds[country]
+                if not (south <= lat <= north and west <= lon <= east):
+                    return None, f"Operation {i + 1} is outside the selected country."
         if op == "add_stop" and (lat is None or lon is None):
             return None, "Adding a stop needs a latitude and longitude."
+        if op == "remove_stop" and (lat is None or lon is None):
+            return None, "Removing a stop needs a latitude and longitude."
+        try:
+            factor = float(item["factor"]) if item.get("factor") is not None else None
+            extra = int(item["extra_trips"]) if item.get("extra_trips") is not None else None
+        except (TypeError, ValueError, OverflowError):
+            return None, f"Operation {i + 1} has an invalid frequency or trip count."
         if op == "frequency_uplift":
-            factor = item.get("factor")
-            extra = item.get("extra_trips")
             if factor is None and extra is None:
                 return None, "A frequency uplift needs a factor or extra trips."
+            if (factor is not None and (not math.isfinite(factor) or factor <= 0)) or (
+                extra is not None and extra < 0
+            ):
+                return None, "Frequency factor must be positive and extra trips non-negative."
         line = item.get("line")
         if line is not None and not isinstance(line, list):
             return None, "A drawn line must be a list of [longitude, latitude] pairs."
+        if op == "add_trips":
+            if not isinstance(line, list) or len(line) < 2:
+                return None, "A corridor needs at least two coordinate pairs."
+            for point in line:
+                if not isinstance(point, list) or len(point) != 2:
+                    return None, "A corridor needs [longitude, latitude] pairs."
+                _, error = parse_studio_patch(
+                    {
+                        "country": country,
+                        "ops": [{"op": "add_stop", "lon": point[0], "lat": point[1]}],
+                    }
+                )
+                if error:
+                    return None, error
         ops.append(
             StudioOp(
                 op=op,
@@ -193,8 +246,8 @@ def parse_studio_patch(raw: dict[str, Any]) -> tuple[StudioPatch | None, str | N
                 lon=lon,
                 stop_id=item.get("stop_id"),
                 name=item.get("name"),
-                factor=float(item["factor"]) if item.get("factor") is not None else None,
-                extra_trips=int(item["extra_trips"]) if item.get("extra_trips") is not None else None,
+                factor=factor,
+                extra_trips=extra,
                 line=line,
             )
         )
@@ -244,9 +297,15 @@ def _parse_geojson(text: str) -> tuple[list[StudioOp], str | None]:
                 )
             )
         elif gtype == "LineString" and isinstance(coords, list) and len(coords) >= 2:
-            ops.append(StudioOp(op="add_trips", line=[[float(c[0]), float(c[1])] for c in coords if len(c) >= 2]))
+            ops.append(
+                StudioOp(
+                    op="add_trips", line=[[float(c[0]), float(c[1])] for c in coords if len(c) >= 2]
+                )
+            )
             for c in (coords[0], coords[-1]):
-                ops.append(StudioOp(op="add_stop", lon=float(c[0]), lat=float(c[1]), name="Corridor end"))
+                ops.append(
+                    StudioOp(op="add_stop", lon=float(c[0]), lat=float(c[1]), name="Corridor end")
+                )
     if not ops:
         return [], "No points or lines found in that GeoJSON."
     return ops, None
@@ -264,7 +323,13 @@ def _parse_csv(text: str) -> tuple[list[StudioOp], str | None]:
     for row in rows:
         keys = {k.lower().strip(): v for k, v in row.items() if k}
         lat = keys.get("lat") or keys.get("latitude") or keys.get("stop_lat") or keys.get("y")
-        lon = keys.get("lon") or keys.get("lng") or keys.get("longitude") or keys.get("stop_lon") or keys.get("x")
+        lon = (
+            keys.get("lon")
+            or keys.get("lng")
+            or keys.get("longitude")
+            or keys.get("stop_lon")
+            or keys.get("x")
+        )
         if lat is None or lon is None:
             return [], "CSV needs lat and lon (or stop_lat / stop_lon) columns."
         try:
@@ -305,7 +370,9 @@ def r5py_ready(raw_dir: Path) -> tuple[bool, str]:
     return True, ""
 
 
-def _nearest_within(lat: float, lon: float, stops: list[tuple[float, float]], metres: float) -> bool:
+def _nearest_within(
+    lat: float, lon: float, stops: list[tuple[float, float]], metres: float
+) -> bool:
     return any(haversine_m(lat, lon, s[0], s[1]) <= metres for s in stops)
 
 
@@ -354,6 +421,9 @@ def walk_to_stop_delta(
     pop_after = 0.0
     pop_total = 0.0
     decile_acc: dict[int, dict[str, float]] = {}
+    unranked_reasons: dict[str, int] = {}
+    people_unranked = 0
+    n_unknown_pop = 0
 
     lats = [float(v) for v in centroids["lat"].tolist()]
     lons = [float(v) for v in centroids["lon"].tolist()]
@@ -363,41 +433,59 @@ def walk_to_stop_delta(
     for i, row in enumerate(centroids.itertuples(index=False)):
         lat = lats[i]
         lon = lons[i]
-        pop = float(row.pop)
-        decile = int(getattr(row, "imd_decile", 0) or 0)
+        pop = float(row.pop) if pd.notna(row.pop) else None
+        people = int(round(pop)) if pop is not None else None
+        raw_decile = getattr(row, "imd_decile", None)
+        decile = int(raw_decile) if pd.notna(raw_decile) else None
         area = str(getattr(row, "area", "") or getattr(row, "lsoa", "") or "")
         name = str(getattr(row, "name", "") or area)
         before = before_mask[i]
         after = after_mask[i]
-        pop_total += pop
-        if before:
-            pop_before += pop
-        if after:
-            pop_after += pop
-        delta_pop = 0.0
-        if after and not before:
-            people_gained += int(round(pop))
-            delta_pop = pop
-        elif before and not after:
-            people_lost += int(round(pop))
-            delta_pop = -pop
-        if decile:
-            bucket = decile_acc.setdefault(decile, {"gained": 0.0, "lost": 0.0})
-            if delta_pop > 0:
-                bucket["gained"] += delta_pop
-            elif delta_pop < 0:
-                bucket["lost"] += -delta_pop
+        reason = getattr(row, "imd_decile_reason", None)
+        decile_reason = (
+            reason if decile is None and isinstance(reason, str) and reason.strip() else None
+        )
+        delta_pop = None
+        if pop is None or people is None:
+            n_unknown_pop += 1
+        else:
+            pop_total += pop
+            if before:
+                pop_before += pop
+            if after:
+                pop_after += pop
+            delta_pop = 0.0
+            if after and not before:
+                people_gained += people
+                delta_pop = pop
+            elif before and not after:
+                people_lost += people
+                delta_pop = -pop
+            if decile is None:
+                people_unranked += people
+                if decile_reason:
+                    unranked_reasons.setdefault(decile_reason, 0)
+                    unranked_reasons[decile_reason] += people
+            elif delta_pop:
+                bucket = decile_acc.setdefault(decile, {"gained": 0.0, "lost": 0.0})
+                if delta_pop > 0:
+                    bucket["gained"] += delta_pop
+                else:
+                    bucket["lost"] += -delta_pop
         areas.append(
             {
                 "area": area,
                 "name": name,
                 "lat": lat,
                 "lon": lon,
-                "pop": int(round(pop)),
-                "imd_decile": decile or None,
+                "pop": people,
+                **({"pop_reason": _POPULATION_MISSING} if pop is None else {}),
+                "imd_decile": decile,
+                **({"imd_decile_reason": decile_reason} if decile_reason else {}),
                 "covered_before": before,
                 "covered_after": after,
-                "delta_people": int(round(delta_pop)),
+                "delta_people": int(round(delta_pop)) if delta_pop is not None else None,
+                **({"delta_people_reason": _POPULATION_MISSING} if pop is None else {}),
             }
         )
 
@@ -408,11 +496,7 @@ def walk_to_stop_delta(
     # Keep the filter's 400 m term as the before baseline (same compute_score as home).
     # After = that term plus the centroid coverage change. Never reuse a national 400 m share.
     base_400 = terms_b.get("pop_within_400m")
-    if (
-        base_400 is not None
-        and share_before is not None
-        and share_after is not None
-    ):
+    if base_400 is not None and share_before is not None and share_after is not None:
         delta_share = share_after - share_before
         terms_b["pop_within_400m"] = float(base_400)
         terms_a["pop_within_400m"] = max(0.0, min(1.0, float(base_400) + delta_share))
@@ -430,19 +514,27 @@ def walk_to_stop_delta(
         for d, v in sorted(decile_acc.items())
         if v["gained"] or v["lost"]
     ]
-    return {
+    all_pop_unknown = n_unknown_pop > 0 and n_unknown_pop == len(centroids)
+    result = {
         "score_before": sb.score,
         "score_after": sa.score,
         "score_before_payload": sb.to_dict(),
         "score_after_payload": sa.to_dict(),
-        "people_gained": people_gained,
-        "people_lost": people_lost,
+        "people_gained": None if all_pop_unknown else people_gained,
+        "people_lost": None if all_pop_unknown else people_lost,
         "n_areas": len(centroids),
         "deciles": deciles,
         "areas": areas,
         "share_before": share_before,
         "share_after": share_after,
     }
+    if people_unranked or unranked_reasons:
+        result["people_unranked"] = people_unranked
+    if unranked_reasons:
+        result["unranked_reasons"] = unranked_reasons
+    if n_unknown_pop:
+        result["n_areas_unknown_population"] = n_unknown_pop
+    return result
 
 
 def _apply_stop_ops(
@@ -463,8 +555,8 @@ def render_studio_narrative(
     place: str,
     n: int,
     patch_ops: int,
-    people_gained: int,
-    people_lost: int,
+    people_gained: int | None,
+    people_lost: int | None,
     mode: str,
     note: str,
 ) -> str:
@@ -475,6 +567,8 @@ def render_studio_narrative(
         lstrip_blocks=True,
     )
     tmpl = env.get_template("studio_delta.j2")
+    if people_gained is None or people_lost is None:
+        return f"Population change within 400 m in {place} is unavailable. {note}"
     return tmpl.render(
         place=place,
         n=n,
@@ -520,7 +614,10 @@ def apply_studio(
         return StudioResult(
             ok=False,
             mode="pack_missing",
-            note=f"The {patch.country} pack is not built yet. Studio computes on England and Ireland.",
+            note=(
+                f"Studio calculations are unavailable for {patch.country}. "
+                "Studio computes on England and Ireland."
+            ),
             patch=patch.to_dict(),
             score_before=None,
             score_after=None,
@@ -537,7 +634,10 @@ def apply_studio(
         return StudioResult(
             ok=False,
             mode="empty_filter",
-            note="London has no rural LSOAs under the official classification — this filter is empty.",
+            note=(
+                "London has no rural LSOAs under the official classification "
+                "— this filter is empty."
+            ),
             patch=patch.to_dict(),
             score_before=None,
             score_after=None,
@@ -567,7 +667,9 @@ def apply_studio(
     after_stops = _apply_stop_ops(base, patch.ops)
 
     if centroids.empty:
-        sb = compute_score(other_terms or {}, n_areas=0, region=region, urban_rural=patch.urban_rural)
+        sb = compute_score(
+            other_terms or {}, n_areas=0, region=region, urban_rural=patch.urban_rural
+        )
         return StudioResult(
             ok=True,
             mode="needs_centroids",
@@ -604,11 +706,11 @@ def apply_studio(
 
     mode = "walk_to_stop"
     note = WALK_LABEL
-    if walk["people_gained"] == 0 and walk["people_lost"] == 0 and stop_ops:
+    n_unknown_pop = walk.get("n_areas_unknown_population", 0)
+    if not n_unknown_pop and walk["people_gained"] == 0 and walk["people_lost"] == 0 and stop_ops:
         note = (
             "Every nearby LSOA already had a stop within 400 m — this point does not change "
-            "walk-to-stop coverage. Try a more isolated place. "
-            + WALK_LABEL
+            "walk-to-stop coverage. Try a more isolated place. " + WALK_LABEL
         )
     if needs_router and not ready:
         mode = "walk_to_stop_partial"
@@ -630,7 +732,21 @@ def apply_studio(
             mode = "r5_delta"
             note = "Before/after 15/30/45 from r5py on baseline GTFS plus this patch."
 
-    place = ITL1_NAMES.get(region, "England" if region == "all" else region)
+    unranked_reasons = walk.get("unranked_reasons", {})
+    people_unranked = walk.get("people_unranked")
+    if people_unranked is not None:
+        note += (
+            " The deprivation breakdown excludes unranked areas with a combined population of "
+            f"{people_unranked:,}."
+        )
+    if unranked_reasons:
+        note += " " + " ".join(unranked_reasons)
+    if n_unknown_pop:
+        unit = "area" if n_unknown_pop == 1 else "areas"
+        note += f" Population totals exclude {n_unknown_pop:,} {unit} with unknown population."
+
+    national_place = "Ireland" if patch.country == "ireland" else "England"
+    place = ITL1_NAMES.get(region, national_place if region == "all" else region)
     narrative = render_studio_narrative(
         place=place,
         n=walk["n_areas"],
@@ -651,7 +767,7 @@ def apply_studio(
             (out_dir / f"{stamp}_meta.json").write_text(
                 json.dumps(
                     {
-                        "written_at": datetime.now(timezone.utc).isoformat(),
+                        "written_at": datetime.now(UTC).isoformat(),
                         "patch": patch.to_dict(),
                         "mode": mode,
                         "note": note,
@@ -666,7 +782,9 @@ def apply_studio(
         mode=mode,
         note=note,
         patch=patch.to_dict(),
-        score_before=None if walk["score_before"] is None else round(float(walk["score_before"]), 1),
+        score_before=None
+        if walk["score_before"] is None
+        else round(float(walk["score_before"]), 1),
         score_after=None if walk["score_after"] is None else round(float(walk["score_after"]), 1),
         people_gained=walk["people_gained"],
         people_lost=walk["people_lost"],
@@ -677,6 +795,9 @@ def apply_studio(
         needs_r5py=needs_router and not ready,
         narrative=narrative,
         default_region_note=default_note,
+        unranked_reasons=unranked_reasons,
+        people_unranked=people_unranked,
+        n_areas_unknown_population=n_unknown_pop,
     )
 
 
@@ -704,7 +825,9 @@ def try_write_studio_r5(
         return None
     # Building two TransportNetworks is expensive; only when --force and dests exist.
     if not force:
-        logger.info("Studio r5py skip: pass --force to rebuild a network (can take tens of minutes)")
+        logger.info(
+            "Studio r5py skip: pass --force to rebuild a network (can take tens of minutes)"
+        )
         return None
     try:
         from aequitas.analytics.reach import try_build_r5_engine
@@ -724,15 +847,20 @@ def try_write_studio_r5(
 def winners_losers_csv(result: StudioResult) -> str:
     buf = io.StringIO()
     writer = csv.writer(buf)
+    rank_label = (
+        "HP decile (Ireland ranks)"
+        if result.patch.get("country") == "ireland" else "IMD decile (England ranks)"
+    )
     writer.writerow(
         [
             "Area code",
             "Area name",
             "People",
-            "IMD decile (England ranks)",
+            rank_label,
             "Within 400 m before",
             "Within 400 m after",
             "Change in people within 400 m",
+            "imd_decile_reason",
         ]
     )
     for row in result.areas:
@@ -743,10 +871,11 @@ def winners_losers_csv(result: StudioResult) -> str:
                 row.get("area"),
                 row.get("name") or row.get("area"),
                 row.get("pop"),
-                row.get("imd_decile") or "",
+                row.get("imd_decile"),
                 "yes" if row.get("covered_before") else "no",
                 "yes" if row.get("covered_after") else "no",
                 row.get("delta_people"),
+                row.get("imd_decile_reason"),
             ]
         )
     return buf.getvalue()

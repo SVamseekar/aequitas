@@ -22,6 +22,9 @@ from typing import Any
 
 from loguru import logger
 
+from aequitas.core.datastore import data_dir
+from aequitas.warehouse.json_values import json_values, read_json_values
+
 MANIFEST_NAME = "manifest.json"
 CURRENT_IDS = frozenset({"", "current", "latest"})
 
@@ -30,8 +33,8 @@ def packs_root(project_root: Path | None = None) -> Path:
     env = os.environ.get("AEQUITAS_PACKS_DIR")
     if env:
         return Path(env)
-    root = project_root or Path(os.environ.get("AEQUITAS_PROJECT_ROOT", "."))
-    return root / "data" / "packs"
+    root = os.environ.get("AEQUITAS_PROJECT_ROOT")
+    return data_dir(project_root or Path(root or ".")) / "packs"
 
 
 def manifest_path(root: Path | None = None) -> Path:
@@ -43,7 +46,7 @@ def load_manifest(root: Path | None = None) -> dict[str, Any]:
     if not path.exists():
         return {"england": [], "ireland": [], "netherlands": [], "france": [], "updated_at": None}
     try:
-        data = json.loads(path.read_text(encoding="utf-8"))
+        data = read_json_values(path.read_text(encoding="utf-8"))
     except json.JSONDecodeError:
         return {"england": [], "ireland": [], "netherlands": [], "france": [], "updated_at": None}
     data.setdefault("england", [])
@@ -128,10 +131,7 @@ def extract_metrics(db_path: Path, *, region: str = "all", urban_rural: str = "a
             ).fetchall()
             parsed: dict[str, Any] = {}
             for sid, stats in rows:
-                if isinstance(stats, str):
-                    parsed[sid] = json.loads(stats)
-                elif isinstance(stats, dict):
-                    parsed[sid] = stats
+                parsed[sid] = read_json_values(stats)
             a3 = parsed.get("a3_walking_distance") or {}
             b2 = parsed.get("b2_operating_hours") or {}
             b1 = parsed.get("b1_frequency") or {}
@@ -139,7 +139,11 @@ def extract_metrics(db_path: Path, *, region: str = "all", urban_rural: str = "a
             pass
         pct_400 = a3.get("pct_covered")
         evening = b2.get("pct_evening_isolated")
-        mean_sqi = b1.get("value") if isinstance(b1.get("value"), (int, float)) else b1.get("national_avg")
+        mean_sqi = b1.get("value", b1.get("national_avg") if region == "all" else None)
+        if b1.get("insufficient_data"):
+            mean_sqi = None
+        if b2.get("insufficient_data"):
+            evening = None
         n_areas = scored.n_areas
         if n_areas is None:
             n_areas = a3.get("n_lsoas") or a3.get("n_sas")
@@ -159,14 +163,14 @@ def extract_metrics(db_path: Path, *, region: str = "all", urban_rural: str = "a
 def metrics_digest(payload: dict[str, Any]) -> str:
     """Hash of a pack's metrics, ignoring the date fields a cloned file would change."""
     body = {k: payload[k] for k in sorted(payload) if k not in {"pack_id", "as_of"}}
-    raw = json.dumps(body, sort_keys=True, separators=(",", ":"), default=str)
+    raw = json.dumps(json_values(body), sort_keys=True, separators=(",", ":"), default=str, allow_nan=False)
     return hashlib.sha256(raw.encode()).hexdigest()
 
 
 def write_metrics_file(dest_dir: Path, metrics: dict[str, Any]) -> Path:
     dest_dir.mkdir(parents=True, exist_ok=True)
     path = dest_dir / "metrics.json"
-    path.write_text(json.dumps(metrics, indent=2), encoding="utf-8")
+    path.write_text(json.dumps(json_values(metrics), indent=2, allow_nan=False), encoding="utf-8")
     return path
 
 
@@ -196,6 +200,7 @@ def register_pack(
         "note": note,
         **{k: v for k, v in metrics.items() if k not in {"score", "pct_400m", "n_areas"}},
     }
+    payload = json_values(payload)
     digest = metrics_digest(payload)
     for row in list_packs(country, root):
         if row.get("pack_id") == pack_id:
