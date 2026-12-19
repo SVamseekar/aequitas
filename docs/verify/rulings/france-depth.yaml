@@ -1,0 +1,209 @@
+country: france
+rulings:
+  a7_investment_gap:
+    search_trail: docs/plan/research/20261212-fr-depth-nulls.md
+    reasoned_nulls: 84
+    null_fields:
+    - total_annual_cost_m
+    ruling: 'Accept: ship these as empty with their stated reasons.'
+    ruled_on: 2026-12-12
+  a8_coverage_prediction:
+    search_trail: docs/plan/research/20261212-fr-depth-nulls.md
+    reasoned_nulls: 30
+    null_fields:
+    - chart_data
+    - n_features
+    - r2
+    - top_feature
+    - top_importance
+    ruling: 'Accept: ship these as empty with their stated reasons.'
+    ruled_on: 2026-12-12
+  d5_coverage_income:
+    search_trail: docs/plan/research/20261212-fr-depth-nulls.md
+    reasoned_nulls: 30
+    null_fields:
+    - chart_data
+    - direction
+    - p_value
+    - r
+    - strength
+    ruling: 'Accept: ship these as empty with their stated reasons.'
+    ruled_on: 2026-12-12
+  d8_feature_importance:
+    search_trail: docs/plan/research/20261212-fr-depth-nulls.md
+    reasoned_nulls: 30
+    null_fields:
+    - chart_data
+    - n_features
+    - r2
+    - top_feature
+    - top_importance
+    ruling: 'Accept: ship these as empty with their stated reasons.'
+    ruled_on: 2026-12-12
+  d9d_environment_access:
+    search_trail: docs/plan/research/20261212-fr-depth-nulls.md
+    reasoned_nulls: 84
+    null_fields:
+    - p_value
+    ruling: 'Accept: ship these as empty with their stated reasons.'
+    ruled_on: 2026-12-12
+  f2_disparity_ratio:
+    search_trail: docs/plan/research/20261212-fr-depth-nulls.md
+    reasoned_nulls: 2
+    null_fields:
+    - ratio
+    ruling: 'Accept: ship these as empty with their stated reasons.'
+    ruled_on: 2026-12-12
+  g3_coverage_model:
+    search_trail: docs/plan/research/20261212-fr-depth-nulls.md
+    reasoned_nulls: 30
+    null_fields:
+    - chart_data
+    - n_features
+    - r2
+    - y_pred
+    - y_true
+    ruling: 'Accept: ship these as empty with their stated reasons.'
+    ruled_on: 2026-12-12
+  g4_shap:
+    search_trail: docs/plan/research/20261212-fr-depth-nulls.md
+    reasoned_nulls: 30
+    null_fields:
+    - chart_data
+    - n_features
+    - r2
+    - top_feature
+    - top_importance
+    ruling: 'Accept: ship these as empty with their stated reasons.'
+    ruled_on: 2026-12-12
+  g5_scenario_model:
+    search_trail: docs/plan/research/20261212-fr-depth-nulls.md
+    reasoned_nulls: 1008
+    null_fields:
+    - appraisal.bcr
+    - appraisal.carbon_benefit
+    - appraisal.npv
+    - appraisal.operating_cost
+    - appraisal.pv_benefits
+    - appraisal.pv_costs
+    - appraisal.time_benefit
+    - appraisal.vot
+    - scenario.annual_time_benefit
+    - scenario.bcr
+    - scenario.co2_value
+    - scenario.estimated_annual_cost_m
+    ruling: 'Accept: ship these as empty with their stated reasons.'
+    ruled_on: 2026-12-12
+  j1_economic_value:
+    search_trail: docs/plan/research/20261212-fr-depth-nulls.md
+    reasoned_nulls: 420
+    null_fields:
+    - annual_benefit
+    - chart_data
+    - hours_saved_per_trip
+    - n_trips
+    - vot
+    ruling: 'Accept: ship these as empty with their stated reasons.'
+    ruled_on: 2026-12-12
+  j2_bcr:
+    search_trail: docs/plan/research/20261212-fr-depth-nulls.md
+    reasoned_nulls: 588
+    null_fields:
+    - appraisal_years
+    - bcr
+    - chart_data
+    - npv
+    - pv_benefits
+    - pv_costs
+    - vfm_band
+    ruling: 'Accept: ship these as empty with their stated reasons.'
+    ruled_on: 2026-12-12
+  j3_carbon:
+    search_trail: docs/plan/research/20261212-fr-depth-nulls.md
+    reasoned_nulls: 336
+    null_fields:
+    - car_vehicle_km_avoided
+    - chart_data
+    - co2_saving_tonnes
+    - co2_value_k
+    ruling: 'Accept: ship these as empty with their stated reasons.'
+    ruled_on: 2026-12-12
+  ps1_freq_restoration:
+    search_trail: docs/plan/research/20261212-fr-depth-nulls.md
+    reasoned_nulls: 1008
+    null_fields:
+    - appraisal.bcr
+    - appraisal.carbon_benefit
+    - appraisal.npv
+    - appraisal.operating_cost
+    - appraisal.pv_benefits
+    - appraisal.pv_costs
+    - appraisal.time_benefit
+    - appraisal.vot
+    - scenario.annual_time_benefit
+    - scenario.bcr
+    - scenario.co2_value
+    - scenario.estimated_annual_cost_m
+    ruling: 'Accept: ship these as empty with their stated reasons.'
+    ruled_on: 2026-12-12
+  ps2_evening_extension:
+    search_trail: docs/plan/research/20261212-fr-depth-nulls.md
+    reasoned_nulls: 1008
+    null_fields:
+    - appraisal.bcr
+    - appraisal.carbon_benefit
+    - appraisal.npv
+    - appraisal.operating_cost
+    - appraisal.pv_benefits
+    - appraisal.pv_costs
+    - appraisal.time_benefit
+    - appraisal.vot
+    - scenario.annual_time_benefit
+    - scenario.bcr
+    - scenario.co2_value
+    - scenario.estimated_annual_cost_m
+    ruling: 'Accept: ship these as empty with their stated reasons.'
+    ruled_on: 2026-12-12
+  ps3_drt_rural:
+    search_trail: docs/plan/research/20261212-fr-depth-nulls.md
+    reasoned_nulls: 1008
+    null_fields:
+    - appraisal.bcr
+    - appraisal.carbon_benefit
+    - appraisal.npv
+    - appraisal.operating_cost
+    - appraisal.pv_benefits
+    - appraisal.pv_costs
+    - appraisal.time_benefit
+    - appraisal.vot
+    - scenario.annual_time_benefit
+    - scenario.bcr
+    - scenario.co2_value
+    - scenario.estimated_annual_cost_m
+    ruling: 'Accept: ship these as empty with their stated reasons.'
+    ruled_on: 2026-12-12
+  ps4_franchise:
+    search_trail: docs/plan/research/20261212-fr-depth-nulls.md
+    reasoned_nulls: 1008
+    null_fields:
+    - appraisal.bcr
+    - appraisal.carbon_benefit
+    - appraisal.npv
+    - appraisal.operating_cost
+    - appraisal.pv_benefits
+    - appraisal.pv_costs
+    - appraisal.time_benefit
+    - appraisal.vot
+    - scenario.annual_time_benefit
+    - scenario.bcr
+    - scenario.co2_value
+    - scenario.estimated_annual_cost_m
+    ruling: 'Accept: ship these as empty with their stated reasons.'
+    ruled_on: 2026-12-12
+  ps5_scenario_comparison:
+    search_trail: docs/plan/research/20261212-fr-depth-nulls.md
+    reasoned_nulls: 84
+    null_fields:
+    - lowest_cost_per_person_scenario
+    ruling: 'Accept: ship these as empty with their stated reasons.'
+    ruled_on: 2026-12-12

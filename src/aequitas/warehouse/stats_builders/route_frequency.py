@@ -69,7 +69,8 @@ def build_route_frequency_stats(
     if routes.empty:
         return {}
 
-    sorted_routes = routes.sort_values("n_trips_per_day", ascending=False)
+    rank_columns = ["n_trips_per_day", "route_id"]
+    sorted_routes = routes.sort_values(rank_columns, ascending=[False, True])
     top_routes = [_route_record(row) for _, row in sorted_routes.head(_TOP_N).iterrows()]
 
     # When fewer than 2*_TOP_N routes are in scope, head(_TOP_N) and a naive
@@ -78,7 +79,7 @@ def build_route_frequency_stats(
     remaining = sorted_routes.iloc[_TOP_N:]
     bottom_routes = [
         _route_record(row)
-        for _, row in remaining.tail(_TOP_N).sort_values("n_trips_per_day").iterrows()
+        for _, row in remaining.tail(_TOP_N).sort_values(rank_columns).iterrows()
     ]
 
     scope_label = region_name

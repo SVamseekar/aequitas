@@ -10,10 +10,16 @@ from loguru import logger
 
 from aequitas.analytics.route_distributions import LENGTH_OMIT, STOPS_OMIT, network_charts
 from aequitas.netherlands.constants import NL_EVENING_NOTE, PROVINCE_NAME_BY_SLUG
+from aequitas.warehouse.stats_builders.correlation import (
+    NL_CORRELATION_CONFIG,
+    build_correlation_stats,
+    classify_correlation,
+    correlation_display_values,
+)
+from aequitas.warehouse.stats_builders.economic import apply_country_appraisals
 from aequitas.warehouse.stats_builders.equity import (
-    _concentration_index,
-    _palma_ratio,
     _population_weighted_gini,
+    build_deprivation_stats,
 )
 
 SAME = "same"
@@ -123,9 +129,9 @@ TITLES: dict[str, str] = {
     "g3_coverage_model": "Coverage prediction",
     "g4_shap": "Feature importance (SES-WOA + stedelijkheid)",
     "g5_scenario_model": "OV / flex intervention KPIs",
-    "j1_economic_value": "Priority population by provincie",
-    "j2_bcr": "People-gap (no published MKBA €)",
-    "j3_carbon": "No published PBL/CBS carbon factor",
+    "j1_economic_value": "Frequency restoration — annual user time benefit",
+    "j2_bcr": "Frequency restoration — benefit-cost appraisal",
+    "j3_carbon": "Carbon reduction from modal shift",
     "j4_investment_priority": "Provincie × SES coverage gap",
     "bsa1_franchising_readiness": "OV-wet and provincie concessies",
     "bsa2_operator_concentration": "OVapi operator concentration",
@@ -136,9 +142,6 @@ TITLES: dict[str, str] = {
     "ps4_franchise": "Combined concession package",
     "ps5_scenario_comparison": "Dutch intervention comparison",
 }
-
-_CARBON_NOTE = "No published PBL/CBS carbon table returned 200. Factor omitted."
-
 
 def catalogue_counts() -> dict[str, int]:
     from collections import Counter
@@ -157,10 +160,45 @@ def _filter_areas(df: pd.DataFrame, region: str, urban_rural: str) -> pd.DataFra
 
 
 def _corr(x: pd.Series, y: pd.Series) -> float | None:
-    if len(x) < 3 or float(x.std() or 0) == 0 or float(y.std() or 0) == 0:
-        return None
-    r = float(x.corr(y))
-    return None if r != r else r
+    r = float(x.corr(y, min_periods=3))
+    return r if np.isfinite(r) else None
+
+
+_EVENING_UNAVAILABLE = "Evening service unavailable: no usable GTFS reference date for the feed."
+_SUNDAY_UNAVAILABLE = "Sunday service unavailable: no usable GTFS reference date for the feed."
+
+
+def _flag_counts(areas: pd.DataFrame, col: str) -> tuple[int | None, int]:
+    """(flagged, observed) for a nullable flag; flagged is None when nothing is observed.
+
+    NULL means the service day was unavailable upstream: never counted as False/0.
+    """
+    if col not in areas:
+        return None, 0
+    obs = areas[col].astype("boolean").dropna()
+    return (int(obs.sum()) if len(obs) else None), int(len(obs))
+
+
+def _pct(num: int | None, den: int) -> float | None:
+    return None if num is None or not den else num / den * 100.0
+
+
+def _flag_pct(grp: pd.DataFrame, col: str) -> float | None:
+    """Percent flagged among observed rows; None when no row is observed."""
+    num, den = _flag_counts(grp, col)
+    return _pct(num, den)
+
+
+def _corr_finding(stats: dict[str, Any], place: str) -> str:
+    pair = f"{stats['x_label']} vs {stats['y_label']} in {place}"
+    if stats["r"] is None:
+        return f"{pair}: not identified (n = {stats['n']:,})."
+    coefficient, probability = stats["r"], stats["p_value"]
+    r, p_value = correlation_display_values(coefficient, probability, "netherlands")
+    r_text = f"{r:.3f}"
+    p = "p < 0.001" if p_value < 0.001 else f"p = {p_value:.3f}"
+    strength, _, _ = classify_correlation(coefficient, probability, country="netherlands")
+    return f"{pair}: r = {r_text} (n = {stats['n']:,}, {p}, {strength})."
 
 
 def _omit(reason: str) -> dict[str, Any]:
@@ -273,39 +311,24 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
     n_zero = int((~areas["within_400m"]).sum()) if n else 0
     pop_zero = float(areas.loc[~areas["within_400m"], "population"].sum()) if n else 0.0
     mean_sqi = float(areas["sqi"].mean()) if n and "sqi" in areas else 0.0
-    n_eve = int(areas["evening_isolated"].sum()) if n and "evening_isolated" in areas else 0
-    n_sun = int(areas["sunday_desert"].sum()) if n and "sunday_desert" in areas else 0
+    n_eve, n_eve_obs = _flag_counts(areas, "evening_isolated") if n else (None, 0)
+    n_sun, n_sun_obs = _flag_counts(areas, "sunday_desert") if n else (None, 0)
     hhi = extras.get("hhi")
     agencies = extras.get("agencies") or []
     spr = extras.get("stops_per_route") or []
     ses_col = "ses_score" if "ses_score" in areas.columns else "hp_relative"
     r_ses = _corr(areas[ses_col].astype(float), areas["stops_per_1k"].astype(float)) if n >= 3 and ses_col in areas else None
-    r_freq = _corr(areas[ses_col].astype(float), areas["sqi"].astype(float)) if n >= 3 and ses_col in areas else None
-    gini = palma = ci = None
+    corr_df = areas
+    if "labour_part" in areas:  # inverted so that higher means more deprived
+        corr_df = areas.assign(non_employment_share=100 - pd.to_numeric(areas["labour_part"], errors="coerce"))
+    corr = {sid: build_correlation_stats(sid, corr_df, country="netherlands") for sid in NL_CORRELATION_CONFIG}
+    gini = None
+    deprivation = build_deprivation_stats(areas if n >= 3 else areas.iloc[:0], "ses_decile")
     if n >= 3 and "trips_per_capita" in areas:
-        dec = (
-            pd.to_numeric(areas["ses_decile"], errors="coerce")
-            if "ses_decile" in areas
-            else pd.Series(pd.NA, index=areas.index)
+        gini = _population_weighted_gini(
+            areas["trips_per_capita"].astype(float), areas["population"].astype(float)
         )
-        slice_df = pd.DataFrame(
-            {
-                "trips_per_capita": areas["trips_per_capita"].astype(float),
-                "population": areas["population"].astype(float),
-                "imd_decile": dec,
-            }
-        ).dropna(subset=["imd_decile"])
-        if not slice_df.empty:
-            slice_df["imd_decile"] = slice_df["imd_decile"].astype(int)
-        try:
-            gini = _population_weighted_gini(
-                areas["trips_per_capita"].astype(float), areas["population"].astype(float)
-            )
-            if len(slice_df) >= 3:
-                palma = _palma_ratio(slice_df, "trips_per_capita")
-                ci = _concentration_index(slice_df, "trips_per_capita")
-        except Exception as exc:  # noqa: BLE001
-            logger.warning("NL Gini failed: {}", exc)
+
     src = all_areas if region == "all" else areas
     known_slugs = set(PROVINCE_NAME_BY_SLUG)
     if len(src) and "region" in src.columns:
@@ -392,24 +415,21 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
         for rec in areas.itertuples(index=False):
             tiers[_tier(rec)] += 1
     rural = areas[areas["urban_rural"] == "rural"] if n and "urban_rural" in areas else areas.iloc[0:0]
-    low_freq = areas[areas["weekday_trips"] < areas["weekday_trips"].median()] if n else areas.iloc[0:0]
-    eve = areas[areas["evening_isolated"]] if n else areas.iloc[0:0]
+    wk_trips = pd.to_numeric(areas["weekday_trips"], errors="coerce") if n else pd.Series(dtype=float)
+    wk_known = bool(n and wk_trips.notna().any())
+    low_freq = areas[wk_trips < wk_trips.median()] if wk_known else areas.iloc[0:0]
+    eve = (
+        areas[areas["evening_isolated"].astype("boolean").fillna(False).astype(bool)]  # NULL = unknown, not in scope
+        if n and n_eve is not None
+        else areas.iloc[0:0]
+    )
     rural_desert = rural[~rural["within_400m"]] if len(rural) else rural
-    ps1_pop = float(low_freq["population"].sum()) if len(low_freq) else 0.0
-    ps2_pop = float(eve["population"].sum()) if len(eve) else 0.0
+    ps1_pop = (float(low_freq["population"].sum()) if len(low_freq) else 0.0) if wk_known or not n else None
+    ps2_pop = (float(eve["population"].sum()) if len(eve) else 0.0) if n_eve is not None or not n else None
     ps3_pop = float(rural_desert["population"].sum()) if len(rural_desert) else 0.0
     ps4_pop = float(areas.loc[~areas["within_400m"], "population"].sum()) if n else 0.0
     def has_col(col: str) -> bool:
-        return bool(n and col in areas and areas[col].notna().sum() >= 3)
-
-    r_unemp = _corr(pd.to_numeric(areas["unemp_rate"], errors="coerce"), areas["stops_per_1k"]) if has_col("unemp_rate") else None
-    r_car = _corr(pd.to_numeric(areas["no_car_share"], errors="coerce"), areas["stops_per_1k"]) if has_col("no_car_share") else None
-    r_eld = _corr(pd.to_numeric(areas["elderly_share"], errors="coerce"), areas["stops_per_1k"]) if has_col("elderly_share") else None
-    r_inc = _corr(pd.to_numeric(areas["income"], errors="coerce"), areas["stops_per_1k"]) if has_col("income") else None
-    r_wmo = _corr(pd.to_numeric(areas["wmo_share"], errors="coerce"), areas["stops_per_1k"]) if has_col("wmo_share") else None
-    r_lab = _corr(pd.to_numeric(areas["labour_part"], errors="coerce"), areas["stops_per_1k"]) if has_col("labour_part") else None
-    r_huur = _corr(pd.to_numeric(areas["huur_share"], errors="coerce"), areas["stops_per_1k"]) if has_col("huur_share") else None
-    r_eth = _corr(pd.to_numeric(areas["buiten_europa_share"], errors="coerce"), areas["stops_per_1k"]) if has_col("buiten_europa_share") else None
+        return bool(n and col in corr_df and corr_df[col].notna().sum() >= 3)
 
     omit_crime = _omit("CBS Kerncijfers 85984NED has no buurt crime series.")
     omit_env = _omit("CBS Kerncijfers 85984NED has no living-environment domain at buurt.")
@@ -438,10 +458,11 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
         top_agency_name = top.get("name")
         top_agency_share = float(top.get("n_routes") or 0) / total_r * 100.0
 
-    def corr_or_omit(has: bool, r: float | None, xlab: str) -> dict[str, Any]:
-        if not has:
-            return _omit(f"CBS column for {xlab} did not join at buurt in this pack.")
-        return {"r": r, "x_label": xlab, "y_label": "Stops per 1,000 people", "insufficient_data": r is None}
+    def corr_or_omit(sid: str) -> dict[str, Any]:
+        cfg = NL_CORRELATION_CONFIG[sid]
+        if not has_col(cfg["x_col"]):
+            return _omit(f"CBS column for {cfg['x_label']} did not join at buurt in this pack.")
+        return {"insufficient_data": False, **corr[sid]}
 
     stats_map: dict[str, dict[str, Any]] = {
         "a1_route_density": {"national_avg": float(np.mean([r["stops"] / max(r["area_km2"], 1e-6) for r in province_rows])) if province_rows else 0.0, "unit": "OVapi stops per km²", "insufficient_data": empty, "n_buurten": n},
@@ -453,10 +474,10 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
         "a7_investment_gap": {"national_pct_covered": nat_cov, "local_pct_covered": pct_covered, "people_gap": max(0.0, (nat_cov - pct_covered) / 100.0 * pop), "currency": None, "note": "People below the national 400 m average. No free PBL unit cost — not € invented.", "insufficient_data": empty},
         "a8_coverage_prediction": {"r": r_ses, "features": ["ses_score", "stedelijkheid"], "insufficient_data": r_ses is None},
         "b1_frequency": {"national_avg": mean_sqi, "value": mean_sqi, "unit": "SQI (OVapi weekday analogue, 0–100)", "by_provincie": [{"name": r["name"], "value": r["mean_sqi"]} for r in province_rows], "n_excluded_no_provincie": n_leftover_region, "insufficient_data": empty},
-        "b2_operating_hours": {"pct_evening_isolated": (n_eve / n * 100.0) if n else 0.0, "n_evening_isolated": n_eve, "insufficient_data": empty},
-        "b3_weekend_penalty": {"pct_sunday_deserts": (n_sun / n * 100.0) if n else 0.0, "n_sunday_deserts": n_sun, "pct_sunday_desert": (n_sun / n * 100.0) if n else 0.0, "n_sunday_desert": n_sun, "sunday_source": "OVapi calendar_dates.txt (exception_type=1) joined to stop_times; a buurt is a Sunday desert if no Sunday departure within 400 m", "insufficient_data": empty},
+        "b2_operating_hours": {"pct_evening_isolated": _pct(n_eve, n_eve_obs) if n else 0.0, "n_evening_isolated": n_eve if n else 0, "n_observed": n_eve_obs, "unavailable": bool(n and n_eve is None), "reason": _EVENING_UNAVAILABLE if n and n_eve is None else None, "insufficient_data": empty},
+        "b3_weekend_penalty": {"pct_sunday_deserts": _pct(n_sun, n_sun_obs) if n else 0.0, "n_sunday_deserts": n_sun if n else 0, "pct_sunday_desert": _pct(n_sun, n_sun_obs) if n else 0.0, "n_sunday_desert": n_sun if n else 0, "n_observed": n_sun_obs, "unavailable": bool(n and n_sun is None), "reason": _SUNDAY_UNAVAILABLE if n and n_sun is None else None, "sunday_source": "OVapi calendar_dates.txt (exception_type=1) joined to stop_times; a buurt is a Sunday desert if no Sunday departure within 400 m", "insufficient_data": empty},
         "b4_route_frequency": {"agencies": agencies[:12], "insufficient_data": not agencies},
-        "b5_frequency_deprivation": {"r": r_freq, "x_label": "SES-WOA 2023 score", "y_label": "SQI (OVapi weekday)", "insufficient_data": r_freq is None},
+        "b5_frequency_deprivation": {"insufficient_data": False, **corr["b5_frequency_deprivation"]},
         "c1_route_length": {"n_routes": extras.get("n_routes"), "p50_stops": float(np.median(spr)) if spr else None, "insufficient_data": not spr, "unit": "stops per route"},
         "c2_stops_per_route": {"mean": extras.get("mean_stops_per_route"), "n_routes": extras.get("n_routes"), "insufficient_data": extras.get("mean_stops_per_route") is None},
         "c3_operator_hhi": {"hhi": hhi, "scale": "0-10000", "n_agencies": extras.get("n_agencies"), "top_agency": top_agency_name, "top_agency_share_pct": top_agency_share, "insufficient_data": hhi is None},
@@ -464,22 +485,22 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
         "c5_length_vs_frequency": {"r": float(areas["stop_count"].corr(areas["sqi"])) if n and "stop_count" in areas and "sqi" in areas else None, "insufficient_data": n < 3},
         "c6_route_archetypes": {"clusters": [{"name": "Urban frequent", "n": int((areas["urban_rural"] == "urban").sum()) if n else 0}, {"name": "Rural sparse", "n": int((areas["urban_rural"] == "rural").sum()) if n else 0}], "insufficient_data": empty},
         "c7_network_topology": {"n_agencies": extras.get("n_agencies"), "n_routes": extras.get("n_routes"), "n_buurten": n, "insufficient_data": extras.get("n_routes") is None},
-        "d1_coverage_deprivation": {"r": r_ses, "x_label": "SES-WOA 2023", "y_label": "Stops per 1,000 people", "insufficient_data": empty or r_ses is None},
-        "d2_coverage_unemployment": corr_or_omit(has_col("unemp_rate"), r_unemp, "WW benefit share (85984NED)"),
-        "d3_coverage_car": corr_or_omit(has_col("no_car_share"), r_car, "Low-car share (1 − personenauto's per huishouden)"),
-        "d4_coverage_elderly": corr_or_omit(has_col("elderly_share"), r_eld, "Share aged 65+"),
-        "d5_coverage_income": corr_or_omit(has_col("income"), r_inc, "Gemiddeld inkomen per inwoner"),
+        "d1_coverage_deprivation": {"insufficient_data": False, **corr["d1_coverage_deprivation"]},
+        "d2_coverage_unemployment": corr_or_omit("d2_coverage_unemployment"),
+        "d3_coverage_car": corr_or_omit("d3_coverage_car"),
+        "d4_coverage_elderly": corr_or_omit("d4_coverage_elderly"),
+        "d5_coverage_income": corr_or_omit("d5_coverage_income"),
         "d6_transport_poverty": {"method": "SES-WOA decile 1–3 and not within 400 m", "n_sas": int(((areas[dec_col] <= 3) & (~areas["within_400m"])).sum()) if n else 0, "population": float(areas.loc[(areas[dec_col] <= 3) & (~areas["within_400m"]), "population"].sum()) if n else 0.0, "insufficient_data": empty},
         "d7_deprivation_urban_rural": {"cells": ur_stats, "index": "SES-WOA 2023", "n_with_ses": n_ses, "n_without_ses": n_no_ses, "insufficient_data": empty},
         "d8_feature_importance": {"features": [{"name": "ses_score", "r": r_ses}, {"name": "stedelijkheid", "note": "CBS 1–5"}], "insufficient_data": r_ses is None},
-        "d9a_health_access": corr_or_omit(has_col("wmo_share"), r_wmo, "Wmo client share"),
-        "d9b_employment_access": corr_or_omit(has_col("labour_part"), r_lab, "Nettoarbeidsparticipatie"),
+        "d9a_health_access": corr_or_omit("d9a_health_access"),
+        "d9b_employment_access": corr_or_omit("d9b_employment_access"),
         "d9c_crime_access": omit_crime,
         "d9d_environment_access": omit_env,
-        "d9e_barriers_access": corr_or_omit(has_col("huur_share"), r_huur, "Huurwoningen share"),
-        "f1_gini": {"gini": gini, "palma": palma, "concentration_index": ci, "n_sas": n, "n_buurten": n, "insufficient_data": gini is None, "metric": "trips_per_capita (OVapi weekday)"},
+        "d9e_barriers_access": corr_or_omit("d9e_barriers_access"),
+        "f1_gini": {"gini": gini, **deprivation, "n_sas": n, "n_buurten": n, "insufficient_data": gini is None, "metric": "trips_per_capita (OVapi weekday)"},
         "f2_disparity_ratio": {"by_decile": by_decile, "index": "SES-WOA 2023", "n_with_ses": n_ses, "n_without_ses": n_no_ses, "ratio": (by_decile[-1]["pct_covered"] / by_decile[0]["pct_covered"]) if len(by_decile) >= 2 and by_decile[0]["pct_covered"] else None, "insufficient_data": empty or len(by_decile) < 2},
-        "f3_ethnic_access": corr_or_omit(has_col("buiten_europa_share"), r_eth, "Herkomst buiten Europa share"),
+        "f3_ethnic_access": corr_or_omit("f3_ethnic_access"),
         "f5_rural_penalty": {"urban": ur_stats.get("urban", {}), "rural": ur_stats.get("rural", {}), "penalty_pp": (ur_stats.get("urban", {}).get("pct_covered", 0) - ur_stats.get("rural", {}).get("pct_covered", 0)) if ur_stats else 0.0, "insufficient_data": empty},
         "f6_equitable_regions": {"ranking": sorted(province_rows, key=lambda r: r["pct_covered"], reverse=True)[:12], "insufficient_data": not province_rows},
         "g1_route_clusters": {"n_clusters": 2, "labels": ["urban frequent", "rural sparse"], "insufficient_data": empty},
@@ -489,7 +510,7 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
         "g5_scenario_model": {"points_at": ["ps1_freq_restoration", "ps2_evening_extension", "ps3_drt_rural", "ps4_franchise"], "insufficient_data": empty},
         "j1_economic_value": {"unit": "people beyond 400 m (no € without a cited PBL/CBS unit cost)", "by_county": [{"name": r["name"], "value": r["pop_desert"]} for r in province_rows], "national": pop_zero, "insufficient_data": empty},
         "j2_bcr": {"bcr": None, "omit_euro": True, "reason": "No published MKBA €. People-gap only.", "people_gap": pop_zero, "insufficient_data": False},
-        "j3_carbon": {"co2_saving_tonnes": None, "factor_g_per_km": None, "omit": True, "reason": _CARBON_NOTE, "note": _CARBON_NOTE, "insufficient_data": True},
+        "j3_carbon": {},  # filled by apply_country_appraisals
         "j4_investment_priority": {"ranking": sorted(province_rows, key=lambda r: (r["pop_desert"], -r["mean_ses"]), reverse=True)[:12], "insufficient_data": not province_rows},
         "bsa1_franchising_readiness": {"national_avg": pct_covered, "unit": "% people within 400 m", "programme": "OV-wet and provincie concessies", "insufficient_data": empty},
         "bsa2_operator_concentration": {"hhi": hhi, "scale": "0-10000", "same_as": "c3_operator_hhi", "insufficient_data": hhi is None},
@@ -526,10 +547,9 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
                 "a7_investment_gap": _brief(f"{people_gap:,.0f} people in {place} sit below the national 400 m average.", "People-gap only: no free PBL unit cost.", caveat_base),
                 "a8_coverage_prediction": _brief(f"SES-WOA vs stops per 1,000 in {place}: r = {r_ses_txt}.", "Association, not a causal model.", caveat_base),
                 "b1_frequency": _brief(f"Mean weekday SQI in {place} is {mean_sqi:.1f} / 100.", "Weekday SQI distribution.", f"{caveat_base} Built from OVapi stop_times."),
-                "b2_operating_hours": _brief(f"{(n_eve / n * 100.0) if n else 0:.1f}% of buurten in {place} have no departure after 19:00.", "Evening isolation is a clock-time question.", f"{caveat_base} {NL_EVENING_NOTE}"),
-                "b3_weekend_penalty": _brief(f"{(n_sun / n * 100.0) if n else 0:.1f}% of buurten in {place} have no Sunday trip.", "Sunday is the weekend penalty.", caveat_base),
+                "b2_operating_hours": _brief(f"{_pct(n_eve, n_eve_obs):.1f}% of buurten in {place} have no departure after 19:00 ({n_eve:,} of {n_eve_obs:,} observed)." if n_eve is not None else f"Evening service in {place} is unavailable (no GTFS reference date).", "Evening isolation is a clock-time question.", f"{caveat_base} {NL_EVENING_NOTE}"),
+                "b3_weekend_penalty": _brief(f"{_pct(n_sun, n_sun_obs):.1f}% of buurten in {place} have no Sunday trip ({n_sun:,} of {n_sun_obs:,} observed)." if n_sun is not None else f"Sunday service in {place} is unavailable (no GTFS reference date).", "Sunday is the weekend penalty.", caveat_base),
                 "b4_route_frequency": _brief(f"OVapi agencies ranked by route count for {place}.", "Agency route mass, not HHI.", caveat_base),
-                "b5_frequency_deprivation": _brief(f"SES-WOA vs weekday SQI in {place}: r = {r_freq:.3f}." if r_freq is not None else f"SES–SQI in {place} is not identified.", "Do thinner weekday services sit on lower SES buurten?", caveat_base),
                 "c1_route_length": _brief(
                     LENGTH_OMIT if not extras.get("route_length_km") else f"Route-length histogram for this OVapi mode in {place}.",
                     "Kilometres from GTFS shapes. Missing shapes stay a sentence.",
@@ -542,12 +562,11 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
                     "Histogram of stops per OVapi route for this mode.",
                     caveat_base,
                 ),
-                "c3_operator_hhi": _brief(f"OVapi operator HHI is {hhi:.0f} / 10,000." if hhi is not None else "HHI needs agency.txt.", "One 0–10,000 concentration exhibit.", caveat_base),
+                "c3_operator_hhi": _brief(f"OVapi operator HHI is {round(hhi, 1):,.1f} / 10,000." if hhi is not None else "HHI needs agency.txt.", "One 0–10,000 concentration exhibit.", caveat_base),
                 "c4_urban_rural_routes": _brief(f"Stop mass in {place} splits urban vs rural under stedelijkheid.", "Infrastructure location, not 400 m people coverage.", caveat_base),
                 "c5_length_vs_frequency": _brief(f"Stop mass vs weekday SQI in {place}.", "Stops per 1,000 vs SQI.", caveat_base),
                 "c6_route_archetypes": _brief("Two archetypes: urban frequent vs rural sparse (stedelijkheid).", "OVapi inputs.", caveat_base),
                 "c7_network_topology": _brief(f"OVapi: {extras.get('n_routes')} routes, {extras.get('n_agencies')} agencies in {place}.", "Agency route mass.", caveat_base),
-                "d1_coverage_deprivation": _brief(f"SES-WOA vs stops per 1,000 in {place}: r = {r_ses_txt}.", "In-country SES–service association.", caveat_base),
                 "d6_transport_poverty": _brief(f"{stats_map['d6_transport_poverty']['n_sas']:,} buurten in {place} are SES deciles 1–3 and beyond 400 m.", "Transport-poverty cluster.", caveat_base),
                 "d7_deprivation_urban_rural": _brief(f"SES-WOA crossed with stedelijkheid in {place}.", "Where disadvantage and rural stedelijkheid stack, walk-to-stop is thinner.", caveat_base),
                 "d8_feature_importance": _brief(f"In {place}, SES-WOA vs stops per 1,000 has r = {r_ses_txt}.", "Dutch features only.", caveat_base),
@@ -562,34 +581,31 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
                 "g5_scenario_model": _brief(f"KPIs for {place} point at the OV / flex list.", "People only.", caveat_base),
                 "j1_economic_value": _brief(f"{int(pop_zero):,} people in {place} live beyond 400 m.", "People only — no invented euro.", caveat_base),
                 "j2_bcr": _brief(f"No published MKBA € for {place}. People-gap is {int(pop_zero):,}.", "People-gap only.", caveat_base),
-                "j3_carbon": _brief(_CARBON_NOTE, f"Carbon stays omitted for {place}.", caveat_base),
                 "j4_investment_priority": _brief(f"Provincies ranked by people beyond 400 m and SES disadvantage ({place}).", "Priority is a people-gap.", caveat_base),
                 "bsa1_franchising_readiness": _brief(f"OV-wet and provincie concessies in {place}: {pct_covered:.1f}% of people within 400 m.", "EU TEN-T / CEF is funding context, not this gap.", caveat_base),
-                "bsa2_operator_concentration": _brief(f"Same OVapi HHI as Network: {hhi:.0f} / 10,000." if hhi is not None else "HHI unavailable.", "Hidden so HHI is not shown twice.", caveat_base),
+                "bsa2_operator_concentration": _brief(f"Same OVapi HHI as Network: {round(hhi, 1):,.1f} / 10,000." if hhi is not None else "HHI unavailable.", "Hidden so HHI is not shown twice.", caveat_base),
                 "bsa3_tier_distribution": _brief(f"Concession tiers in {place}: urban concession, regional, rural flex, unserved.", "Dutch concession tiers.", caveat_base),
-                "ps1_freq_restoration": _brief(f"{int(ps1_pop):,} people in {place} live in buurten below median weekday trips.", "Restore OV weekday frequency — people only.", caveat_base),
-                "ps2_evening_extension": _brief(f"{int(ps2_pop):,} people in {place} have no departure after 19:00.", "Evening OV.", caveat_base),
+                "ps1_freq_restoration": _brief(f"{int(ps1_pop):,} people in {place} live in buurten below median weekday trips." if ps1_pop is not None else f"Weekday trips in {place} are unavailable.", "Restore OV weekday frequency — people only.", caveat_base),
+                "ps2_evening_extension": _brief(f"{int(ps2_pop):,} people in {place} have no departure after 19:00." if ps2_pop is not None else f"Evening service in {place} is unavailable (no GTFS reference date).", "Evening OV.", caveat_base),
                 "ps3_drt_rural": _brief(f"{int(ps3_pop):,} people in rural buurten of {place} are beyond 400 m.", "Rural OV / flex.", caveat_base),
                 "ps4_franchise": _brief(f"{int(ps4_pop):,} people in {place} live beyond 400 m — combined concession.", "People and SES, not a euro BCR.", caveat_base),
                 "ps5_scenario_comparison": _brief(f"Four Dutch interventions compared on people in {place}.", "No invented euro.", caveat_base),
             }
         )
-        if has_col("unemp_rate"):
-            narratives["d2_coverage_unemployment"] = _brief(f"WW share vs stops per 1,000 in {place}: r = {r_unemp}." if r_unemp is not None else "WW vs stop mass not identified.", "CBS Kerncijfers WW.", caveat_base)
-        if has_col("no_car_share"):
-            narratives["d3_coverage_car"] = _brief(f"Low-car share vs stops per 1,000 in {place}: r = {r_car}." if r_car is not None else "Low-car vs stop mass not identified.", "Personenauto's per huishouden inverted.", caveat_base)
-        if has_col("elderly_share"):
-            narratives["d4_coverage_elderly"] = _brief(f"65+ vs stops per 1,000 in {place}: r = {r_eld}." if r_eld is not None else "65+ not identified.", "CBS 65 jaar of ouder.", caveat_base)
-        if has_col("income"):
-            narratives["d5_coverage_income"] = _brief(f"Income per inhabitant vs stops per 1,000 in {place}: r = {r_inc}." if r_inc is not None else "Income not identified.", "CBS gemiddeld inkomen per inwoner.", caveat_base)
-        if has_col("wmo_share"):
-            narratives["d9a_health_access"] = _brief(f"Wmo share vs stops per 1,000 in {place}: r = {r_wmo}.", "Wmo is care use, not a health domain score.", caveat_base)
-        if has_col("labour_part"):
-            narratives["d9b_employment_access"] = _brief(f"Labour participation vs stops per 1,000 in {place}: r = {r_lab}.", "Nettoarbeidsparticipatie.", caveat_base)
-        if has_col("huur_share"):
-            narratives["d9e_barriers_access"] = _brief(f"Huur share vs stops per 1,000 in {place}: r = {r_huur}.", "Social-rental / huur share.", caveat_base)
-        if has_col("buiten_europa_share"):
-            narratives["f3_ethnic_access"] = _brief(f"Herkomst buiten Europa vs stops per 1,000 in {place}: r = {r_eth}.", "CBS herkomstland.", caveat_base)
+        for sid, so_what, note in (
+            ("b5_frequency_deprivation", "Do thinner weekday services sit on lower SES buurten?", "Weekday SQI from OVapi stop_times."),
+            ("d1_coverage_deprivation", "In-country SES–service association.", "SES-WOA 2023."),
+            ("d2_coverage_unemployment", "Association between WW benefit receipt and weekday trips.", "WW recipients divided by all inhabitants, not working age."),
+            ("d3_coverage_car", "Association between low car ownership and weekday trips.", "Personenauto's per huishouden inverted."),
+            ("d4_coverage_elderly", "Association between age 65+ and weekday trips.", "CBS 65 jaar of ouder."),
+            ("d5_coverage_income", "Association between income and weekday trips.", "CBS gemiddeld inkomen per inwoner, suppressed in many buurten."),
+            ("d9a_health_access", "Association between care use and weekday trips.", "Wmo is care use, not a health domain score."),
+            ("d9b_employment_access", "Association between not being in paid work and weekday trips.", "100 minus CBS nettoarbeidsparticipatie."),
+            ("d9e_barriers_access", "Association between rental housing and weekday trips.", "CBS huurwoningen, not a housing-barriers domain."),
+            ("f3_ethnic_access", "Association between origin and stop provision.", "CBS herkomstland, not ethnicity."),
+        ):
+            if not stats_map[sid].get("omit"):
+                narratives[sid] = _brief(_corr_finding(corr[sid], place), so_what, f"{note} {caveat_base}")
 
     sqi_box = _box_from_values("Weekday SQI", areas["sqi"].astype(float).tolist()) if n and "sqi" in areas else None
     geo = "netherlands_provincie"
@@ -620,14 +636,14 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
                 [
                     {
                         "label": _prov_name(str(slug)),
-                        "value": float(grp["evening_isolated"].mean() * 100.0) if "evening_isolated" in grp else 0.0,
+                        "value": _flag_pct(grp, "evening_isolated"),
                     }
                     for slug, grp in src_known.groupby("region")
                 ]
                 if region == "all"
                 else [
                     {"label": "Isolated after 19:00", "value": n_eve},
-                    {"label": "Has evening departure", "value": max(n - n_eve, 0)},
+                    {"label": "Has evening departure", "value": None if n_eve is None else max(n_eve_obs - n_eve, 0)},
                 ],
                 title=f"Evening isolation % by provincie — {place}" if region == "all" else f"Evening isolation — {place}",
                 x_label="% of buurten" if region == "all" else "Buurten",
@@ -636,20 +652,19 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
                 [
                     {
                         "label": _prov_name(str(slug)),
-                        "value": float(grp["sunday_desert"].mean() * 100.0) if "sunday_desert" in grp else 0.0,
+                        "value": _flag_pct(grp, "sunday_desert"),
                     }
                     for slug, grp in src_known.groupby("region")
                 ]
                 if region == "all"
                 else [
                     {"label": "No Sunday trip", "value": n_sun},
-                    {"label": "Has a Sunday trip", "value": max(n - n_sun, 0)},
+                    {"label": "Has a Sunday trip", "value": None if n_sun is None else max(n_sun_obs - n_sun, 0)},
                 ],
                 title=f"Sunday desert % by provincie — {place}" if region == "all" else f"Sunday desert — {place}",
                 x_label="% of buurten" if region == "all" else "Buurten",
             ),
             "b4_route_frequency": _ranking_chart([{"label": a.get("name"), "value": a.get("n_routes") or 0} for a in agencies[:15]], title=f"OVapi agencies by route count — {place}", x_label="Routes"),
-            "b5_frequency_deprivation": _sample_scatter(areas, ses_col, "sqi", f"SES-WOA vs weekday SQI — {place}", "SES-WOA 2023", "SQI (OVapi weekday)"),
             "c1_route_length": network_charts(
                 extras,
                 place=place,
@@ -680,7 +695,6 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
             "c5_length_vs_frequency": _sample_scatter(areas, "stops_per_1k", "sqi", f"Stop mass vs weekday SQI — {place}", "Stops per 1,000 people", "SQI"),
             "c6_route_archetypes": {"type": "scatter_clusters", "title": f"OVapi archetypes — {place}", "cluster_sizes": [{"label": "Urban frequent", "n": int((areas["urban_rural"] == "urban").sum()) if n else 0}, {"label": "Rural sparse", "n": int((areas["urban_rural"] == "rural").sum()) if n else 0}]},
             "c7_network_topology": _ranking_chart([{"label": a.get("name"), "value": a.get("n_routes") or 0} for a in agencies[:15]], title=f"OVapi agencies (topology mass) — {place}", x_label="Routes"),
-            "d1_coverage_deprivation": _sample_scatter(areas, ses_col, "stops_per_1k", f"SES-WOA vs stops per 1,000 — {place}", "SES-WOA 2023", "Stops per 1,000 people"),
             "d7_deprivation_urban_rural": {
                 "type": "heatmap",
                 "title": f"SES-WOA × stedelijkheid 400 m % — {place} (n SES={n_ses:,}; {n_no_ses:,} null dropped)",
@@ -716,7 +730,6 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
             "f6_equitable_regions": _ranking_chart([{"label": r["name"], "value": r["pct_covered"]} for r in sorted(province_rows, key=lambda x: -x["pct_covered"])], title=f"400 m coverage by provincie — {place}", x_label="% within 400 m"),
             "j1_economic_value": _ranking_chart([{"label": r["name"], "value": r["pop_desert"]} for r in sorted(province_rows, key=lambda x: -x["pop_desert"])], title=f"People beyond 400 m — {place}", x_label="People"),
             "j2_bcr": {"type": "horizontal_bar", "title": f"People-gap (no published MKBA €) — {place}", "data": [{"label": "People beyond 400 m", "value": pop_zero}]},
-            "j3_carbon": {},
             "j4_investment_priority": _ranking_chart([{"label": r["name"], "value": r["pop_desert"]} for r in sorted(province_rows, key=lambda x: -x["pop_desert"])], title=f"Priority people-gap — {place}", x_label="People"),
             "bsa1_franchising_readiness": {"type": "choropleth", "geography": geo, "title": f"OV-wet and provincie concessies — {place}", "data": [{"area_code": r["code"], "area_name": r["name"], "value": r["pct_covered"]} for r in province_rows]},
             "bsa3_tier_distribution": {"type": "horizontal_bar", "title": f"Concession tiers — {place}", "data": [{"label": k, "value": v} for k, v in tiers.items()]},
@@ -726,22 +739,25 @@ def _section_bundle(areas, all_areas, region, urban_rural, extras) -> list[dict[
             "ps4_franchise": {"type": "horizontal_bar", "title": f"Combined concession — {place}", "data": [{"label": "People", "value": ps4_pop}]},
             "ps5_scenario_comparison": {"type": "horizontal_bar", "title": f"Intervention comparison — {place}", "data": [{"label": TITLES["ps1_freq_restoration"], "value": ps1_pop}, {"label": TITLES["ps2_evening_extension"], "value": ps2_pop}, {"label": TITLES["ps3_drt_rural"], "value": ps3_pop}, {"label": TITLES["ps4_franchise"], "value": ps4_pop}]},
         }
-        for sid, col, xlab in (
-            ("d2_coverage_unemployment", "unemp_rate", "WW share"),
-            ("d3_coverage_car", "no_car_share", "Low-car share"),
-            ("d4_coverage_elderly", "elderly_share", "65+ share"),
-            ("d5_coverage_income", "income", "Income per inhabitant"),
-            ("d9a_health_access", "wmo_share", "Wmo share"),
-            ("d9b_employment_access", "labour_part", "Labour participation"),
-            ("d9e_barriers_access", "huur_share", "Huur share"),
-            ("f3_ethnic_access", "buiten_europa_share", "Buiten Europa share"),
-        ):
-            if has_col(col):
-                charts[sid] = _sample_scatter(areas, col, "stops_per_1k", f"{xlab} vs stops per 1,000 — {place}", xlab, "Stops per 1,000 people")
+        for sid, cfg in NL_CORRELATION_CONFIG.items():
+            if has_col(cfg["x_col"]):
+                title = f"{cfg['x_label']} vs {cfg['y_label']} — {place}"
+                charts[sid] = _sample_scatter(corr_df, cfg["x_col"], cfg["y_col"], title, cfg["x_label"], cfg["y_label"])
         d7 = charts.get("d7_deprivation_urban_rural")
         if isinstance(d7, dict) and d7.get("z") is not None:
             d7["values"] = d7["z"]
 
+    if {"stops_per_1k", "stops_per_1k_reason"}.issubset(areas.columns):
+        reasons = areas.loc[areas["stops_per_1k"].isna(), "stops_per_1k_reason"].dropna()
+        if not reasons.empty:
+            reason = " ".join(sorted(reasons.unique()))
+            for sid in (
+                "a2_stop_density", "a8_coverage_prediction", "c5_length_vs_frequency",
+                "d1_coverage_deprivation", "f3_ethnic_access", "g3_coverage_model", "g4_shap",
+            ):
+                stats_map[sid].setdefault("unavailable", {})["stops_per_1k"] = reason
+    apply_country_appraisals("netherlands", region, urban_rural, mode, place, extras,
+                             stats_map, narratives, charts, TITLES, region_names=PROVINCE_NAME_BY_SLUG)
     rows = []
     for sid in CATALOGUE:
         rows.append(

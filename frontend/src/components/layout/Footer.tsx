@@ -142,7 +142,7 @@ export function Footer() {
           {isAnalyticsConfigured() && (
             <p className="text-sm text-muted-foreground">
               Privacy-respecting analytics when configured.{" "}
-              <Link to="/privacy" className="text-primary hover:underline">
+              <Link to="/privacy" className="text-primary underline">
                 Privacy
               </Link>
             </p>

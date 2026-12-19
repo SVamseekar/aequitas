@@ -12,6 +12,8 @@ from sklearn.ensemble import IsolationForest
 from sklearn.neighbors import LocalOutlierFactor
 from sklearn.preprocessing import StandardScaler
 
+from aequitas.analytics.ml_prediction import fit_jobs
+
 
 def detect_anomalies(
     df: pd.DataFrame,
@@ -43,21 +45,22 @@ def detect_anomalies(
     scaler = StandardScaler()
     X_scaled = scaler.fit_transform(X)
 
-    # Isolation Forest
+    # Isolation Forest. One thread: threaded scoring (also used for the contamination
+    # offset inside fit) adds tree depths in completion order, so floats would drift.
     iso = IsolationForest(
         n_estimators=n_estimators,
         contamination=contamination,
         random_state=random_state,
-        n_jobs=-1,
+        n_jobs=1,
     )
     iso_labels = iso.fit_predict(X_scaled)  # -1 = anomaly, 1 = normal
     iso_scores = iso.score_samples(X_scaled)  # lower = more anomalous
 
-    # LOF (novelty=False for unsupervised)
+    # LOF (novelty=False for unsupervised). Threads only split neighbour queries.
     lof = LocalOutlierFactor(
         n_neighbors=lof_neighbors,
         contamination=contamination,
-        n_jobs=-1,
+        n_jobs=fit_jobs(),
     )
     lof_labels = lof.fit_predict(X_scaled)  # -1 = anomaly, 1 = normal
     lof_scores = lof.negative_outlier_factor_  # lower = more anomalous

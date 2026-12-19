@@ -15,15 +15,25 @@ repeated 30 times.
 import numpy as np
 import pandas as pd
 
+from aequitas.analytics.equity import (
+    DEPRIVATION_RANK_ORDER,
+    compute_concentration_index,
+    compute_palma_ratio,
+)
+
 _MIN_DISTINCT_DECILES = 2
 _MIN_LSOAS_FOR_GINI = 30
 
 
-def _population_weighted_gini(values: pd.Series, weights: pd.Series) -> float:
+def _population_weighted_gini(values: pd.Series, weights: pd.Series) -> float | None:
     """Population-weighted Gini coefficient via the Lorenz-curve trapezoid method."""
-    order = np.argsort(values.to_numpy())
-    v = values.to_numpy()[order]
-    w = weights.to_numpy()[order]
+    service = values.to_numpy(dtype=float, na_value=np.nan)
+    population = weights.to_numpy(dtype=float, na_value=np.nan)
+    if not len(service) or not np.isfinite(service).all() or not np.isfinite(population).all():
+        return None
+    order = np.argsort(service)
+    v = service[order]
+    w = population[order]
 
     cum_w = np.cumsum(w)
     cum_vw = np.cumsum(v * w)
@@ -39,56 +49,25 @@ def _population_weighted_gini(values: pd.Series, weights: pd.Series) -> float:
     return float(1 - 2 * area_under_lorenz)
 
 
-def _palma_ratio(df: pd.DataFrame, value_col: str) -> float:
-    """Top-10%-share / bottom-40%-share, by population-weighted value."""
-    ranked = df.sort_values(value_col)
-    total = float((ranked[value_col] * ranked["population"]).sum())
-    if total == 0:
-        return 0.0
+def build_deprivation_stats(df: pd.DataFrame, rank_col: str) -> dict:
+    """Compute Palma and CI for a single country and filter.
 
-    cum_pop = ranked["population"].cumsum()
-    total_pop = cum_pop.iloc[-1]
-    bottom_mask = cum_pop <= total_pop * 0.4
-    top_mask = cum_pop > total_pop * 0.9
-
-    bottom_share = float((ranked.loc[bottom_mask, value_col] * ranked.loc[bottom_mask, "population"]).sum()) / total
-    top_share = float((ranked.loc[top_mask, value_col] * ranked.loc[top_mask, "population"]).sum()) / total
-    if bottom_share == 0:
-        return 0.0
-    return top_share / bottom_share
-
-
-def _concentration_index(df: pd.DataFrame, value_col: str) -> float:
-    """Erreygers-style concentration index: 2/mean * population-weighted covariance(rank, value).
-
-    ``imd_decile`` follows the IMD convention (1 = most deprived, 10 = least
-    deprived/most affluent). Per notebook 04c, the index is computed on an
-    affluence-increasing rank (``affluence_rank = max_rank + 1 - imd_rank``)
-    so that a positive result means service is concentrated among affluent
-    areas (PRO-RICH) and a negative result means service is concentrated
-    among deprived areas (PRO-POOR). Sorting by ``imd_decile`` ascending
-    orders from most-deprived (1) to least-deprived (10) — i.e. by
-    deprivation, not affluence — so the rank must be inverted to
-    ``11 - imd_decile`` to match the ground-truth sign convention
-    (national concentration_index_trips = +0.1358, figures-registry).
+    IMD, Pobal HP, SES-WOA and F-EDI stored deciles all put the most
+    deprived areas at decile 1. Unranked areas contribute to neither metric.
     """
-    ranked = df.copy()
-    ranked["_affluence_rank"] = 11 - ranked["imd_decile"]
-    ranked = ranked.sort_values("_affluence_rank")
-    cum_pop = ranked["population"].cumsum()
-    total_pop = float(cum_pop.iloc[-1])
-    if total_pop == 0:
-        return 0.0
-    fractional_rank = (cum_pop - ranked["population"] / 2) / total_pop
-
-    mean_value = float((ranked[value_col] * ranked["population"]).sum() / total_pop)
-    if mean_value == 0:
-        return 0.0
-
-    weighted_cov = float(
-        ((ranked[value_col] - mean_value) * (fractional_rank - 0.5) * ranked["population"]).sum() / total_pop
-    )
-    return float(2 * weighted_cov / mean_value)
+    palma = ci = None
+    if rank_col in df and "trips_per_capita" in df:
+        ranks = pd.to_numeric(df[rank_col], errors="coerce")
+        ranks = ranks.where(ranks.between(1, 10)).to_numpy(dtype=float, na_value=np.nan)
+        service = df["trips_per_capita"].to_numpy(dtype=float, na_value=np.nan)
+        population = df["population"].to_numpy(dtype=float, na_value=np.nan)
+        palma = compute_palma_ratio(service, ranks, population)
+        ci = compute_concentration_index(service, ranks, population)
+    return {
+        "palma": palma,
+        "concentration_index": ci,
+        "deprivation_rank_order": DEPRIVATION_RANK_ORDER,
+    }
 
 
 def _build_distribution(equity_df: pd.DataFrame) -> dict:
@@ -99,10 +78,10 @@ def _build_distribution(equity_df: pd.DataFrame) -> dict:
     if n_lsoas < _MIN_LSOAS_FOR_GINI:
         return {"insufficient_data": True, "n_lsoas": n_lsoas}
 
+    gini = _population_weighted_gini(equity_df["trips_per_capita"], equity_df["population"])
     return {
-        "gini": round(_population_weighted_gini(equity_df["trips_per_capita"], equity_df["population"]), 4),
-        "palma": round(_palma_ratio(equity_df, "trips_per_capita"), 2),
-        "concentration_index": round(_concentration_index(equity_df, "trips_per_capita"), 4),
+        "gini": gini,
+        **build_deprivation_stats(equity_df, "imd_decile"),
         "n_lsoas": n_lsoas,
     }
 
@@ -111,6 +90,8 @@ def _build_disparity_ratio(equity_df: pd.DataFrame) -> dict:
     if equity_df.empty or equity_df["imd_decile"].nunique() < _MIN_DISTINCT_DECILES:
         return {}
 
+    if equity_df[["trips_per_capita", "population"]].isna().any().any():
+        return {}
     by_decile = equity_df.groupby("imd_decile")["trips_per_capita"].mean()
     most_deprived_value = float(by_decile.loc[by_decile.index.min()])
     least_deprived_value = float(by_decile.loc[by_decile.index.max()])
@@ -124,15 +105,15 @@ def _build_disparity_ratio(equity_df: pd.DataFrame) -> dict:
     # mathematically undefined (division by zero) — surface a sentinel
     # rather than a misleading 0 or raising.
     ratio: float | None = (
-        round(least_deprived_value / most_deprived_value, 2) if most_deprived_value > 0 else None
+        least_deprived_value / most_deprived_value if most_deprived_value > 0 else None
     )
 
     return {
-        "most_deprived_value": round(most_deprived_value, 2),
-        "least_deprived_value": round(least_deprived_value, 2),
+        "most_deprived_value": most_deprived_value,
+        "least_deprived_value": least_deprived_value,
         "ratio": ratio,
         "ratio_undefined": ratio is None,
-        "bottom_20_pct": round(bottom_20_pct, 1),
+        "bottom_20_pct": bottom_20_pct,
         "unit": "trips per capita",
     }
 

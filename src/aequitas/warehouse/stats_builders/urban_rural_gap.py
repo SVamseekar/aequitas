@@ -73,13 +73,13 @@ def _build_c4_stats(
         }
 
     stats = {
-        "urban_value": round(urban_pct, 1),
-        "rural_value": round(rural_pct, 1),
+        "urban_value": urban_pct,
+        "rural_value": rural_pct,
         "gap_pct": (urban_pct - rural_pct) / urban_pct * 100,
         "n_urban": n_urban,
         "n_rural": n_rural,
         "n_mixed": n_mixed,
-        "pct_mixed": round(n_mixed / n_total * 100, 1),
+        "pct_mixed": n_mixed / n_total * 100,
         "unit": "% of routes",
         # n_urban/n_rural here count ROUTES, not LSOAs — urban_rural_gap.j2
         # uses entity_label to render the correct noun in the Key Finding.
@@ -99,7 +99,7 @@ def _build_c4_stats(
         if not geo.empty:
             cross_la = geo[geo["cross_la"]]
             stats["n_cross_la"] = int(len(cross_la))
-            stats["pct_cross_la"] = round(len(cross_la) / len(geo) * 100, 1)
+            stats["pct_cross_la"] = len(cross_la) / len(geo) * 100
 
     return stats
 
@@ -165,9 +165,9 @@ def build_urban_rural_gap_stats(
             "n_rural": int(len(rural)),
         }
 
-    urban_value = float(urban[column].mean())
-    rural_value = float(rural[column].mean())
-    if urban_value == 0:
+    urban_value = urban[column].mean()
+    rural_value = rural[column].mean()
+    if pd.isna(urban_value) or pd.isna(rural_value) or urban_value == 0:
         return {
             "insufficient_data": True,
             "n_lsoas": len(region_df),

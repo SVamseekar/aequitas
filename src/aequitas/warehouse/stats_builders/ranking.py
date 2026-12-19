@@ -62,6 +62,8 @@ def build_ranking_stats(
     national_df: pd.DataFrame,
     region: str,
     region_name: str | None,
+    *,
+    full_precision: bool = False,
 ) -> dict:
     """Build stats for any ranking.j2-backed section.
 
@@ -84,6 +86,7 @@ def build_ranking_stats(
             the single-region comparison view.
         region_name: Human-readable region name, required when `region` is not
             "all"; selects which row of `by_region` is the active region.
+        full_precision: Keep the numeric values and percentages unrounded.
 
     Returns:
         For region == "all": dict with keys best, worst, national_avg, unit
@@ -117,6 +120,7 @@ def build_ranking_stats(
             region_name=region_name,
             unit=unit,
             higher_is_better=higher_is_better,
+            full_precision=full_precision,
         )
 
     if len(by_region) < 2:
@@ -127,19 +131,21 @@ def build_ranking_stats(
     worst_name = by_region.idxmin() if higher_is_better else by_region.idxmax()
     best_val = float(by_region[best_name])
     worst_val = float(by_region[worst_name])
+    pct_above = (best_val - nat_mean) / nat_mean * 100 if nat_mean else 0.0
+    pct_below = (nat_mean - worst_val) / nat_mean * 100 if nat_mean else 0.0
 
     return {
         "best": {
             "name": best_name,
-            "value": round(best_val, 2),
-            "pct_above": round((best_val - nat_mean) / nat_mean * 100, 1) if nat_mean else 0.0,
+            "value": best_val if full_precision else round(best_val, 2),
+            "pct_above": pct_above if full_precision else round(pct_above, 1),
         },
         "worst": {
             "name": worst_name,
-            "value": round(worst_val, 2),
-            "pct_below": round((nat_mean - worst_val) / nat_mean * 100, 1) if nat_mean else 0.0,
+            "value": worst_val if full_precision else round(worst_val, 2),
+            "pct_below": pct_below if full_precision else round(pct_below, 1),
         },
-        "national_avg": round(nat_mean, 2),
+        "national_avg": nat_mean if full_precision else round(nat_mean, 2),
         "unit": unit,
         "higher_is_better": higher_is_better,
     }

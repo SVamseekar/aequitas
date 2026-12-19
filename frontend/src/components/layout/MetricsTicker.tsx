@@ -1,89 +1,61 @@
-import { useQuery } from "@tanstack/react-query"
-import { tickerFallbackMetrics } from "@/lib/metricsCanon"
-import { tickerForUnknownPack, type TickerChip } from "@/lib/tickerCountry"
-import { useFilters, useOps } from "@/api/hooks"
+import { useQuery } from '@tanstack/react-query'
+import { useFilters, useOps, usePackDates } from '@/api/hooks'
+import type { FieldState } from '@/api/types'
+import { EvidenceValue } from '@/components/evidence/EvidenceBlocks'
+import { evidenceField, missingEvidence } from '@/components/evidence/evidenceFields'
+import { FieldValue } from '@/components/fieldState/FieldValue'
+import { COUNTRIES } from '@/lib/constants'
+import type { TickerChip } from '@/lib/tickerCountry'
 
-const ENGLAND_FALLBACK: TickerChip[] = [...tickerFallbackMetrics()]
-
-const LIVE_TICKER = new Set(["england", "ireland", "netherlands", "france"])
-
-function useTickerMetrics() {
+export function MetricsTicker() {
   const { country, region, urbanRural, pack, mode } = useFilters()
-  return useQuery<TickerChip[]>({
-    queryKey: ["metrics", "ticker", country, region, urbanRural, pack, mode],
+  const ops = useOps(country, pack)
+  const packs = usePackDates()
+  const dates = packs.data?.[country]?.dates
+  const historical = Boolean(pack && !['current', 'latest'].includes(pack.toLowerCase()))
+  const published = dates?.find(row => row.pack_id === pack || row.as_of === pack)
+  const ticker = useQuery({
+    queryKey: ['metrics', 'ticker', country, region, urbanRural, pack, mode],
     queryFn: async () => {
-      if (!LIVE_TICKER.has(country)) return tickerForUnknownPack(country)
-      const qs = new URLSearchParams({ region, urban_rural: urbanRural, country })
-      if (pack) qs.set("pack", pack)
-      if (country === "netherlands" || country === "france") qs.set("mode", mode)
-      const res = await fetch(`/api/metrics/ticker?${qs}`)
-      if (res.status === 404 && pack) return tickerForUnknownPack(country)
-      if (!res.ok) throw new Error(`ticker ${res.status}`)
-      return res.json() as Promise<TickerChip[]>
+      const params = new URLSearchParams({ region, urban_rural: urbanRural, country })
+      if (pack) params.set('pack', pack)
+      params.set('mode', mode)
+      const response = await fetch(`/api/metrics/ticker?${params}`)
+      if (response.status === 404 && historical) return { kind: 'unknown' } as const
+      if (!response.ok) throw new Error(`Ticker request failed (${response.status})`)
+      return { kind: 'observations', rows: await response.json() as TickerChip[] } as const
     },
     staleTime: 30_000,
   })
+  const date = published?.as_of
+  const countryName = COUNTRIES.find(item => item.code === country)?.name ?? country
+  const opsData = ops.data
+  const opsField: FieldState = !opsData || opsData.empty
+    ? missingEvidence(opsData?.empty_reason ?? 'No collector observations are stored.')
+    : evidenceField(undefined, 'pct_late', opsData, opsData.n_with_delay === 0 ? 'No updates carried a delay field.' : 'No late share is stored.')
+  const rows = ticker.data?.kind === 'observations' && Array.isArray(ticker.data.rows) ? ticker.data.rows : []
+  return <section aria-label="Scoped headline metrics" className="border-b border-white/50 bg-white/20 backdrop-blur-2xl">
+    <div className="flex items-center min-h-9 overflow-x-auto focus-visible:outline-2 focus-visible:outline-ring" tabIndex={0} aria-label="Scroll headline metrics">
+      {ticker.isPending ? <FieldValue status="loading" reason="Loading headline metrics…" />
+        : ticker.isError ? <FieldValue status="error" reason="Headline metrics could not be loaded." />
+          : ticker.data?.kind === 'unknown' ? <Metric label={countryName} field={missingEvidence(`Unknown network date ${pack}.`)} />
+            : <>
+              {historical && <Metric label={date ? 'Network date' : 'Selected pack'} field={{ state: 'value', value: date ?? pack }} />}
+              {rows.filter(row => !historical || row.key !== 'network_date').map(row => <Metric key={row.key} label={row.label}
+                field={evidenceField(undefined, 'value', row, 'The selected scope does not supply this ticker value.')} note={row.sub} />)}
+              {!rows.length && <Metric label={countryName} field={missingEvidence('No ticker figures are stored for this scope.')} />}
+              {opsData && <Metric label="Ops late share" field={opsField} unit="%" digits={0}
+                note={opsData.empty ? undefined : 'Latest collector snapshot'} />}
+              {opsData && !opsData.empty && opsData.pct_late == null && <Metric label="Ops updates" field={evidenceField(undefined, 'n_updates', opsData)} />}
+            </>}
+    </div>
+  </section>
 }
 
-export function MetricsTicker() {
-  const { country, pack } = useFilters()
-  const { data: metrics, isError } = useTickerMetrics()
-  const ops = useOps(country, pack)
-  const unknownPack = Boolean(pack) && isError
-  const base: TickerChip[] =
-    !LIVE_TICKER.has(country)
-      ? tickerForUnknownPack(country)
-      : unknownPack
-        ? tickerForUnknownPack(country)
-        : Array.isArray(metrics) && metrics.length > 0
-          ? metrics
-          : country === "ireland" || country === "netherlands" || country === "france"
-            ? [{
-                key: "pack",
-                label:
-                  country === "ireland" ? "Ireland" : country === "netherlands" ? "Netherlands" : "France",
-                value: "…",
-                sub: "loading filter",
-              }]
-            : ENGLAND_FALLBACK
-  const opsChip: TickerChip | null =
-    unknownPack || !ops.data
-      ? null
-      : ops.data.empty
-        ? {
-            key: "ops",
-            label: "Ops",
-            value: "empty",
-            sub:
-              country === "ireland"
-                ? "NTA RT not in rollup"
-                : country === "netherlands"
-                  ? "OVapi RT empty"
-                  : country === "france"
-                    ? "NAP RT incomplete"
-                    : "BODS RT empty",
-          }
-        : {
-            key: "ops",
-            label: "Ops",
-            value: ops.data.pct_late == null ? `${ops.data.n_updates}` : `${ops.data.pct_late.toFixed(0)}% late`,
-            sub: "rollup snapshot",
-          }
-  const list = opsChip ? [...base, opsChip] : base
-  const doubled = [...list, ...list]
-
-  return (
-    <div className="border-b border-white/50 bg-white/20 backdrop-blur-2xl overflow-hidden h-9 flex items-center">
-      <div className="flex items-center gap-0 ticker-track" aria-hidden="true">
-        {doubled.map((m, i) => (
-          <div key={`${m.key}-${i}`} className="flex items-center gap-3 px-5 shrink-0">
-            <span className="text-xs text-muted-foreground">{m.label}</span>
-            <span className="text-xs font-semibold tabular-nums text-primary">{m.value}</span>
-            <span className="text-xs text-muted-foreground/90">{m.sub}</span>
-            <span className="text-border text-xs ml-1">·</span>
-          </div>
-        ))}
-      </div>
-    </div>
-  )
+function Metric({ label, field, note, unit, digits }: { label: string; field: FieldState; note?: string; unit?: string; digits?: number }) {
+  return <div className="flex items-center gap-3 px-5 shrink-0 text-xs">
+    <span className="text-muted-foreground">{label}</span>
+    <strong className="tabular-nums text-primary"><EvidenceValue field={field} unit={unit} digits={digits} /></strong>
+    {note && <span className="text-muted-foreground">{note}</span>}
+  </div>
 }
