@@ -12,16 +12,26 @@ from pathlib import Path
 import pandas as pd
 from loguru import logger
 
+from aequitas.analytics.appraisal import load_schemes
 from aequitas.core.config import PipelineConfig
-from aequitas.ireland.constants import IRELAND_EVENING_NOTE
+from aequitas.core.gtfs_tables import feed_tables
+from aequitas.core.timing import StageTimer, run_timings
+from aequitas.ireland.constants import IRELAND_EVENING_NOTE, POBAL_HP_2022_CKAN_DUMP, slug_county
+from aequitas.ireland.demographics import (
+    HP_UNAVAILABLE,
+    load_ie1_areas,
+    record_hp_provenance,
+    restrict_county_hp,
+)
 from aequitas.ireland.download import (
     download_cso_sa_geojson,
     download_cso_saps,
+    download_ie1_inputs,
     download_pobal_hp,
     download_tfi_gtfs,
     tfi_gtfs_path,
+    verified_ie1_or_fallback,
 )
-from aequitas.ireland.constants import slug_county
 from aequitas.ireland.process import (
     build_ireland_areas,
     load_pobal_hp,
@@ -135,15 +145,17 @@ def _attach_population(areas: pd.DataFrame, saps_path: Path | None) -> pd.DataFr
     if saps_path is None or not saps_path.exists():
         if "population" not in areas.columns:
             areas = areas.copy()
-            areas["population"] = 120  # typical SA household band midpoint; flagged
-            areas.attrs["pop_note"] = "SAPS missing — placeholder 120 per SA (documented hole)"
+            areas["population"] = float("nan")
+            areas.attrs["pop_note"] = "SAPS missing — population left null"
         return areas
     try:
         sap = pd.read_csv(saps_path, usecols=lambda c: str(c).lower() in {"guid", "sa_guid_2022", "t1_1agett"})
     except Exception as exc:  # noqa: BLE001
         logger.warning("SAPS parse failed: {}", exc)
         areas = areas.copy()
-        areas["population"] = areas.get("population", 120)
+        if "population" not in areas.columns:
+            areas["population"] = float("nan")
+        areas.attrs["pop_note"] = "SAPS unreadable — population left null"
         return areas
     cols = {c.lower(): c for c in sap.columns}
     code = cols.get("guid") or cols.get("sa_guid_2022")
@@ -165,30 +177,50 @@ def _attach_population(areas: pd.DataFrame, saps_path: Path | None) -> pd.DataFr
     if code is None or pop_col is None:
         logger.warning("SAPS columns not recognised: {}", list(sap.columns)[:20])
         areas = areas.copy()
-        areas["population"] = 120
-        areas.attrs["pop_note"] = "SAPS columns unrecognised — placeholder 120 per SA"
+        areas["population"] = float("nan")
+        areas.attrs["pop_note"] = "SAPS columns unrecognised — population left null"
         return areas
     sap = sap[[code, pop_col]].copy()
-    sap.columns = ["sa_code", "population"]
-    sap["sa_code"] = sap["sa_code"].astype(str)
+    sap.columns = ["_sa_key", "population"]
+    sap["_sa_key"] = sap["_sa_key"].astype("string").str.strip().str.lower()
+    sap = sap.loc[sap["_sa_key"].ne("ie0")].drop_duplicates("_sa_key")
     sap["population"] = pd.to_numeric(sap["population"], errors="coerce")
-    merged = areas.merge(sap, on="sa_code", how="left")
+    left = areas.drop(columns=["population"], errors="ignore").copy()
+    left["_sa_key"] = left["sa_code"].astype("string").str.strip().str.lower()
+    merged = left.merge(sap, on="_sa_key", how="left").drop(columns=["_sa_key"])
+    merged.attrs.update(areas.attrs)
     hole = merged["population"].isna().mean()
+    if hole > 0:
+        merged.attrs["pop_note"] = "CSO SAPS has no population value for some input geography IDs."
     logger.info("SAPS join missing {:.2%} (GUID ↔ SA_GUID_2022, pop=T1_1AGETT)", hole)
-    merged["population"] = merged["population"].fillna(120)
     return merged
 
 
-def _merge_hp(areas: pd.DataFrame, hp: pd.DataFrame) -> pd.DataFrame:
+def _merge_hp(
+    areas: pd.DataFrame,
+    hp: pd.DataFrame | None,
+    *,
+    source_url: str | None = None,
+) -> pd.DataFrame:
     left = areas.copy()
+    if hp is None:
+        left["hp_relative"] = float("nan")
+        left["hp_decile"] = float("nan")
+        record_hp_provenance(left, missing_note=HP_UNAVAILABLE)
+        return left
+
     hp_cols = ["hp_relative", "hp_decile"] + [c for c in ("region",) if c in hp.columns]
 
     def _take(merged: pd.DataFrame) -> pd.DataFrame:
         if "region_hp" in merged.columns:
             merged["region"] = merged["region"].fillna(merged["region_hp"])
             merged = merged.drop(columns=["region_hp"])
+        deciles = merged["hp_decile"].where(merged["hp_relative"].notna())
+        merged["hp_decile"] = deciles.astype("Int64") if deciles.isna().any() else deciles
+        merged.attrs.update(left.attrs)
         return merged
 
+    sa_join = None
     # Prefer SA code join when the Pobal file is SA-level.
     if "sa_code" in hp.columns and hp["sa_code"].nunique() > 5000:
         hp2 = hp.drop_duplicates("sa_code")
@@ -201,8 +233,17 @@ def _merge_hp(areas: pd.DataFrame, hp: pd.DataFrame) -> pd.DataFrame:
         merged = _take(merged)
         rate = merged["hp_relative"].notna().mean()
         logger.info("HP join on SA code: {:.2%}", rate)
-        if rate >= 0.5:
-            return merged
+        if rate > 0:
+            record_hp_provenance(
+                merged,
+                note="Pobal HP 2022 Small Area relative index joined via CSO Small Area code.",
+                missing_note="No Pobal HP 2022 score matched this CSO Small Area code.",
+                url=source_url,
+                grain="small_area",
+            )
+            if rate >= 0.5:
+                return merged
+            sa_join = merged
     # Official 2022 CKAN file is ED-level (Index22_ED_std_rel_wt × ED_ID_STR).
     if "ed_code" in hp.columns and "ed_code" in left.columns:
         hp2 = hp.dropna(subset=["ed_code"]).drop_duplicates("ed_code")
@@ -215,33 +256,78 @@ def _merge_hp(areas: pd.DataFrame, hp: pd.DataFrame) -> pd.DataFrame:
         merged = _take(merged)
         rate = float(merged["hp_relative"].notna().mean())
         logger.info("HP join on ED_ID_STR: {:.2%}", rate)
-        if rate >= 0.5:
-            merged.attrs["hp_join"] = (
-                "Pobal HP 2022 ED relative index (CKAN datastore 0806f07b…) "
-                "joined SA→ED via CSO ED_ID_STR. Not invented SA deciles."
+        if rate >= 0.5 or (rate > 0 and sa_join is None):
+            record_hp_provenance(
+                merged,
+                note="Pobal HP 2022 ED relative index fallback joined via CSO ED_ID_STR.",
+                url=source_url or POBAL_HP_2022_CKAN_DUMP,
+                missing_note="No Pobal HP 2022 ED score matched this CSO ED_ID_STR.",
+                grain="electoral_division",
             )
             return merged
-    # Fallback: county-level mean HP
-    if "region" in hp.columns and "hp_relative" in hp.columns:
-        means = hp.groupby("region")["hp_relative"].mean()
-        left["hp_relative"] = left["region"].map(means)
-        from aequitas.ireland.process import hp_decile_from_relative
-
-        left["hp_decile"] = hp_decile_from_relative(left["hp_relative"].fillna(left["hp_relative"].median()))
-        left.attrs["hp_join"] = "county-mean fallback (SA codes did not match Pobal CSV)"
-        return left
-    left["hp_relative"] = 0.0
-    left["hp_decile"] = 5
-    left.attrs["hp_join"] = "HP missing"
+    if sa_join is not None:
+        return sa_join
+    left["hp_relative"] = float("nan")
+    left["hp_decile"] = float("nan")
+    record_hp_provenance(left, missing_note="No Pobal HP 2022 score matched the CSO area IDs.")
     return left
 
 
+def _deprivation_vintage(
+    built: pd.DataFrame, areas: pd.DataFrame | None = None,
+) -> dict[str, str | None]:
+    attrs = (built.attrs,) if areas is None else (built.attrs, areas.attrs)
+    notes = [str(meta[key]) for key in ("hole", "pop_note") for meta in attrs if meta.get(key)]
+    notes.append(built.attrs.get("hp_join") or HP_UNAVAILABLE)
+    return {"hole": "\n".join(dict.fromkeys(notes)), "hp": built.attrs.get("hp_url")}
+
+
+def _county_fallback_areas(
+    hp: pd.DataFrame, stops: pd.DataFrame, saps_path: Path | None, hp_url: str | None,
+) -> pd.DataFrame:
+    logger.warning("SA polygons missing — building county-level areas from HP + TFI stops")
+    lat = float(stops["stop_lat"].mean()) if len(stops) else 53.3
+    lon = float(stops["stop_lon"].mean()) if len(stops) else -8.0
+    areas = pd.DataFrame([
+        {
+            "sa_code": f"HP-{slug}",
+            "name": slug,
+            "lat": lat,
+            "lon": lon,
+            "region": slug,
+            "hp_relative": float(group["hp_relative"].mean()),
+            "area_km2": 500.0,
+        }
+        for slug, group in hp.groupby("region")
+    ])
+    areas.attrs["hole"] = "CSO SA 2022 polygons not downloaded — county aggregates only"
+    areas = _attach_population(areas, saps_path)
+    areas["hp_decile"] = float("nan")
+    record_hp_provenance(
+        areas,
+        note="County means of Pobal HP 2022 scores (county-level geography).",
+        url=hp_url,
+        grain="county",
+        missing_note="No Pobal HP 2022 scores are available for this county.",
+    )
+    return restrict_county_hp(areas)
+
+
+_C = "ireland"
+
+
 def run_ireland_pack(cfg: PipelineConfig | None = None, *, skip_download: bool = False) -> Path:
+    with run_timings(_C):
+        return _run_ireland_pack(cfg, skip_download=skip_download)
+
+
+def _run_ireland_pack(cfg: PipelineConfig | None = None, *, skip_download: bool = False) -> Path:
     cfg = cfg or PipelineConfig()
     raw = cfg.raw_dir
     processed = cfg.processed_dir
     dest = ireland_warehouse_path(cfg.project_root)
 
+    t_dl = StageTimer(_C, "download").start() if not skip_download else None
     if not skip_download:
         try:
             download_tfi_gtfs(raw)
@@ -253,6 +339,8 @@ def run_ireland_pack(cfg: PipelineConfig | None = None, *, skip_download: bool =
             logger.warning("Pobal download: {}", exc)
         download_cso_sa_geojson(raw)
         download_cso_saps(raw)
+        if tfi_gtfs_path(raw) is not None:
+            download_ie1_inputs(raw, include_saps=False)
         from aequitas.ireland.download import download_ireland_counties
 
         download_ireland_counties(
@@ -260,87 +348,84 @@ def run_ireland_pack(cfg: PipelineConfig | None = None, *, skip_download: bool =
             public_boundaries=cfg.project_root / "frontend" / "public" / "boundaries" / "ireland_counties.geojson",
         )
 
+    if t_dl is not None:
+        t_dl.stop()
+
     gtfs = tfi_gtfs_path(raw)
     hp_path = raw / "ireland" / "hp_deprivation_2022.csv"
     sa_path = raw / "ireland" / "sa_2022.geojson"
-    saps_path = raw / "ireland" / "saps_2022.csv"
+    saps_path = verified_ie1_or_fallback(
+        raw / "ireland" / "saps_2022_ie1.csv", raw / "ireland" / "saps_2022.csv"
+    )
 
     if gtfs is None:
         raise FileNotFoundError("TFI GTFS missing — run download or place data/raw/tfi/GTFS_All.zip")
 
-    stops = load_tfi_stops(gtfs)
-    # Full TFI stop_times (not a row cap).
-    logger.info("Reading TFI stop_times (evening / Sunday)…")
-    stop_times = load_tfi_stop_times_sample(gtfs)
-    extras: dict = {}
-    try:
-        from aequitas.ireland.network import load_tfi_network
+    with feed_tables(gtfs):
+        with StageTimer(_C, "load_gtfs") as t:
+            county_boundaries = raw / "ireland" / "counties_2019.geojson"
+            stops = (
+                load_tfi_stops(gtfs, county_boundaries=county_boundaries)
+                if county_boundaries.is_file() else load_tfi_stops(gtfs)
+            )
+            t.rows_out = len(stops)
+        # Full TFI stop_times (not a row cap).
+        logger.info("Reading TFI stop_times (evening / Sunday)…")
+        with StageTimer(_C, "load_stop_times") as t:
+            stop_times = load_tfi_stop_times_sample(gtfs)
+            t.rows_out = len(stop_times)
+        extras: dict = {}
+        with StageTimer(_C, "network"):
+            try:
+                from aequitas.ireland.network import load_tfi_network
 
-        extras = load_tfi_network(gtfs)
-    except Exception as exc:  # noqa: BLE001
-        logger.warning("TFI network/HHI: {}", exc)
+                extras = load_tfi_network(gtfs)
+            except Exception as exc:  # noqa: BLE001
+                logger.warning("TFI network/HHI: {}", exc)
 
+    t_geo = StageTimer(_C, "load_geography_population_deprivation").start()
+    hp = None
+    if hp_path.is_file():
+        try:
+            hp = load_pobal_hp(hp_path)
+        except (OSError, ValueError) as exc:
+            logger.warning("Pobal HP source unreadable: {}", exc)
+    hp_source = hp_path.with_suffix(".csv.url.txt")
+    hp_url = hp_source.read_text(encoding="utf-8").strip() if hp_source.is_file() else None
     if sa_path.exists():
         areas = _load_sa_geojson(sa_path)
     else:
         areas = None
     if areas is None or areas.empty:
         # Honest fallback: one row per HP geography with county centroid-ish from stops
-        if hp_path.exists():
-            hp = load_pobal_hp(hp_path)
+        if hp is not None:
             # Use stop mean per county as a stand-in centroid only if HP has region
             if "region" not in hp.columns:
-                raise FileNotFoundError(
+                msg = (
                     "CSO SA 2022 GeoJSON missing and Pobal CSV has no county — "
                     "cannot build Small Areas. Place sa_2022.geojson under data/raw/ireland/."
                 )
-            logger.warning("SA polygons missing — building county-level areas from HP + TFI stops")
-            rows = []
-            for slug, grp in hp.groupby("region"):
-                county_stops = stops
-                lat = float(county_stops["stop_lat"].mean()) if len(county_stops) else 53.3
-                lon = float(county_stops["stop_lon"].mean()) if len(county_stops) else -8.0
-                rows.append(
-                    {
-                        "sa_code": f"HP-{slug}",
-                        "name": slug,
-                        "lat": lat,
-                        "lon": lon,
-                        "region": slug,
-                        "population": 4000,
-                        "hp_relative": float(grp["hp_relative"].mean()),
-                        "hp_decile": int(grp["hp_decile"].median()) if "hp_decile" in grp else 5,
-                        "area_km2": 500.0,
-                    }
-                )
-            areas = pd.DataFrame(rows)
-            areas.attrs["hole"] = "CSO SA 2022 polygons not downloaded — county aggregates only"
+                raise FileNotFoundError(msg)
+            areas = _county_fallback_areas(hp, stops, saps_path, hp_url)
         else:
-            raise FileNotFoundError("Need CSO SA GeoJSON or Pobal HP CSV")
+            msg = "Need CSO SA GeoJSON or Pobal HP CSV"
+            raise FileNotFoundError(msg)
+    else:
+        areas = _attach_population(areas, saps_path if saps_path.exists() else None)
+        areas = _merge_hp(areas, hp, source_url=hp_url)
 
-    areas = _attach_population(areas, saps_path if saps_path.exists() else None)
-    if hp_path.exists():
-        areas = _merge_hp(areas, load_pobal_hp(hp_path))
-    elif "hp_relative" not in areas.columns:
-        areas["hp_relative"] = 0.0
-        areas["hp_decile"] = 5
+    deciles = areas["hp_decile"]
+    areas["hp_equity_decile"] = deciles.astype(float) if deciles.isna().any() else deciles
 
-    # CSO Small Areas 2022 file is Republic (SA_NUTS1=IE0, n=18,919).
-    # The conservative NI bbox also covers Louth / Monaghan centroids — do not
-    # drop official Republic SAs. Only clip TFI stops (clip_republic_stops).
-    if areas.attrs.get("nuts1_clipped"):
-        pass
-    areas["hp_decile"] = pd.to_numeric(areas.get("hp_decile"), errors="coerce")
-    areas["hp_relative"] = pd.to_numeric(areas.get("hp_relative"), errors="coerce")
-    if areas["hp_decile"].isna().any():
-        fill_d = int(areas["hp_decile"].median()) if areas["hp_decile"].notna().any() else 5
-        areas["hp_decile"] = areas["hp_decile"].fillna(fill_d).astype(int)
-    if areas["hp_relative"].isna().any():
-        fill_r = float(areas["hp_relative"].median()) if areas["hp_relative"].notna().any() else 0.0
-        areas["hp_relative"] = areas["hp_relative"].fillna(fill_r)
+    t_geo.rows_out = len(areas)
+    t_geo.stop()
 
-    built = build_ireland_areas(areas=areas, stops=stops, stop_times=stop_times)
-    write_processed(built, processed)
+    with StageTimer(_C, "build_areas", rows_in=len(areas)) as t:
+        built = build_ireland_areas(areas=areas, stops=stops, stop_times=stop_times)
+        built = load_ie1_areas(built, raw)
+        t.rows_out = len(built)
+    with StageTimer(_C, "write_processed", rows_in=len(built)):
+        write_processed(built, processed)
 
     join_rate = float(built["sa_code"].notna().mean())
     n_with_pop = int((built["population"] > 0).sum())
@@ -349,13 +434,16 @@ def run_ireland_pack(cfg: PipelineConfig | None = None, *, skip_download: bool =
         "small_areas": "CSO Small Areas 2022" if sa_path.exists() else "county fallback — SA polygons missing",
         "join_rate": f"{join_rate:.4f}",
         "n_with_pop": str(n_with_pop),
-        "hole": str(built.attrs.get("hole") or areas.attrs.get("pop_note") or areas.attrs.get("hp_join") or ""),
+        **_deprivation_vintage(built, areas),
         "evening": IRELAND_EVENING_NOTE,
     }
     (processed / "ireland" / "vintages.json").write_text(json.dumps(vintages, indent=2), encoding="utf-8")
 
-    path = build_ireland_warehouse(built, dest, stops=stops, vintages=vintages, extras=extras)
+    with StageTimer(_C, "warehouse", rows_in=len(built)):
+        extras["bus_appraisals"] = load_schemes(processed, "ireland")
+        path = build_ireland_warehouse(built, dest, stops=stops, vintages=vintages, extras=extras)
     from aequitas.ireland.bands import write_ireland_bands
 
-    write_ireland_bands(cfg)
+    with StageTimer(_C, "bands"):
+        write_ireland_bands(cfg)
     return path

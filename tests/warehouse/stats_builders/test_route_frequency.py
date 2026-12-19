@@ -42,6 +42,23 @@ def test_all_regions_top_and_bottom():
     assert stats["top_routes"][0]["agency_name"] == "Op1"
 
 
+@pytest.mark.parametrize("country", ["England", "Ireland", "Netherlands", "France"])
+def test_tied_frequencies_rank_by_route_key_and_take_bottom_from_tail(country: str) -> None:
+    routes = pd.DataFrame({
+        "route_id": ["K", "J", "I", "H", "D", "C", "B", "A", "G", "F", "E"],
+        "n_trips_per_day": [50, 40, 35, 30, 20, 20, 20, 20, 10, 10, 10],
+        "route_short_name": ["1", "2", "3", "4", "5", "6", "7", "8", "9", "10", "11"],
+        "agency_name": "Operator",
+        "primary_region": "Region",
+    })
+
+    stats = build_route_frequency_stats(routes, pd.DataFrame(), "all", country, "all")
+
+    assert stats["n_routes"] == 11
+    assert [r["route_short_name"] for r in stats["top_routes"]] == ["1", "2", "3", "4", "8"]
+    assert [r["route_short_name"] for r in stats["bottom_routes"]] == ["11", "10", "9", "6", "5"]
+
+
 def test_region_filter():
     stats = build_route_frequency_stats(
         route_trip_frequency_df=_route_freq_df(),

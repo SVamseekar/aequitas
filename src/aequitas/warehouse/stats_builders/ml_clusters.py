@@ -20,10 +20,11 @@ def _describe_route_cluster(cluster_id: int, mean_length: float, mean_stops: flo
     to separate the confirmed cluster means (cluster 1: 9.4km/0% cross-LA vs
     cluster 4: 46.8km/100% cross-LA) into clearly distinct narrative bands.
     """
-    length_band = "short local" if mean_length < 15 else "long-distance" if mean_length > 35 else "medium-length"
+    display_length = round(mean_length, 1)
+    length_band = "short local" if display_length < 15 else "long-distance" if display_length > 35 else "medium-length"
     boundary = "cross-boundary" if mean_cross_la > 0.5 else "within-authority"
     return (
-        f"{length_band.capitalize()} {boundary} routes averaging {mean_length:.1f} km "
+        f"{length_band.capitalize()} {boundary} routes averaging {display_length:.1f} km "
         f"with {mean_stops:.0f} stops per route"
     )
 

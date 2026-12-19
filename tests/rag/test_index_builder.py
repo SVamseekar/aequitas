@@ -1,6 +1,10 @@
 """Test FAISS index builder."""
-import pytest
-from aequitas.rag.index_builder import chunk_narrative, build_faiss_index
+from unittest.mock import Mock
+
+import numpy as np
+
+from aequitas.api.services.rag import retrieve_chunks
+from aequitas.rag.index_builder import chunk_narrative
 
 
 def test_chunk_narrative_splits_on_paragraphs():
@@ -20,3 +24,18 @@ def test_chunk_narrative_short_text_returns_single():
 def test_chunk_narrative_empty_returns_empty():
     chunks = chunk_narrative("", max_tokens=500)
     assert chunks == []
+
+
+def test_retrieval_skips_legacy_equity_and_appraisal_chunks():
+    model = Mock()
+    model.encode.return_value = [[1.0]]
+    index = Mock()
+    index.search.return_value = np.ones((1, 4)), np.array([[0, 1, 2, 3]])
+    metadata = [
+        {"section_id": "f1_gini", "text": "Old equity"},
+        {"section_id": "j2_bcr", "text": "Old appraisal"},
+        {"section_id": "f1_gini", "text": "Corrected equity", "equity_appraisal_current": True},
+        {"section_id": "j1_economic_value", "text": "Other legacy narrative"},
+    ]
+    hits = retrieve_chunks("equity and appraisal", model, index, metadata, top_k=4)
+    assert [row["text"] for row in hits] == ["Corrected equity"]

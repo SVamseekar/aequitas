@@ -1,0 +1,28 @@
+- metric: area_count
+  value: 33755
+  tolerance: 0
+  source_url: https://open-geography-portalx-ons.hub.arcgis.com/api/download/v1/items/32729e42d05e4e23bc7e43a36aa4ae8b/csv?layers=0
+  publication: ONS LSOA December 2021 population-weighted centroids, England rows
+  year: 2021
+  local_evidence: data/processed/lsoa_centroids_meta.json and docs/guidelines/destinations-sources.md
+- metric: total_population
+  value: 56490056
+  tolerance: 100
+  source_url: https://www.ons.gov.uk/datasets/TS001/editions/2021/versions/3
+  publication: ONS Census 2021 TS001, usual residents of England
+  year: 2021
+  local_evidence: docs/guidelines/decisions.md D10 and validation/gates.py
+- metric: decile_share
+  value: 0.10
+  tolerance: 0.001
+  source_url: https://www.gov.uk/government/statistics/english-indices-of-deprivation-2025
+  publication: MHCLG English Indices of Deprivation 2025, File 7 all ranks and deciles
+  year: 2025
+  local_evidence: docs/guidelines/decisions.md D09, ten equal-sized rank bands
+- metric: national_stop_count
+  status: TODO
+  tolerance: 0
+  source_url: https://naptan.api.dft.gov.uk/v1/access-nodes?dataFormat=csv
+  publication: DfT NaPTAN dated access-node release, England only, active BCT/BCS/BCE
+  year: 2026
+  reason: Obtain the England-only release count or official English boundary needed to scope the Great Britain extract to the same vintage.

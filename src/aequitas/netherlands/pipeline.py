@@ -5,10 +5,13 @@ Never touches data/aequitas.duckdb or data/aequitas_ireland.duckdb.
 
 from __future__ import annotations
 
+import gc
 import json
 import zipfile
 from datetime import datetime, timezone
 from pathlib import Path
+
+from aequitas.analytics.appraisal import load_schemes
 
 import numpy as np
 import pandas as pd
@@ -16,7 +19,9 @@ from loguru import logger
 
 from aequitas.analytics.score import compute_score
 from aequitas.core.config import PipelineConfig
-from aequitas.netherlands.constants import slug_province
+from aequitas.core.gtfs_tables import feed_tables
+from aequitas.core.timing import StageTimer, run_timings
+from aequitas.netherlands.constants import KERNCIJFERS_TABLE, slug_province
 from aequitas.netherlands.download import (
     download_kerncijfers,
     download_ovapi_gtfs,
@@ -47,13 +52,28 @@ def _norm_buurt(raw: object) -> str:
 
 def _load_buurt_geometry(zip_path: Path) -> pd.DataFrame:
     """Centroids + area + provincie from Wijk- en Buurtkaart (gpkg or shp)."""
-    extract = zip_path.parent / "wijkbuurt_extract"
-    extract.mkdir(parents=True, exist_ok=True)
-    if not any(extract.iterdir()):
-        with zipfile.ZipFile(zip_path) as zf:
-            zf.extractall(extract)
-    gpkg = list(extract.rglob("*.gpkg"))
-    shps = list(extract.rglob("*buurt*.shp")) + list(extract.rglob("*Buurt*.shp"))
+    extract_root = zip_path.parent / "wijkbuurt_extract"
+    extract_root.mkdir(parents=True, exist_ok=True)
+    stem_lower = zip_path.stem.lower()
+    gpkg = [p for p in extract_root.rglob("*.gpkg") if stem_lower in str(p).lower()]
+    shps = [
+        p
+        for p in (list(extract_root.rglob("*buurt*.shp")) + list(extract_root.rglob("*Buurt*.shp")))
+        if stem_lower in str(p).lower()
+    ]
+    if not gpkg and not shps:
+        extract_target = extract_root / zip_path.stem
+        extract_target.mkdir(parents=True, exist_ok=True)
+        if not any(extract_target.iterdir()):
+            with zipfile.ZipFile(zip_path) as zf:
+                zf.extractall(extract_target)
+        gpkg = list(extract_target.rglob("*.gpkg")) or list(extract_root.rglob("*.gpkg"))
+        shps = (
+            list(extract_target.rglob("*buurt*.shp"))
+            + list(extract_target.rglob("*Buurt*.shp"))
+            + list(extract_root.rglob("*buurt*.shp"))
+            + list(extract_root.rglob("*Buurt*.shp"))
+        )
     try:
         import geopandas as gpd
     except ImportError:
@@ -77,11 +97,13 @@ def _load_buurt_geometry(zip_path: Path) -> pd.DataFrame:
 
     cols = {c.lower(): c for c in gdf.columns}
 
-    def pick(*names: str) -> str | None:
+    def pick(*names: str, exclude: tuple[str, ...] = ()) -> str | None:
         for n in names:
             if n in cols:
                 return cols[n]
         for key, orig in cols.items():
+            if exclude and any(ex in key for ex in exclude):
+                continue
             if any(n in key for n in names):
                 return orig
         return None
@@ -90,10 +112,11 @@ def _load_buurt_geometry(zip_path: Path) -> pd.DataFrame:
     name_col = pick("bu_naam", "buurtnaam", "statnaam", "naam")
     gm_col = pick("gm_code", "gemeentecode")
     gm_name = pick("gm_naam", "gemeentenaam")
-    pv_col = pick("pv_naam", "provincienaam", "prov_naam", "water")
-    sted_col = pick("sted", "stedelijkheid", "mate_van_stedelijkheid")
-    pop_col = pick("aant_inw", "aantalinwoners", "inwoners")
-    opp_col = pick("opp_land", "oppervlakte_land", "opp_tot")
+    pv_col = pick("pv_naam", "provincienaam", "prov_naam")
+    sted_col = pick("sted", "stedelijkheid_adressen_per_km2", "stedelijkheid", "mate_van_stedelijkheid")
+    # Never match bevolkingsdichtheid_inwoners_per_km2 as population.
+    pop_col = pick("aant_inw", "aantal_inwoners", "aantalinwoners", "inwoners", exclude=("dicht", "per_km"))
+    opp_col = pick("opp_land", "oppervlakte_land_in_ha", "oppervlakte_land", "opp_tot", "oppervlakte_totaal_in_ha")
     water_col = pick("water")
     if water_col and water_col in gdf.columns:
         water = gdf[water_col].astype(str).str.upper()
@@ -116,9 +139,11 @@ def _load_buurt_geometry(zip_path: Path) -> pd.DataFrame:
         }
     )
     if sted_col:
-        out["stedelijkheid"] = pd.to_numeric(gdf[sted_col], errors="coerce")
+        sted = pd.to_numeric(gdf[sted_col], errors="coerce")
+        out["stedelijkheid"] = sted.where(sted.between(1, 5))
     if pop_col:
-        out["population"] = pd.to_numeric(gdf[pop_col], errors="coerce")
+        pop_vals = pd.to_numeric(gdf[pop_col], errors="coerce")
+        out["population"] = pop_vals.where(pop_vals >= 0)
     if gm_col:
         out["gm_code"] = gdf[gm_col].astype(str).str.strip()
     if gm_name:
@@ -143,6 +168,7 @@ def _load_buurt_geometry(zip_path: Path) -> pd.DataFrame:
         except Exception as exc:  # noqa: BLE001
             logger.exception("Provincie spatial join failed: {}", exc)
             raise
+    out = out[out["buurt_code"].str.startswith("BU", na=False)].drop_duplicates("buurt_code")
     logger.info("Buurt geometry: {} rows from {}", len(out), zip_path.name)
     return out.dropna(subset=["lat", "lon"])
 
@@ -200,12 +226,12 @@ def _load_kerncijfers(path: Path) -> pd.DataFrame:
                 return cols[n.lower()]
         return None
 
-    geo = col("WijkenEnBuurten", "Codering_3")
+    geo = col("WijkenEnBuurten", "Codering_3", "Wijken en buurten", "Codering")
     if geo is None:
         raise ValueError(f"Kerncijfers has no geo: {list(df.columns)[:15]}")
     out = pd.DataFrame({"buurt_code": df[geo].map(_norm_buurt)})
     mapping = {
-        "population": col("AantalInwoners_5"),
+        "population": col("AantalInwoners_5", "Aantal inwoners"),
         "elderly_n": col("k_65JaarOfOuder_12"),
         "ww": col("PersonenPerSoortUitkeringWW_89"),
         "cars_per_hh": col("PersonenautoSPerHuishouden_107"),
@@ -216,21 +242,27 @@ def _load_kerncijfers(path: Path) -> pd.DataFrame:
         "huur": col("HuurwoningenTotaal_48"),
         "woningen": col("Woningvoorraad_35"),
         "buiten_eu": col("BuitenEuropa_19"),
-        "stedelijkheid": col("MateVanStedelijkheid_120"),
-        "soort": col("SoortRegio_2"),
+        "stedelijkheid": col("MateVanStedelijkheid_120", "Mate van stedelijkheid"),
+        "soort": col("SoortRegio_2", "Soort regio"),
         "pv": col("Naam_1"),
     }
     for key, c in mapping.items():
         if c:
             out[key] = df[c]
     if "soort" in out.columns:
-        soort = out["soort"].astype(str).str.lower()
-        out = out[soort.str.contains("buurt") | out["buurt_code"].str.startswith("BU")]
+        soort = out["soort"].astype(str).str.strip().str.lower()
+        out = out[soort.eq("buurt") & out["buurt_code"].str.startswith("BU", na=False)].copy()
     else:
-        out = out[out["buurt_code"].str.startswith("BU", na=False)]
+        out = out[out["buurt_code"].str.startswith("BU", na=False)].copy()
     for c in out.columns:
         if c != "buurt_code" and c != "soort" and c != "pv":
             out[c] = pd.to_numeric(out[c], errors="coerce")
+            if c == "stedelijkheid":
+                out[c] = out[c].where(out[c].between(1, 5))
+            elif c != "income":
+                out[c] = out[c].where(out[c] >= 0)
+            else:
+                out[c] = out[c].where(out[c] > -90000)
     pop = out.get("population")
     if pop is not None:
         out["elderly_share"] = out["elderly_n"] / pop.replace(0, np.nan) if "elderly_n" in out else np.nan
@@ -245,31 +277,96 @@ def _load_kerncijfers(path: Path) -> pd.DataFrame:
     return out.drop_duplicates("buurt_code")
 
 
+def _cbs_national_population(path: Path) -> float | None:
+    """Return the CBS national total (SoortRegio_2 == 'Land' / NL00) if present."""
+    df = pd.read_parquet(path)
+    cols = {c.lower(): c for c in df.columns}
+    pop_col = cols.get("aantalinwoners_5") or cols.get("aantal inwoners")
+    if not pop_col:
+        return None
+    soort_col = cols.get("soortregio_2") or cols.get("soort regio")
+    geo_col = (
+        cols.get("wijkenenbuurten")
+        or cols.get("codering_3")
+        or cols.get("wijken en buurten")
+        or cols.get("codering")
+    )
+    mask = pd.Series(False, index=df.index)
+    if soort_col:
+        mask = mask | df[soort_col].astype(str).str.strip().str.lower().eq("land")
+    if geo_col:
+        mask = mask | df[geo_col].astype(str).str.strip().str.upper().eq("NL00")
+    if not mask.any():
+        return None
+    vals = pd.to_numeric(df.loc[mask, pop_col], errors="coerce").dropna()
+    vals = vals[vals > 0]
+    return float(vals.iloc[0]) if not vals.empty else None
+
+
+def check_population_conservation(
+    total_pop: float,
+    cbs_national_pop: float | None = None,
+    *,
+    tolerance_pct: float = 0.5,
+) -> None:
+    """Assert buurt population is within 17M–19M and agrees with CBS national total."""
+    if not (17_000_000 <= total_pop <= 19_000_000):
+        raise RuntimeError(
+            f"Netherlands total population {total_pop:,.0f} outside expected 17M–19M range."
+        )
+    if cbs_national_pop is not None and cbs_national_pop > 0:
+        diff_pct = abs(total_pop - cbs_national_pop) / cbs_national_pop * 100.0
+        if diff_pct > tolerance_pct:
+            raise RuntimeError(
+                f"Netherlands population conservation check failed: "
+                f"buurten={total_pop:,.0f} vs CBS NL={cbs_national_pop:,.0f} ({diff_pct:.2f}% > {tolerance_pct:.2f}%)."
+            )
+
+
+_C = "netherlands"
+
+
 def run_netherlands_pack(cfg: PipelineConfig | None = None, *, skip_download: bool = False) -> Path:
+    with run_timings(_C):
+        return _run_netherlands_pack(cfg, skip_download=skip_download)
+
+
+def _run_netherlands_pack(cfg: PipelineConfig | None = None, *, skip_download: bool = False) -> Path:
     cfg = cfg or PipelineConfig()
     raw = cfg.raw_dir
     dest = netherlands_warehouse_path(cfg.project_root)
 
     if not skip_download:
-        download_ovapi_gtfs(raw)
-        download_ses_woa(raw)
-        download_kerncijfers(raw)
-        download_wijkbuurtkaart(raw)
-        download_provincie_geojson(
-            raw,
-            public_boundaries=cfg.project_root / "frontend" / "public" / "boundaries" / "netherlands_provincies.geojson",
-        )
+        with StageTimer(_C, "download"):
+            download_ovapi_gtfs(raw)
+            download_ses_woa(raw)
+            download_kerncijfers(raw)
+            download_wijkbuurtkaart(raw)
+            download_provincie_geojson(
+                raw,
+                public_boundaries=cfg.project_root
+                / "frontend"
+                / "public"
+                / "boundaries"
+                / "netherlands_provincies.geojson",
+            )
 
     gtfs = ovapi_gtfs_path(raw)
     if gtfs is None:
         raise FileNotFoundError("OVapi GTFS missing — place data/raw/ovapi/gtfs-nl.zip")
     ses_path = raw / "netherlands" / "ses_woa_86092NED_2023.parquet"
-    kern_path = raw / "netherlands" / "kerncijfers_85984NED.parquet"
+    kern_path = raw / "netherlands" / f"kerncijfers_{KERNCIJFERS_TABLE}.parquet"
+    if not kern_path.exists():
+        legacy_kern = raw / "netherlands" / "kerncijfers_85984NED.parquet"
+        if legacy_kern.exists():
+            logger.info("Using local Kerncijfers {} ({} absent)", legacy_kern.name, KERNCIJFERS_TABLE)
+            kern_path = legacy_kern
     wb = raw / "netherlands" / "WijkBuurtkaart_2024_v2.zip"
     if not wb.exists():
         alt = raw / "netherlands" / "WijkBuurtkaart_2025_v1.zip"
         wb = alt if alt.exists() else wb
 
+    t_geo = StageTimer(_C, "load_geography_population_deprivation").start()
     areas = _load_buurt_geometry(wb)
     areas = _attach_provincie(areas)
     if ses_path.exists():
@@ -280,18 +377,24 @@ def run_netherlands_pack(cfg: PipelineConfig | None = None, *, skip_download: bo
     else:
         join_rate = 0.0
         areas["ses_score"] = np.nan
+    cbs_national_pop: float | None = None
     if kern_path.exists():
+        cbs_national_pop = _cbs_national_population(kern_path)
         kern = _load_kerncijfers(kern_path)
         areas = areas.merge(kern, on="buurt_code", how="left", suffixes=("", "_k"))
         if "population_k" in areas.columns:
-            areas["population"] = areas["population"].fillna(areas["population_k"])
+            areas["population"] = areas["population_k"].combine_first(areas["population"])
+            areas = areas.drop(columns=["population_k"])
         if "stedelijkheid_k" in areas.columns:
             areas["stedelijkheid"] = areas["stedelijkheid"].fillna(areas["stedelijkheid_k"])
+            areas = areas.drop(columns=["stedelijkheid_k"])
     if "population" not in areas.columns:
         areas["population"] = 500.0
     areas["population"] = pd.to_numeric(areas["population"], errors="coerce").fillna(0)
     # drop water / empty
     areas = areas[areas["population"] > 0].copy()
+    if kern_path.exists() or wb.exists():
+        check_population_conservation(float(areas["population"].sum()), cbs_national_pop)
     if areas["ses_score"].notna().sum() >= 10:
         from aequitas.netherlands.process import ses_decile_from_score
 
@@ -299,25 +402,41 @@ def run_netherlands_pack(cfg: PipelineConfig | None = None, *, skip_download: bo
     else:
         areas["ses_decile"] = np.nan
     # Do not invent SES-WOA scores or deciles for the unmatched share.
+    t_geo.rows_out = len(areas)
+    t_geo.stop()
 
     modes = ("bus", "all")
     areas_by_mode: dict[str, pd.DataFrame] = {}
     extras_by_mode: dict[str, dict] = {}
     stops_by_mode: dict[str, pd.DataFrame] = {}
-    for mode in modes:
-        logger.info("Building NL areas for mode={}", mode)
-        stops = load_ovapi_stops(gtfs, mode=mode)
-        stop_times = load_ovapi_stop_times(gtfs, mode=mode)
-        built = build_nl_areas(areas=areas, stops=stops, stop_times=stop_times)
-        write_processed(built, cfg.processed_dir, mode=mode)
-        extras = load_ovapi_network(gtfs, mode=mode)
-        areas_by_mode[mode] = built
-        extras_by_mode[mode] = extras
-        stops_by_mode[mode] = stops
+    with feed_tables(gtfs):
+        for mode in modes:
+            logger.info("Building NL areas for mode={}", mode)
+            with StageTimer(_C, f"load_gtfs[{mode}]") as t:
+                stops = load_ovapi_stops(gtfs, mode=mode)
+                stop_times = load_ovapi_stop_times(gtfs, mode=mode)
+                t.rows_out = len(stop_times)
+            with StageTimer(_C, f"build_areas[{mode}]", rows_in=len(areas)) as t:
+                built = build_nl_areas(areas=areas, stops=stops, stop_times=stop_times)
+                t.rows_out = len(built)
+            with StageTimer(_C, f"write_processed[{mode}]", rows_in=len(built)):
+                write_processed(built, cfg.processed_dir, mode=mode)
+            with StageTimer(_C, f"network[{mode}]"):
+                extras = load_ovapi_network(gtfs, mode=mode)
+            areas_by_mode[mode] = built
+            extras["bus_appraisals"] = load_schemes(cfg.processed_dir, "netherlands")
+            extras_by_mode[mode] = extras
+            stops_by_mode[mode] = stops
+    # Ensure feed_tables DuckDB connection and buffers are released before warehouse build.
+    gc.collect()
 
-    # PackReady gate: census-scale + two provincies differ
+    # PackReady gate: census-scale + conservation + two provincies differ
     bus = areas_by_mode["bus"]
     n = len(bus)
+    total_pop = float(bus["population"].sum())
+    null_ses_count = int(bus["ses_score"].isna().sum()) if "ses_score" in bus.columns else n
+    if kern_path.exists() or wb.exists():
+        check_population_conservation(total_pop, cbs_national_pop)
     terms_nh = _score_terms(bus[bus["region"] == "noord-holland"])
     terms_gr = _score_terms(bus[bus["region"] == "groningen"])
     score_nh = compute_score(terms_nh).score
@@ -327,7 +446,10 @@ def run_netherlands_pack(cfg: PipelineConfig | None = None, *, skip_download: bo
         and score_gr is not None
         and abs(float(score_nh) - float(score_gr)) > 0.5
     )
-    logger.info("NL n={} Noord-Holland={} Groningen={} differ={}", n, score_nh, score_gr, differ)
+    logger.info(
+        "NL n={} pop={:,.0f} null_ses={} Noord-Holland={} Groningen={} differ={}",
+        n, total_pop, null_ses_count, score_nh, score_gr, differ,
+    )
     if n < 5_000:
         raise RuntimeError(f"Netherlands warehouse is not census-scale (n={n}). Not writing packReady warehouse.")
     if not differ:
@@ -349,6 +471,8 @@ def run_netherlands_pack(cfg: PipelineConfig | None = None, *, skip_download: bo
             "ses_year": "2023",
             "ses_join_rate": join_rate,
             "n_buurten": n,
+            "total_population": total_pop,
+            "null_ses_count": null_ses_count,
             "ovapi": vintages["gtfs"],
             "geometry": wb.name,
             "stedelijkheid": vintages["stedelijkheid"],
@@ -356,16 +480,22 @@ def run_netherlands_pack(cfg: PipelineConfig | None = None, *, skip_download: bo
             "score_groningen": score_gr,
         },
     )
-    built_path = build_netherlands_warehouse(
-        areas_by_mode,
-        dest,
-        extras_by_mode=extras_by_mode,
-        vintages=vintages,
-        stops_by_mode=stops_by_mode,
-    )
+    with StageTimer(_C, "warehouse", rows_in=n):
+        built_path = build_netherlands_warehouse(
+            areas_by_mode,
+            dest,
+            extras_by_mode=extras_by_mode,
+            vintages=vintages,
+            stops_by_mode=stops_by_mode,
+        )
     from aequitas.warehouse.packs import ensure_current_registered
 
-    ensure_current_registered("netherlands", built_path, pack_id=datetime.now(timezone.utc).date().isoformat())
+    ensure_current_registered(
+        "netherlands",
+        built_path,
+        pack_id=datetime.now(timezone.utc).date().isoformat(),
+        root=cfg.project_root,
+    )
     return built_path
 
 
