@@ -4,7 +4,8 @@ from functools import lru_cache
 
 import pandas as pd
 
-from aequitas.analytics.appraisal import SCENARIOS, Country, Scheme, appraise
+from aequitas.analytics.appraisal import SCENARIOS, Country, Scheme, appraise, parameters
+from aequitas.analytics.england_schemes import FREQUENCY_SOURCE_TITLE, frequency_wait_unavailable
 from aequitas.intelligence.engine import InsightEngine
 
 
@@ -31,6 +32,47 @@ def _unit_carbon_price(country: Country, scheme: Scheme) -> float | None:
     return appraise(country, "ps1", probe)["carbon_benefit"]
 
 
+def _screening_result(result: dict, scheme: Scheme | None) -> None:
+    """Surface the opening-year scope and exact input gaps in generated exhibits."""
+    if scheme is None or scheme.source_title != FREQUENCY_SOURCE_TITLE:
+        return
+    annual = scheme.forecasts.get(scheme.opening_year, scheme.annual)
+    if annual is None:
+        return
+    result["frequency_screening"] = True
+    result["indicative"] = True
+    result["baseline_passenger_journeys"] = annual.baseline_passengers
+    result["baseline_vehicle_km"] = annual.service_km_before
+    result["qualifications"].append(scheme.table_page)
+    if annual.frequency_before is None:
+        reason = "Scoped and benchmark headways need at least two observed departures in the same period."
+    elif annual.baseline_passengers is None:
+        reason = "Scoped baseline journeys need traced BODS mileage and a matched DfT authority boarding rate."
+    else:
+        reason = None
+    wait_reason = frequency_wait_unavailable(annual.frequency_before)
+    for outcome in (result, *result["sensitivity"].values()):
+        if wait_reason is not None:
+            for key in ("hours_saved_per_trip", "time_benefit"):
+                outcome[key] = None
+                outcome["unavailable"][key] = wait_reason
+        elif outcome["hours_saved_per_trip"] == 0 and outcome["additional_trips"] is not None:
+            # Zero hours at any valid value of time gives a known zero benefit.
+            outcome["time_benefit"] = 0.0
+            outcome["unavailable"].pop("time_benefit", None)
+        elif outcome["time_benefit"] is None and reason is None:
+            outcome["unavailable"]["time_benefit"] = "The measured cohort needs an applicable trip-purpose mix."
+        if reason is not None:
+            for key in ("additional_trips", "time_benefit", "net_tonnes_saved", "carbon_benefit"):
+                if outcome[key] is None and (key != "time_benefit" or wait_reason is None):
+                    outcome["unavailable"][key] = reason
+        if outcome["operating_cost"] is None:
+            outcome["unavailable"]["operating_cost"] = (
+                reason if annual.frequency_before is None else
+                "Incremental operating cost needs traced kilometres for the measured service change."
+            )
+
+
 def _build_appraised_carbon(country: Country, region_name: str, scheme: Scheme | None) -> dict:
     """Opening-year frequency-restoration carbon, in national parameters.
 
@@ -38,6 +80,7 @@ def _build_appraised_carbon(country: Country, region_name: str, scheme: Scheme |
     null; the cited factors are still listed in `parameter_sources`.
     """
     result = appraise(country, "ps1", scheme)
+    _screening_result(result, scheme)
     tonnes, value = result["net_tonnes_saved"], result["carbon_benefit"]
     annual = None if scheme is None else scheme.forecasts.get(scheme.opening_year, scheme.annual)
     unavailable = {}
@@ -58,6 +101,21 @@ def _build_appraised_carbon(country: Country, region_name: str, scheme: Scheme |
         price = _unit_carbon_price(country, scheme)
     else:
         price = value / tonnes
+    bus_activity = {}
+    if result.get("frequency_screening") and annual is not None:
+        km = annual.additional_vehicle_km
+        fleet_factor = parameters("england")["bus_fleet_factor"].value
+        bus_tonnes = None if km is None else km * fleet_factor / 1000
+        bus_activity = {
+            "incremental_bus_vehicle_km": km,
+            "incremental_bus_co2_tonnes": bus_tonnes,
+        }
+        if tonnes is None and km is not None:
+            unavailable["co2_saving_tonnes"] += (
+                " The opening-year bus component is "
+                f"{km:,.0f} additional scheduled bus vehicle-km, "
+                f"with {bus_tonnes:,.2f} tonnes CO₂e from that activity."
+            )
     return {
         "co2_saving_tonnes": tonnes,
         "co2_value_k": None if value is None else value / 1000,
@@ -68,6 +126,7 @@ def _build_appraised_carbon(country: Country, region_name: str, scheme: Scheme |
         "unavailable": unavailable,
         "reason": unavailable.get("co2_saving_tonnes"),
         "insufficient_data": tonnes is None,
+        **bus_activity,
         **{key: result[key] for key in (
             "country", "currency", "price_year", "opening_year", "scenario_id", "indicative",
             "qualifications", "appraisal_method", "appraisal_source", "scheme_evidence", "parameter_sources",
@@ -86,6 +145,7 @@ def build_economic_stats(
         return {}
     scenario = SCENARIOS.get(section_id, "ps1")
     result = appraise(country, scenario, scheme)
+    _screening_result(result, scheme)
     if scheme is None:
         result["appraisal_years"] = None
     result.update(area_name=region_name, region_name=region_name)

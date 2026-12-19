@@ -277,6 +277,18 @@ opex:
     preserves the provider unit of account. Apply tax_factor once (TAG A1.3 §7.1.5).
     https://www.gov.uk/government/publications/buses-statistics-guidance/annual-bus-statistics-survey-guidance-for-operators
 
+london_bus_opex:
+  value: 5.854652103260996
+  unit: "GBP/live vehicle-km"
+  price_base: "2025/26"
+  source_title: "TfL Annual Report and Statement of Accounts 2025/26 and DfT BUS02d_km"
+  url: "https://tfl.gov.uk/api/document/annualreport2026.pdf?id=06e92c97-6e88-4a16-b29d-bde6ca626875&type=document#page=90"
+  table_page: >-
+    Financial review, printed p. 89. £2,661m bus operating cost divided by
+    454.510354m London live vehicle-km in DfT BUS02d_km, March 2026.
+    Average cost benchmark for additional scheduled London mileage.
+    https://www.gov.uk/government/statistical-data-sets/bus-statistics-data-tables
+
 revenue_total:
   value: 1.88
   unit: "GBP/trip"
@@ -363,6 +375,17 @@ outside_london_purpose:
   url: "https://assets.publishing.service.gov.uk/media/5a7ccf45e5274a2c9a4843f4/final-report.pdf"
   table_page: "Figure 4.2 discussion and footnote 103, NTS 2010 local bus trips outside London"
 
+london_bus_purpose:
+  value: {"commute": 0.2777777777777778, "business": 0.05555555555555555, "other": 0.6666666666666666}
+  unit: "share of journeys"
+  price_base: not monetary
+  source_title: "DfT National Travel Survey 2019, London local bus purpose"
+  url: "https://planningregister.cherwell.gov.uk/Document/Download?fileName=ITB14377-004C+Transport+Assessment+Part+4.pdf&imageId=29&isPlan=False&module=PLA&planId=1961410&recordNumber=154384#page=64"
+  table_page: >-
+    DfT NTS0409a 2019 table reproduced in Appendix K, Bus in London column.
+    Rounded rates of 5 commuting trips and 1 business trip per person
+    out of 18 trips. The remaining share is other purposes.
+
 cost_per_journey:
   value: {"outside_london": 2.59, "metro": 2.47, "non_metro": 2.66}
   unit: "GBP/passenger journey"
@@ -395,6 +418,22 @@ diesel_car_factor:
   url: "https://assets.publishing.service.gov.uk/media/6846a4e6d25e6f6afd4c0180/ghg-conversion-factors-2025-condensed-set.xlsx"
   table_page: "Business travel - land, D53, average diesel car"
 
+car_occupancy:
+  value: 1.55
+  unit: "people/car"
+  price_base: "not monetary"
+  source_title: "Government Office for Science, Future of Mobility, 2019"
+  url: "https://assets.publishing.service.gov.uk/media/5c6fdd30ed915d4a3e8266de/future_of_mobility_final.pdf#page=47"
+  table_page: "p. 47, England average, cites DfT National Travel Survey NTS0905 (2018)"
+
+bus_fleet_factor:
+  value: 1.3199335
+  unit: "kgCO2e/vehicle-km"
+  price_base: "not monetary"
+  source_title: "DESNZ 2025 greenhouse gas conversion factors methodology"
+  url: "https://assets.publishing.service.gov.uk/media/6846b0870392ed9b784c0187/2025-GHG-CF-methodology-paper.pdf#page=75"
+  table_page: "Table 25, printed p. 75, average local bus, 0.10385 kgCO2e/passenger-km × 12.71 passengers per vehicle"
+
 drt_yorbus_net_cost:
   value: 15.57
   unit: "GBP net cost/passenger journey"
@@ -402,14 +441,6 @@ drt_yorbus_net_cost:
   source_title: "North Yorkshire Council, YorBus End of Pilot Project, 2023"
   url: "https://edemocracy.northyorks.gov.uk/documents/s19396/Item%2010%20-%20Report%20-%20YorBus%20End%20of%20Pilot%20Project.pdf"
   table_page: "§4.1, p. 3, reported average"
-
-nts_local_bus_trip_km:
-  value: 7.740178285714286
-  unit: "km/local bus trip"
-  price_base: not monetary
-  source_title: "DfT National Travel Survey 2025, NTS0303"
-  url: "https://www.gov.uk/government/statistics/annual-bus-statistics-year-ending-march-2026/annual-bus-statistics-year-ending-march-2026#national-travel-survey"
-  table_page: "2025 England local bus totals published in the annual bus statistics release: 202 rounded miles per person / 42 rounded trips per person × 1.609344 km per mile"
 
 drt_cb6_gross_cost:
   value: 7.40

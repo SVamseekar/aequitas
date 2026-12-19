@@ -3,7 +3,12 @@
 import pandas as pd
 
 from aequitas.analytics.appraisal import SCENARIOS, Parameter, Scheme, parameters
-from aequitas.analytics.england_schemes import cost_benchmarks, franchise_population, rural_elderly_scope
+from aequitas.analytics.england_schemes import (
+    FREQUENCY_SOURCE_TITLE,
+    cost_benchmarks,
+    franchise_population,
+    rural_elderly_scope,
+)
 from aequitas.warehouse.stats_builders.economic import build_economic_stats, scenario_fields
 
 _ROW_BY_SECTION: dict[str, int] = {
@@ -85,10 +90,10 @@ def _cost_estimates(section_id: str, scheme: Scheme | None, population: int | No
         if annual is not None and annual.baseline_passengers is not None:
             return [
                 _estimate(profile[key], profile[key].value * annual.baseline_passengers, label, "year",
-                          f"{annual.baseline_passengers:,.0f} scoped annual baseline bus journeys × published cost per journey")
+                          f"full baseline volume of {annual.baseline_passengers:,.0f} bus journeys × published unit cost")
                 for key, label in (
-                    ("drt_yorbus_net_cost", "DRT net cost estimate (YorBus)"),
-                    ("drt_cb6_gross_cost", "DRT gross cost estimate (CB6)"),
+                    ("drt_yorbus_net_cost", "Full-volume DRT net cost benchmark (YorBus)"),
+                    ("drt_cb6_gross_cost", "Full-volume DRT gross cost benchmark (CB6)"),
                 )
             ]
     if section_id == "ps4_franchise" and population is not None:
@@ -116,6 +121,9 @@ def _add_cost_evidence(section_id: str, result: dict, scheme: Scheme | None, pop
     estimates = _cost_estimates(section_id, scheme, population)
     if estimates:
         result["benchmark_cost_estimates"] = estimates
+        if scenario == "ps3" and scheme is not None:
+            annual = scheme.forecasts.get(scheme.opening_year, scheme.annual)
+            result["baseline_passenger_journeys"] = annual.baseline_passengers
         for estimate in estimates:
             source = estimate["source"]
             result["qualifications"].append(
@@ -132,11 +140,11 @@ def _add_cost_evidence(section_id: str, result: dict, scheme: Scheme | None, pop
         )
     if result["operating_cost"] is None and scenario in {"ps3", "ps4"}:
         reason = {
-            "ps3": "Appraisal cost needs a scoped DRT contract.",
+            "ps3": "Scoped DRT cost needs a demand forecast for verified uncovered or low-frequency areas and local procurement costs.",
             "ps4": "Full operating cost needs the scoped contract and network change. Fleet cost needs the number of zero-emission buses.",
         }[scenario]
         if scenario == "ps3" and not estimates:
-            reason += " A benchmark cost estimate needs scoped annual bus journeys."
+            reason += " The full-volume benchmark needs scoped annual baseline bus journeys."
         result["unavailable"]["operating_cost"] = reason
         result["qualifications"].append(reason.rstrip("."))
 
@@ -162,14 +170,27 @@ def build_policy_scenario_stats(
                 rows.append({"name": sc["name"], "population": sc["population_affected"],
                              "cost_m": sc["estimated_annual_cost_m"], "co2_t": sc["co2_saving_t_yr"],
                              "bcr": sc["bcr"], "price_year": single["appraisal"]["price_year"],
+                             "unavailable": single["appraisal"]["unavailable"],
+                             "frequency_screening": single["appraisal"].get("frequency_screening", False),
                              "cost_benchmarks": single["appraisal"].get("cost_benchmarks", []),
                              "benchmark_cost_estimates": single["appraisal"].get("benchmark_cost_estimates", [])})
-        comparable = [r for r in rows if r["cost_m"] is not None and r["population"]]
+        comparable = [
+            r for r in rows
+            if r["cost_m"] is not None and r["population"] and not r["frequency_screening"]
+        ]
         same_price_base = len({r["price_year"] for r in comparable}) == 1
         best = None
         if len(comparable) >= 2 and same_price_base:
             best = min(comparable, key=lambda r: r["cost_m"] / r["population"])
-        return {"scenarios": rows, "appraisal_method": "bus_scheme_v1", "lowest_cost_per_person_scenario": best and best["name"]} if rows else {}
+        if not rows:
+            return {}
+        return {
+            "scenarios": rows, "appraisal_method": "bus_scheme_v1",
+            "lowest_cost_per_person_scenario": best and best["name"],
+            "lowest_cost_per_person_reason": None if best else (
+                "Needs two costs covering the full intervention populations in the same price base."
+            ),
+        }
     index = _ROW_BY_SECTION.get(section_id)
     if index is None:
         return {}
@@ -187,6 +208,13 @@ def build_policy_scenario_stats(
         ):
             national = int(row["population_affected"])
             sc["population_affected"] = _recompute_population_affected(index, elderly_df, national)
+    if index in {0, 1} and scheme is not None and scheme.source_title == FREQUENCY_SOURCE_TITLE:
+        annual = scheme.forecasts.get(scheme.opening_year, scheme.annual)
+        if annual is not None and annual.target_population is not None:
+            sc["population_affected"] = int(annual.target_population)
+        if index == 1 and annual is not None and annual.frequency_before is not None:
+            sc["name"] = "Evening frequency improvement — observed evening service"
+            sc["scope"] = "Evening-isolated LSOAs on the BODS reference weekday"
     if index == 3:
         sc["population_affected"] = _franchise_population(elderly_df, readiness_df, scheme)
     if index == 2 and scheme is not None:

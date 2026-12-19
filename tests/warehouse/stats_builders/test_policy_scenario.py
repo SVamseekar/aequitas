@@ -4,6 +4,7 @@ import math
 import pandas as pd
 import pytest
 
+from aequitas.analytics.appraisal import Scheme
 from aequitas.warehouse.stats_builders.policy_scenario import build_policy_scenario_stats
 
 
@@ -166,12 +167,60 @@ def test_ps3_exposes_sourced_benchmarks_without_filling_scheme_cost():
     result = build_policy_scenario_stats("ps3_drt_rural", _scenarios_df(), _elderly_df())
     assert result["scenario"]["estimated_annual_cost_m"] is None
     assert result["appraisal"]["cost_benchmarks"][0]["value"] == 15.57
-    assert "DRT" in result["appraisal"]["unavailable"]["operating_cost"]
+    assert "DRT cost needs a demand forecast" in result["appraisal"]["unavailable"]["operating_cost"]
+
+
+def _frequency_scheme(*, trip_km: float | None, scheduled_km: float = 500) -> Scheme:
+    from aequitas.analytics.england_schemes import build_england_schemes
+
+    areas = pd.DataFrame({
+        "lsoa_cd": ["a", "b", "c"], "region": "North West", "urban_rural": "Urban",
+        "imd_decile": [1, 2, 3], "lad_cd": "x", "annual_vehicle_km": scheduled_km,
+        "observed_trip_km": trip_km,
+    })
+    quality = pd.DataFrame({"lsoa_cd": areas["lsoa_cd"], "median_headway_min": [14, 10, 8]})
+    return build_england_schemes(
+        areas, quality, opening_year=2026, boarding_rates=pd.Series({"x": 2}, name=2026),
+        authority_vehicle_km=pd.Series({"x": 3000}),
+    )["all", "all", "bus", "ps1"]
+
+
+def test_frequency_cost_and_carbon_qualify_scheduled_mileage_basis() -> None:
+    from aequitas.warehouse.stats_builders.economic import build_economic_stats
+
+    scheme = _frequency_scheme(trip_km=4)
+    stats = build_policy_scenario_stats(
+        "ps1_freq_restoration", _scenarios_df(), schemes={"ps1": scheme},
+    )
+    carbon = build_economic_stats("j3_carbon", None, "England", scheme=scheme)
+    assert stats["appraisal"]["baseline_passenger_journeys"] == 2000
+    assert stats["appraisal"]["baseline_vehicle_km"] == 500
+    assert carbon["incremental_bus_vehicle_km"] == pytest.approx(200)
+    for result in (stats["appraisal"], carbon):
+        note = " ".join(result["qualifications"])
+        assert "Operating cost and bus emissions use BODS scheduled vehicle-km" in note
+        assert "can differ from BUS02 outturn by authority" in note
+
+
+@pytest.mark.parametrize("scheduled_km", [500, 0])
+def test_unavailable_net_carbon_narrative_shows_known_bus_component(scheduled_km: float) -> None:
+    from aequitas.intelligence.engine import InsightEngine
+    from aequitas.warehouse.stats_builders.economic import build_economic_stats
+
+    scheme = _frequency_scheme(trip_km=None, scheduled_km=scheduled_km)
+    stats = build_economic_stats("j3_carbon", None, "England", scheme=scheme)
+    narrative = InsightEngine().generate(
+        section_id="j3_carbon", region="all", urban_rural="all", stats=stats,
+    )["narrative"]
+    assert stats["co2_saving_tonnes"] is stats["co2_value_k"] is None
+    assert "Net carbon change is unavailable" in narrative
+    assert f"{scheduled_km * 0.4:,.0f} additional scheduled bus vehicle-km" in narrative
+    assert f"{scheduled_km * 0.4 * 1.3199335 / 1000:,.2f} tonnes CO₂e" in narrative
 
 
 @pytest.mark.parametrize("section,scenario", [("ps3_drt_rural", "ps3"), ("ps4_franchise", "ps4")])
 def test_scenario_publishes_reviewed_local_cost(section, scenario):
-    from aequitas.analytics.appraisal import AnnualInputs, Scheme
+    from aequitas.analytics.appraisal import AnnualInputs
 
     scheme = Scheme(
         country="england", scenario=scenario, region="all", urban_rural="all",
@@ -187,7 +236,7 @@ def test_scenario_publishes_reviewed_local_cost(section, scenario):
 
 
 def test_ps5_shows_benchmark_estimates_with_price_bases_without_ranking_them():
-    from aequitas.analytics.appraisal import AnnualInputs, Scheme
+    from aequitas.analytics.appraisal import AnnualInputs
 
     drt = Scheme(
         country="england", scenario="ps3", region="all", urban_rural="all",
@@ -204,6 +253,8 @@ def test_ps5_shows_benchmark_estimates_with_price_bases_without_ranking_them():
     net, gross = drt_row["benchmark_cost_estimates"]
     assert net["amount"] == 15570
     assert gross["amount"] == 7400
+    assert all(item["label"].startswith("Full-volume DRT") for item in (net, gross))
+    assert drt_row["cost_m"] is None
     assert net["price_base"] != gross["price_base"]
     admin, transition = franchise_row["benchmark_cost_estimates"]
     assert admin["amount"] == pytest.approx(3_300_000 * 7400 / 2_867_762)
