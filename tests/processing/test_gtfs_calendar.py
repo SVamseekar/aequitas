@@ -68,6 +68,19 @@ def weekly_feed(tmp_path: Path) -> Path:
     })
 
 
+def with_dublin_stops(feed: Path) -> Path:
+    """Copy a feed with its stops in Dublin: the Ireland loader drops stops outside the Republic."""
+    target = feed.parent / "ireland"
+    target.mkdir()
+    with ZipFile(feed) as zf:
+        files = {Path(name).stem: zf.read(name).decode() for name in zf.namelist()}
+    stop_ids = [row.split(",")[0] for row in files["stops"].splitlines()[1:]]
+    files["stops"] = "stop_id,stop_lat,stop_lon\n" + "".join(
+        f"{stop_id},53.35,{-6.26 - i / 100:.2f}\n" for i, stop_id in enumerate(stop_ids)
+    )
+    return write_feed(target / feed.name, files)
+
+
 def read_trips(path: Path) -> pd.DataFrame:
     with ZipFile(path) as zf, zf.open("trips.txt") as fh:
         return pd.read_csv(fh, dtype=str)
@@ -98,7 +111,7 @@ def test_england_loader_counts_each_reference_day(weekly_feed: Path) -> None:
 
 
 def test_ireland_loader_uses_calendar_dates(weekly_feed: Path) -> None:
-    assert stop_counts(load_tfi_stop_times_sample(weekly_feed)) == EXPECTED
+    assert stop_counts(load_tfi_stop_times_sample(with_dublin_stops(weekly_feed))) == EXPECTED
 
 
 def test_netherlands_loader_replaces_legacy_cache(weekly_feed: Path) -> None:
@@ -178,14 +191,15 @@ def test_reference_override_honours_range_edges(
     weekly_feed: Path, monkeypatch: pytest.MonkeyPatch,
 ) -> None:
     monkeypatch.setenv("AEQUITAS_GTFS_REFERENCE_DATES", '{"weekly.zip":{"weekday":"2026-01-05"}}')
-    monday = load_tfi_stop_times_sample(weekly_feed)
+    feed = with_dublin_stops(weekly_feed)
+    monday = load_tfi_stop_times_sample(feed)
     assert stop_counts(monday) == {
         "A": {"weekday": 1, "evening": 1, "sunday": 2},
         "B": {"weekday": 0, "evening": 0, "sunday": 1},
         "C": {"weekday": 0, "evening": 0, "sunday": 1},
     }
     monkeypatch.setenv("AEQUITAS_GTFS_REFERENCE_DATES", '{"weekly.zip":{"weekday":"2026-01-07"}}')
-    wednesday = load_tfi_stop_times_sample(weekly_feed)
+    wednesday = load_tfi_stop_times_sample(feed)
     assert stop_counts(wednesday) == {
         "A": {"weekday": 2, "evening": 0, "sunday": 2},
         "B": {"weekday": 2, "evening": 2, "sunday": 1},
@@ -261,7 +275,7 @@ def test_england_processed_quality_keeps_sunday_only_stops(
 def test_country_processed_parquet_retains_reference_dates(weekly_feed: Path, country: str) -> None:
     if country == "ireland":
         lat, lon, code = 53.35, -6.26, "sa_code"
-        service = load_tfi_stop_times_sample(weekly_feed)
+        service = load_tfi_stop_times_sample(with_dublin_stops(weekly_feed))
         build, write, key = build_ireland_areas, write_ie_processed, "sa_table"
     elif country == "netherlands":
         lat, lon, code = 52.09, 5.12, "buurt_code"
@@ -391,7 +405,7 @@ def test_frequency_templates_expand_at_shifted_stop_times_in_all_four_countries(
         "B": {"weekday": 12, "evening": 3, "sunday": 0},
     }
     unknown_sunday = {stop: {**row, "sunday": None} for stop, row in expected.items()}
-    assert stop_counts(load_tfi_stop_times_sample(feed)) == unknown_sunday
+    assert stop_counts(load_tfi_stop_times_sample(with_dublin_stops(feed))) == unknown_sunday
     assert stop_counts(load_ovapi_stop_times(feed)) == unknown_sunday
     _, france, _ = merge_nap_feeds(bods, mode="bus")
     assert stop_counts(france) == {f"{feed.stem}:{stop}": row for stop, row in expected.items()}
