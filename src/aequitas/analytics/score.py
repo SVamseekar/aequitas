@@ -15,6 +15,7 @@ Never reuse a national term when the filter lacks that component.
 
 from __future__ import annotations
 
+import math
 from dataclasses import dataclass, field
 from typing import Any
 
@@ -88,6 +89,7 @@ class ScoreResult:
 def compute_score(
     terms: dict[str, float | None],
     *,
+    deprivation_reason: str | None = None,
     n_areas: int | None = None,
     region: str = "all",
     urban_rural: str = "all",
@@ -101,6 +103,11 @@ def compute_score(
             dropped.append(key)
             continue
         present.append((key, design_w, clip01(raw)))
+
+    deprivation_note = None
+    if "deprivation_service" in dropped:
+        reason = deprivation_reason or "This filter has no valid coverage–deprivation correlation."
+        deprivation_note = f"Deprivation–service gap is unavailable. {reason}"
 
     if not present:
         components = [
@@ -117,6 +124,8 @@ def compute_score(
         note = "No score for this filter — required inputs are missing."
         if region == "E12000007" and urban_rural == "rural":
             note = "London has no rural LSOAs — no in-country score for this cut."
+        if deprivation_note:
+            note = f"{note} {deprivation_note}"
         return ScoreResult(
             score=None,
             components=components,
@@ -157,10 +166,16 @@ def compute_score(
             )
         )
 
-    note = None
+    note = deprivation_note
     if dropped:
-        labels = ", ".join(SCORE_LABELS[k].split(" (")[0].lower() for k in dropped)
-        note = f"{labels} not in this cut — weights renormalised."
+        labels = ", ".join(
+            SCORE_LABELS[k].split(" (")[0].lower() for k in dropped if k != "deprivation_service"
+        )
+        weights_note = (
+            f"{labels} not in this cut — weights renormalised."
+            if labels else "Weights renormalised."
+        )
+        note = f"{note} {weights_note}" if note else weights_note
 
     return ScoreResult(
         score=100.0 * weighted,
@@ -212,8 +227,27 @@ def terms_from_section_stats(
 
     if d1 and not d1.get("insufficient_data"):
         r = d1.get("r")
-        if isinstance(r, (int, float)):
+        if isinstance(r, (int, float)) and math.isfinite(r):
             # |r| of coverage vs deprivation is the gap; invert so higher is better.
             terms["deprivation_service"] = 1.0 - clip01(abs(float(r)))
 
     return terms, n_areas
+
+
+def deprivation_service_reason(d1: dict[str, Any] | None) -> str | None:
+    """Read the d1 correlation reason or the reasons attached to its source fields."""
+    if not d1:
+        return None
+    unavailable = d1.get("unavailable")
+    if isinstance(unavailable, dict):
+        correlation = unavailable.get("r")
+        if isinstance(correlation, str) and correlation.strip():
+            return correlation.strip()
+        reasons = dict.fromkeys(
+            reason.strip() for reason in unavailable.values()
+            if isinstance(reason, str) and reason.strip()
+        )
+        if reasons:
+            return " ".join(reasons)
+    reason = d1.get("reason")
+    return reason.strip() if isinstance(reason, str) and reason.strip() else None

@@ -22,7 +22,7 @@ def _open_readonly(path) -> duckdb.DuckDBPyConnection | None:
     from pathlib import Path
 
     p = Path(path)
-    if not p.exists():
+    if not p.is_file():
         return None
     return duckdb.connect(str(p), read_only=True)
 
@@ -125,9 +125,34 @@ def get_embedding_model() -> Any:
 @asynccontextmanager
 async def lifespan(app: Any):  # type: ignore[type-arg]
     """Load DuckDB + FAISS on startup, close on shutdown."""
+    import asyncio
+    import math
     import os
+    from threading import Event
+
+    from aequitas.core.datastore import ENV_DATA_REMOTE, ensure_profile
 
     cfg = ApiConfig()
+    if os.environ.get(ENV_DATA_REMOTE, "").strip():
+        try:
+            timeout = float(os.environ.get("AEQUITAS_DATA_STARTUP_TIMEOUT", "30"))
+            if not math.isfinite(timeout) or timeout < 0:
+                raise ValueError
+        except ValueError:
+            logger.warning("Invalid AEQUITAS_DATA_STARTUP_TIMEOUT, using 30 seconds")
+            timeout = 30
+        cancelled = Event()
+        try:
+            await asyncio.wait_for(
+                asyncio.to_thread(
+                    ensure_profile, "app", targets=cfg.startup_targets(), cancelled=cancelled
+                ),
+                timeout=timeout,
+            )
+        except TimeoutError:
+            logger.warning("Startup data pull timed out after {}s; missing data is unavailable", timeout)
+        finally:
+            cancelled.set()
 
     # Ensure DATABASE_URL is visible to auth.db.get_pool()
     if "DATABASE_URL" not in os.environ and cfg.database_url:
@@ -144,7 +169,7 @@ async def lifespan(app: Any):  # type: ignore[type-arg]
         logger.warning(f"Postgres tenancy schema not applied: {exc}")
 
     # DuckDB — store path only; each request opens a fresh read-only connection
-    if cfg.db_path.exists():
+    if cfg.db_path.is_file():
         logger.info(f"DuckDB warehouse found: {cfg.db_path}")
         _state["db_path"] = cfg.db_path
     else:
@@ -154,21 +179,21 @@ async def lifespan(app: Any):  # type: ignore[type-arg]
         )
 
     ie_path = cfg.ireland_db_path
-    if ie_path.exists():
+    if ie_path.is_file():
         logger.info(f"Ireland warehouse found: {ie_path}")
         _state["ie_db_path"] = ie_path
     else:
         logger.info(f"Ireland warehouse not found at {ie_path} — /api/*?country=ireland stays empty.")
 
     nl_path = cfg.netherlands_db_path
-    if nl_path.exists():
+    if nl_path.is_file():
         logger.info(f"Netherlands warehouse found: {nl_path}")
         _state["nl_db_path"] = nl_path
     else:
         logger.info(f"Netherlands warehouse not found at {nl_path} — /api/*?country=netherlands stays empty.")
 
     fr_path = cfg.france_db_path
-    if fr_path.exists():
+    if fr_path.is_file():
         logger.info(f"France warehouse found: {fr_path}")
         _state["fr_db_path"] = fr_path
     else:
@@ -178,13 +203,13 @@ async def lifespan(app: Any):  # type: ignore[type-arg]
         try:
             from aequitas.warehouse.packs import ensure_current_registered
 
-            if cfg.db_path.exists():
+            if cfg.db_path.is_file():
                 ensure_current_registered("england", cfg.db_path, pack_id="2026-08-01")
-            if ie_path.exists():
+            if ie_path.is_file():
                 ensure_current_registered("ireland", ie_path, pack_id="2026-08-13")
-            if nl_path.exists():
+            if nl_path.is_file():
                 ensure_current_registered("netherlands", nl_path)
-            if fr_path.exists():
+            if fr_path.is_file():
                 ensure_current_registered("france", fr_path)
         except Exception as exc:
             logger.warning("Pack registry: {}", exc)
@@ -197,7 +222,7 @@ async def lifespan(app: Any):  # type: ignore[type-arg]
     import faiss
 
     by_country: dict[str, tuple[Any, list]] = {}
-    if cfg.faiss_index_path.exists():
+    if cfg.faiss_index_path.is_file() and cfg.faiss_metadata_path.is_file():
         logger.info(f"Loading FAISS index: {cfg.faiss_index_path}")
         _state["faiss_index"] = faiss.read_index(str(cfg.faiss_index_path))
         _state["faiss_metadata"] = json.loads(cfg.faiss_metadata_path.read_text())

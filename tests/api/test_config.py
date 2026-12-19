@@ -34,6 +34,18 @@ def test_brevo_api_key_reads_env(monkeypatch):
     assert cfg.brevo_api_key == "brevo-key-789"
 
 
+def test_gemini_api_key_is_masked_in_repr(monkeypatch):
+    monkeypatch.setenv("GEMINI_API_KEY", "gemini-key-abc123")
+    cfg = ApiConfig()
+    assert cfg.gemini_api_key == "gemini-key-abc123"
+    assert "gemini-key-abc123" not in repr(cfg)
+    assert "gemini-key-abc123" not in repr(cfg.gemini_api_key)
+    assert "gemini_api_key=" in repr(cfg)
+    explicit = ApiConfig(gemini_api_key="passed-directly-xyz")
+    assert "passed-directly-xyz" not in repr(explicit)
+    assert explicit.gemini_api_key == "passed-directly-xyz"
+
+
 def test_supabase_jwt_secret_removed():
     cfg = ApiConfig()
     assert not hasattr(cfg, "supabase_jwt_secret")

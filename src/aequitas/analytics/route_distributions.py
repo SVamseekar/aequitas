@@ -6,10 +6,9 @@ shapes file is an omit sentence. Stop counts still ship from ``stop_times``.
 
 from __future__ import annotations
 
-from io import BytesIO
 from zipfile import ZipFile
 
-import pandas as pd
+from aequitas.core.gtfs_tables import feed_tables
 
 LENGTH_OMIT = (
     "Route shapes are not in this GTFS pack, so the route-length distribution is omitted."
@@ -101,63 +100,31 @@ def scan_zip_route_stats(
     """
     if "trips.txt" not in names or "stop_times.txt" not in names or not route_ids:
         return [], None
-    trips = pd.read_csv(
-        BytesIO(zf.read(names["trips.txt"])),
-        dtype=str,
-        usecols=lambda c: c in {"trip_id", "route_id", "shape_id"},
-    )
-    trips = trips[trips["route_id"].astype(str).isin(route_ids)].copy()
-    if trips.empty:
-        shapes_present = "shapes.txt" in names
-        return [], ([] if shapes_present else None)
-    prefix = f"{id_prefix}:" if id_prefix else ""
-    trips["route_key"] = prefix + trips["route_id"].astype(str)
-    trip_route = trips[["trip_id", "route_key"]].drop_duplicates()
-    acc: dict[str, set[str]] = {}
-    with zf.open(names["stop_times.txt"]) as fh:
-        for chunk in pd.read_csv(
-            fh,
-            usecols=lambda c: c in ("trip_id", "stop_id"),
-            dtype=str,
-            chunksize=400_000,
-        ):
-            merged = chunk.merge(trip_route, on="trip_id", how="inner")
-            if merged.empty:
-                continue
-            for rid, grp in merged.groupby("route_key"):
-                acc.setdefault(str(rid), set()).update(grp["stop_id"].astype(str))
-    stops = [len(v) for v in acc.values()]
-    if "shapes.txt" not in names or "shape_id" not in trips.columns:
-        return stops, None
-    lengths = _lengths_km(zf, names["shapes.txt"], trips)
-    return stops, lengths
-
-
-def _lengths_km(zf: ZipFile, shape_name: str, trips: pd.DataFrame) -> list[float] | None:
-    with zf.open(shape_name) as fh:
-        header = pd.read_csv(fh, nrows=0)
-    if "shape_dist_traveled" not in header.columns or "shape_id" not in header.columns:
-        return None
-    dist: dict[str, float] = {}
-    with zf.open(shape_name) as fh:
-        for chunk in pd.read_csv(
-            fh,
-            usecols=["shape_id", "shape_dist_traveled"],
-            dtype={"shape_id": str},
-            chunksize=400_000,
-        ):
-            chunk["shape_dist_traveled"] = pd.to_numeric(chunk["shape_dist_traveled"], errors="coerce")
-            peaked = chunk.groupby("shape_id")["shape_dist_traveled"].max()
-            for sid, val in peaked.items():
-                if pd.isna(val):
-                    continue
-                prev = dist.get(str(sid))
-                dist[str(sid)] = float(val) if prev is None else max(prev, float(val))
-    if not dist:
-        return None
-    work = trips.dropna(subset=["shape_id"]).copy()
-    work["km"] = work["shape_id"].astype(str).map(dist)
-    # GTFS shape_dist_traveled is metres.
-    per_route = work.groupby("route_key")["km"].max() / 1000.0
-    values = [float(v) for v in per_route.dropna().tolist() if float(v) > 0]
-    return values or None
+    with feed_tables(zf) as store:
+        store.text_table(zf, names["trips.txt"])
+        db = store.db
+        # A prefix is constant within this feed, hence ordering and grouping by
+        # route_id here is identical to ordering and grouping by the prefixed key.
+        db.execute("""
+            CREATE OR REPLACE TEMP TABLE network_trips AS
+            SELECT * FROM trips WHERE route_id IN (SELECT unnest(?))
+        """, [sorted(route_ids)])
+        if not db.execute("SELECT EXISTS (SELECT 1 FROM network_trips)").fetchone()[0]:
+            return [], ([] if "shapes.txt" in names else None)
+        store.stop_times(zf, names["stop_times.txt"])
+        # Preserve the published list order: routes first encountered in the
+        # same legacy 400k-row batch were emitted in route-key order.
+        stops = [row[0] for row in db.execute("""
+            SELECT count(DISTINCT s.stop_id)
+            FROM stop_times s JOIN network_trips t USING (trip_id)
+            GROUP BY t.route_id ORDER BY min(s.row_id) // 400000, t.route_id
+        """).fetchall()]
+        if "shapes.txt" not in names or "shape_id" not in db.table("trips").columns:
+            return stops, None
+        store.shape_distances(zf, names["shapes.txt"])
+        lengths = [row[0] for row in db.execute("""
+            SELECT max(metres) / 1000.0 FROM network_trips
+            JOIN shape_distances USING (shape_id)
+            GROUP BY route_id HAVING max(metres) > 0 ORDER BY route_id
+        """).fetchall()]
+        return stops, lengths or None

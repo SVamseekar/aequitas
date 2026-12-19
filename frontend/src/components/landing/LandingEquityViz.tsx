@@ -16,7 +16,7 @@ export function LandingEquityViz() {
           Gini {formatGini(METRICS_CANON.gini)}
         </p>
         <p className="text-sm text-[var(--l-slate)] mt-2 leading-relaxed">
-          Lorenz curve of bus service across England LSOAs · Palma {formatPalma(METRICS_CANON.palma)}
+          Lorenz curve of bus service across England LSOAs · Palma {formatPalma(null)}
         </p>
       </figcaption>
 

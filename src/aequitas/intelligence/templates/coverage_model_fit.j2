@@ -1,17 +1,18 @@
-{% if r2 is defined and r2 is not none -%}
+{% if insufficient_data -%}
 ## Model Fit & Accuracy
 
-The predictive model (Random Forest Regressor) achieves an R² score of **{{ (r2 * 100)|round(1) }}%** on the held-out test dataset (R² = {{ r2|round(3) }}). This indicates that nearly half of the geographic variation in local bus service levels (BODS weekly trips per capita) can be successfully predicted using just 9 socio-economic and demographic features.
+Insufficient data to fit a coverage model for this filter: {{ reason }}. No national figure is substituted.
+{%- elif r2 is defined and r2 is not none -%}
+## Model Fit & Accuracy
 
-The accompanying scatter plot compares **Actual weekly trips per capita** (x-axis) against the **Predicted weekly trips per capita** (y-axis). 
-- Dots close to the diagonal line represent communities where the demographic profile predicts service levels accurately.
-- Points far from the diagonal indicate communities with "residual" service anomalies — either significantly better served (over-served) or worse served (underserved) than their demographics would suggest.
+{% if r2 > 0 -%}
+A Random Forest regressor fitted on the LSOAs in this selection has an out-of-sample R² of {{ r2|round(3) }} on log1p(trips per capita): it explains **{{ (r2 * 100)|round(1) }}%** of the variation in log1p(trips per capita) (log-transformed BODS trips per capita). The unexplained share is **{{ ((1 - r2) * 100)|round(1) }}%**.
+{%- else -%}
+A Random Forest regressor fitted on the LSOAs in this selection predicts BODS trips per capita no better than the selection's average (out-of-sample R² = {{ r2|round(3) }}, log scale).
+{%- endif %}
 
-## Policy Relevance
 
-This model fit acts as a diagnostic tool for Local Transport Authorities (LTAs):
-1. **Systemic Drivers**: The high predictive power confirms that socio-economic factors (like car ownership and population density) strongly influence where operators run commercial services.
-2. **Targeting Gaps**: The unexplained variance ({{ ((1 - r2) * 100)|round(1) }}%) represents the spatial inequality driven by historical legacy, local funding decisions, or geographic constraints. LTAs can target interventions specifically at the outlier LSOAs where actual service falls furthest below model predictions.
+Each prediction comes from a model that was not trained on that LSOA. A large gap between actual and predicted trips per capita marks an area to examine. It does not show why the area differs.
 
-*Methodology: Random Forest Regressor trained on 33,755 LSOAs using 9 demographic features from Census 2021 and IMD 2025. Target: weekly BODS trips per capita (log-transformed).*
+*Methodology: Random Forest regressor{% if n_lsoas %} fitted on {{ n_lsoas|int|format_thousands }} LSOAs{% endif %}{% if n_features %} using {{ n_features|int }} features{% endif %} from IMD 2025 and Census 2021. Target: BODS trips per capita (log1p-transformed). Five-fold out-of-fold predictions.*
 {%- endif %}

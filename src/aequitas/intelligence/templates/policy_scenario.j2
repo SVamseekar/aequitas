@@ -1,49 +1,22 @@
 {% if scenario -%}
-## Scenario: {{ scenario.name }}
+## {{ scenario.name }}
 
-**Target:** {{ scenario.scope }}
-**Population affected:** {{ scenario.population_affected|int|format_thousands }} residents
-**Estimated annual cost:** {% if scenario.estimated_annual_cost_m is not none %}£{{ scenario.estimated_annual_cost_m|round(1) }}m/year{% if scenario.population_affected == 0 %} (England-wide baseline — not attributable to this filter){% endif %}{% else %}not modelled{% endif %}
-**CO₂ saving:** {% if scenario.co2_saving_t_yr is not none %}{{ scenario.co2_saving_t_yr|int|format_thousands }} tonnes/year{% if scenario.population_affected == 0 %} (England-wide baseline — not attributable to this filter){% endif %}{% else %}not modelled{% endif %}
-**Confidence:** {{ scenario.confidence }}
-
-## What This Scenario Does
-
-{% if scenario.population_affected > 0 -%}
-{{ scenario.name }} targets the {{ scenario.scope }} coverage gap through a parameterised intervention designed to improve connectivity for the most underserved communities. The {{ scenario.population_affected|int|format_thousands }} affected residents currently experience service levels below the threshold associated with adequate connectivity for employment, healthcare, and social participation.
-{%- else -%}
-{{ scenario.name }} targets the {{ scenario.scope }} coverage gap nationally through a parameterised intervention designed to improve connectivity for the most underserved communities. No LSOAs within the current region/area-type filter fall within this scenario's target scope, so the population-affected figure for this view is 0 — the cost and CO₂ figures above are the England-wide baseline for the scenario, not a per-filter allocation.
-{%- endif %}
-
-## Cost-Benefit Context
-
-{% if scenario.population_affected > 0 -%}
-{% if scenario.estimated_annual_cost_m is not none -%}
-At £{{ scenario.estimated_annual_cost_m|round(1) }}m/year for {{ scenario.population_affected|int|format_thousands }} beneficiaries, the cost per beneficiary is approximately **£{{ ((scenario.estimated_annual_cost_m * 1e6) / scenario.population_affected)|round(0)|int }}/person/year**. For context, DfT's transport poverty analysis estimates the annual economic cost of inadequate transport access at £3,000–£8,000 per person in restricted employment and healthcare access. Even at modest take-up rates, the intervention likely delivers positive net economic value.
-{%- else -%}
-This scenario's cost is not modelled (see Confidence Assessment), so no cost-per-beneficiary figure applies here.
-{%- endif %}
-{%- else -%}
-This scenario's target population in the selected region/area-type filter is 0 — no LSOAs in this scope fall within the current filter, so no beneficiaries or cost-per-beneficiary figure applies here.
-{%- endif %}
-
-{% if scenario.co2_saving_t_yr is not none -%}
-The {{ scenario.co2_saving_t_yr|int|format_thousands }} tonnes/year CO₂ saving adds an additional external benefit valued at approximately £{{ ((scenario.co2_saving_t_yr * 80) / 1000)|round(0)|int }}k/year at TAG carbon prices — further strengthening the BCR.
-{%- else -%}
-CO₂ saving is not modelled for this scenario, so no carbon-price benefit is included in this assessment.
-{%- endif %}
-
-## Confidence Assessment
-
-**Confidence: {{ scenario.confidence }}**. {% if scenario.confidence == "high" %}High-confidence scenarios are based on well-established DfT elasticities and observed outcomes from comparable schemes. Uncertainty ranges are narrow and the intervention is suitable for inclusion in BSIP commitments.{% elif scenario.confidence == "medium" %}Medium-confidence scenarios reflect reasonable extrapolation from comparable evidence but with meaningful uncertainty. Sensitivity testing across ±30% cost and benefit ranges is recommended before committing resources.{% else %}Low-confidence scenarios are exploratory — the evidence base is limited or the intervention is novel. These are suitable for DRT pilots or feasibility studies, not large capital commitments. Monitoring and evaluation design is essential.{% endif %}
-
-## Implementation Pathway
-
-Under the Bus Services Act 2025, this scenario can be delivered through:
-1. Enhanced Partnership Plan specification mandating service levels
-2. LTA-procured contracted service where commercial provision is absent
-3. Franchising scheme with service obligations built into operator contracts
-4. DfT BSIP funding support for routes meeting deprivation and coverage gap criteria
-
-*Methodology: Scenario parameters from DfT Bus Back Better (2021) intervention templates, updated with BSIP 2023 cost benchmarks. Population affected from Census 2021.{% if scenario.co2_saving_t_yr is not none %} CO₂ saving from DfT modal shift elasticity × DESNZ 2025 conversion factors.{% endif %}*
-{%- endif %}
+{{ scenario.scope }}{% if scenario.population_affected is defined and scenario.population_affected is not none %}. The target population is **{{ scenario.population_affected|int|format_thousands }}**.{% endif %}
+{% if appraisal is defined %}
+{% if appraisal.time_benefit is not none %}
+Opening-year passenger time benefit is **{{ appraisal.currency }} {{ "{:,.2f}".format(appraisal.time_benefit) }}** in {{ appraisal.price_year }} prices.
+{% endif %}
+{% if appraisal.operating_cost is not none %}
+Incremental annual operating cost is **{{ appraisal.currency }} {{ "{:,.2f}".format(appraisal.operating_cost) }}**.
+{% endif %}
+{% if appraisal.bcr is not none %}
+The {% if appraisal.indicative %}indicative {% endif %}{{ appraisal.appraisal_years }}-year BCR is **{{ "%.2f"|format(appraisal.bcr) }}**. Net present value is {{ appraisal.currency }} {{ "{:,.2f}".format(appraisal.npv) }}.
+{% else %}
+{{ appraisal.reason }}
+{% endif %}
+{% if appraisal.qualifications %}{{ appraisal.qualifications|join(". ") }}.{% endif %}
+{% if appraisal.scheme_evidence %}
+[{{ appraisal.scheme_evidence.source_title }}]({{ appraisal.scheme_evidence.url }}), {{ appraisal.scheme_evidence.table_page }}. [{{ appraisal.parameter_sources.vot.source_title }}]({{ appraisal.parameter_sources.vot.url }}), {{ appraisal.parameter_sources.vot.table_page }}.
+{% endif %}
+{% endif %}
+{% endif %}
