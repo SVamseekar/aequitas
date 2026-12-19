@@ -1,0 +1,137 @@
+# Census references match the warehouse vintage: INSEE RP 2023 (Mélodi), communes on COG 2025.
+# Source grade A = INSEE primary official statistics. Retrieved 2026-12-02 (sha256 in
+# data/raw/france/fr1_manifest.json); published rows read on 2026-12-08.
+- metric: area_count
+  value: 48512
+  tolerance: 0
+  source_url: https://api.insee.fr/melodi/file/DS_RP_POPULATION_PRINC_IRIS/DS_RP_POPULATION_PRINC_IRIS_2023_CSV_FR
+  publication: >-
+    Grade A. INSEE Recensement de la population 2023, Mélodi DS_RP_POPULATION_PRINC_IRIS
+    (DS_RP_POPULATION_PRINC_IRIS_2023_data.csv), retrieved 2026-12-02, accessed 2026-12-08
+  year: 2023
+  local_evidence: >-
+    data/raw/france/fr1_population_2023_melodi.zip (sha256 37cde0a1…c7): non-overseas rows with
+    SEX/AGE/IMMI/NATIONALITY_TYPE/HAR=_T, RP_MEASURE=POP are 15,571 IRIS + 32,941 COM = 48,512.
+    The warehouse polygons are IGN CONTOURS-IRIS 3.0 édition 2025-01-01, the IRIS geography of
+    RP 2023 (archive sha256 6d0dc951…6d): 48,512 metropolitan units, the same code set
+    (checked 2026-12-08).
+- metric: total_population
+  value: 66165815
+  tolerance: 1
+  source_url: https://api.insee.fr/melodi/file/DS_RP_POPULATION_PRINC/DS_RP_POPULATION_PRINC_2023_CSV_FR
+  publication: >-
+    Grade A. INSEE Recensement de la population 2023, Mélodi DS_RP_POPULATION_PRINC
+    (DS_RP_POPULATION_PRINC_2023_data.csv), GEO_OBJECT=FRANCE GEO=FM, retrieved 2026-12-02,
+    accessed 2026-12-08
+  year: 2023
+  local_evidence: >-
+    data/raw/france/fr1_population_communes_2023_melodi.zip (sha256 553ab601…bf): France
+    métropolitaine (FM) row, TIME_PERIOD=2023, SEX=_T, AGE=_T, RP_MEASURE=POP = 66,165,815.
+    The 48,512 IRIS rows on the IGN 2025-01-01 polygons sum to 66,165,814.9999.
+- metric: total_population
+  region: ile-de-france
+  value: 12463067
+  tolerance: 1
+  source_url: https://api.insee.fr/melodi/file/DS_RP_POPULATION_PRINC/DS_RP_POPULATION_PRINC_2023_CSV_FR
+  publication: >-
+    Grade A. INSEE Recensement de la population 2023, Mélodi DS_RP_POPULATION_PRINC
+    (DS_RP_POPULATION_PRINC_2023_data.csv), GEO_OBJECT=REG GEO=11 Île-de-France, retrieved
+    2026-12-02, accessed 2026-12-08
+  year: 2023
+  local_evidence: >-
+    data/raw/france/fr1_population_communes_2023_melodi.zip (sha256 553ab601…bf): REG 11 row,
+    TIME_PERIOD=2023, SEX=_T, AGE=_T, RP_MEASURE=POP = 12,463,067.
+- metric: decile_share
+  value: 0.10
+  tolerance: 0.01
+  source_url: https://www.data.gouv.fr/api/1/datasets/r/8c8b3425-b6bf-40d5-8e02-559d40d687a6
+  publication: European Deprivation Index 2021 France métropolitaine, Aequitas equal-area rank-band check
+  year: 2021
+  local_evidence: data/raw/france/EDI2021_IRIS_FM.xlsx, nominal 1/10 among ranked areas
+- metric: national_stop_count
+  value: 8201
+  tolerance: 0
+  source_url: https://transport.data.gouv.fr/resources/81333
+  publication: >-
+    Grade C (derived from the export's rows; method in SOURCE.json). Point d'Accès National,
+    Arrêts de transport en France, gtfs_stops_france_export_2026-01-13.csv (experimental; latest
+    edition on 2026-12-09), licence lov2
+  year: 2026
+  local_evidence: >-
+    data/raw/france/verify/pan_stops/gtfs_stops_france_export_2026-01-13.csv (sha256 a87e71a2…6047,
+    fetched 2026-12-09; record and method in SOURCE.json, rerun with
+    `uv run python -m aequitas.verify.france.pan_stops`). Stop IDs and coordinates are the export's
+    own boarding rows inside the metropolitan frame. The harvest GTFS (FR-06d editions) only sets
+    the scope (67 of 372 shared resources with bus service on 2026-12-08, the reference_day of
+    nap_fr06d_refresh_log.json, have the export's exact ID set; 62 of them serve a stop that week:
+    the reference day, or the Saturday and Sunday before it, else the feed's own busiest
+    non-holiday Saturday or Sunday),
+    the bus and date filter, the spec trip de-duplication per day type among feeds on the
+    same date and the cross-feed stop fold (FR-2_evidence.md section 2), so
+    this is grade C, not an independent official total: an error in a harvest stops.txt that the
+    export repeats is not caught here. Tolerance 0 because both sides are exact counts of distinct
+    IDs; no rounding or sampling is involved. The check counts the warehouse per resource in the
+    same frame and names the rule behind each difference before it reports FAIL.
+  by_resource:
+    8597: {export: 8, bus_any_service: 8, reference_date: 8}
+    11492: {export: 121, bus_any_service: 102, reference_date: 101}
+    12608: {export: 48, bus_any_service: 48, reference_date: 48}
+    14652: {export: 20, bus_any_service: 20, reference_date: 20}
+    25381: {export: 106, bus_any_service: 106, reference_date: 106}
+    34265: {export: 72, bus_any_service: 72, reference_date: 71}
+    52937: {export: 676, bus_any_service: 660, reference_date: 660}
+    78934: {export: 399, bus_any_service: 399, reference_date: 399}
+    79151: {export: 77, bus_any_service: 77, reference_date: 77}
+    79272: {export: 135, bus_any_service: 129, reference_date: 122}
+    79483: {export: 69, bus_any_service: 69, reference_date: 69}
+    79508: {export: 428, bus_any_service: 428, reference_date: 426}
+    79728: {export: 33, bus_any_service: 33, reference_date: 33}
+    79814: {export: 26, bus_any_service: 26, reference_date: 26}
+    79864: {export: 44, bus_any_service: 44, reference_date: 44}
+    79865: {export: 51, bus_any_service: 51, reference_date: 51}
+    80092: {export: 138, bus_any_service: 123, reference_date: 121}
+    80439: {export: 72, bus_any_service: 72, reference_date: 72}
+    80469: {export: 290, bus_any_service: 290, reference_date: 290}
+    80471: {export: 25, bus_any_service: 25, reference_date: 24}
+    81068: {export: 33, bus_any_service: 33, reference_date: 33}
+    81158: {export: 75, bus_any_service: 75, reference_date: 75}
+    81179: {export: 68, bus_any_service: 68, reference_date: 68}
+    81459: {export: 125, bus_any_service: 125, reference_date: 125}
+    81519: {export: 26, bus_any_service: 26, reference_date: 26}
+    81555: {export: 35, bus_any_service: 35, reference_date: 35}
+    81643: {export: 30, bus_any_service: 30, reference_date: 30}
+    81944: {export: 666, bus_any_service: 666, reference_date: 664}
+    82150: {export: 59, bus_any_service: 59, reference_date: 59}
+    82154: {export: 296, bus_any_service: 272, reference_date: 272}
+    82311: {export: 85, bus_any_service: 85, reference_date: 85}
+    82312: {export: 30, bus_any_service: 30, reference_date: 30}
+    82355: {export: 362, bus_any_service: 362, reference_date: 352, folded: 1}
+    82370: {export: 118, bus_any_service: 118, reference_date: 118}
+    82373: {export: 72, bus_any_service: 72, reference_date: 72}
+    82379: {export: 111, bus_any_service: 111, reference_date: 111}
+    82415: {export: 59, bus_any_service: 59, reference_date: 59}
+    82583: {export: 89, bus_any_service: 71, reference_date: 71}
+    82584: {export: 48, bus_any_service: 40, reference_date: 40}
+    82660: {export: 258, bus_any_service: 218, reference_date: 217}
+    82664: {export: 751, bus_any_service: 751, reference_date: 751}
+    82689: {export: 74, bus_any_service: 74, reference_date: 73}
+    82874: {export: 54, bus_any_service: 54, reference_date: 54}
+    83200: {export: 212, bus_any_service: 201, reference_date: 134}
+    83326: {export: 528, bus_any_service: 517, reference_date: 517}
+    83383: {export: 16, bus_any_service: 16, reference_date: 16}
+    83394: {export: 134, bus_any_service: 134, reference_date: 134}
+    83418: {export: 292, bus_any_service: 292, reference_date: 287, folded: 5}
+    83509: {export: 97, bus_any_service: 97, reference_date: 97}
+    83512: {export: 111, bus_any_service: 111, reference_date: 111}
+    83528: {export: 24, bus_any_service: 24, reference_date: 24}
+    83531: {export: 57, bus_any_service: 57, reference_date: 57}
+    83627: {export: 29, bus_any_service: 29, reference_date: 29}
+    83629: {export: 44, bus_any_service: 44, reference_date: 39, deduplicated: 5}
+    83725: {export: 48, bus_any_service: 48, reference_date: 48}
+    83769: {export: 23, bus_any_service: 23, reference_date: 23}
+    83770: {export: 24, bus_any_service: 24, reference_date: 22, folded: 2}
+    83775: {export: 46, bus_any_service: 46, reference_date: 46}
+    83782: {export: 100, bus_any_service: 100, reference_date: 100}
+    83783: {export: 185, bus_any_service: 185, reference_date: 157}
+    83789: {export: 255, bus_any_service: 248, reference_date: 8, deduplicated: 133, folded: 106}
+    83793: {export: 164, bus_any_service: 164, reference_date: 164}

@@ -1,16 +1,24 @@
 """Reach writer on a tiny mocked network — no England PBF in CI."""
 
-from datetime import datetime, timezone
+import hashlib
+import json
+import os
+from datetime import UTC, datetime, timezone
+from pathlib import Path
 
 import pandas as pd
 import pytest
 
 from aequitas.analytics.reach import (
+    META_NAME,
     R5_UNREACHABLE,
+    ReachIntegrityReason,
     StaticMinuteEngine,
+    checkpoint_reach,
     clip_destinations,
     count_within_cutoffs,
     counts_from_minute_values,
+    read_reach_checkpoint,
     validate_reach_frame,
     write_reach_from_engine,
 )
@@ -105,6 +113,42 @@ def test_write_reach_tiny_fixture(tmp_path):
     assert path.exists()
 
 
+@pytest.mark.parametrize("country", ["england", "ireland", "netherlands"])
+@pytest.mark.parametrize("uses_destination_counter", [False, True])
+def test_write_reach_persists_the_routing_date(
+    tmp_path: Path, country: str, uses_destination_counter: bool
+) -> None:
+    from aequitas.analytics.reach import ReachConfig, write_reach
+
+    folder = tmp_path / country
+    folder.mkdir()
+    origin_path = {
+        "england": tmp_path / "master_lsoa_table.parquet",
+        "ireland": folder / "sa_table.parquet",
+        "netherlands": folder / "buurt_table.parquet",
+    }[country]
+    pd.DataFrame({"lsoa": ["a"], "lat": [52.0], "lon": [0.0]}).to_parquet(origin_path)
+    pd.DataFrame({"dest_id": ["j1"], "lat": [52.0], "lon": [0.0]}).to_parquet(
+        folder / "destinations_jobs.parquet"
+    )
+    matrix = pd.DataFrame({"origin_id": ["a"], "dest_id": ["j1"], "minutes": [10]})
+
+    class CounterEngine(StaticMinuteEngine):
+        def destination_counts(
+            self, origins: pd.DataFrame, destinations: pd.DataFrame, departure: datetime
+        ) -> pd.DataFrame:
+            return pd.DataFrame({"lsoa": ["a"], "t_15": [1], "t_30": [1], "t_45": [1]})
+
+    engine = CounterEngine(matrix) if uses_destination_counter else StaticMinuteEngine(matrix)
+    path = write_reach(
+        ReachConfig(tmp_path, tmp_path / "raw", country=country, dest_types=("jobs",)),
+        engine=engine,
+        departure=datetime(2026, 4, 7, 8, tzinfo=UTC),
+    )
+    assert path is not None
+    assert pd.read_parquet(path)[["reference_date", "t_45"]].values.tolist() == [["2026-04-07", 1]]
+
+
 def test_itl1_code_filters_region_name(tmp_path):
     """E12000005 is the West Midlands name in the warehouse, not a region_code column."""
     from aequitas.analytics.reach import ReachConfig, StaticMinuteEngine, write_reach
@@ -139,10 +183,158 @@ def test_itl1_code_filters_region_name(tmp_path):
             force=True,
         ),
         engine=StaticMinuteEngine(matrix),
+        departure=datetime(2024, 6, 11, 8, tzinfo=UTC),
     )
     assert out is not None
     written = pd.read_parquet(out)
     assert set(written["lsoa"]) == {"E01000001"}
+
+
+def test_checkpoint_records_parquet_sha256(tmp_path: Path) -> None:
+    path = tmp_path / "lsoa_access_times.parquet"
+    rows = pd.DataFrame({"lsoa": ["a"], "dest_type": ["jobs"], "t_45": [2]})
+    checkpoint_reach(path, rows, region=None)
+    manifest = json.loads((tmp_path / "lsoa_access_times.meta.json").read_text(encoding="utf-8"))
+    assert manifest["parquet_sha256"] == hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "fault,reason",
+    [
+        ("absent", "manifest is missing"),
+        ("unreadable", "manifest could not be read"),
+        ("truncated", "manifest could not be read"),
+        ("missing_sha", "manifest is missing the Parquet SHA-256"),
+        ("rows", "row count"),
+        ("mtime", "older than"),
+        ("inode", "replaced or modified"),
+    ],
+)
+def test_read_reach_checkpoint_reports_manifest_integrity_errors(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fault: str, reason: str
+) -> None:
+    path = tmp_path / "lsoa_access_times.parquet"
+    sidecar = tmp_path / META_NAME
+    rows = pd.DataFrame(
+        {"lsoa": ["a"], "dest_type": ["jobs"], "t_45": [2], "reference_date": ["2026-04-07"]}
+    )
+    checkpoint_reach(path, rows, region=None)
+    manifest = json.loads(sidecar.read_text(encoding="utf-8"))
+    manifest["reference_date"] = "2026-04-07"
+    if fault == "missing_sha":
+        del manifest["parquet_sha256"]
+    if fault == "rows":
+        manifest["rows"] = 2
+    sidecar.write_text(json.dumps(manifest), encoding="utf-8")
+    if fault == "absent":
+        sidecar.unlink()
+    elif fault == "unreadable":
+        sidecar.unlink()
+        sidecar.mkdir()
+    elif fault == "truncated":
+        sidecar.write_text('{"reference_date":', encoding="utf-8")
+    elif fault == "mtime":
+        os.utime(sidecar, (1, 1))
+    elif fault == "inode":
+        replacement = tmp_path / "replacement.parquet"
+        replacement.write_bytes(path.read_bytes())
+        mtime = path.stat().st_mtime_ns
+        os.utime(replacement, ns=(mtime, mtime))
+        read_parquet = pd.read_parquet
+
+        def replace_after_read(parquet: object) -> pd.DataFrame:
+            frame = read_parquet(parquet)
+            os.replace(replacement, path)
+            return frame
+
+        monkeypatch.setattr(pd, "read_parquet", replace_after_read)
+
+    checkpoint = read_reach_checkpoint(path)
+    assert checkpoint.reference_date is None
+    assert isinstance(checkpoint.integrity_error, ReachIntegrityReason)
+    assert reason in checkpoint.integrity_error
+
+
+def test_checkpoint_refuses_to_merge_mismatched_parquet(tmp_path: Path) -> None:
+    path = tmp_path / "lsoa_access_times.parquet"
+    sidecar = tmp_path / META_NAME
+    rows = pd.DataFrame({"lsoa": ["a"], "dest_type": ["jobs"], "t_45": [2]})
+    checkpoint_reach(path, rows, region=None)
+    rows.assign(t_45=20).to_parquet(path)
+    before = path.read_bytes(), sidecar.read_bytes()
+
+    with pytest.raises(RuntimeError, match="Cannot resume.*SHA-256"):
+        checkpoint_reach(path, rows.assign(lsoa="b"), region=None)
+
+    assert (path.read_bytes(), sidecar.read_bytes()) == before
+
+
+def test_write_reach_refuses_to_skip_unverified_cached_origins(tmp_path: Path) -> None:
+    from aequitas.analytics.reach import ReachConfig, reach_output_path, write_reach
+
+    pd.DataFrame({"lsoa": ["a"]}).to_parquet(tmp_path / "master_lsoa_table.parquet")
+    country_dir = tmp_path / "england"
+    country_dir.mkdir()
+    pd.DataFrame({"dest_id": ["j1"]}).to_parquet(country_dir / "destinations_jobs.parquet")
+    path = reach_output_path(tmp_path)
+    rows = pd.DataFrame({"lsoa": ["a"], "dest_type": ["jobs"], "t_45": [2]})
+    checkpoint_reach(path, rows, region=None)
+    rows.assign(t_45=20).to_parquet(path)
+
+    cfg = ReachConfig(tmp_path, tmp_path / "raw", dest_types=("jobs",))
+    matrix = pd.DataFrame({"origin_id": ["a"], "dest_id": ["j1"], "minutes": [10]})
+    with pytest.raises(RuntimeError, match="Cannot resume.*SHA-256"):
+        write_reach(
+            cfg, engine=StaticMinuteEngine(matrix), departure=datetime(2026, 4, 7, tzinfo=UTC)
+        )
+
+
+def test_checkpoint_publishes_manifest_by_atomic_replace(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch
+) -> None:
+    path = tmp_path / "lsoa_access_times.parquet"
+    sidecar = tmp_path / META_NAME
+    rows = pd.DataFrame({"lsoa": ["a"], "dest_type": ["jobs"], "t_45": [2]})
+    checkpoint_reach(path, rows, region=None)
+    old_sidecar = sidecar.read_bytes()
+    replace = os.replace
+
+    def interrupt_manifest_replace(source: Path, destination: Path) -> None:
+        if Path(destination) == sidecar:
+            assert Path(source) != sidecar
+            assert json.loads(Path(source).read_bytes())["rows"] == 2
+            assert sidecar.read_bytes() == old_sidecar
+            raise OSError("interrupted manifest publication")
+        replace(source, destination)
+
+    with monkeypatch.context() as patch:
+        patch.setattr(os, "replace", interrupt_manifest_replace)
+        with pytest.raises(OSError, match="interrupted manifest publication"):
+            checkpoint_reach(path, rows.assign(lsoa="b"), region=None)
+
+    assert sidecar.read_bytes() == old_sidecar
+    assert set(tmp_path.iterdir()) == {path, sidecar}
+    assert read_reach_checkpoint(path).integrity_error is not None
+
+
+def test_checkpoint_keeps_proven_routing_date_for_retained_legacy_rows(tmp_path: Path) -> None:
+    path = tmp_path / "lsoa_access_times.parquet"
+    rows = pd.DataFrame({"lsoa": ["a"], "dest_type": ["jobs"], "t_45": [2]})
+    rows.to_parquet(path)
+    (tmp_path / "lsoa_access_times.meta.json").write_text(
+        json.dumps({
+            "reference_date": "2026-04-07",
+            "rows": 1,
+            "parquet_sha256": hashlib.sha256(path.read_bytes()).hexdigest(),
+        }),
+        encoding="utf-8",
+    )
+    checkpoint_reach(
+        path, rows.assign(lsoa="b", t_45=3, reference_date="2026-04-07"), region=None
+    )
+    assert pd.read_parquet(path)[["lsoa", "reference_date", "t_45"]].values.tolist() == [
+        ["a", "2026-04-07", 2], ["b", "2026-04-07", 3],
+    ]
 
 
 def test_missing_input_writes_no_parquet(tmp_path):
@@ -209,10 +401,13 @@ def test_api_reach_never_returns_england_lsoa_count(country: str):
     resp = client.get("/api/reach", params={"country": country, "dest_type": "jobs", "cutoff": 45})
     assert resp.status_code == 200
     body = resp.json()
-    assert body["available"] is False
-    assert body["n_areas"] == 0
+    # England's LSOA count must never leak into another country's answer.
     assert body["n_areas"] != 33755
-    assert country in str(body.get("note") or "").lower()
+    if body["available"]:
+        assert body["n_areas"] > 0
+    else:
+        assert body["n_areas"] is None
+        assert country in str(body.get("note") or "").lower()
 
 
 @pytest.mark.requires_data

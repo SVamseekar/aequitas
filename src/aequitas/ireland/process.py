@@ -3,7 +3,6 @@
 from __future__ import annotations
 
 import math
-from io import BytesIO
 from pathlib import Path
 from zipfile import ZipFile
 
@@ -11,14 +10,28 @@ import numpy as np
 import pandas as pd
 from loguru import logger
 
+from aequitas.core.gtfs_calendar import (
+    count_stop_service,
+    load_trip_flags,
+    mask_unavailable_service,
+    reference_provenance,
+    unavailable_day_types,
+)
+from aequitas.core.gtfs_tables import FeedTables, feed_tables
 from aequitas.ireland.constants import (
-    COUNTY_NAME_BY_SLUG,
     EVENING_START_MIN,
     URBAN_DENSITY_PER_KM2,
     in_ireland_bbox,
     in_northern_ireland,
     slug_county,
 )
+from aequitas.ireland.demographics import (
+    HP_PROVENANCE_COLUMNS,
+    HP_UNAVAILABLE,
+    record_hp_provenance,
+    restrict_county_hp,
+)
+from aequitas.netherlands.process import on_demand_trip_ids
 
 # Same 400 m walk as England.
 WALK_M = 400.0
@@ -56,111 +69,102 @@ def clip_republic_stops(stops: pd.DataFrame) -> pd.DataFrame:
     return out
 
 
-def load_tfi_stops(gtfs_zip: Path) -> pd.DataFrame:
-    with ZipFile(gtfs_zip) as zf:
-        name = next(n for n in zf.namelist() if n.lower().endswith("stops.txt"))
-        df = pd.read_csv(BytesIO(zf.read(name)))
+def load_tfi_stops(gtfs_zip: Path, *, county_boundaries: Path | None = None) -> pd.DataFrame:
+    with ZipFile(gtfs_zip) as zf, feed_tables(zf) as store:
+        name = next(n for n in zf.namelist() if Path(n).name.lower() == "stops.txt")
+        df = _read_tfi_stops(zf, name, store)
+    if county_boundaries is None or not county_boundaries.is_file():
+        return clip_republic_stops(df)
+
+    import geopandas as gpd
+    import shapely
+    from pyproj import Transformer
+
+    counties = gpd.read_file(county_boundaries, columns=[])
+    if len(counties) != 26 or counties.crs is None:
+        raise ValueError("Expected 26 georeferenced Republic county polygons")
+    republic = shapely.union_all(shapely.make_valid(counties.geometry.to_numpy()))
+    shapely.prepare(republic)
+    to_counties = Transformer.from_crs(4326, counties.crs, always_xy=True)
+    xy = to_counties.transform(df["stop_lon"].to_numpy(), df["stop_lat"].to_numpy())
+    keep = shapely.covers(republic, shapely.points(*xy))
+    logger.info("Republic stops within official county polygons: {} / {}", keep.sum(), len(df))
+    return df.loc[keep].copy()
+
+
+def _read_tfi_stops(zf: ZipFile, member: str, store: FeedTables) -> pd.DataFrame:
+    df = store.text_table(zf, member).df()
     need = {"stop_id", "stop_lat", "stop_lon"}
     missing = need - set(df.columns)
     if missing:
         raise ValueError(f"TFI stops.txt missing {missing}")
     if "stop_name" not in df.columns:
         df["stop_name"] = df["stop_id"].astype(str)
-    return clip_republic_stops(df)
+    df["stop_lat"] = pd.to_numeric(df["stop_lat"], errors="coerce")
+    df["stop_lon"] = pd.to_numeric(df["stop_lon"], errors="coerce")
+    return df.loc[
+        df["stop_id"].notna() & np.isfinite(df["stop_lat"]) & np.isfinite(df["stop_lon"])
+    ].drop_duplicates("stop_id")
+
+
+def _tfi_geography_path(gtfs_zip: Path, filename: str) -> Path | None:
+    """Find inputs next to a feed or in the corresponding raw Ireland directory."""
+    for directory in (gtfs_zip.parent, *(p / "ireland" for p in gtfs_zip.parents)):
+        path = directory / filename
+        if path.is_file():
+            return path
+    return None
+
+
+def _scheduled_tfi_trips(
+    zf: ZipFile, names: dict[str, str], store: FeedTables, stop_ids: pd.Series | None,
+) -> pd.DataFrame:
+    trip_table = store.text_table(zf, names["trips.txt"])
+    on_demand_trip_ids(zf, names["stop_times.txt"])
+    columns = ["trip_id", "service_id", "route_id", "shape_id"]
+    select = ", ".join(col if col in trip_table.columns else f"NULL AS {col}" for col in columns)
+    calls = ""
+    crossing = "false"
+    if stop_ids is not None:
+        store.db.register("tfi_republic_stops", stop_ids.to_frame(name="stop_id"))
+        calls = """
+            JOIN (
+                SELECT t.trip_id, bool_or(r.stop_id IS NULL) AS has_outside_calls
+                FROM stop_times t LEFT JOIN tfi_republic_stops r USING (stop_id)
+                WHERE t.stop_id IS NOT NULL AND t.stop_id <> ''
+                GROUP BY t.trip_id HAVING count(r.stop_id) > 0
+            ) USING (trip_id)
+        """
+        crossing = "has_outside_calls"
+    try:
+        return store.db.execute(f"""
+            SELECT {select}, {crossing} AS has_outside_calls FROM trips
+            ANTI JOIN on_demand_trips USING (trip_id)
+            {calls}
+            WHERE trip_id IS NOT NULL AND trip_id <> ''
+        """).df().drop_duplicates("trip_id")
+    finally:
+        if stop_ids is not None:
+            store.db.unregister("tfi_republic_stops")
 
 
 def load_tfi_stop_times_sample(gtfs_zip: Path, *, max_rows: int | None = None) -> pd.DataFrame:
-    """Per-stop weekday / evening / Sunday departure counts from TFI stop_times.
-
-    Aggregates in chunks so the 300+ MB stop_times.txt is never fully in RAM.
-    """
-    with ZipFile(gtfs_zip) as zf:
+    """Scheduled stop departures on the shared TFI weekday and Sunday dates."""
+    counties = _tfi_geography_path(gtfs_zip, "counties_2019.geojson")
+    with ZipFile(gtfs_zip) as zf, feed_tables(zf) as store:
         names = {Path(n).name.lower(): n for n in zf.namelist()}
-        trips = pd.read_csv(
-            BytesIO(zf.read(names["trips.txt"])),
-            dtype=str,
-            usecols=lambda c: c in {"trip_id", "service_id", "route_id"},
+        # Without county polygons, load_tfi_stops falls back to the NI / bbox clip.
+        stop_ids = (
+            load_tfi_stops(gtfs_zip, county_boundaries=counties)["stop_id"]
+            if "stops.txt" in names else None
         )
-        cal = None
-        if "calendar.txt" in names:
-            cal = pd.read_csv(BytesIO(zf.read(names["calendar.txt"])), dtype=str)
-        trip_cal = trips[["trip_id", "service_id"]].copy()
-        if cal is not None and "service_id" in cal.columns:
-            for col in ("monday", "tuesday", "wednesday", "thursday", "friday", "saturday", "sunday"):
-                if col in cal.columns:
-                    cal[col] = pd.to_numeric(cal[col], errors="coerce").fillna(0).astype(int)
-            trip_cal = trip_cal.merge(cal, on="service_id", how="left")
-        else:
-            trip_cal["monday"] = 1
-            trip_cal["sunday"] = 0
-        weekday_svc = (
-            trip_cal.get("monday", 0).fillna(0).astype(float)
-            + trip_cal.get("tuesday", 0).fillna(0).astype(float)
-            + trip_cal.get("wednesday", 0).fillna(0).astype(float)
-            + trip_cal.get("thursday", 0).fillna(0).astype(float)
-            + trip_cal.get("friday", 0).fillna(0).astype(float)
-        ) > 0
-        flags = pd.DataFrame(
-            {
-                "trip_id": trip_cal["trip_id"].astype(str),
-                "is_weekday": weekday_svc.astype(int),
-                "is_sunday": trip_cal.get("sunday", 0).fillna(0).astype(float).gt(0).astype(int),
-            }
+        trips = _scheduled_tfi_trips(zf, names, store, stop_ids)
+        flags = load_trip_flags(zf, trips, country="ireland")
+        counts = count_stop_service(
+            zf, names["stop_times.txt"], flags, evening_start=EVENING_START_MIN, max_rows=max_rows,
+            unavailable_as_null=True,
         )
-        flag_map = flags.drop_duplicates("trip_id").set_index("trip_id")
-
-        acc: dict[str, list[int]] = {}
-        read = 0
-        with zf.open(names["stop_times.txt"]) as fh:
-            for chunk in pd.read_csv(
-                fh,
-                dtype=str,
-                usecols=lambda c: c in {"trip_id", "stop_id", "departure_time"},
-                chunksize=400_000,
-            ):
-                chunk["trip_id"] = chunk["trip_id"].astype(str)
-                chunk["stop_id"] = chunk["stop_id"].astype(str)
-                chunk = chunk.join(flag_map, on="trip_id")
-                chunk["is_weekday"] = chunk["is_weekday"].fillna(0).astype(int)
-                chunk["is_sunday"] = chunk["is_sunday"].fillna(0).astype(int)
-                mins = chunk["departure_time"].map(_hhmmss_to_min)
-                eve = pd.to_numeric(mins, errors="coerce").ge(EVENING_START_MIN).fillna(False).astype(int)
-                g = chunk.assign(evening=eve).groupby("stop_id", sort=False)[
-                    ["is_weekday", "evening", "is_sunday"]
-                ].sum()
-                for sid, row in g.iterrows():
-                    cur = acc.get(sid)
-                    if cur is None:
-                        acc[sid] = [int(row["is_weekday"]), int(row["evening"]), int(row["is_sunday"])]
-                    else:
-                        cur[0] += int(row["is_weekday"])
-                        cur[1] += int(row["evening"])
-                        cur[2] += int(row["is_sunday"])
-                read += len(chunk)
-                if max_rows is not None and read >= max_rows:
-                    break
-                logger.info("TFI stop_times aggregated {:,} rows / {} stops", read, len(acc))
-
-    out = pd.DataFrame(
-        [(k, v[0], v[1], v[2]) for k, v in acc.items()],
-        columns=["stop_id", "weekday", "evening", "sunday"],
-    )
-    logger.info("TFI per-stop service rows: {}", len(out))
-    return out
-
-
-def _hhmmss_to_min(value: object) -> float | None:
-    if value is None or (isinstance(value, float) and math.isnan(value)):
-        return None
-    text = str(value).strip()
-    parts = text.split(":")
-    if len(parts) < 2:
-        return None
-    try:
-        h, m = int(parts[0]), int(parts[1])
-        return h * 60 + m
-    except ValueError:
-        return None
+    return counts.loc[counts["stop_id"].isin(stop_ids)] if stop_ids is not None else counts
 
 
 def load_pobal_hp(path: Path) -> pd.DataFrame:
@@ -296,14 +300,16 @@ def join_sa_stops(
 def assign_urban_rural(areas: pd.DataFrame) -> pd.DataFrame:
     """Density rule. Labelled in metadata — not England RUC."""
     out = areas.copy()
+    population = pd.to_numeric(out["population"], errors="coerce").astype(float)
     if "area_km2" in out.columns and out["area_km2"].notna().any():
-        dens = out["population"].astype(float) / out["area_km2"].replace(0, np.nan)
+        dens = population / out["area_km2"].replace(0, np.nan)
         out["urban_rural"] = np.where(dens >= URBAN_DENSITY_PER_KM2, "urban", "rural")
     else:
         # No area: treat as urban if pop ≥ national median (documented fallback).
-        med = float(out["population"].median()) if len(out) else 0
-        out["urban_rural"] = np.where(out["population"].astype(float) >= med, "urban", "rural")
+        med = population.median() if population.notna().any() else np.nan
+        out["urban_rural"] = np.where(population >= med, "urban", "rural")
         out.attrs["urban_rural_rule"] = "population-median fallback (no SA area)"
+    out.loc[population.isna(), "urban_rural"] = None
     return out
 
 
@@ -312,8 +318,12 @@ def attach_service_flags(
     stop_times: pd.DataFrame | None,
     stops: pd.DataFrame,
 ) -> pd.DataFrame:
-    """Evening / Sunday / weekday trips using stop_times joined via nearest stop."""
+    """Evening, Sunday and weekday departures from the feed's per-stop counts.
+
+    A day type without a reference date gives NULL counts and flags, never 0.
+    """
     out = areas.copy()
+    unavailable = unavailable_day_types(stop_times) if stop_times is not None else set()
     if stop_times is None or stop_times.empty or stops.empty:
         out["weekday_trips"] = 0
         out["evening_trips"] = 0
@@ -322,28 +332,11 @@ def attach_service_flags(
         out["sunday_desert"] = True
         out["no_service"] = True
         out["sqi"] = 0.0
-        return out
+        return mask_unavailable_service(out, unavailable)
 
     st = stop_times.copy()
     st["stop_id"] = st["stop_id"].astype(str)
-    if {"weekday", "evening", "sunday"}.issubset(st.columns) and "departure_min" not in st.columns:
-        per_stop = (
-            st.groupby("stop_id", as_index=False)[["weekday", "evening", "sunday"]].sum()
-        )
-    else:
-        weekday = (st.get("monday", 0).fillna(0).astype(float) > 0) | (
-            st.get("tuesday", 0).fillna(0).astype(float) > 0
-        )
-        sunday = st.get("sunday", 0).fillna(0).astype(float) > 0
-        eve = pd.to_numeric(st["departure_min"], errors="coerce") >= EVENING_START_MIN
-        per_stop = pd.DataFrame(
-            {
-                "stop_id": st["stop_id"],
-                "weekday": weekday.astype(int),
-                "sunday": sunday.astype(int),
-                "evening": eve.fillna(False).astype(int),
-            }
-        ).groupby("stop_id", as_index=False).sum()
+    per_stop = st.groupby("stop_id", as_index=False)[["weekday", "evening", "sunday"]].sum()
 
     stop_xy = stops[["stop_id", "stop_lat", "stop_lon"]].copy()
     stop_xy["stop_id"] = stop_xy["stop_id"].astype(str)
@@ -378,10 +371,12 @@ def attach_service_flags(
     # SQI analogue 0–100: log1p weekday trips, scaled to the pack max.
     mx = max(float(out["weekday_trips"].max()), 1.0)
     out["sqi"] = (np.log1p(out["weekday_trips"].astype(float)) / math.log1p(mx) * 100.0).clip(0, 100)
-    return out
+    return mask_unavailable_service(out, unavailable)
 
 
 def hp_decile_from_relative(series: pd.Series) -> pd.Series:
+    if series.nunique() < 2:
+        return series * np.nan
     ranks = series.rank(method="average", ascending=True)
     return pd.qcut(ranks, 10, labels=False, duplicates="drop") + 1
 
@@ -397,22 +392,40 @@ def build_ireland_areas(
     missing = need - set(areas.columns)
     if missing:
         raise ValueError(f"areas missing {missing}")
-    joined = join_sa_stops(areas, stops)
+    joined = join_sa_stops(restrict_county_hp(areas), stops)
     joined = attach_service_flags(joined, stop_times, stops)
-    if "hp_relative" in joined.columns and "hp_decile" not in joined.columns:
-        joined["hp_decile"] = hp_decile_from_relative(joined["hp_relative"])
+    if stop_times is not None:
+        joined.attrs.update(reference_provenance(stop_times))
+    if "hp_relative" not in joined.columns:
+        joined["hp_relative"] = np.nan
     if "hp_decile" not in joined.columns:
-        joined["hp_decile"] = 5
-        joined["hp_relative"] = 0.0
+        joined["hp_decile"] = hp_decile_from_relative(joined["hp_relative"])
+    joined["hp_decile"] = joined["hp_decile"].where(joined["hp_relative"].notna())
+    if (
+        "hp_relative_reason" not in joined
+        and joined[["hp_relative", "hp_decile"]].isna().any().any()
+    ):
+        record_hp_provenance(joined, missing_note=HP_UNAVAILABLE)
     if "region" not in joined.columns:
         joined["region"] = "dublin"
     if "name" not in joined.columns:
         joined["name"] = joined["sa_code"].astype(str)
+    pop = pd.to_numeric(joined["population"], errors="coerce")
+    pop_pos = pop.where(pop.gt(0))
+    infinite_pop = np.isinf(pop).fillna(False)
+    joined["trips_per_capita"] = joined["weekday_trips"].astype(float) / pop_pos
+    # Zero population fills 0, but unavailable weekday trips or missing population stay NULL.
+    zero_pop_with_trips = pop.eq(0) & joined["weekday_trips"].notna()
+    joined["trips_per_capita"] = joined["trips_per_capita"].where(~zero_pop_with_trips, 0.0)
+    stop_rate_pop = pop_pos.where(np.isfinite(pop))
+    joined["stops_per_1k"] = joined["stop_count"].astype(float) / stop_rate_pop * 1000.0
+    joined["stops_per_1k_reason"] = pd.Series(pd.NA, index=joined.index, dtype="string")
+    joined.loc[pop.isna(), "stops_per_1k_reason"] = "Population is missing."
+    joined.loc[pop.le(0), "stops_per_1k_reason"] = "Population is nonpositive."
+    joined.loc[infinite_pop, "stops_per_1k_reason"] = "Population is not finite."
+    # Keep infinities out of downstream population totals after recording the reason.
+    joined["population"] = pop.mask(infinite_pop)
     joined = assign_urban_rural(joined)
-    joined["trips_per_capita"] = joined["weekday_trips"].astype(float) / joined["population"].replace(0, np.nan)
-    joined["trips_per_capita"] = joined["trips_per_capita"].fillna(0.0)
-    joined["stops_per_1k"] = joined["stop_count"].astype(float) / joined["population"].replace(0, np.nan) * 1000.0
-    joined["stops_per_1k"] = joined["stops_per_1k"].replace([np.inf, -np.inf], 0).fillna(0.0)
     joined["imd_decile"] = joined["hp_decile"]  # warehouse reuse only — UI says HP
     joined["imd_score"] = joined["hp_relative"]
     joined["lsoa_code"] = joined["sa_code"]
@@ -429,7 +442,9 @@ def write_processed(areas: pd.DataFrame, processed_dir: Path) -> dict[str, Path]
     areas.to_parquet(demo, index=False)
     paths["sa_table"] = demo
     cents = ie / "sa_centroids.parquet"
-    areas[["sa_code", "lat", "lon", "population", "hp_decile", "region", "name"]].rename(
+    columns = ["sa_code", "lat", "lon", "population", "hp_decile", "region", "name"]
+    columns.extend(column for column in HP_PROVENANCE_COLUMNS if column in areas)
+    areas[columns].rename(
         columns={"sa_code": "area", "population": "pop", "hp_decile": "imd_decile"}
     ).to_parquet(cents, index=False)
     paths["centroids"] = cents

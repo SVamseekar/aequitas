@@ -2,6 +2,14 @@
 
 from __future__ import annotations
 
+import json
+from functools import cache
+from pathlib import Path
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from shapely.geometry.base import BaseGeometry
+
 # TFI static GTFS (all operators). Gitignore the zip.
 TFI_GTFS_URL = "https://www.transportforireland.ie/transitData/Data/GTFS_All.zip"
 
@@ -103,9 +111,23 @@ URBAN_RURAL_NOTE = (
     "Not England RUC codes."
 )
 
-# Approximate NI box that does not swallow Donegal (west of −8.18).
-# Used only when a point is not inside a Republic county polygon.
-_NI_WEST, _NI_SOUTH, _NI_EAST, _NI_NORTH = (-8.18, 54.02, -5.40, 55.32)
+# Official Northern Ireland outline (Eurostat GISCO NUTS 2021 UKN, 1:1M), shipped with the
+# package so every stage and test uses the same geometry. Receipt: reference/*.meta.json.
+NI_OUTLINE_PATH = Path(__file__).with_name("reference") / "ni_outline_nuts2021_ukn.geojson"
+
+
+@cache
+def northern_ireland_outline() -> BaseGeometry:
+    """Prepared NI polygon in EPSG:4326 (lon/lat)."""
+    import shapely
+    from shapely.geometry import shape
+
+    if not NI_OUTLINE_PATH.is_file():
+        raise FileNotFoundError(f"Northern Ireland outline missing: {NI_OUTLINE_PATH}")
+    features = json.loads(NI_OUTLINE_PATH.read_text(encoding="utf-8"))["features"]
+    outline = shapely.union_all([shape(f["geometry"]) for f in features])
+    shapely.prepare(outline)
+    return outline
 
 
 def in_ireland_bbox(lat: float, lon: float) -> bool:
@@ -114,8 +136,10 @@ def in_ireland_bbox(lat: float, lon: float) -> bool:
 
 
 def in_northern_ireland(lat: float, lon: float) -> bool:
-    """Conservative NI test. Donegal (west of −8.18) stays in the Republic."""
-    return _NI_SOUTH <= lat <= _NI_NORTH and _NI_WEST <= lon <= _NI_EAST
+    """Point inside the official NI outline (Donegal, Louth, Monaghan, Cavan stay out)."""
+    import shapely
+
+    return bool(shapely.contains_xy(northern_ireland_outline(), lon, lat))
 
 
 def slug_county(name: str) -> str:

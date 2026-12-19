@@ -1,6 +1,6 @@
 """Section registry — maps every section_id to its template, chart type, and evidence gate.
 
-Single source of truth for all 50 analytical sections. Used by precompute.py
+Single source of truth for all 55 analytical sections. Used by precompute.py
 to iterate over sections and by the frontend to know what chart to render.
 """
 
@@ -32,7 +32,7 @@ SECTION_REGISTRY: dict[str, SectionDef] = {
     "a4_coverage_equity": SectionDef("equity.j2", "lorenz_curve", "A", "Equity of coverage within regions"),
     "a5_service_deserts": SectionDef("desert_spotlight.j2", "choropleth", "A", "Service deserts"),
     "a6_urban_rural_gap": SectionDef("urban_rural_gap.j2", "grouped_bar", "A", "Urban vs rural coverage gap"),
-    "a7_investment_gap": SectionDef("gap_to_target.j2", "horizontal_bar", "A", "Investment to reach national average"),
+    "a7_investment_gap": SectionDef("gap_to_target.j2", "horizontal_bar", "A", "Investment to reach national median"),
     "a8_coverage_prediction": SectionDef("ml_prediction.j2", "shap_bar", "A", "Coverage prediction from demographics"),
     # Category B: Service Quality
     "b1_frequency": SectionDef("ranking.j2", "horizontal_bar", "B", "Average frequency by region"),
@@ -75,8 +75,8 @@ SECTION_REGISTRY: dict[str, SectionDef] = {
     "g4_shap": SectionDef("ml_prediction.j2", "shap_bar", "G", "Feature importance (SHAP)"),
     "g5_scenario_model": SectionDef("policy_scenario.j2", "kpi_tiles", "G", "Scenario modelling"),
     # Category J: Economic Impact & BCR
-    "j1_economic_value": SectionDef("economic_value.j2", "horizontal_bar", "J", "Economic value per region"),
-    "j2_bcr": SectionDef("bcr_analysis.j2", "gauge", "J", "BCR for coverage gaps"),
+    "j1_economic_value": SectionDef("economic_value.j2", "kpi_tiles", "J", "Frequency restoration — annual passenger time benefit"),
+    "j2_bcr": SectionDef("bcr_analysis.j2", "gauge", "J", "Frequency restoration — benefit-cost appraisal"),
     "j3_carbon": SectionDef("carbon_reduction.j2", "horizontal_bar", "J", "Carbon reduction from modal shift"),
     "j4_investment_priority": SectionDef("ranking.j2", "horizontal_bar", "J", "Regional investment prioritisation"),
     # Category BSA: Bus Services Act 2025

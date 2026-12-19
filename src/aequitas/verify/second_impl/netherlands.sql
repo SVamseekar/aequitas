@@ -1,0 +1,10 @@
+CREATE TEMP TABLE source_areas AS
+SELECT buurt_code AS area_id, population::DOUBLE AS population, ses_score AS deprivation,
+       ses_decile AS decile, NULL::BIGINT AS correlation_stops, lat, lon
+FROM read_parquet(getvariable('areas_path'));
+
+CREATE TEMP VIEW eligible_stops AS
+SELECT * FROM feed_stops
+WHERE lat BETWEEN 50.75 AND 53.70 AND lon BETWEEN 3.20 AND 7.22;
+
+SET VARIABLE evening_from = 1140;
