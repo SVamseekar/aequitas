@@ -7,7 +7,6 @@ import pandas as pd
 import pytest
 
 from aequitas.analytics.appraisal import Scheme, parameters
-from aequitas.core.constants import TAG
 from aequitas.netherlands.sections import precompute_netherlands
 from aequitas.warehouse.stats_builders.correlation import build_correlation_stats
 from aequitas.warehouse.stats_builders.economic import build_economic_stats
@@ -142,14 +141,13 @@ def test_nl_j3_keeps_tonnes_but_no_money_without_market_price_factor() -> None:
     assert stats["unavailable"]["co2_value_k"]
 
 
-def test_england_j3_payload_keys_are_unchanged() -> None:
+def test_england_j3_ignores_the_stored_frame_without_a_scheme() -> None:
+    # a146b7b made England j3 scheme-only, like the other countries.
     df = pd.DataFrame({"modal_shift_co2_net_saving_kg": [1000.0], "modal_shift_car_trips_replaced": [2.0]})
     stats = build_economic_stats("j3_carbon", df, "London")
-    assert set(stats) == {"co2_saving_tonnes", "co2_value_k", "scope", "carbon_price", "modal_shift_trips"}
-    price = TAG().carbon_value_central_2025
-    assert stats["co2_saving_tonnes"] == 1.0
-    assert stats["carbon_price"] == price
-    assert stats["co2_value_k"] == pytest.approx(price / 1000)
+    assert stats["co2_saving_tonnes"] is stats["co2_value_k"] is stats["carbon_price"] is None
+    assert stats["insufficient_data"] is True
+    assert stats["unavailable"]["co2_saving_tonnes"]
 
 
 def test_nl_j3_zero_net_tonnes_keeps_carbon_price() -> None:
