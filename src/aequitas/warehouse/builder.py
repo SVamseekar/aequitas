@@ -17,7 +17,11 @@ from pathlib import Path
 import duckdb
 from loguru import logger
 
+from aequitas.analytics.equity import DEPRIVATION_RANK_ORDER
 from aequitas.core.config import PipelineConfig
+from aequitas.core.datastore import data_path
+from aequitas.warehouse.json_values import json_values
+from aequitas.warehouse.provenance import build_equity_provenance
 from aequitas.warehouse.schema import ANALYTICS_PARQUET_SOURCES, CORE_TABLES
 
 
@@ -102,8 +106,8 @@ def build_warehouse(
                         r["region"],
                         r["urban_rural"],
                         r["section_id"],
-                        _json.dumps(r.get("stats", {})),
-                        _json.dumps(r.get("chart_data", {})),
+                        _json.dumps(json_values(r.get("stats", {})), allow_nan=False),
+                        _json.dumps(json_values(r.get("chart_data", {})), allow_nan=False),
                         r.get("narrative", ""),
                     )
                     for r in section_results
@@ -113,38 +117,15 @@ def build_warehouse(
 
         # Step 2.5: Insert provenance — values computed from national equity section
         conn.execute("DELETE FROM provenance")
-        gini_v, palma_v, ci_v = _equity_from_sections(section_results)
-        provenance_rows = [
-            (
-                "gini_national",
-                gini_v,
-                "1 - 2 * trapezoid(cum_service, cum_pop)",
-                {},
-                ["lsoa_service_quality.parquet", "master_lsoa_table.parquet"],
-            ),
-            (
-                "palma_ratio",
-                palma_v,
-                "mean_service_top10pct / mean_service_bottom40pct",
-                {},
-                ["lsoa_service_quality.parquet", "master_lsoa_table.parquet"],
-            ),
-            (
-                "concentration_index",
-                ci_v,
-                "2 * cov(service, fractional_rank) / mean_service",
-                {},
-                ["lsoa_service_quality.parquet", "imd2025_all_ranks_scores_deciles.csv"],
-            ),
-        ]
+        provenance = build_equity_provenance(*_equity_from_sections(section_results))
         conn.executemany(
             "INSERT OR REPLACE INTO provenance (metric_id, value, formula, inputs, source_files) VALUES (?, ?, ?, ?, ?)",
             [
-                (r[0], r[1], r[2], _json.dumps(r[3]), r[4])
-                for r in provenance_rows
+                (entry.metric_id, entry.value, entry.formula, _json.dumps(entry.inputs), entry.source_files)
+                for entry in provenance
             ],
         )
-        logger.info(f"Inserted {len(provenance_rows)} provenance records")
+        logger.info(f"Inserted {len(provenance)} provenance records")
 
         # Step 2.7: Insert metadata records
         import datetime
@@ -160,10 +141,10 @@ def build_warehouse(
         for table_name, parquet_rel_path in ANALYTICS_PARQUET_SOURCES.items():
             parquet_path = Path(parquet_rel_path)
             if not parquet_path.is_absolute():
-                # Try relative to project root and to processed_dir
+                # Preserve the flat processed override before trying the canonical path.
                 candidate = cfg.processed_dir / parquet_path.name
                 if not candidate.exists():
-                    candidate = Path(parquet_rel_path)
+                    candidate = data_path(parquet_path, project_root=Path("."))
             else:
                 candidate = parquet_path
 
@@ -175,6 +156,8 @@ def build_warehouse(
                     f"CREATE TABLE IF NOT EXISTS {table_name} AS "
                     f"SELECT * FROM read_parquet('{candidate}')"
                 )
+                if table_name == "lsoa_economic":
+                    _clear_unsourced_appraisal(conn)
                 n = conn.execute(f"SELECT COUNT(*) FROM {table_name}").fetchone()[0]
                 logger.info(f"Loaded {table_name}: {n:,} rows from {candidate.name}")
             else:
@@ -211,6 +194,20 @@ def build_warehouse(
         conn.close()
 
 
+def _clear_unsourced_appraisal(conn: duckdb.DuckDBPyConnection) -> None:
+    """Clear model-derived appraisal outcomes when importing a legacy table."""
+    columns = {row[1] for row in conn.execute("PRAGMA table_info('lsoa_economic')").fetchall()}
+    fields = [name for name in ("pv_costs", "pv_benefits", "bcr", "bcr_band", "annual_time_benefit") if name in columns]
+    if fields:
+        assignments = ", ".join(f"{name} = NULL" for name in fields)
+        condition = (
+            " WHERE appraisal_method IS DISTINCT FROM 'bus_scheme_v1'"
+            if "appraisal_method" in columns
+            else ""
+        )
+        conn.execute(f"UPDATE lsoa_economic SET {assignments}{condition}")
+
+
 def get_connection(cfg: PipelineConfig) -> duckdb.DuckDBPyConnection:
     """Open a read-only connection to the warehouse.
 
@@ -225,11 +222,9 @@ def get_connection(cfg: PipelineConfig) -> duckdb.DuckDBPyConnection:
 
 def _equity_from_sections(
     section_results: list[dict] | None,
-) -> tuple[float, float, float]:
+) -> tuple[float | None, float | None, float | None]:
     """Read national Gini/Palma/CI from precomputed sections; no hardcoded pack."""
-    if not section_results:
-        return (0.0, 0.0, 0.0)
-    for row in section_results:
+    for row in section_results or []:
         if (
             row.get("section_id") == "f1_gini"
             and row.get("region") == "all"
@@ -240,9 +235,7 @@ def _equity_from_sections(
                 import json as _json_mod
 
                 stats = _json_mod.loads(stats)
-            return (
-                float(stats.get("gini") or 0.0),
-                float(stats.get("palma") or 0.0),
-                float(stats.get("concentration_index") or 0.0),
-            )
-    return (0.0, 0.0, 0.0)
+            if stats.get("deprivation_rank_order") != DEPRIVATION_RANK_ORDER:
+                return stats.get("gini"), None, None
+            return stats.get("gini"), stats.get("palma"), stats.get("concentration_index")
+    return (None, None, None)

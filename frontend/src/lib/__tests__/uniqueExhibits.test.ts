@@ -84,4 +84,16 @@ describe("selectUniqueSections", () => {
     ])
     expect(out.map((s) => s.section_id)).toEqual(["c3_operator_hhi", "c1_route_length"])
   })
+
+  it.each(["england", "france", "netherlands", "ireland"])("keeps %s scenario model and governance exhibits", (country) => {
+    const model = sec("g5_scenario_model")
+    const omittedModel = { ...model, stats: { omit: true, omit_reason: "No paired cohort" } }
+    const governance = ["bsa1_franchising_readiness", "bsa2_operator_concentration", "bsa3_tier_distribution"].map(
+      (id) => ({ ...sec(id), dimension: "bus_services_act" }),
+    )
+
+    expect(selectUniqueSections("correlations", [model], country)).toEqual([model])
+    expect(selectUniqueSections("correlations", [omittedModel], country)).toEqual([omittedModel])
+    expect(selectUniqueSections("bus_services_act", governance, country)).toEqual(governance)
+  })
 })

@@ -1,8 +1,11 @@
 """Studio patch validation and walk-to-stop (no PBF)."""
 
+from pathlib import Path
+
 import pandas as pd
 import pytest
 
+from aequitas.analytics.centroids import filter_centroids_for_studio
 from aequitas.analytics.score import compute_score
 try:
     import aequitas.ireland  # noqa: F401
@@ -17,6 +20,7 @@ from aequitas.analytics.studio import (
     parse_studio_patch,
     parse_upload_text,
     walk_to_stop_delta,
+    winners_losers_csv,
 )
 
 
@@ -134,6 +138,150 @@ def test_score_before_after_when_only_400m_changes():
     expected_after = compute_score({**terms, "pop_within_400m": 1.0}, n_areas=1, region="E12000005")
     assert out["score_before"] == pytest.approx(expected_before.score)
     assert out["score_after"] == pytest.approx(expected_after.score)
+
+
+@pytest.mark.parametrize(
+    ("dtype", "reason"),
+    [
+        ("Int64", "No Pobal HP score matched this area."),
+        ("float64", "The area has no F-EDI rank."),
+    ],
+    ids=["ireland-pd-na", "france-nan"],
+)
+def test_walk_to_stop_includes_unranked_residents_in_totals(
+    dtype: str, reason: str,
+) -> None:
+    centroids = pd.DataFrame({
+        "lat": [53.0, 53.1, 53.2, 53.3],
+        "lon": [-6.0] * 4,
+        "pop": [100, 200, 300, 400],
+        "imd_decile": pd.Series([5, None, None, None], dtype=dtype),
+        "imd_decile_reason": [pd.NA, reason, reason, pd.NA],
+    })
+    result = walk_to_stop_delta(
+        centroids, [(53.2, -6.0)], [(53.0, -6.0), (53.1, -6.0)],
+        region="all", urban_rural="all",
+    )
+    assert result["people_gained"] == result["people_lost"] == 300
+    assert result["share_before"] == result["share_after"] == 0.3
+    assert result["n_areas"] == 4
+    assert result["deciles"] == [{"imd_decile": 5, "people_gained": 100, "people_lost": 0}]
+    assert result["people_unranked"] == 900
+    assert result["unranked_reasons"] == {reason: 500}
+    assert result["areas"][1]["imd_decile"] is None
+    assert result["areas"][1]["imd_decile_reason"] == reason
+    assert result["areas"][3]["imd_decile"] is None
+    assert "imd_decile_reason" not in result["areas"][3]
+
+
+@pytest.mark.parametrize("with_reason", [True, False], ids=["with-reason", "legacy"])
+def test_apply_studio_preserves_ireland_reason_through_live_loader(
+    tmp_path: Path, with_reason: bool,
+) -> None:
+    import duckdb
+
+    from aequitas.api.routers.studio import _load_centroids
+
+    processed = tmp_path / "ireland"
+    processed.mkdir()
+    reason = "No Pobal HP score matched this area."
+    codes = ["267001001", "267001002"]
+    centroids = pd.DataFrame({"area": codes, "lat": [53.34, 53.35], "lon": [-6.26, -6.26]})
+    centroids.to_parquet(processed / "sa_centroids.parquet", index=False)
+    demo = centroids.assign(
+        sa_code=codes, lsoa_code=codes, population=[150, 100], name=["A", "B"],
+        hp_decile=pd.array([None, 5], dtype="Int64"),
+        imd_decile=pd.array([None, 5], dtype="Int64"),
+    ).drop(columns="area")
+    if with_reason:
+        demo["hp_decile_reason"] = [reason, None]
+    with duckdb.connect(":memory:") as db:
+        db.register("demo", demo)
+        db.execute("CREATE TABLE lsoa_demographics AS SELECT * FROM demo")
+        loaded = _load_centroids(db, "all", "all", processed)
+    patch, err = parse_studio_patch({
+        "country": "ireland", "ops": [{"op": "add_stop", "lat": 53.34, "lon": -6.26}],
+    })
+    assert err is None and patch is not None
+    studio = apply_studio(patch, centroids=loaded, baseline_stops=[])
+    result = studio.to_dict()
+    area = next(row for row in result["areas"] if row["area"] == codes[0])
+    assert area["imd_decile"] is None
+    assert area.get("imd_decile_reason") == (reason if with_reason else None)
+    assert result["people_unranked"] == result["people_gained"] == 150
+    assert result.get("unranked_reasons", {}) == ({reason: 150} if with_reason else {})
+    assert "Ireland" in result["narrative"]
+    assert "HP decile (Ireland ranks)" in winners_losers_csv(studio)
+
+
+def test_walk_to_stop_preserves_stored_zero_decile() -> None:
+    centroids = pd.DataFrame({"lat": [53.3], "lon": [-6.2], "pop": [100], "imd_decile": [0]})
+    result = walk_to_stop_delta(centroids, [], [(53.3, -6.2)], region="all", urban_rural="all")
+    assert result["areas"][0]["imd_decile"] == 0
+    assert result["deciles"] == [{"imd_decile": 0, "people_gained": 100, "people_lost": 0}]
+    assert "people_unranked" not in result
+
+
+def test_studio_loader_suppresses_legacy_county_deciles(tmp_path: Path) -> None:
+    import duckdb
+
+    from aequitas.api.routers.studio import _load_centroids
+
+    processed = tmp_path / "ireland"
+    processed.mkdir()
+    centroids = pd.DataFrame({
+        "area": ["HP-cork", "HP-dublin"], "lat": [51.9, 53.35], "lon": [-8.47, -6.26],
+    })
+    centroids.to_parquet(processed / "sa_centroids.parquet", index=False)
+    demo = centroids.assign(sa_code=centroids["area"], population=[None, None], hp_decile=[1, 10])
+    with duckdb.connect(":memory:") as db:
+        db.register("demo", demo)
+        db.execute("CREATE TABLE lsoa_demographics AS SELECT * FROM demo")
+        loaded = _load_centroids(db, "all", "all", processed)
+
+    assert loaded["imd_decile"].isna().all()
+    assert loaded["imd_decile_reason"].str.contains("county", case=False).all()
+
+
+@pytest.mark.parametrize("population", [None, 100])
+def test_studio_excludes_and_counts_unknown_population(population: int | None) -> None:
+    centroids = pd.DataFrame({
+        "lat": [53.3, 53.4], "lon": [-6.2, -6.2], "pop": [None, population], "imd_decile": [1, 9],
+    })
+    before, after = [], [(53.3, -6.2), (53.4, -6.2)]
+    result = walk_to_stop_delta(centroids, before, after, region="all", urban_rural="all")
+    assert result["n_areas_unknown_population"] == (2 if population is None else 1)
+    assert result["people_gained"] == population
+    assert result["share_after"] == (None if population is None else 1.0)
+    assert result["areas"][0]["covered_after"]
+    assert result["areas"][0]["pop"] is result["areas"][0]["delta_people"] is None
+    assert result["areas"][0]["pop_reason"]
+    assert [row["imd_decile"] for row in result["deciles"]] == ([] if population is None else [9])
+
+
+@pytest.mark.parametrize(
+    ("code_column", "decile_column"),
+    [("lsoa_code", "imd_decile"), ("buurt_code", "ses_decile"), ("iris_code", "fedi_decile")],
+    ids=["england", "netherlands", "france"],
+)
+def test_studio_complete_pack_inputs_keep_coverage_and_ranks(
+    code_column: str, decile_column: str,
+) -> None:
+    pts = pd.DataFrame({"area": ["a", "b"], "lat": [52.5, 52.6], "lon": [-1.9, -1.9]})
+    demo = pd.DataFrame({code_column: ["a", "b"], "population": [150, 450], decile_column: [2, 8]})
+    if decile_column != "imd_decile":
+        demo["imd_decile"] = demo[decile_column]
+    centroids = filter_centroids_for_studio(demo, pts, region="all", urban_rural="all")
+    out = walk_to_stop_delta(
+        centroids, [(52.6, -1.9)], [(52.5, -1.9)], region="all", urban_rural="all",
+    )
+    assert (out["people_gained"], out["people_lost"]) == (150, 450)
+    assert (out["share_before"], out["share_after"]) == (0.75, 0.25)
+    assert out["deciles"] == [
+        {"imd_decile": 2, "people_gained": 150, "people_lost": 0},
+        {"imd_decile": 8, "people_gained": 0, "people_lost": 450},
+    ]
+    assert "n_areas_unknown_population" not in out
 
 
 def test_apply_studio_labels_walk_to_stop():

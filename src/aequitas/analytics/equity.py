@@ -41,60 +41,72 @@ def compute_gini(values: np.ndarray, weights: np.ndarray) -> float:
     return float(1 - 2 * lorenz_area)
 
 
-def compute_palma_ratio(values: np.ndarray, weights: np.ndarray) -> float:
-    """Palma ratio: mean service in top 10% / mean service in bottom 40%.
+DEPRIVATION_RANK_ORDER = "most_to_least_deprived"
+PALMA_FORMULA = "service share of the least-deprived 10% / service share of the most-deprived 40%"
+CI_FORMULA = "2 × cov(service, fractional population rank from most to least deprived) / mean service"
 
-    Args:
-        values: Service levels per unit.
-        weights: Population weights per unit.
 
-    Returns:
-        Palma ratio. Higher = more unequal.
+def _deprivation_groups(
+    service: np.ndarray, rank: np.ndarray, population: np.ndarray,
+) -> tuple[np.ndarray, np.ndarray] | None:
+    """Pool ties in ascending deprivation rank across the ranked population."""
+    ranked = np.isfinite(rank) & (population != 0)
+    service = service[ranked]
+    population = population[ranked]
+    if (
+        not np.isfinite(service).all() or not np.isfinite(population).all()
+        or (service < 0).any() or (population < 0).any()
+    ):
+        return None
+
+    ranks, groups = np.unique(rank[ranked], return_inverse=True)
+    if ranks.size < 2:
+        return None
+    return np.bincount(groups, weights=population), np.bincount(groups, weights=service * population)
+
+
+def compute_palma_ratio(
+    service: np.ndarray, rank: np.ndarray, population: np.ndarray,
+) -> float | None:
+    """Service share of the least-deprived 10% divided by the most-deprived 40%.
+
+    Rank increases from most to least deprived. For each boundary, allocate
+    a tied group's service in proportion to its population inside the band.
     """
-    order = np.argsort(values)
-    values = values[order]
-    weights = weights[order]
-
-    cum_pop_frac = np.cumsum(weights) / weights.sum()
-
-    # Bottom 40%
-    bottom_mask = cum_pop_frac <= 0.40
-    top_mask = cum_pop_frac > 0.90
-
-    bottom_mean = np.average(values[bottom_mask], weights=weights[bottom_mask]) if bottom_mask.sum() > 0 else 0.0
-    top_mean = np.average(values[top_mask], weights=weights[top_mask]) if top_mask.sum() > 0 else 0.0
-
-    return float(top_mean / bottom_mean) if bottom_mean > 0 else float("inf")
+    groups = _deprivation_groups(service, rank, population)
+    if groups is None:
+        return None
+    weights, service_totals = groups
+    ends = np.cumsum(weights) / weights.sum()
+    starts = np.r_[0.0, ends[:-1]]
+    widths = ends - starts
+    bottom_fraction = np.maximum(0, np.minimum(ends, 0.4) - starts) / widths
+    top_fraction = np.maximum(0, ends - np.maximum(starts, 0.9)) / widths
+    bottom_service = np.dot(bottom_fraction, service_totals)
+    top_service = np.dot(top_fraction, service_totals)
+    return float(top_service / bottom_service) if bottom_service > 0 else None
 
 
-def compute_concentration_index(service: np.ndarray, rank: np.ndarray, population: np.ndarray) -> float:
-    """Wagstaff Concentration Index (CI) — covariance method.
+def compute_concentration_index(
+    service: np.ndarray, rank: np.ndarray, population: np.ndarray,
+) -> float | None:
+    """Wagstaff CI using population mid-ranks from most to least deprived.
 
-    Positive CI = service concentrated in richer (lower deprivation rank) areas.
-    Negative CI = service concentrated in poorer areas.
-
-    Args:
-        service: Service level per LSOA.
-        rank: Deprivation rank (1 = most deprived, higher = less deprived).
-        population: Population weights per LSOA.
-
-    Returns:
-        Concentration Index in [-1, 1].
+    Tied areas share the population mid-rank of their group. A negative
+    index means service is concentrated among more deprived people.
     """
-    n = len(service)
-    # Fractional rank (0 to 1)
-    total_pop = population.sum()
-    order = np.argsort(rank)
-    pop_sorted = population[order]
-    frac_rank = (np.cumsum(pop_sorted) - 0.5 * pop_sorted) / total_pop
-
-    # Sort service and pop by rank order
-    service_sorted = service[order]
-
-    mean_service = np.average(service_sorted, weights=pop_sorted)
-    # CI = 2 * cov(service, fractional_rank) / mean_service
-    cov = np.average((service_sorted - mean_service) * (frac_rank - 0.5), weights=pop_sorted)
-    return float(2 * cov / mean_service) if mean_service > 0 else 0.0
+    groups = _deprivation_groups(service, rank, population)
+    if groups is None:
+        return None
+    weights, service_totals = groups
+    total_service = service_totals.sum()
+    if total_service == 0:
+        return None
+    mid_ranks = (np.cumsum(weights) - weights / 2) / weights.sum()
+    # Equivalent to 2 × weighted covariance(service, rank) / mean service.
+    # Centre service at its population mean so equal service gives exact zero.
+    centred = service_totals - weights * (total_service / weights.sum())
+    return float(2 * np.dot(centred, mid_ranks - 0.5) / total_service)
 
 
 def compute_vulnerability_index(df: pd.DataFrame) -> pd.Series:

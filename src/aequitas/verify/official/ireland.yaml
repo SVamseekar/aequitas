@@ -1,0 +1,65 @@
+- metric: area_count
+  value: 18919
+  tolerance: 0
+  source_url: https://opendata.arcgis.com/api/v3/datasets/7ff6cde006db4a98876c58de49f108b1_0/downloads/data?format=geojson&spatialRefId=4326
+  publication: CSO Census 2022 Small Areas (SMALL_AREA_2022)
+  year: 2022
+  local_evidence: docs/CURRENT_STATE.md and data/raw/ireland/sa_2022.geojson
+- metric: total_population
+  value: 5149139
+  tolerance: 0
+  source_url: https://www.cso.ie/en/media/csoie/census/census2022/SAPS_2022_Small_Area_UR_171024.csv
+  publication: CSO Census 2022 SAPS, Ireland national row, T1_1AGETT
+  year: 2022
+  local_evidence: data/raw/ireland/saps_2022.csv
+- &pobal_decile
+  metric: decile_count
+  decile: 0
+  value: 168
+  tolerance: 0
+  source_url: https://data.gov.ie/datastore/dump/0806f07b-b514-4769-bd3d-649da87ad205
+  publication: Pobal HP Deprivation Index 2022, ED rank bands mapped to CSO Small Areas
+  year: 2022
+  local_evidence: >-
+    Rank Index22_ED_std_rel_wt after expanding merged ED_ID_STR keys in
+    data/raw/ireland/hp_deprivation_2022.csv. Apply ten bands to ED average ranks
+    and count Small Areas via ED_ID_STR in the CSO 2022 source
+    (data/raw/ireland/sa_2022.geojson, keyed by sa_2022.centroids.parquet).
+    The unranked count includes Small Areas with no ED match.
+- <<: *pobal_decile
+  decile: 1
+  value: 2136
+- <<: *pobal_decile
+  decile: 2
+  value: 1919
+- <<: *pobal_decile
+  decile: 3
+  value: 1594
+- <<: *pobal_decile
+  decile: 4
+  value: 1713
+- <<: *pobal_decile
+  decile: 5
+  value: 1554
+- <<: *pobal_decile
+  decile: 6
+  value: 1524
+- <<: *pobal_decile
+  decile: 7
+  value: 1294
+- <<: *pobal_decile
+  decile: 8
+  value: 1665
+- <<: *pobal_decile
+  decile: 9
+  value: 2192
+- <<: *pobal_decile
+  decile: 10
+  value: 3160
+- metric: national_stop_count
+  value: 13492
+  tolerance: 0
+  source_url: https://www.transportforireland.ie/transitData/Data/GTFS_All.zip
+  publication: TFI GTFS All August 2026, unique stops.txt IDs within the Republic pack scope
+  year: 2026
+  local_evidence: data/raw/tfi/GTFS_All.zip, one distinct stop_id per point after Republic scope

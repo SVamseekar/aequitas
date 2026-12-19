@@ -10,13 +10,16 @@ and writes nothing (never random percentages).
 
 from __future__ import annotations
 
+import hashlib
 import json
 import math
 import os
 import time
 from dataclasses import dataclass
-from datetime import datetime, timedelta, timezone
+from datetime import date, datetime, timedelta, timezone
+from enum import StrEnum
 from pathlib import Path
+from tempfile import TemporaryDirectory
 from typing import Any, Protocol
 
 import pandas as pd
@@ -221,6 +224,80 @@ def reach_output_path(processed_dir: Path, country: str = "england") -> Path:
     if country and country != "england":
         return processed_dir / country / "access_times.parquet"
     return processed_dir / "reach" / OUTPUT_NAME
+
+
+def parse_reference_date(value: object) -> str | None:
+    if not isinstance(value, str):
+        return None
+    try:
+        return date.fromisoformat(value.strip()).isoformat()
+    except ValueError:
+        return None
+
+
+class ReachIntegrityReason(StrEnum):
+    MANIFEST_MISSING = "The checkpoint manifest is missing."
+    MANIFEST_UNREADABLE = "The checkpoint manifest could not be read."
+    CHECKSUM_MISSING = "The checkpoint manifest is missing the Parquet SHA-256."
+    CHECKSUM_MISMATCH = "Parquet SHA-256 does not match the checkpoint manifest."
+    ROW_COUNT_MISMATCH = "Parquet row count does not match the checkpoint manifest."
+    STALE_MANIFEST = "The checkpoint manifest is older than the Parquet file."
+    PARQUET_CHANGED = "The Parquet file was replaced or modified during checkpoint verification."
+
+
+@dataclass(frozen=True)
+class ReachCheckpoint:
+    frame: pd.DataFrame
+    reference_date: str | None = None
+    integrity_error: ReachIntegrityReason | None = None
+
+
+def read_reach_checkpoint(path: Path) -> ReachCheckpoint:
+    """Read the rows and verify the manifest against the opened Parquet file."""
+    with path.open("rb") as parquet:
+        snapshot = os.fstat(parquet.fileno())
+        frame = pd.read_parquet(parquet)
+        try:
+            with path.with_name(META_NAME).open(encoding="utf-8") as sidecar:
+                manifest = json.load(sidecar)
+                manifest_mtime = os.fstat(sidecar.fileno()).st_mtime_ns
+        except FileNotFoundError:
+            return ReachCheckpoint(frame, integrity_error=ReachIntegrityReason.MANIFEST_MISSING)
+        except (OSError, ValueError):
+            return ReachCheckpoint(frame, integrity_error=ReachIntegrityReason.MANIFEST_UNREADABLE)
+        if not isinstance(manifest, dict):
+            return ReachCheckpoint(frame, integrity_error=ReachIntegrityReason.MANIFEST_UNREADABLE)
+
+        checksum = manifest.get("parquet_sha256")
+        if not isinstance(checksum, str) or not checksum:
+            return ReachCheckpoint(frame, integrity_error=ReachIntegrityReason.CHECKSUM_MISSING)
+        parquet.seek(0)
+        if hashlib.file_digest(parquet, "sha256").hexdigest() != checksum:
+            return ReachCheckpoint(frame, integrity_error=ReachIntegrityReason.CHECKSUM_MISMATCH)
+        try:
+            current = path.stat()
+        except OSError:
+            return ReachCheckpoint(frame, integrity_error=ReachIntegrityReason.PARQUET_CHANGED)
+        if (
+            current.st_dev != snapshot.st_dev
+            or current.st_ino != snapshot.st_ino
+            or current.st_mtime_ns != snapshot.st_mtime_ns
+            or current.st_size != snapshot.st_size
+        ):
+            return ReachCheckpoint(frame, integrity_error=ReachIntegrityReason.PARQUET_CHANGED)
+        if manifest_mtime < snapshot.st_mtime_ns:
+            return ReachCheckpoint(frame, integrity_error=ReachIntegrityReason.STALE_MANIFEST)
+        rows = manifest.get("rows")
+        if type(rows) is not int or rows != len(frame):
+            return ReachCheckpoint(frame, integrity_error=ReachIntegrityReason.ROW_COUNT_MISMATCH)
+        return ReachCheckpoint(frame, parse_reference_date(manifest.get("reference_date")))
+
+
+def _require_verified_reach_checkpoint(path: Path) -> ReachCheckpoint:
+    checkpoint = read_reach_checkpoint(path)
+    if checkpoint.integrity_error is not None:
+        raise RuntimeError(f"Cannot resume reach checkpoint {path}. {checkpoint.integrity_error}")
+    return checkpoint
 
 
 def cache_is_fresh(out: Path, inputs: list[Path]) -> bool:
@@ -428,23 +505,18 @@ def _england_origins_from_centroids(processed_dir: Path) -> Path | None:
     return out
 
 
-def _done_lsoas(path: Path, dest_type: str) -> set[str]:
-    if not path.exists():
+def _done_lsoas(frame: pd.DataFrame | None, dest_type: str) -> set[str]:
+    if frame is None:
         return set()
-    frame = pd.read_parquet(path, columns=["lsoa", "dest_type"])
-    hit = frame[frame["dest_type"].astype(str) == dest_type]
-    return set(hit["lsoa"].astype(str))
+    return set(frame.loc[frame["dest_type"].astype(str) == dest_type, "lsoa"].astype(str))
 
 
-def _reach_complete(path: Path, origin_ids: set[str], dest_types: tuple[str, ...] | list[str]) -> bool:
-    if not path.exists() or not origin_ids:
-        return False
-    frame = pd.read_parquet(path, columns=["lsoa", "dest_type"])
-    for dest in dest_types:
-        have = set(frame.loc[frame["dest_type"].astype(str) == dest, "lsoa"].astype(str))
-        if not origin_ids <= have:
-            return False
-    return True
+def _reach_complete(
+    frame: pd.DataFrame | None, origin_ids: set[str], dest_types: tuple[str, ...]
+) -> bool:
+    return frame is not None and bool(origin_ids) and all(
+        origin_ids <= _done_lsoas(frame, dest) for dest in dest_types
+    )
 
 
 def _counts_for_origins(
@@ -454,36 +526,36 @@ def _counts_for_origins(
     *,
     dest_type: str,
     region: str | None,
-    departure: datetime | None,
+    departure: datetime,
 ) -> pd.DataFrame:
     counter = getattr(engine, "destination_counts", None)
     if counter is not None:
-        if departure is None:
-            raise RuntimeError("Reach departure is missing. Not inventing a service day.")
         counts = counter(origins, destinations, departure)
         counts["dest_type"] = dest_type
         counts["region"] = region
-        return counts
-    return write_reach_from_engine(
-        origins,
-        destinations,
-        engine,
-        dest_type=dest_type,
-        region=region,
-        departure=departure,
-    )
+    else:
+        counts = write_reach_from_engine(
+            origins, destinations, engine, dest_type=dest_type, region=region, departure=departure
+        )
+    return counts.assign(reference_date=departure.date().isoformat())
 
 
 def checkpoint_reach(out: Path, incoming: pd.DataFrame, *, region: str | None) -> None:
-    """Merge this chunk onto the parquet and replace the file. A kill keeps earlier chunks."""
+    """Merge into a verified checkpoint and publish the Parquet and manifest."""
     if incoming.empty:
         return
-    existing = pd.read_parquet(out) if out.exists() else None
+    existing = None
+    if out.exists():
+        checkpoint = _require_verified_reach_checkpoint(out)
+        existing, reference_date = checkpoint.frame, checkpoint.reference_date
+        if reference_date is not None:
+            if "reference_date" in existing:
+                dates = existing["reference_date"].astype("string")
+                existing["reference_date"] = dates.fillna(reference_date)
+            else:
+                existing["reference_date"] = reference_date
     merged = merge_reach_frames(existing, incoming)
     out.parent.mkdir(parents=True, exist_ok=True)
-    tmp = out.parent / f"{out.name}.tmp"
-    merged.to_parquet(tmp, index=False)
-    os.replace(tmp, out)
     meta = {
         "written_at": datetime.now(timezone.utc).isoformat(),
         "region": region,
@@ -496,7 +568,15 @@ def checkpoint_reach(out: Path, incoming: pd.DataFrame, *, region: str | None) -
         "unit": "count of destinations reachable within cutoff (not Hansen)",
         "cutoffs_min": list(CUTOFFS_MIN),
     }
-    (out.parent / META_NAME).write_text(json.dumps(meta, indent=2), encoding="utf-8")
+    with TemporaryDirectory(dir=out.parent, prefix=".reach-") as temp_dir:
+        parquet_tmp = Path(temp_dir) / out.name
+        manifest_tmp = Path(temp_dir) / META_NAME
+        merged.to_parquet(parquet_tmp, index=False)
+        with parquet_tmp.open("rb") as parquet:
+            meta["parquet_sha256"] = hashlib.file_digest(parquet, "sha256").hexdigest()
+        manifest_tmp.write_text(json.dumps(meta, indent=2), encoding="utf-8")
+        os.replace(parquet_tmp, out)
+        os.replace(manifest_tmp, out.with_name(META_NAME))
 
 
 def write_reach(
@@ -602,14 +682,18 @@ def write_reach(
         )
         return out if out.exists() else None
 
+    existing = _require_verified_reach_checkpoint(out).frame if out.exists() else None
     origin_ids = set(origins["lsoa"].astype(str))
     if (
         not cfg.force
         and cache_is_fresh(out, [p for p in (pbf, gtfs) if p])
-        and _reach_complete(out, origin_ids, tuple(dest_frames))
+        and _reach_complete(existing, origin_ids, tuple(dest_frames))
     ):
         logger.info("Reach cache complete — skip (use --force to recompute)")
         return out
+    if departure is None:
+        logger.warning("Reach skipped. Supply a routing departure for the provided engine.")
+        return None
 
     ordered = [d for d in DEST_RUN_ORDER if d in dest_frames]
     ordered += [d for d in dest_frames if d not in ordered]
@@ -632,7 +716,7 @@ def write_reach(
         dest_df = clipped[dest]
         if dest_df.empty:
             continue
-        done = set() if cfg.force else _done_lsoas(out, dest)
+        done = set() if cfg.force else _done_lsoas(existing, dest)
         pending = origins[~origins["lsoa"].astype(str).isin(done)].reset_index(drop=True)
         logger.info(
             "Reach dest_type={} pending={} skipped={} dests={}",

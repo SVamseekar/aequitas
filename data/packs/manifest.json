@@ -42,7 +42,7 @@
       "note": "Registered live checkout as first network date (Census/IMD/HP frozen)."
     }
   ],
-  "updated_at": "2026-09-24T22:19:13.079988+00:00",
+  "updated_at": "2026-12-12T14:35:59.761481+00:00",
   "netherlands": [
     {
       "pack_id": "2026-08-13",
@@ -62,7 +62,7 @@
     {
       "pack_id": "2026-08-17",
       "as_of": "2026-08-17",
-      "current": true,
+      "current": false,
       "score": 47.7,
       "pct_400m": 56.3,
       "evening_isolated_pct": 70.86,
@@ -71,6 +71,19 @@
       "warehouse": "data/aequitas_france.duckdb",
       "metrics": "data/packs/france/2026-08-17/metrics.json",
       "note": "Registered live checkout as first network date (Census/IMD/HP frozen)."
+    },
+    {
+      "pack_id": "2026-12-12",
+      "as_of": "2026-12-12",
+      "current": true,
+      "score": 63.9,
+      "pct_400m": 82.62,
+      "evening_isolated_pct": 53.79,
+      "mean_sqi": 28.29,
+      "n_areas": 48512,
+      "warehouse": "data/aequitas_france.duckdb",
+      "metrics": "data/packs/france/2026-12-12/metrics.json",
+      "note": "Network refresh; Census / IMD / HP / centroids unchanged."
     }
   ]
 }

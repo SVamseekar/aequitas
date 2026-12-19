@@ -1,7 +1,7 @@
 export type TickerChip = {
   key: string
   label: string
-  value: string
+  value: string | null
   sub: string
 }
 

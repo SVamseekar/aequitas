@@ -1,0 +1,138 @@
+# TII PAG 5.0 §3.9.2, p. 16 (https://cdn.tii.ie/publications/PE-PAG-02014-02.pdf)
+# distinguishes origin waiting time from in-vehicle time but gives no national
+# numeric wait weight. A scheme may provide its own generalised time change.
+vot:
+  value: {"commute":8.9,"other":8.01,"business":30.345599999999997}
+  unit: "EUR/hour"
+  price_base: 2016
+  source_title: "TII PAG Unit 6.11 National Parameters Values Sheet"
+  url: "https://cdn.tii.ie/publications/PE-PAG-02030-08.pdf"
+  table_page: "Tables 6.11.2, 6.11.9. Business converted to market prices."
+
+vot_growth:
+  value: {"2017":0.049,"2020":0.022,"2025":0.023}
+  unit: "fraction"
+  price_base: "not monetary"
+  source_title: "TII PAG Unit 6.11 National Parameters Values Sheet"
+  url: "https://cdn.tii.ie/publications/PE-PAG-02030-08.pdf"
+  table_page: "Table 6.11.10"
+
+capital_ob:
+  value: 0
+  unit: "fraction added in the absence of a national bus contingency benchmark"
+  price_base: "not monetary"
+  source_title: "Department of Transport, Transport Appraisal Framework, Module 7 (July 2026)"
+  url: "https://assets.gov.ie/static/documents/985ba47b/TAF_2026_Module_7_Detailed_Guidance_on_Appraisal_Techniques.pdf"
+  table_page: "§§7.1.20–7.1.22 p. 7 and §7.7.4(k) p. 39. Estimate contingency from scheme risks and comparable sector projects."
+
+discount:
+  value: {"1":0.04,"31":0.035,"61":0.03,"101":0.025,"176":0.02,"276":0.015}
+  unit: "fraction"
+  price_base: "not monetary"
+  source_title: "TII PAG Unit 6.11 National Parameters Values Sheet"
+  url: "https://cdn.tii.ie/publications/PE-PAG-02030-08.pdf"
+  table_page: "Table 6.11.3"
+
+period:
+  value: 30
+  unit: "years"
+  price_base: "not monetary"
+  source_title: "TII PAG Unit 6.11 National Parameters Values Sheet"
+  url: "https://cdn.tii.ie/publications/PE-PAG-02030-08.pdf"
+  table_page: "Table 6.11.35 p. 22"
+
+mcpf:
+  value: 1.3
+  unit: "multiplier"
+  price_base: "not monetary"
+  source_title: "TII PAG Unit 6.11 National Parameters Values Sheet"
+  url: "https://cdn.tii.ie/publications/PE-PAG-02030-08.pdf"
+  table_page: "Table 6.11.4"
+
+carbon:
+  value: {"2016":319.32,"2017":319.32,"2018":319.32,"2019":319.32,"2020":319.32,"2021":319.32,"2022":319.32,"2023":319.32,"2024":319.32,"2025":332.21,"2026":346.09,"2027":359.98,"2028":373.86,"2029":388.73,"2030":404.6,"2031":420.47,"2032":437.33,"2033":455.18,"2034":473.03,"2035":491.87,"2036":511.7,"2037":532.53,"2038":553.35,"2039":575.17,"2040":598.97,"2041":622.77,"2042":647.56,"2043":673.34,"2044":700.12,"2045":728.88,"2046":757.63,"2047":787.38,"2048":819.12,"2049":851.84,"2050":882.58,"2051":918.28,"2052":954.98,"2053":992.66,"2054":1032.33,"2055":1073.98}
+  unit: "EUR/tCO2e"
+  price_base: 2016
+  source_title: "TII PAG Unit 6.11 National Parameters Values Sheet"
+  url: "https://cdn.tii.ie/publications/PE-PAG-02030-08.pdf"
+  table_page: "Table 6.11.6, constant from 2055"
+
+air_pm25:
+  value: {"urban":568,"suburban":183,"rural":68}
+  unit: "EUR/kg"
+  price_base: 2016
+  source_title: "TII PAG Unit 6.11 National Parameters Values Sheet"
+  url: "https://cdn.tii.ie/publications/PE-PAG-02030-08.pdf"
+  table_page: "Table 6.11.7 PM2.5"
+
+elasticity:
+  value: {"low":0.2,"central":0.4,"evening":0.5,"high":0.7}
+  unit: "fraction"
+  price_base: "not monetary"
+  source_title: "TII PAG Unit 5.1 Construction of Transport Models"
+  url: "https://cdn.tii.ie/publications/PE-PAG-02015-02.pdf"
+  table_page: "Table 5.1.7, p. 22, service levels"
+
+opex:
+  value: 5.812450748620961
+  unit: "EUR/vehicle-km"
+  price_base: 2024
+  source_title: "NTA PSO Bus and Rail Statistics Bulletins 2024"
+  url: "https://www.nationaltransport.ie/wp-content/uploads/2025/11/PSO-Bus-and-Rail-Statistics-Bulletins-2024_18.11.25_WEB-FA-V2.pdf"
+  table_page: "Tables 3A, 4A, 6A, 7B: €737.6m / 126.9m km"
+
+fare:
+  value: 1.2097111762243615
+  unit: "EUR/trip"
+  price_base: 2024
+  source_title: "NTA PSO Bus and Rail Statistics Bulletins 2024"
+  url: "https://www.nationaltransport.ie/wp-content/uploads/2025/11/PSO-Bus-and-Rail-Statistics-Bulletins-2024_18.11.25_WEB-FA-V2.pdf"
+  table_page: "Tables 1A and 4A: €289m / 238.9m journeys"
+
+index_2016:
+  value: 100.3
+  unit: "index"
+  price_base: "Dec 2016=100"
+  source_title: "CSO Consumer Price Index December 2017"
+  url: "https://www.cso.ie/en/releasesandpublications/er/cpi/consumerpriceindexdecember2017/"
+  table_page: "Table 1, annual 2016"
+
+index_2024:
+  value: 121.9
+  unit: "index"
+  price_base: "Dec 2016=100"
+  source_title: "CSO Consumer Price Index December 2024"
+  url: "https://www.cso.ie/en/releasesandpublications/ep/p-cpi/consumerpriceindexdecember2024/"
+  table_page: "Table 1, annual 2024"
+
+car_factor:
+  value: 0.16725
+  unit: "kgCO2e/vehicle-km"
+  price_base: "not monetary"
+  source_title: "DESNZ GHG conversion factors 2025, Irish sensitivity only"
+  url: "https://assets.publishing.service.gov.uk/media/6846a4e6d25e6f6afd4c0180/ghg-conversion-factors-2025-condensed-set.xlsx"
+  table_page: "Business travel - land, X53"
+
+bus_factor:
+  value: 0.10385
+  unit: "kgCO2e/passenger-km"
+  price_base: "not monetary"
+  source_title: "DESNZ GHG conversion factors 2025, Irish sensitivity only"
+  url: "https://assets.publishing.service.gov.uk/media/6846a4e6d25e6f6afd4c0180/ghg-conversion-factors-2025-condensed-set.xlsx"
+  table_page: "Business travel - land, D81"
+
+work_share:
+  value: 0.20
+  unit: fraction
+  price_base: not monetary
+  source_title: National Transport Authority National Household Travel Survey 2022
+  url: https://www.nationaltransport.ie/wp-content/uploads/2024/05/NTA_NHTS2022_UpdateReport_13May2024.pdf
+  table_page: Reason for trip excluding return home, combined work/business (all modes)
+
+cost_per_journey:
+  value: 3.087484303055672
+  unit: "EUR/passenger journey"
+  price_base: 2024
+  source_title: "NTA PSO Bus and Rail Statistics Bulletins 2024"
+  url: "https://www.nationaltransport.ie/wp-content/uploads/2025/11/PSO-Bus-and-Rail-Statistics-Bulletins-2024_18.11.25_WEB-FA-V2.pdf"
+  table_page: "Tables 1A, 4A, 6A, 7B: €737.6m / 238.9m journeys"

@@ -189,7 +189,7 @@ correlations, unique exhibits).
 | England | 55 computed | — | — | `section_registry.py` | `aequitas.duckdb` live |
 | Ireland | 37 | 12 | 6 | `ireland/sections.py` | **18,919 SA** warehouse live; d2–d4 and f3 from CSO SAPS. Score r stays HP vs stops per 1,000 (f3 does not enter it). |
 | Netherlands | **41** | **12** | **2** | `netherlands/sections.py` | **13,827** buurten live; d2–d5/f3/d9a/d9b/d9e from CBS 85984NED; omit d9c crime + d9d environment |
-| France | **35** | **12** | **8** | `france/sections.py` | **48,522** IRIS live; F-EDI 2021; NAP harvest 441/111 |
+| France | **35** | **12** | **8** | `france/sections.py` | **48,512** metropolitan IRIS and undivided communes (IGN CONTOURS-IRIS 3.0 édition 2025-01-01, pinned by SHA-256 = the IRIS geography of INSEE RP 2023; never the unversioned WFS layer); F-EDI 2021; NAP harvest 441/111 |
 
 A seed with Gini/SQI/HHI = 0 and BSA dashes does **not** satisfy this file.
 Wave 5 / 7 / 9 is done only when the warehouse is full-scale **and** the
