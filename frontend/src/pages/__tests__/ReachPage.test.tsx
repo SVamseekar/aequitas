@@ -14,11 +14,12 @@ vi.mock("@/api/hooks", async () => {
   const actual = await vi.importActual<typeof import("@/api/hooks")>("@/api/hooks")
   return {
     ...actual,
-    useReachBands: () => bandsState,
     useReach: () => ({ isLoading: false, data: { available: false, geographies: [], note: "not precomputed" } }),
     useScore: () => ({ data: { score: 54, n_areas: 10 } }),
   }
 })
+
+vi.mock("@/hooks/useReachBands", () => ({ useReachBands: () => bandsState }))
 
 function renderAt(path: string) {
   const client = new QueryClient({ defaultOptions: { queries: { retry: false } } })
@@ -77,6 +78,8 @@ describe("Reach routes", () => {
       map: { geography: "region", metric_label: "band", data: [] },
       people_by_band_decile: [],
       band_totals: [],
+      n_areas: 1,
+      pct_worst_two: null,
     }
     renderAt("/app/england/reach")
     expect(screen.getByText(/could not be loaded|No map areas/i)).toBeTruthy()

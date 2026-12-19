@@ -1,0 +1,14 @@
+{
+  "id": "owner/france-reach",
+  "title": "France reach",
+  "code_file": "run_reach.py",
+  "language": "python",
+  "kernel_type": "script",
+  "is_private": true,
+  "enable_gpu": false,
+  "enable_tpu": false,
+  "enable_internet": true,
+  "dataset_sources": ["owner/private-dataset"],
+  "competition_sources": [],
+  "kernel_sources": []
+}

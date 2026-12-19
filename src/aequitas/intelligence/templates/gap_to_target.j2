@@ -5,7 +5,7 @@ Insufficient data for this filter ({{ n_lsoas }} LSOA{{ "s" if n_lsoas != 1 }}).
 {%- elif n_below > 0 -%}
 ## Key Finding
 
-**{{ n_below|int|format_thousands }} areas** ({{ pct_below|round(1) }}% of the total) fall below the median service target of **{{ target|round(2) }} {{ unit }}**. The average gap is **{{ mean_gap|round(2) }} {{ unit }}** per LSOA, requiring an estimated investment of **£{{ total_annual_cost_m|round(1) }}m per year** to close entirely.
+**{{ n_below|int|format_thousands }} areas** ({{ pct_below|round(1) }}% of the total) fall below the median service target of **{{ target|round(2) }} {{ unit }}**. The average gap is **{{ mean_gap|round(2) }} {{ unit }}** per LSOA. No annual cost of closing the gap is stated, because no sourced unit cost is available for it.
 
 ## Gap Distribution
 
@@ -16,10 +16,8 @@ The average gap of {{ mean_gap|round(2) }} {{ unit }} per LSOA translates to a m
 
 ## Investment Case
 
-The £{{ total_annual_cost_m|round(1) }}m annual cost to close all gaps is the upper bound of what targeted intervention would cost. In practice, a phased approach — targeting the largest gaps in the most deprived LSOAs first — would achieve the majority of the social benefit at a fraction of the total cost.
-
 Prioritisation framework:
-1. **Largest gap + highest deprivation** — greatest need, strongest BCR
+1. **Largest gap + highest deprivation** — greatest need by these indicators
 2. **Largest gap + high elderly population** — social inclusion priority
 3. **Clustered gap LSOAs** — opportunities for single route serving multiple gap areas
 
@@ -29,9 +27,9 @@ The median service level ({{ target|round(2) }} {{ unit }}) used as the target h
 
 ## Policy Implications
 
-Gap-to-target analysis is the quantitative foundation for BSIP investment prioritisation. DfT's BSIP guidance requires LTAs to demonstrate how proposed investments close identified service gaps. The £{{ total_annual_cost_m|round(1) }}m total cost figure here provides the national envelope; individual LADs can compute their local share to inform BSIP bid sizing.
+Gap-to-target analysis is the quantitative foundation for BSIP investment prioritisation. DfT's BSIP guidance requires LTAs to demonstrate how proposed investments close identified service gaps.
 
-*Methodology: Target = median service level across all qualifying LSOAs. Gap = max(0, target − actual). Total cost estimated at £500/LSOA/unit gap/year (proxy for route contract cost per LSOA — see COST-004 in figures-registry.md, unverified). Service level from BODS GTFS trips per capita, Census 2021 denominators.*
+*Methodology: Target = median service level across all qualifying LSOAs. Gap = max(0, target − actual). Service level from BODS GTFS trips per capita, Census 2021 denominators.*
 {%- else %}
 ## All Areas Meeting Target
 

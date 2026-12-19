@@ -55,6 +55,15 @@ def test_london_rural_null_not_nan():
     assert dumped["score"] is None
 
 
+def test_empty_score_names_deprivation_and_preserves_the_source_reason() -> None:
+    reason = "No matched deprivation scores for these areas."
+    payload = compute_score({}, deprivation_reason=reason).to_dict()
+    assert payload["score"] is None
+    assert "deprivation_service" in payload["dropped"]
+    assert "Deprivation–service gap" in payload["note"]
+    assert reason in payload["note"]
+
+
 def test_terms_from_stats_do_not_invent_national():
     terms, n = terms_from_section_stats(
         {"pct_covered": 80.0, "n_lsoas": 10},

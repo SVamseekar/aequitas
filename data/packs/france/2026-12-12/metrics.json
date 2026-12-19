@@ -1,0 +1,11 @@
+{
+  "pack_id": "2026-12-12",
+  "as_of": "2026-12-12",
+  "country": "france",
+  "score": 63.9,
+  "pct_400m": 82.62,
+  "evening_isolated_pct": 53.79,
+  "mean_sqi": 28.29,
+  "n_areas": 48512,
+  "note": "Network refresh; Census / IMD / HP / centroids unchanged."
+}

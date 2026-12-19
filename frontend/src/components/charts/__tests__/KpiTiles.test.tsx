@@ -4,6 +4,10 @@ import { describe, it, expect } from "vitest"
 import KpiTiles from "../KpiTiles"
 
 describe("KpiTiles", () => {
+  it('formats selected-region HHI at the same precision as the gauge', () => {
+    render(<KpiTiles chartData={{ tiles: [{ label: 'HHI', value: 1500.412345 }] }} />)
+    expect(screen.getByText('1,500.4')).toBeVisible()
+  })
   it("renders a tile for each entry with label, value, and unit", () => {
     render(
       <KpiTiles

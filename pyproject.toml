@@ -23,8 +23,11 @@ dependencies = [
     "click>=8.1.0",
     "loguru>=0.7.3",
     "pyproj>=3.7.2",
+    "rasterio>=1.4",
     "requests>=2.31.0",
     "pyarrow>=15.0.0",
+    "python-dateutil>=2.9.0",
+    "PyYAML>=6.0",
     "fastapi>=0.141.1",
     "starlette>=1.3.1",
     "uvicorn[standard]>=0.52.3",
@@ -40,6 +43,8 @@ dependencies = [
     "httpx>=0.28.1",
     "google-genai>=2.23.0",
     "gtfs-realtime-bindings>=2.2.0",
+    "huggingface-hub>=1.7",
+    "openpyxl>=3.1",
 ]
 
 [project.optional-dependencies]
@@ -55,7 +60,7 @@ reach = [
 ]
 
 [project.scripts]
-aequitas = "aequitas.pipeline.cli:main"
+aequitas = "aequitas.verify.cli:main"
 
 [tool.uv]
 # shap pins numba<0.63 on darwin x86_64, which resolves to numba 0.53

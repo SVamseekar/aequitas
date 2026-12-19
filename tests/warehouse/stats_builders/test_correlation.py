@@ -74,3 +74,93 @@ def test_f3_ethnic_access_stats_shape():
     assert stats["direction"] == "negative"
     assert "non-white" in stats["x_label"].lower()
     assert "stops" in stats["y_label"].lower()
+
+
+def test_pearson_stats_retain_full_precision() -> None:
+    from scipy.stats import pearsonr
+
+    x = [1, 2, 3, 4, 5]
+    y = [1, 5, 2, 6, 4]
+    expected = pearsonr(x, y)
+    for country, column in (("england", "imd_score"), ("netherlands", "ses_score")):
+        df = pd.DataFrame({column: x, "stops_per_1k": y})
+        stats = build_correlation_stats("d1_coverage_deprivation", df, country=country)
+        assert stats["r"] == expected.statistic
+        assert stats["p_value"] == expected.pvalue
+
+
+def _pair_with_r(target_r: float) -> tuple[pd.Series, pd.Series]:
+    import math
+
+    a = np.array([-1.0, 0.0, 1.0, 0.0])
+    b = np.array([0.0, -1.0, 0.0, 1.0])
+    y = target_r * a + math.sqrt(1.0 - target_r * target_r) * b
+    return pd.Series(a), pd.Series(y)
+
+
+@pytest.mark.parametrize(
+    ("target_r", "expected_strength", "expected_direction"),
+    [
+        (0.29996, "weak", "positive"),
+        (-0.29996, "weak", "negative"),
+        (0.49996, "moderate", "positive"),
+        (0.69996, "strong", "positive"),
+        (0.89996, "very strong", "positive"),
+        (0.01004, "negligible", "none"),
+    ],
+)
+def test_pearson_strength_and_direction_use_rounded_display_r(
+    target_r: float, expected_strength: str, expected_direction: str
+) -> None:
+    from aequitas.warehouse.stats_builders.correlation import pearson_stats
+
+    x, y = _pair_with_r(target_r)
+    res = pearson_stats(x, y)
+    assert res.r == pytest.approx(target_r, abs=1e-12)
+    assert res.strength == expected_strength
+    assert res.direction == expected_direction
+
+
+def test_england_correlation_narrative_classifies_displayed_rounded_r_and_p() -> None:
+    from aequitas.intelligence.engine import InsightEngine
+    from aequitas.warehouse.precompute import _section_narrative
+
+    engine = InsightEngine()
+    text = _section_narrative(
+        engine,
+        "d1_coverage_deprivation",
+        "all",
+        "all",
+        {
+            "r": 0.2996,
+            "p_value": 0.00096,
+            "n": 100,
+            "n_observations": 100,
+            "x_label": "IMD Score",
+            "y_label": "Stops",
+            "strength": "negligible",
+            "direction": "positive",
+        },
+    )
+    assert "r = 0.3" in text
+    assert "**weak positive correlation**" in text
+    assert "negligible" not in text
+    assert "p = 0.001" in text
+    assert "p < 0.001" not in text
+
+
+@pytest.mark.parametrize(
+    ("country", "column"), [("england", "imd_score"), ("netherlands", "ses_score")]
+)
+def test_correlation_pack_labels_use_three_display_decimals(country: str, column: str) -> None:
+    x, y = _pair_with_r(0.2996)
+    df = pd.DataFrame({column: x, "stops_per_1k": y})
+    stats = build_correlation_stats("d1_coverage_deprivation", df, country=country)
+    assert stats["r"] == pytest.approx(0.2996)
+    assert stats["strength"] == "weak"
+
+
+def test_correlation_classifier_rounds_before_using_cutoffs() -> None:
+    from aequitas.warehouse.stats_builders.correlation import classify_correlation
+
+    assert classify_correlation(0.29996, 0.04996) == ("weak", "positive", False)
