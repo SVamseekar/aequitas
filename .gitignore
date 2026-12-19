@@ -133,3 +133,7 @@ data/*.tmp
 data/*.tmp.wal
 data/refresh_state.json
 media/
+.gemini/
+data/*.pre-*
+data/scratch/
+tmp-report/
